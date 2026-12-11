@@ -55,6 +55,7 @@ import {
   supportsRichHtmlPreview,
 } from './briefHtml';
 import { RichHtmlBrief } from './RichHtmlBrief';
+import { ShareTrigger } from './SharePopover';
 
 const PlanEditor = lazy(() => import('./PlanEditor'));
 
@@ -75,8 +76,10 @@ export function PlanPane(props: {
   trashed(plan: Artifact): void;
   commands: RefObject<EditorCommands | null>;
   viewActions: HTMLDivElement | null;
-  /** Right side of the document action row where the brief reply-permission icon portals. */
+  /** Right side of the document action row where the brief reply-permission icon and Share trigger portal. */
   documentActions?: HTMLDivElement | null;
+  /** Suppresses the Share trigger here when an enclosing `BriefBar` already renders it. */
+  hideShare?: boolean;
   changed(dirty: boolean, name: string): void;
 }) {
   return (
@@ -121,6 +124,7 @@ function PlanSession({
   commands,
   viewActions,
   documentActions = null,
+  hideShare = false,
   changed,
 }: {
   plan?: Artifact;
@@ -135,6 +139,7 @@ function PlanSession({
   commands: RefObject<EditorCommands | null>;
   viewActions: HTMLDivElement | null;
   documentActions?: HTMLDivElement | null;
+  hideShare?: boolean;
   changed(dirty: boolean, name: string): void;
   openPalette(): void;
 }) {
@@ -693,6 +698,22 @@ function PlanSession({
             <DocumentViewToggle mode={mode} onChange={setMode} />
           </>,
           viewActions,
+        )}
+      {documentActions &&
+        latest &&
+        (latest.kind === 'plan' || latest.kind === 'brief') &&
+        !hideShare &&
+        createPortal(
+          <ShareTrigger
+            host={thread.host}
+            threadId={thread.id}
+            threadFlags={thread.flags}
+            targetKind={latest.kind === 'brief' ? 'brief' : 'plan'}
+            targetRef={latest.id}
+            cwd={workspacePath(thread)}
+            title={latest.title}
+          />,
+          documentActions,
         )}
       {latest?.recoveredHtml && !latest.html && (
         <div role="alert" className="plan-warning plan-conflict">

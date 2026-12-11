@@ -2402,6 +2402,7 @@ fn harness_quiet_tick_ends_silently_without_reminder_while_human_turn_requires_a
                 global_agents_md: None,
                 window: 0,
                 compaction_threshold: 0.0,
+                compaction_max_tokens: None,
                 compaction_keep_tokens: 0,
                 compaction_keep_messages: 1,
                 reserved_output_tokens: 0,

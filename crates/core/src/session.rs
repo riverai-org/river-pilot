@@ -1285,6 +1285,7 @@ pub const EVENTS: &[&str] = &[
     crate::peers::TRANSCRIPT_STALE,
     "river-pilot-file-action",
     "file-changed",
+    crate::artifact_shares::EVENT,
 ];
 
 pub async fn handle(core: &Core, actor: Actor, request: Request) -> Result<Value> {
@@ -1634,7 +1635,7 @@ struct PeerErrorSnapshot {
     pr_keys: std::collections::HashSet<String>,
 }
 
-fn contains_whole_word_min4(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_whole_word_min4(haystack: &str, needle: &str) -> bool {
     let needle = needle.trim();
     if needle.chars().count() < 4 {
         return false;
@@ -1720,7 +1721,13 @@ fn is_mutating_workflow_op(operation: &str, input: &Value) -> bool {
         "board" | "watch" => input["op"].as_str() != Some("list"),
         "warp" => !matches!(input["op"].as_str(), Some("list" | "wait")),
         "answer_question" => input["action"].as_str() != Some("read"),
+        crate::tools::SHARE_ARTIFACT => input["op"].as_str() != Some("list"),
         "merge_pr"
+        | "share_create"
+        | "share_update"
+        | "share_set_live_sync"
+        | "share_revoke"
+        | "share_forget_removed_provider"
         | "create_plan"
         | "update_plan"
         | "create_brief"
@@ -2084,7 +2091,7 @@ fn filter_value_by_withheld_threads(
             });
         }
     }
-    for key in ["briefs", "owned"] {
+    for key in ["briefs", "owned", "shares"] {
         if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut) {
             array.retain(|entry| !entry_references_withheld(entry, withheld));
         }
@@ -2820,6 +2827,7 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "create_provider_wallet_checkout"
                     | "overflow_thread_to_wallet"
                     | "ensure_wallet_preset"
+                    | "ensure_sign_in"
             ) || crate::iroh_hosts::METHODS.contains(&method.as_str())
                 || method.starts_with("phone_")
                 || method.starts_with("linked_sign_in");
@@ -3372,9 +3380,19 @@ pub(crate) async fn handle_in_with_session_policy(
                 obj.insert("local".into(), json!(true));
             }
             let flag_seq_before = crate::store::current_flag_enable_seq();
+            if (matches!(actor, Actor::Peer(_)) || shared_client)
+                && crate::artifact_shares::is_share_workflow_op(&operation)
+            {
+                bail!("Not available on this host");
+            }
             if !matches!(actor, Actor::Peer(_)) {
-                return Box::pin(crate::workflow::execute(
-                    core, &thread_id, &operation, input, false,
+                return Box::pin(crate::workflow::execute_for_session(
+                    core,
+                    &thread_id,
+                    &operation,
+                    input,
+                    false,
+                    shared_client,
                 ))
                 .await;
             }
@@ -3660,6 +3678,7 @@ pub(crate) async fn handle_in_with_session_policy(
                             reply["id"].as_str(),
                             reply["pr"]["threadId"].as_str(),
                             reply["pr"]["via"].as_str(),
+                            reply["share"]["threadId"].as_str(),
                         ]
                         .into_iter()
                         .flatten()
@@ -5148,6 +5167,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("create_provider_wallet_checkout", Replay::Unsafe),
     ("overflow_thread_to_wallet", Replay::Unsafe),
     ("ensure_wallet_preset", Replay::Unsafe),
+    ("ensure_sign_in", Replay::Unsafe),
     ("provider_sharing", Replay::Unsafe),
     ("provider_sharing_set", Replay::Unsafe),
     // Works the folder out from the environment; touches no file.
@@ -5286,6 +5306,7 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
         &["threadId", "model", "providerId"],
     ),
     ("ensure_wallet_preset", &["preset"]),
+    ("ensure_sign_in", &["account"]),
     ("provider_sharing", &[]),
     (
         "provider_sharing_set",
@@ -5923,6 +5944,12 @@ async fn backend_method(
                 .as_str()
                 .context("ensure_wallet_preset takes preset")?;
             crate::providers::ensure_wallet_preset(core, preset).await
+        }
+        "ensure_sign_in" => {
+            let account = params["account"]
+                .as_str()
+                .context("ensure_sign_in takes account")?;
+            crate::providers::ensure_sign_in(core, account).await
         }
         "provider_sharing" => Ok(json!(crate::sharing::offers(core).await)),
         "provider_sharing_set" => {
@@ -7080,7 +7107,7 @@ async fn confine_peer_workspace_dir(
     confine_peer_target(core, actor, shared_client, PathBuf::from(cwd)).await
 }
 
-async fn confine_peer_document_path(
+pub(crate) async fn confine_peer_document_path(
     core: &Core,
     actor: &Actor,
     shared_client: bool,

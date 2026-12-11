@@ -905,6 +905,7 @@ async fn only_this_computers_user_may_call_wallet_and_overflow_backend_methods()
             json!({"threadId": "t1", "model": "kimi-3.1-pro"}),
         ),
         ("ensure_wallet_preset", json!({"preset": "hosted-api"})),
+        ("ensure_sign_in", json!({"account": "hosted-api"})),
     ];
     for actor in [
         Actor::RemoteControl,
@@ -1013,6 +1014,106 @@ fn auto_overflow_preference_defaults_false_and_lives_in_rollback_safe_side_file(
 
     // Non-boolean patch is rejected.
     assert!(crate::config::patch_file(&path, json!({"autoOverflowToWallet": "yes"})).is_err());
+}
+
+#[tokio::test]
+async fn ensure_sign_in_adds_only_builtin_sign_in_without_adding_providers() -> Result<()> {
+    let preset = crate::provider::presets()
+        .iter()
+        .find(|preset| !preset.sign_in.is_empty() && preset.oauth.is_some())
+        .expect("at least one built-in OAuth sign-in preset must exist");
+    let account = preset.sign_in.as_str();
+    let expected_oauth = preset.oauth.as_ref().expect("preset oauth");
+
+    let root = tempfile::tempdir()?;
+    let cfg_path = root.path().join("config.toml");
+    fs_err::write(
+        &cfg_path,
+        r#"
+defaultModel = "local-model/test"
+
+[[providers]]
+id = "local-model"
+name = "Local Model"
+api = "responses"
+baseUrl = "http://127.0.0.1:9/v1"
+auth = "bearer"
+credential = "none"
+
+[providers.models]
+fixed = ["test"]
+"#,
+    )?;
+    let config = crate::config::load(&cfg_path)?;
+    assert!(!config.sign_ins.contains_key(account));
+    let initial_providers = config.providers.clone();
+
+    let store = Store::open(root.path())?;
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().to_path_buf(),
+            resource_dir: root.path().to_path_buf(),
+            system_config_dir: root.path().to_path_buf(),
+            version: "test".into(),
+        },
+        store,
+        config,
+        None,
+    )?);
+    let core = Core::new(state, Arc::new(Silent), Arc::new(NoopPlatform));
+    assert!(core.state.sign_ins.get(account).is_err());
+
+    // First call adds only `signIns[account]` and leaves `providers` completely untouched.
+    let first = crate::providers::ensure_sign_in_at_for_test(&core, &cfg_path, account).await?;
+    assert_eq!(first, json!({ "account": account, "added": true }));
+    let updated = crate::config::load(&cfg_path)?;
+    assert_eq!(updated.providers, initial_providers);
+    assert_eq!(updated.sign_ins.get(account), Some(expected_oauth));
+    assert!(
+        core.state.sign_ins.get(account).is_ok(),
+        "sign_ins must be configured immediately after ensure_sign_in"
+    );
+
+    // Second call is an idempotent no-op.
+    let second = crate::providers::ensure_sign_in_at_for_test(&core, &cfg_path, account).await?;
+    assert_eq!(second, json!({ "account": account, "added": false }));
+
+    // Built-in sign-ins without an `[oauth]` section (e.g. ChatGPT when compiled in) are a clean no-op.
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    {
+        let no_oauth_preset = crate::provider::presets()
+            .iter()
+            .find(|preset| !preset.sign_in.is_empty() && preset.oauth.is_none())
+            .expect("built-in non-oauth sign-in preset must exist when chatgpt sign-in is enabled");
+        let no_oauth = crate::providers::ensure_sign_in_at_for_test(
+            &core,
+            &cfg_path,
+            &no_oauth_preset.sign_in,
+        )
+        .await?;
+        assert_eq!(
+            no_oauth,
+            json!({ "account": no_oauth_preset.sign_in, "added": false })
+        );
+        assert_eq!(crate::config::load(&cfg_path)?.providers, initial_providers);
+    }
+    #[cfg(not(river_pilot_chatgpt_sign_in))]
+    {
+        assert!(
+            crate::providers::ensure_sign_in_at_for_test(&core, &cfg_path, crate::oauth::CHATGPT)
+                .await
+                .is_err()
+        );
+    }
+
+    // Unknown sign-in account fails cleanly without modifying config.
+    assert!(
+        crate::providers::ensure_sign_in_at_for_test(&core, &cfg_path, "nonexistent-acct")
+            .await
+            .is_err()
+    );
+    assert_eq!(crate::config::load(&cfg_path)?.providers, initial_providers);
+    Ok(())
 }
 
 async fn setup_hosted_and_api(

@@ -194,6 +194,10 @@ pub struct Config {
     /// rollback-compatible `config.toml` schema.
     #[serde(skip)]
     pub steering: Steering,
+    /// Compaction overrides from `compaction.toml`, never in the strict,
+    /// rollback-compatible `config.toml` schema.
+    #[serde(skip)]
+    pub compaction: Compaction,
     /// Where the per-thread JSONL archive is written; empty means
     /// `<data dir>/archive`. Point it at a synced folder to back up every
     /// thread as it happens.
@@ -276,6 +280,47 @@ impl Steering {
 
     pub fn sampling_steer(&self, model: &str) -> SamplingSteer {
         by_model(&self.models, model).copied().unwrap_or_default()
+    }
+}
+
+/// Default ceiling on automatic compaction's trigger token count for
+/// persistent threads (`Compaction::persistent_compaction_max_tokens`).
+pub const DEFAULT_PERSISTENT_COMPACTION_MAX_TOKENS: u64 = 180_000;
+
+/// Compaction overrides from `compaction.toml`. Keeping the setting outside
+/// `config.toml` lets older builds ignore it on rollback instead of rejecting
+/// the user's entire configuration.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Compaction {
+    /// Caps automatic compaction's trigger token count on persistent threads
+    /// so large context windows compact before long-context cliffs while
+    /// durable state lives in the scratchpad. `None` or `Some(0)` disables the
+    /// cap.
+    pub persistent_compaction_max_tokens: Option<u64>,
+}
+
+impl Default for Compaction {
+    fn default() -> Self {
+        Self {
+            persistent_compaction_max_tokens: Some(DEFAULT_PERSISTENT_COMPACTION_MAX_TOKENS),
+        }
+    }
+}
+
+impl Compaction {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("compaction.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+
+    /// Active trigger token cap for persistent threads, or `None` when
+    /// disabled (`None` or `Some(0)`).
+    pub fn persistent_max_tokens(self) -> Option<u64> {
+        self.persistent_compaction_max_tokens.filter(|&max| max > 0)
     }
 }
 
@@ -1725,6 +1770,7 @@ impl Default for Config {
             composer: Composer::default(),
             worktree_timeout: WorktreeTimeout::default(),
             steering: Steering::default(),
+            compaction: Compaction::default(),
             archive_directory: String::new(),
             update_channel: None,
             providers: crate::provider::defaults(),
@@ -2229,6 +2275,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.worktrees.validate()?;
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
+    config.compaction = Compaction::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
     config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.review_effort = ReviewEffort::load(path)?;
@@ -4326,6 +4373,7 @@ impl WatchedSettings {
                 crate::iroh_hosts::path_beside(path),
                 crate::iroh_hosts::links_path_beside(path),
                 Steering::path(path),
+                Compaction::path(path),
             ] {
                 if let Some(name) = file.file_name() {
                     let end = settings.follow(&folder.join(name), Some(WatchFor::Contents));
@@ -5302,6 +5350,7 @@ fn patch_locked(
     config.worktrees.validate()?;
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
+    config.compaction = Compaction::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
     config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.review_effort = ReviewEffort::load(path)?;

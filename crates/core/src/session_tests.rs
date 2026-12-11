@@ -3725,6 +3725,7 @@ async fn peer_and_non_user_actors_are_restricted_to_backend_allowlist() -> Resul
         "create_provider_wallet_checkout",
         "overflow_thread_to_wallet",
         "ensure_wallet_preset",
+        "ensure_sign_in",
         "provider_sharing",
         "provider_sharing_set",
         "delete_local_history",
@@ -4608,6 +4609,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "create_provider_wallet_checkout",
         "overflow_thread_to_wallet",
         "ensure_wallet_preset",
+        "ensure_sign_in",
         "linked_sign_ins",
         "linked_sign_in_offer",
         "linked_sign_in_release",
@@ -10524,9 +10526,17 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
                     check_err_clean(&format!("{op}(explicit err)"), &explicit_err);
                 }
             }
-            // Thread-scoped mutations, external-forge ops, and agent-only tools: calling with
-            // `private_owner` as target thread must always be refused before execution.
-            "sleep_thread"
+            // Local-user-only sharing ops, thread-scoped mutations, external-forge ops, and
+            // agent-only tools: every peer call must be refused immediately before SQLite lookup.
+            "share_providers"
+            | "share_list"
+            | "share_create"
+            | "share_update"
+            | "share_set_live_sync"
+            | "share_revoke"
+            | "share_forget_removed_provider"
+            | "share_artifact"
+            | "sleep_thread"
             | "thread_instructions"
             | "set_thread_instructions"
             | "scratchpad"

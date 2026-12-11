@@ -69,6 +69,7 @@ const PASSED: &[&str] = &[
     "river-pilot-daily",
     "river-pilot-memory",
     "river-pilot-activity",
+    crate::artifact_shares::EVENT,
     REFUSED,
 ];
 

@@ -358,6 +358,69 @@ fn rich_html_briefs_default_off_and_live_in_their_own_file() {
 }
 
 #[test]
+fn compaction_cap_defaults_to_180k_and_lives_in_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("compaction.toml");
+    let initial = "defaultModel = \"gpt-5.5\"\n";
+    fs_err::write(&path, initial).unwrap();
+
+    // Missing compaction.toml defaults to 180k without touching config.toml.
+    let config = load(&path).unwrap();
+    assert_eq!(
+        config.compaction.persistent_compaction_max_tokens,
+        Some(180_000)
+    );
+    assert_eq!(config.compaction.persistent_max_tokens(), Some(180_000));
+
+    // Empty compaction.toml keeps the 180k default.
+    fs_err::write(&setting, "").unwrap();
+    assert_eq!(
+        load(&path).unwrap().compaction.persistent_max_tokens(),
+        Some(180_000)
+    );
+
+    // Explicit positive override works while config.toml stays rollback-readable,
+    // and unrelated config patches preserve the loaded compaction override.
+    fs_err::write(&setting, "persistentCompactionMaxTokens = 250000\n").unwrap();
+    assert_eq!(
+        load(&path).unwrap().compaction.persistent_max_tokens(),
+        Some(250_000)
+    );
+    assert_eq!(fs_err::read_to_string(&path).unwrap(), initial);
+    let patched = patch_file(&path, json!({"defaultModel": "gpt-5.6"})).unwrap();
+    assert_eq!(patched.compaction.persistent_max_tokens(), Some(250_000));
+    let main_config = fs_err::read_to_string(&path).unwrap();
+    assert!(!main_config.contains("compaction"), "{main_config}");
+    assert!(
+        !main_config.contains("persistentCompactionMaxTokens"),
+        "{main_config}"
+    );
+
+    // Zero disables the cap in TOML; null disables it in JSON.
+    fs_err::write(&setting, "persistentCompactionMaxTokens = 0\n").unwrap();
+    let disabled = load(&path).unwrap();
+    assert_eq!(
+        disabled.compaction.persistent_compaction_max_tokens,
+        Some(0)
+    );
+    assert_eq!(disabled.compaction.persistent_max_tokens(), None);
+
+    let from_null: crate::config::Compaction =
+        serde_json::from_value(json!({"persistentCompactionMaxTokens": null})).unwrap();
+    assert_eq!(from_null.persistent_compaction_max_tokens, None);
+    assert_eq!(from_null.persistent_max_tokens(), None);
+
+    let from_empty_json: crate::config::Compaction = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(from_empty_json.persistent_max_tokens(), Some(180_000));
+
+    // Unknown keys are rejected.
+    fs_err::write(&setting, "unknownKey = 123\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("compaction.toml"), "{error}");
+}
+
+#[test]
 fn the_status_bar_reads_and_patches_its_own_side_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

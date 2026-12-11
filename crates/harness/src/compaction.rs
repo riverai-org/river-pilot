@@ -31,13 +31,40 @@ pub struct Budget {
     pub reserved_output_tokens: u64,
     pub keep_tokens: u64,
     pub keep_messages: usize,
+    /// Optional ceiling on `trigger()` (e.g. for persistent threads on large
+    /// context windows). `None` or `Some(0)` disables the cap.
+    pub max_trigger_tokens: Option<u64>,
 }
 
 impl Budget {
-    /// Usage at which compaction runs: the threshold share of the window minus
-    /// room for the model's reply.
-    pub fn trigger(&self) -> u64 {
+    fn window_trigger(&self) -> u64 {
         ((self.window as f64 * self.threshold) as u64).saturating_sub(self.reserved_output_tokens)
+    }
+
+    /// Usage at which compaction runs: the threshold share of the window minus
+    /// room for the model's reply, capped by `max_trigger_tokens` when set.
+    /// A positive cap is kept strictly above `keep_tokens` so compaction
+    /// leaves room for the retained tail, while never raising the trigger
+    /// above the window-based threshold.
+    pub fn trigger(&self) -> u64 {
+        let window_trigger = self.window_trigger();
+        match self.max_trigger_tokens.filter(|&max| max > 0) {
+            Some(max) => window_trigger.min(max.max(self.keep_tokens.saturating_add(1))),
+            None => window_trigger,
+        }
+    }
+
+    /// Effective context span used for proportional compaction heuristics
+    /// (stuck-head backoff and small-head local bypass): the real window, or
+    /// the capped trigger span when `max_trigger_tokens` lowers the trigger.
+    fn effective_span(&self) -> u64 {
+        let window_trigger = self.window_trigger();
+        let trigger = self.trigger();
+        if trigger < window_trigger {
+            trigger.saturating_add(self.reserved_output_tokens)
+        } else {
+            self.window
+        }
     }
 
     /// Size the compacted history should fit in before a model call is worth it.
@@ -559,7 +586,9 @@ fn plan_with_request(
     if requested && head_tokens < 1024 {
         return None;
     }
-    if stuck_head_tokens.is_some_and(|previous| head_tokens < previous + budget.window / 10) {
+    if stuck_head_tokens
+        .is_some_and(|previous| head_tokens < previous + budget.effective_span() / 10)
+    {
         return None;
     }
     let mut head = head.to_vec();
@@ -589,7 +618,7 @@ fn plan_with_request(
     let local = if requested {
         fits_target && cleared_tokens < head_non_durable_tokens
     } else {
-        fits_target || cleared_tokens < budget.window / 10
+        fits_target || cleared_tokens < budget.effective_span() / 10
     };
     let summary = if local {
         Summary::Local(cleared)
@@ -940,6 +969,7 @@ mod tests {
             reserved_output_tokens: 0,
             keep_tokens,
             keep_messages,
+            max_trigger_tokens: None,
         }
     }
 
@@ -1272,6 +1302,7 @@ mod tests {
             reserved_output_tokens: 0,
             keep_tokens: 2_000,
             keep_messages: 2,
+            max_trigger_tokens: None,
         };
         let mut history = turn(1, 100);
         history.push(Item::user_text("run the whole test suite"));
@@ -1299,6 +1330,7 @@ mod tests {
             reserved_output_tokens: 20_000,
             keep_tokens: 20_000,
             keep_messages: 4,
+            max_trigger_tokens: None,
         };
         let history: Vec<Item> = (0..400)
             .flat_map(|n| {
@@ -1342,9 +1374,62 @@ mod tests {
             reserved_output_tokens: 20_000,
             keep_tokens: 0,
             keep_messages: 0,
+            max_trigger_tokens: None,
         };
         assert_eq!(b.trigger(), 140_000);
         assert_eq!(b.target(), 70_000);
+    }
+
+    #[test]
+    fn trigger_caps_large_windows_and_preserves_small_windows() {
+        let large_uncapped = Budget {
+            window: 1_000_000,
+            threshold: 0.8,
+            reserved_output_tokens: 20_000,
+            keep_tokens: 5_000,
+            keep_messages: 1,
+            max_trigger_tokens: None,
+        };
+        assert_eq!(large_uncapped.trigger(), 780_000);
+        assert_eq!(large_uncapped.effective_span(), 1_000_000);
+
+        let large_capped = Budget {
+            max_trigger_tokens: Some(180_000),
+            ..large_uncapped
+        };
+        assert_eq!(large_capped.trigger(), 180_000);
+        assert_eq!(large_capped.target(), 90_000);
+        assert_eq!(large_capped.effective_span(), 200_000);
+
+        // Zero disables the cap.
+        let zero_cap = Budget {
+            max_trigger_tokens: Some(0),
+            ..large_uncapped
+        };
+        assert_eq!(zero_cap.trigger(), 780_000);
+
+        // Smaller windows stay on their window-based trigger.
+        let small_128k = Budget {
+            window: 128_000,
+            ..large_capped
+        };
+        assert_eq!(small_128k.trigger(), 82_400);
+        assert_eq!(small_128k.effective_span(), 128_000);
+
+        let small_32k = Budget {
+            window: 32_000,
+            ..large_capped
+        };
+        assert_eq!(small_32k.trigger(), 5_600);
+        assert_eq!(small_32k.effective_span(), 32_000);
+
+        // A cap configured below keep_tokens stays strictly above keep_tokens.
+        let tiny_cap = Budget {
+            max_trigger_tokens: Some(1_000),
+            ..large_uncapped
+        };
+        assert_eq!(tiny_cap.trigger(), 5_001);
+        assert!(tiny_cap.trigger() > tiny_cap.keep_tokens);
     }
 
     #[test]

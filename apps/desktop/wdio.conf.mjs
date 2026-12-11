@@ -140,6 +140,7 @@ export const config = {
         './tests/debug-thread.e2e.mjs',
         './tests/legacy-move.e2e.mjs',
         './tests/notification-click.e2e.mjs',
+        './tests/artifact-share.e2e.mjs',
       ],
   maxInstances: 1,
   services: [

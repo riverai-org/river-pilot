@@ -1,5 +1,11 @@
 import { useContext, useEffect, useRef, useState } from 'react';
-import { Actions } from './hooks';
+import {
+  displayAudienceLabel,
+  isRemoteShareHost,
+  useShareProviders,
+  type ShareAudienceKind,
+} from './artifactShares';
+import { Actions, FileHost } from './hooks';
 import { InlineDiff } from './InlineDiff';
 import { focusElsewhereInPane } from './splitView';
 import type { Item } from './types';
@@ -9,11 +15,40 @@ import { midDraft } from './waiting';
 export type ApprovalAsk =
   | { kind: 'command'; command: string; description: string; folder: string }
   | { kind: 'edit'; edits: { path: string; before: string; after: string }[] }
+  | {
+      kind: 'share';
+      target: string;
+      targetKind: string;
+      title: string;
+      providerId: string;
+      providerLabel: string;
+      provider: string;
+      audience: string;
+      audienceKind: string;
+      audienceLabel: string;
+      audienceEmails: string[];
+      liveSync: boolean;
+      sizeLabel?: string;
+      shareId?: string;
+      updatesExisting?: boolean;
+      existingAudienceKind?: ShareAudienceKind | string;
+      existingAudienceLabel?: string;
+      audienceWidens?: boolean;
+      approvalNote?: string;
+    }
   | { kind: 'tool'; name: string; fields: [string, string][] }
   /** A request that names no tool. */
   | { kind: 'text'; text: string };
 
 const str = (value: unknown) => (typeof value === 'string' ? value : '');
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, '')} GB`;
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -78,6 +113,60 @@ export function approvalAsk(item: Item): ApprovalAsk {
     });
     if (edits.length) return { kind: 'edit', edits };
   }
+  if (name === 'share_artifact' && args.op === 'publish') {
+    // Read ONLY canonical server-enriched camelCase keys emitted by
+    // `artifact_shares::enrich_approval_arguments` (never falling back to raw
+    // conflicting aliases from agent JSON).
+    const targetRef = str(args.targetRef);
+    const targetTitle = str(args.title);
+    const targetKind = str(args.targetKind);
+    const providerId = str(args.provider);
+    const providerLabel = str(args.providerLabel);
+    const provider = providerLabel || providerId;
+    const audienceKind = str(args.audienceKind);
+    const audienceLabel = str(args.audienceLabel);
+    const audience =
+      audienceLabel || audienceKind
+        ? displayAudienceLabel(audienceKind || undefined, audienceLabel || undefined)
+        : '';
+    const rawEmails = Array.isArray(args.audienceEmails) ? args.audienceEmails : [];
+    const audienceEmails = rawEmails.filter(
+      (value): value is string => typeof value === 'string' && value.trim().length > 0,
+    );
+    const liveSync = args.liveSync === true;
+    const rawSize = args.sizeBytes;
+    const sizeLabel =
+      typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize >= 0
+        ? formatBytes(rawSize)
+        : undefined;
+    const shareId = str(args.shareId);
+    const updatesExisting = args.updatesExisting === true;
+    const existingAudienceKind = str(args.existingAudienceKind);
+    const existingAudienceLabel = str(args.existingAudienceLabel);
+    const audienceWidens = args.audienceWidens === true;
+    const approvalNote = str(args.approvalNote);
+    return {
+      kind: 'share',
+      target: targetRef,
+      targetKind,
+      title: targetTitle,
+      providerId,
+      providerLabel,
+      provider,
+      audience,
+      audienceKind,
+      audienceLabel,
+      audienceEmails,
+      liveSync,
+      ...(sizeLabel ? { sizeLabel } : {}),
+      ...(shareId ? { shareId } : {}),
+      ...(updatesExisting ? { updatesExisting } : {}),
+      ...(existingAudienceKind ? { existingAudienceKind } : {}),
+      ...(existingAudienceLabel ? { existingAudienceLabel } : {}),
+      ...(audienceWidens ? { audienceWidens } : {}),
+      ...(approvalNote ? { approvalNote } : {}),
+    };
+  }
   return {
     kind: 'tool',
     name: name.replaceAll('_', ' '),
@@ -97,6 +186,7 @@ function title(ask: ApprovalAsk): string {
     return ask.edits.some((edit) => edit.before)
       ? 'Approval needed · edit a file'
       : 'Approval needed · write a file';
+  if (ask.kind === 'share') return 'Approval needed · share artifact';
   if (ask.kind === 'tool') return `Approval needed · ${ask.name}`;
   return 'Approval needed';
 }
@@ -149,6 +239,9 @@ const RULES: Record<
     always: 'Always allow simulator app/URL actions in this thread',
     holds: 'This thread installs/launches apps and opens URLs on simulators without asking.',
   },
+  share: {
+    why: 'Sharing an artifact publishes it outside River Pilot and requires confirmation.',
+  },
 };
 
 /** A rule this window knows; a newer daemon's unknown rule shows nothing. */
@@ -172,11 +265,138 @@ const CHOSEN: Record<Choice, string> = {
 function summary(ask: ApprovalAsk): string {
   if (ask.kind === 'command') return ask.command.trim().split('\n')[0];
   if (ask.kind === 'edit') return [...new Set(ask.edits.map((edit) => edit.path))].join(', ');
+  if (ask.kind === 'share') return ask.title || ask.target || 'share artifact';
   if (ask.kind === 'tool') return ask.name;
   return ask.text.split('\n')[0];
 }
 
-function Asked({ ask }: { ask: ApprovalAsk }) {
+function ShareApprovalDetails({
+  ask,
+  threadId,
+  host,
+}: {
+  ask: Extract<ApprovalAsk, { kind: 'share' }>;
+  threadId: string;
+  host?: string;
+}) {
+  const canLookupProviders = !isRemoteShareHost(host);
+  const needsLookup = !ask.providerLabel || !ask.audienceKind || !ask.audienceLabel;
+  const { providers, loaded, loading } = useShareProviders({
+    host,
+    threadId,
+    enabled: needsLookup && canLookupProviders,
+  });
+  const matchedProvider = ask.providerId
+    ? providers.find((provider) => provider.id === ask.providerId)
+    : providers[0];
+
+  const resolvedProvider =
+    ask.providerLabel ||
+    matchedProvider?.label ||
+    ask.providerId ||
+    (needsLookup && canLookupProviders && (!loaded || loading) ? 'Checking…' : 'Default provider');
+  const resolvedAudienceKind = ask.audienceKind || matchedProvider?.audienceKind || '';
+  const resolvedAudienceLabel =
+    ask.audienceLabel ||
+    (matchedProvider && (!ask.audienceKind || ask.audienceKind === matchedProvider.audienceKind)
+      ? matchedProvider.audienceLabel
+      : '');
+  const resolvedAudience =
+    resolvedAudienceLabel || resolvedAudienceKind
+      ? displayAudienceLabel(resolvedAudienceKind || undefined, resolvedAudienceLabel || undefined)
+      : canLookupProviders
+        ? 'Checking…'
+        : 'Default audience';
+  const isPublicLink = resolvedAudienceKind === 'anyone_with_link';
+  const existingAudience =
+    ask.existingAudienceLabel || ask.existingAudienceKind
+      ? displayAudienceLabel(
+          ask.existingAudienceKind || undefined,
+          ask.existingAudienceLabel || undefined,
+        )
+      : '';
+  const audienceChanged =
+    Boolean(existingAudience) &&
+    (ask.existingAudienceKind !== resolvedAudienceKind || existingAudience !== resolvedAudience);
+
+  return (
+    <dl className="approval-fields approval-share">
+      {(ask.title || ask.target) && (
+        <div>
+          <dt>Target</dt>
+          <dd>
+            {ask.title && <span>{ask.title}</span>}
+            {ask.target && ask.target !== ask.title && (
+              <code className="approval-share-ref">{ask.target}</code>
+            )}
+            {ask.targetKind && <span className="approval-share-kind">{ask.targetKind}</span>}
+          </dd>
+        </div>
+      )}
+      {ask.updatesExisting && (
+        <div>
+          <dt>Update</dt>
+          <dd>
+            <span
+              className={
+                ask.audienceWidens
+                  ? 'share-audience-badge share-audience-warning'
+                  : 'share-audience-badge'
+              }
+              data-audience-widens={ask.audienceWidens ? 'true' : 'false'}
+            >
+              {ask.approvalNote || 'Updates an existing share'}
+            </span>
+            {audienceChanged && <span className="muted">Previously {existingAudience}</span>}
+          </dd>
+        </div>
+      )}
+      <div>
+        <dt>Provider</dt>
+        <dd>{resolvedProvider}</dd>
+      </div>
+      <div>
+        <dt>Audience</dt>
+        <dd>
+          <span
+            className={
+              isPublicLink || ask.audienceWidens
+                ? 'share-audience-badge share-audience-warning'
+                : 'share-audience-badge'
+            }
+            data-audience={resolvedAudienceKind || undefined}
+          >
+            {resolvedAudience}
+          </span>
+          {ask.audienceEmails.length > 0 && (
+            <span className="muted">{ask.audienceEmails.join(', ')}</span>
+          )}
+        </dd>
+      </div>
+      <div>
+        <dt>Sync</dt>
+        <dd>
+          {ask.liveSync ? (
+            <span className="share-live-pill" data-live-share="true">
+              <span className="share-live-dot" aria-hidden="true" />
+              <span>Live sync</span>
+            </span>
+          ) : (
+            <span>Snapshot</span>
+          )}
+        </dd>
+      </div>
+      {ask.sizeLabel && (
+        <div>
+          <dt>Size</dt>
+          <dd>{ask.sizeLabel}</dd>
+        </div>
+      )}
+    </dl>
+  );
+}
+
+function Asked({ ask, threadId, host }: { ask: ApprovalAsk; threadId: string; host?: string }) {
   if (ask.kind === 'command')
     return (
       <div className="approval-command">
@@ -208,6 +428,9 @@ function Asked({ ask }: { ask: ApprovalAsk }) {
         ))}
       </div>
     );
+  if (ask.kind === 'share') {
+    return <ShareApprovalDetails ask={ask} threadId={threadId} host={host} />;
+  }
   if (ask.kind === 'tool')
     return (
       <dl className="approval-fields">
@@ -230,12 +453,15 @@ function Asked({ ask }: { ask: ApprovalAsk }) {
  */
 export function ApprovalPanel({
   threadId,
+  host,
   items,
   fail,
   takeFocus = true,
   forThread = false,
 }: {
   threadId: string;
+  /** The host owning `threadId`; falls back to `FileHost` context when omitted. */
+  host?: string;
   /** The thread's pending approvals, oldest first. */
   items: Item[];
   fail(error: unknown): void;
@@ -245,6 +471,8 @@ export function ApprovalPanel({
   takeFocus?: boolean;
 }) {
   const actions = useContext(Actions);
+  const contextHost = useContext(FileHost);
+  const effectiveHost = host ?? contextHost ?? undefined;
   const [choices, setChoices] = useState<Record<string, Choice>>({});
   const allow = useRef<HTMLButtonElement>(null);
   const open = items.find((item) => !(item.id in choices));
@@ -295,7 +523,7 @@ export function ApprovalPanel({
             <span className="approval-indicator" aria-hidden="true" />
             {title(ask)}
           </h2>
-          <Asked ask={ask} />
+          <Asked ask={ask} threadId={threadId} host={effectiveHost} />
           {rule && (
             <p className="approval-reason">
               {typeof rule.why === 'function' ? rule.why(ask) : rule.why}

@@ -1,0 +1,8329 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    ffi::OsString,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Result, bail};
+use parking_lot::Mutex;
+use river_pilot_harness::{
+    Auto, Class, Policy,
+    policy::ProtectedDirs,
+    tools::{Approval, BoxFuture, Operation},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    action::{Action, Actor, dispatch},
+    app::{Core, Events, Install, NoopPlatform, State},
+    artifact_shares::{
+        ShareAudienceKind, ShareCapabilities, ShareProvider, ShareProviderStatus,
+        ShareRemoteResult, ShareRevoke, ShareState, ShareTargetKind, ShareUpload, get_share,
+        preflight_share, recover_pending_revokes, sync_live_share,
+    },
+    config::Config,
+    model::{ApprovalRule, Workspace},
+    modules::ExtensionModule,
+    session::{CallPolicy, Request, handle, handle_in_with_policy},
+    store::Store,
+};
+
+struct RecordingEvents {
+    events: Mutex<Vec<(String, Value)>>,
+}
+
+impl RecordingEvents {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.events
+            .lock()
+            .iter()
+            .filter(|(event, _)| event == name)
+            .count()
+    }
+}
+
+impl Events for RecordingEvents {
+    fn emit(&self, name: &str, payload: Value) -> Result<()> {
+        self.events.lock().push((name.to_owned(), payload));
+        Ok(())
+    }
+}
+
+struct MockShareProvider {
+    id: String,
+    label: String,
+    status: Mutex<ShareProviderStatus>,
+    capabilities: ShareCapabilities,
+    publishes: Mutex<Vec<ShareUpload>>,
+    updates: Mutex<Vec<ShareUpload>>,
+    revokes: Mutex<Vec<ShareRevoke>>,
+    fail_revoke: AtomicBool,
+    next_remote: AtomicUsize,
+}
+
+impl MockShareProvider {
+    fn new(id: &str, label: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            status: Mutex::new(ShareProviderStatus::Ready),
+            capabilities: ShareCapabilities {
+                browser_url: true,
+                auth_gated: true,
+                live_updates: true,
+                offline_durable: true,
+                supports_email_acl: true,
+            },
+            publishes: Mutex::new(Vec::new()),
+            updates: Mutex::new(Vec::new()),
+            revokes: Mutex::new(Vec::new()),
+            fail_revoke: AtomicBool::new(false),
+            next_remote: AtomicUsize::new(1),
+        })
+    }
+
+    fn upload_count(&self) -> usize {
+        self.publishes.lock().len() + self.updates.lock().len()
+    }
+
+    fn revoke_calls(&self) -> Vec<ShareRevoke> {
+        self.revokes.lock().clone()
+    }
+
+    fn set_fail_revoke(&self, fail: bool) {
+        self.fail_revoke.store(fail, Ordering::SeqCst);
+    }
+}
+
+impl ShareProvider for MockShareProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+
+    fn audience_label(&self, kind: ShareAudienceKind, emails: &[String]) -> String {
+        match kind {
+            ShareAudienceKind::Org => "Workspace organization".to_owned(),
+            ShareAudienceKind::Emails => format!("{} invited recipient(s)", emails.len()),
+            ShareAudienceKind::RepoAccess => "Repository collaborators".to_owned(),
+            ShareAudienceKind::AnyoneWithLink => "Anyone with the link".to_owned(),
+            ShareAudienceKind::Custom => "Custom audience".to_owned(),
+        }
+    }
+
+    fn capabilities(&self) -> ShareCapabilities {
+        self.capabilities
+    }
+
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        let status = self.status.lock().clone();
+        Box::pin(async move { status })
+    }
+
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let n = self.next_remote.fetch_add(1, Ordering::SeqCst);
+        let remote_id = format!("{}-remote-{n}", self.id);
+        let url = format!("https://shares.example.test/{}/{remote_id}", self.id);
+        let rev = req.revision;
+        self.publishes.lock().push(req);
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id,
+                url,
+                revision: Some(rev),
+                audience_label: None,
+            })
+        })
+    }
+
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let remote_id = req
+            .remote_id
+            .clone()
+            .unwrap_or_else(|| format!("{}-remote-updated", self.id));
+        let url = format!("https://shares.example.test/{}/{remote_id}", self.id);
+        let rev = req.revision;
+        self.updates.lock().push(req);
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id,
+                url,
+                revision: Some(rev),
+                audience_label: None,
+            })
+        })
+    }
+
+    fn revoke<'a>(&'a self, _core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        self.revokes.lock().push(req);
+        let fail = self.fail_revoke.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                bail!("simulated remote revoke outage");
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Test-only extension flag module using a dedicated flag name so it exercises
+/// `Action::SetFlag` + `modules::is_thread_isolated` + `modules::allow_restricted_flags`
+/// without altering process-global recognition of `"private"` for other tests.
+const TEST_ISOLATED_FLAG: &str = "test_share_isolated";
+
+struct TestShareIsolatedFlagModule;
+
+impl ExtensionModule for TestShareIsolatedFlagModule {
+    fn id(&self) -> &'static str {
+        "test-share-isolated-flag-module"
+    }
+
+    fn supported_thread_flags(&self) -> Vec<&'static str> {
+        vec![TEST_ISOLATED_FLAG]
+    }
+
+    fn validate_thread_flag(
+        &self,
+        _core: &Core,
+        _thread: Option<&crate::model::Thread>,
+        flag: &str,
+        _enabled: bool,
+    ) -> Result<bool> {
+        Ok(flag == TEST_ISOLATED_FLAG)
+    }
+
+    fn is_thread_isolated(&self, thread: &crate::model::Thread) -> bool {
+        thread.flags.contains(TEST_ISOLATED_FLAG)
+    }
+
+    fn allow_restricted_flags(&self, flags: &BTreeSet<String>) -> Result<()> {
+        if flags.contains(TEST_ISOLATED_FLAG) {
+            bail!("Thread carries isolated flag {TEST_ISOLATED_FLAG}");
+        }
+        Ok(())
+    }
+}
+
+fn ensure_test_flag_module() {
+    let _ = crate::modules::register(Arc::new(TestShareIsolatedFlagModule));
+}
+
+fn make_core(root: &Path) -> Result<(Core, Arc<RecordingEvents>)> {
+    let store = Store::open(root)?;
+    let state = Arc::new(State::new(
+        Install {
+            root: root.to_path_buf(),
+            resource_dir: root.to_path_buf(),
+            system_config_dir: root.to_path_buf(),
+            version: "test".to_owned(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?);
+    let events = Arc::new(RecordingEvents::new());
+    let core = Core::new(state, events.clone(), Arc::new(NoopPlatform));
+    core.state
+        .shares
+        .set_debounce_for_test(Duration::from_millis(40));
+    Ok((core, events))
+}
+
+fn workspace(cwd: &Path) -> Workspace {
+    Workspace {
+        cwd: cwd.to_string_lossy().into_owned(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    }
+}
+
+fn create_thread(core: &Core, title: &str, cwd: &Path) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    core.state.store.lock().create(&id, title, workspace(cwd))?;
+    Ok(id)
+}
+
+fn protected_dirs_for(home: &Path, pilot_data: &Path) -> ProtectedDirs {
+    let mut env: HashMap<&str, OsString> = HashMap::new();
+    env.insert("HOME", home.as_os_str().to_os_string());
+    env.insert(
+        "RIVER_PILOT_DATA_DIR",
+        pilot_data.as_os_str().to_os_string(),
+    );
+    ProtectedDirs::from_lookup(move |k| env.get(k).cloned())
+}
+
+// ---------------------------------------------------------------------------
+// Required Test 1:
+// `private_thread_artifact_never_uploaded_on_any_provider`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_thread_artifact_never_uploaded_on_any_provider() -> Result<()> {
+    ensure_test_flag_module();
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+
+    let provider_a = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    let provider_b = MockShareProvider::new("cloud-b", "Cloud Provider B");
+    core.state
+        .shares
+        .set_test_providers(vec![provider_a.clone(), provider_b.clone()]);
+
+    let file_path = ws.path().join("notes.md");
+    fs_err::write(&file_path, "# Sensitive work\nTop secret content\n")?;
+
+    // Test all three blocked thread categories: `"private"`, module-isolated flag, and unrecognized flag.
+    let cases = [
+        ("private", false),
+        (TEST_ISOLATED_FLAG, true),
+        ("unrecognized_future_flag", false),
+    ];
+
+    let public_tid = create_thread(&core, "Public Thread", ws.path())?;
+
+    for (flag, via_action) in cases {
+        let tid = create_thread(&core, &format!("Blocked {flag}"), ws.path())?;
+        let brief = core.state.store.lock().create_brief(
+            &tid,
+            json!({
+                "title": "Blocked Brief",
+                "summary": "Confidential summary",
+                "text": "Confidential brief body",
+            }),
+        )?;
+        let brief_id = brief["id"].as_str().unwrap().to_owned();
+        let plan = core.state.store.lock().create_plan(
+            &tid,
+            json!({
+                "name": "Blocked Plan",
+                "overview": "Confidential overview",
+                "plan": "Confidential plan details",
+            }),
+        )?;
+        let plan_id = plan["id"].as_str().unwrap().to_owned();
+
+        if via_action {
+            dispatch(
+                &core,
+                Actor::User,
+                Action::SetFlag {
+                    id: tid.clone(),
+                    flag: flag.to_owned(),
+                    enabled: true,
+                },
+            )
+            .await?;
+        } else {
+            core.state.store.lock().set_flag(&tid, flag, true)?;
+        }
+
+        // Try every provider (explicit and default) across File, Brief, and Plan.
+        for prov in [Some("cloud-a"), Some("cloud-b"), None] {
+            for (kind, target_ref) in [
+                ("file", "notes.md"),
+                ("brief", brief_id.as_str()),
+                ("plan", plan_id.as_str()),
+            ] {
+                let res = handle(
+                    &core,
+                    Actor::User,
+                    Request::Workflow {
+                        thread_id: tid.clone(),
+                        operation: "share_create".into(),
+                        input: Some(json!({
+                            "provider": prov,
+                            "targetKind": kind,
+                            "targetRef": target_ref,
+                        })),
+                    },
+                )
+                .await;
+                assert!(
+                    res.is_err(),
+                    "blocked thread ({flag}) {kind} must never upload on provider {prov:?}: {res:?}"
+                );
+            }
+
+            // Even if the caller passes a public thread's ID or empty thread_id when targeting
+            // a brief or plan owned by the blocked thread, preflight MUST still refuse!
+            for spoofed_tid in [public_tid.as_str(), ""] {
+                let res = handle(
+                    &core,
+                    Actor::User,
+                    Request::Workflow {
+                        thread_id: spoofed_tid.to_owned(),
+                        operation: "share_create".into(),
+                        input: Some(json!({
+                            "provider": prov,
+                            "targetKind": "brief",
+                            "targetRef": brief_id,
+                        })),
+                    },
+                )
+                .await;
+                assert!(
+                    res.is_err(),
+                    "spoofed thread_id {spoofed_tid:?} must not bypass blocked brief owner ({flag})"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        provider_a.upload_count(),
+        0,
+        "provider A must receive 0 upload attempts"
+    );
+    assert_eq!(
+        provider_b.upload_count(),
+        0,
+        "provider B must receive 0 upload attempts"
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Required Test 2:
+// `mark_private_auto_revokes_stops_sync_and_recovers_after_crash_from_tombstone`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_private_auto_revokes_stops_sync_and_recovers_after_crash_from_tombstone() -> Result<()>
+{
+    ensure_test_flag_module();
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let file_path = ws.path().join("live-doc.md");
+    fs_err::write(&file_path, "# Initial report\nClean content\n")?;
+
+    let (share_id, tombstone_ms) = {
+        let (core, events) = make_core(root.path())?;
+        let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+        // Simulate remote revoke outage when thread is marked private -> simulates crash before remote revoke succeeds!
+        provider.set_fail_revoke(true);
+        core.state.shares.set_test_providers(vec![provider.clone()]);
+
+        let tid = create_thread(&core, "Live Thread", ws.path())?;
+        let created = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": "live-doc.md",
+                    "liveSync": true,
+                })),
+            },
+        )
+        .await?;
+        let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["share"]["state"], "active");
+        assert_eq!(created["share"]["liveSync"], true);
+        assert!(core.state.shares.is_watching(&share_id));
+        assert_eq!(provider.upload_count(), 1);
+
+        // Mark thread private/isolated via `Action::SetFlag`.
+        let events_before = events.count(crate::artifact_shares::EVENT);
+        dispatch(
+            &core,
+            Actor::User,
+            Action::SetFlag {
+                id: tid.clone(),
+                flag: TEST_ISOLATED_FLAG.into(),
+                enabled: true,
+            },
+        )
+        .await?;
+
+        // Wait deterministically (bounded poll, no fixed sleep) for the post-commit
+        // watcher-stop + notification task triggered by `Action::SetFlag` to finish.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while (core.state.shares.is_watching(&share_id)
+            || events.count(crate::artifact_shares::EVENT) <= events_before)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !core.state.shares.is_watching(&share_id),
+            "live-sync watcher must stop on mark-private"
+        );
+        assert!(
+            events.count(crate::artifact_shares::EVENT) > events_before,
+            "marking thread private must emit river-pilot-shares-changed"
+        );
+        let row = get_share(&core.state.store.lock(), &share_id)?
+            .expect("share row must still exist with pending_revoke tombstone");
+        assert_eq!(row.state, ShareState::PendingRevoke);
+        assert!(!row.live_sync);
+        let tombstone_ms = row
+            .revoked_at_ms
+            .expect("revoked_at_ms tombstone must be persisted");
+        assert!(tombstone_ms > 0);
+
+        // Default `share_list` (includeRevoked omitted/false) MUST include `pending_revoke`
+        // so the UI honestly shows "Revoking…" while remote revocation is in flight.
+        let pending_list = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "threadId": tid })),
+            },
+        )
+        .await?;
+        let pending_rows = pending_list["shares"].as_array().expect("shares array");
+        assert_eq!(pending_rows.len(), 1);
+        assert_eq!(pending_rows[0]["id"], share_id);
+        assert_eq!(pending_rows[0]["state"], "pending_revoke");
+
+        // Edit the file after marking private -> must trigger ZERO further uploads.
+        fs_err::write(&file_path, "# Secret post-private edit\n")?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            provider.upload_count(),
+            1,
+            "no upload may occur after marking thread private"
+        );
+
+        // Simulate daemon crash before remote revoke succeeds.
+        core.state.agent.shutdown();
+        core.state.shares.stop_all_watchers();
+        (share_id, tombstone_ms)
+    };
+
+    // Reopen fresh Core against the same SQLite store with a healthy provider and run startup recovery.
+    let (core2, events2) = make_core(root.path())?;
+    let provider2 = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core2
+        .state
+        .shares
+        .set_test_providers(vec![provider2.clone()]);
+
+    // Before recovery, durable tombstone must still be present in SQLite.
+    let before = get_share(&core2.state.store.lock(), &share_id)?
+        .expect("tombstone row must survive restart");
+    assert_eq!(before.state, ShareState::PendingRevoke);
+    assert_eq!(before.revoked_at_ms, Some(tombstone_ms));
+
+    let recovered = recover_pending_revokes(&core2).await?;
+    assert_eq!(
+        recovered, 1,
+        "startup recovery must complete pending revoke"
+    );
+
+    // Verify remote revoke was called with the EXACT preserved `revoked_at_ms` tombstone.
+    let revokes = provider2.revoke_calls();
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(revokes[0].share_id, share_id);
+    assert_eq!(
+        revokes[0].revoked_at_ms, tombstone_ms,
+        "remote revoke must preserve original crash tombstone timestamp"
+    );
+
+    // SQLite row is now confirmed `revoked` with the same `revoked_at_ms`.
+    let after = get_share(&core2.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(after.state, ShareState::Revoked);
+    assert!(!after.live_sync);
+    assert_eq!(after.revoked_at_ms, Some(tombstone_ms));
+    assert!(events2.count(crate::artifact_shares::EVENT) >= 1);
+    assert_eq!(provider2.upload_count(), 0);
+
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Required Test 3:
+// `live_sync_preflight_failure_stops_sync_and_auto_revokes`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_sync_preflight_failure_stops_sync_and_auto_revokes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let fake_home = tempfile::tempdir()?;
+    let fake_pilot_data = tempfile::tempdir()?;
+    let ssh_dir = fake_home.path().join(".ssh");
+    fs_err::create_dir_all(&ssh_dir)?;
+    let ssh_key = ssh_dir.join("id_ed25519");
+    fs_err::write(&ssh_key, "PRIVATE KEY MATERIAL")?;
+
+    let (core, _events) = make_core(root.path())?;
+    core.state
+        .shares
+        .set_protected_dirs_for_test(protected_dirs_for(fake_home.path(), fake_pilot_data.path()));
+
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    // Create a private thread with an attached PR URL so #30936 withholds both its ID and its PR URL.
+    let priv_tid = create_thread(&core, "Secret Merger Planning", ws.path())?;
+    let priv_pr_url = "https://github.com/acme/private-repo/pull/9042";
+    {
+        let mut store = core.state.store.lock();
+        store.set_flag(&priv_tid, "private", true)?;
+        store.save_pr(
+            &priv_tid,
+            json!({
+                "id": priv_pr_url,
+                "url": priv_pr_url,
+                "owner": "acme",
+                "name": "private-repo",
+                "number": 9042,
+                "state": "OPEN",
+                "title": "Secret PR",
+                "threadId": priv_tid,
+            }),
+        )?;
+    }
+
+    let pub_tid = create_thread(&core, "Public Work", ws.path())?;
+
+    // Subcase A: Injecting a #30936 withheld thread ID / PR URL into a live-synced file.
+    let doc_a = ws.path().join("doc-a.md");
+    fs_err::write(&doc_a, "# Clean Version 1\n")?;
+    let created_a = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "doc-a.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_a = created_a["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(provider.upload_count(), 1);
+    assert!(core.state.shares.is_watching(&share_a));
+
+    // Inject the private PR URL into the live-synced file and trigger live-sync.
+    fs_err::write(
+        &doc_a,
+        format!("# Leaked edit\nSee {priv_pr_url} and thread {priv_tid}\n"),
+    )?;
+    // Wait for watcher debounce (or run sync_live_share if OS event coalesces).
+    let mut revoked_a = false;
+    for _ in 0..40 {
+        let row = get_share(&core.state.store.lock(), &share_a)?.unwrap();
+        if row.state == ShareState::Revoked {
+            revoked_a = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !revoked_a {
+        let _ = sync_live_share(&core, &share_a).await;
+        for _ in 0..20 {
+            let row = get_share(&core.state.store.lock(), &share_a)?.unwrap();
+            if row.state == ShareState::Revoked {
+                revoked_a = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert!(
+        revoked_a,
+        "injecting withheld PR/thread ref into live-synced file must auto-revoke share"
+    );
+    assert!(!core.state.shares.is_watching(&share_a));
+    assert_eq!(
+        provider.upload_count(),
+        1,
+        "bad bytes containing withheld PR/thread ref must NEVER be uploaded"
+    );
+    assert!(
+        provider
+            .revoke_calls()
+            .iter()
+            .any(|r| r.share_id == share_a),
+        "remote revoke must be invoked for auto-revoked share A"
+    );
+
+    // Subcase B: Swapping a live-synced file into ProtectedDirs (~/.ssh).
+    // On Unix, swaps the file for a symlink to `~/.ssh/id_ed25519`.
+    // On Windows, tests BOTH publish-time refusal AND live-sync swap via unprivileged NTFS
+    // directory junctions (`mklink /J`).
+    #[cfg(unix)]
+    let (share_b, windows_junction_cleanup): (String, Option<std::path::PathBuf>) = {
+        let doc_b = ws.path().join("doc-b.md");
+        fs_err::write(&doc_b, "# Clean Doc B\n")?;
+        let created_b = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: pub_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": "doc-b.md",
+                    "liveSync": true,
+                })),
+            },
+        )
+        .await?;
+        let share_b = created_b["share"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(provider.upload_count(), 2);
+        assert!(core.state.shares.is_watching(&share_b));
+
+        fs_err::remove_file(&doc_b)?;
+        std::os::unix::fs::symlink(&ssh_key, &doc_b)?;
+        (share_b, None)
+    };
+    #[cfg(windows)]
+    let (share_b, windows_junction_cleanup): (String, Option<std::path::PathBuf>) = {
+        let ssh_doc_b = ssh_dir.join("doc-b.md");
+        fs_err::write(&ssh_doc_b, "PROTECTED SSH KEY CONTENT\n")?;
+
+        // 1. Publish-time NTFS directory junction pointing into ProtectedDirs MUST be refused!
+        let pub_junc = ws.path().join("junc-pub");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &pub_junc.to_string_lossy(),
+                &ssh_dir.to_string_lossy(),
+            ])
+            .status()?;
+        assert!(status.success(), "mklink /J must succeed on Windows");
+        let pub_junc_res = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: pub_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": "junc-pub\\doc-b.md",
+                })),
+            },
+        )
+        .await;
+        let _ = fs_err::remove_dir(&pub_junc);
+        assert!(
+            pub_junc_res.is_err(),
+            "publish-time NTFS directory junction into ProtectedDirs must be refused"
+        );
+        assert_eq!(provider.upload_count(), 1);
+
+        // 2. Live-sync NTFS directory junction swap: share `sub/doc-b.md` cleanly, then replace
+        //    `sub` with a directory junction pointing to `ssh_dir`!
+        let sub_dir = ws.path().join("sub");
+        fs_err::create_dir_all(&sub_dir)?;
+        let doc_b = sub_dir.join("doc-b.md");
+        fs_err::write(&doc_b, "# Clean Doc B\n")?;
+        let created_b = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: pub_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": "sub\\doc-b.md",
+                    "liveSync": true,
+                })),
+            },
+        )
+        .await?;
+        let share_b = created_b["share"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(provider.upload_count(), 2);
+        assert!(core.state.shares.is_watching(&share_b));
+
+        // Release Windows' `ReadDirectoryChangesW` directory handle on `sub` before swapping
+        // `sub` for an NTFS directory junction, then re-arm live sync so reconciliation runs.
+        core.state.shares.stop_watcher(&share_b);
+        fs_err::remove_file(&doc_b)?;
+        fs_err::remove_dir(&sub_dir)?;
+        let swap_status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &sub_dir.to_string_lossy(),
+                &ssh_dir.to_string_lossy(),
+            ])
+            .status()?;
+        assert!(
+            swap_status.success(),
+            "mklink /J swap must succeed on Windows"
+        );
+        let row_b = get_share(&core.state.store.lock(), &share_b)?
+            .expect("share_b present before junction swap reconcile");
+        let _ = crate::artifact_shares::start_file_watcher(&core, &row_b);
+        (share_b, Some(sub_dir))
+    };
+
+    let mut revoked_b = false;
+    for _ in 0..40 {
+        let row = get_share(&core.state.store.lock(), &share_b)?.unwrap();
+        if row.state == ShareState::Revoked {
+            revoked_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !revoked_b {
+        let _ = sync_live_share(&core, &share_b).await;
+        for _ in 0..20 {
+            let row = get_share(&core.state.store.lock(), &share_b)?.unwrap();
+            if row.state == ShareState::Revoked {
+                revoked_b = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    if let Some(junc) = windows_junction_cleanup {
+        let _ = fs_err::remove_dir(&junc);
+    }
+    assert!(
+        revoked_b,
+        "swapping live-synced file to ProtectedDirs symlink must stop sync and auto-revoke"
+    );
+    assert!(!core.state.shares.is_watching(&share_b));
+    assert_eq!(
+        provider.upload_count(),
+        2,
+        "ProtectedDirs symlink bytes must NEVER be uploaded"
+    );
+    assert!(
+        provider
+            .revoke_calls()
+            .iter()
+            .any(|r| r.share_id == share_b),
+        "remote revoke must be invoked for auto-revoked share B"
+    );
+
+    // Subcase C: Brief live-sync update via `update_brief` pushes clean updates AND auto-revokes on leak.
+    let brief = core.state.store.lock().create_brief(
+        &pub_tid,
+        json!({
+            "title": "Public Brief",
+            "summary": "Clean summary",
+            "text": "Clean v1",
+        }),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+    let created_c = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_c = created_c["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(provider.upload_count(), 3);
+
+    // Clean revision via workflow `update_brief` should auto-sync revision 2.
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 1,
+                "text": "Clean v2",
+            })),
+        },
+    )
+    .await?;
+    let mut synced_v2 = false;
+    for _ in 0..40 {
+        if provider.upload_count() >= 4 {
+            synced_v2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(synced_v2, "clean brief update must live-sync automatically");
+
+    // Revision injecting private thread title ("Secret Merger Planning") must auto-revoke without uploading.
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 2,
+                "text": "Notes about Secret Merger Planning details",
+            })),
+        },
+    )
+    .await?;
+    let mut revoked_c = false;
+    for _ in 0..40 {
+        let row = get_share(&core.state.store.lock(), &share_c)?.unwrap();
+        if row.state == ShareState::Revoked {
+            revoked_c = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        revoked_c,
+        "brief update mentioning withheld thread title must auto-revoke share"
+    );
+    assert_eq!(
+        provider.upload_count(),
+        4,
+        "withheld-title brief update must NEVER be uploaded"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Required Test 4:
+// `agent_share_requires_approval_even_under_auto_auto_while_user_workflow_runs_directly`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_share_requires_approval_even_under_auto_auto_while_user_workflow_runs_directly()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("summary.md");
+    fs_err::write(&doc, "# Summary\nReady to share\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    // Configure permissive `auto/auto` policy AND grant blanket Edits + Shell on the thread.
+    let auto_auto = Policy {
+        edits: Auto::Auto,
+        shell: Auto::Auto,
+    };
+    core.state.config.lock().policy = auto_auto;
+
+    let tid = create_thread(&core, "Agent Share Thread", ws.path())?;
+    {
+        let mut store = core.state.store.lock();
+        store.set_allowed(&tid, ApprovalRule::Edits, true)?;
+        store.set_allowed(&tid, ApprovalRule::Shell, true)?;
+    }
+
+    // 1. Policy::needs_approval(Class::Share) MUST ALWAYS return true, even under auto/auto.
+    assert!(auto_auto.needs_approval(Class::Share));
+    assert!(
+        Policy {
+            edits: Auto::Ask,
+            shell: Auto::Auto
+        }
+        .needs_approval(Class::Share)
+    );
+    assert!(
+        Policy {
+            edits: Auto::Auto,
+            shell: Auto::Ask
+        }
+        .needs_approval(Class::Share)
+    );
+
+    // 2. Verify effective_class per op of `share_artifact`.
+    let publish_op = Operation::Host {
+        name: crate::tools::SHARE_ARTIFACT.into(),
+        arguments: json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "summary.md",
+        }),
+    };
+    let list_op = Operation::Host {
+        name: crate::tools::SHARE_ARTIFACT.into(),
+        arguments: json!({ "op": "list" }),
+    };
+    let revoke_op = Operation::Host {
+        name: crate::tools::SHARE_ARTIFACT.into(),
+        arguments: json!({ "op": "revoke", "id": "share-1" }),
+    };
+    assert_eq!(
+        river_pilot_harness::policy::effective_class(
+            ws.path(),
+            None,
+            &publish_op,
+            Class::Share,
+            false
+        ),
+        Class::Share
+    );
+    assert_eq!(
+        river_pilot_harness::policy::effective_class(
+            ws.path(),
+            None,
+            &list_op,
+            Class::Share,
+            false
+        ),
+        Class::Read
+    );
+    assert_eq!(
+        river_pilot_harness::policy::effective_class(
+            ws.path(),
+            None,
+            &revoke_op,
+            Class::Share,
+            false
+        ),
+        Class::Record
+    );
+    assert!(!auto_auto.needs_approval(Class::Read));
+    assert!(!auto_auto.needs_approval(Class::Record));
+
+    // 3. Agent approval flow for `Class::Share` MUST prompt and MUST NOT be thread-grantable.
+    {
+        let store = core.state.store.lock();
+        let mut row = store.thread(&tid)?;
+        row.status = crate::model::Status::Running;
+        store.save_thread(&row)?;
+    }
+    let approval_name = "share-approval";
+    let expected_item_id = format!("{tid}:{approval_name}");
+    let epoch = core.state.agent.kill_epoch(&tid);
+    let core_for_approval = core.clone();
+    let tid_for_approval = tid.clone();
+    let pending = tokio::spawn(async move {
+        crate::agent::with_session_for_test(&tid_for_approval, epoch, async {
+            core_for_approval
+                .state
+                .agent
+                .tool_approval(
+                    &core_for_approval,
+                    &tid_for_approval,
+                    Approval {
+                        id: approval_name.into(),
+                        call_id: "call-share-1".into(),
+                        tool: crate::tools::SHARE_ARTIFACT.into(),
+                        arguments: json!({
+                            "op": "publish",
+                            "target_kind": "file",
+                            "target_ref": "summary.md",
+                        }),
+                        class: Class::Share,
+                    },
+                )
+                .await
+        })
+        .await
+    });
+
+    // Wait for pending approval card to appear in SQLite.
+    let mut found_item = None;
+    for _ in 0..100 {
+        let item = {
+            let store = core.state.store.lock();
+            crate::store::rows(
+                &store.conn,
+                "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.id')=?2 AND json_extract(body,'$.state')='pending'",
+                [&tid, &expected_item_id],
+            )?
+            .pop()
+        };
+        if let Some(item) = item {
+            found_item = Some(item);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let item = found_item.expect("share_artifact publish must create a pending approval card");
+    assert_eq!(serde_json::to_value(ApprovalRule::Share)?, json!("share"));
+    assert_eq!(item["request"]["reason"], "share");
+    assert_eq!(item["state"], "pending");
+
+    // Approval card MUST carry enriched effective provider, audience, liveSync, title, and sizeBytes
+    // even when the agent omitted `provider` and `audience_kind`.
+    let card_text = item["text"].as_str().expect("approval card text");
+    let card_json_str = card_text
+        .strip_prefix("share_artifact\n")
+        .expect("approval text starts with tool name");
+    let card_args: Value = serde_json::from_str(card_json_str)?;
+    assert_eq!(card_args["provider"], "cloud-a");
+    assert_eq!(card_args["providerLabel"], "Cloud Provider A");
+    assert_eq!(card_args["audienceKind"], "org");
+    assert_eq!(card_args["audienceLabel"], "Workspace organization");
+    assert_eq!(card_args["liveSync"], false);
+    assert_eq!(card_args["title"], "summary.md");
+    assert_eq!(card_args["sizeBytes"], "# Summary\nReady to share\n".len());
+    let expected_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&doc)?);
+    assert_eq!(
+        card_args["canonicalPath"],
+        expected_canon.to_string_lossy().as_ref()
+    );
+
+    // Attempting to allow `share` for the whole thread MUST be rejected!
+    assert!(
+        dispatch(
+            &core,
+            Actor::User,
+            Action::Approve {
+                id: tid.clone(),
+                request: expected_item_id.clone(),
+                allow: true,
+                answers: Default::default(),
+                for_thread: true,
+            },
+        )
+        .await
+        .is_err(),
+        "Class::Share must never be thread-grantable"
+    );
+
+    // One-time decline resolves to false.
+    dispatch(
+        &core,
+        Actor::User,
+        Action::Approve {
+            id: tid.clone(),
+            request: expected_item_id,
+            allow: false,
+            answers: Default::default(),
+            for_thread: false,
+        },
+    )
+    .await?;
+    assert!(!pending.await?);
+    assert_eq!(provider.upload_count(), 0);
+
+    // Mark thread back idle before running user workflow.
+    {
+        let store = core.state.store.lock();
+        let mut row = store.thread(&tid)?;
+        row.status = crate::model::Status::Idle;
+        store.save_thread(&row)?;
+    }
+
+    // 4. Human `Actor::User` calling `Request::Workflow` `share_create` executes IMMEDIATELY with zero prompt!
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "summary.md",
+            })),
+        },
+    )
+    .await?;
+    assert_eq!(created["share"]["state"], "active");
+    assert_eq!(created["share"]["provider"], "cloud-a");
+    assert_eq!(provider.upload_count(), 1);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Required Test 5:
+// `protected_dirs_and_symlink_escape_refused`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn protected_dirs_and_symlink_escape_refused() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let fake_home = tempfile::tempdir()?;
+    let fake_pilot_data = tempfile::tempdir()?;
+
+    // Populate protected directories: ~/.ssh, ~/.aws, ~/.gnupg, .git/, and daemon data/config.
+    let ssh_file = fake_home.path().join(".ssh/id_ed25519");
+    let aws_file = fake_home.path().join(".aws/credentials");
+    let gnupg_file = fake_home.path().join(".gnupg/secring.gpg");
+    let pilot_db = fake_pilot_data.path().join("threads.sqlite");
+    let git_config = ws.path().join(".git/config");
+    let outside_secret = outside.path().join("outside-secret.txt");
+
+    for (path, body) in [
+        (&ssh_file, "SSH PRIVATE KEY"),
+        (&aws_file, "AWS_SECRET_ACCESS_KEY=secret"),
+        (&gnupg_file, "GPG SECRET KEY"),
+        (&pilot_db, "SQLITE BYTES"),
+        (&git_config, "[core]\n\trepositoryformatversion = 0\n"),
+        (&outside_secret, "OUTSIDE WORKSPACE SECRET"),
+    ] {
+        fs_err::create_dir_all(path.parent().unwrap())?;
+        fs_err::write(path, body)?;
+    }
+
+    let (core, _events) = make_core(root.path())?;
+    core.state
+        .shares
+        .set_protected_dirs_for_test(protected_dirs_for(fake_home.path(), fake_pilot_data.path()));
+
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Security Thread", ws.path())?;
+
+    // All direct protected paths + live daemon DB must be refused.
+    let live_db = root.path().join("threads.sqlite");
+    let mut blocked_targets: Vec<String> = vec![
+        ssh_file.to_string_lossy().into_owned(),
+        aws_file.to_string_lossy().into_owned(),
+        gnupg_file.to_string_lossy().into_owned(),
+        pilot_db.to_string_lossy().into_owned(),
+        live_db.to_string_lossy().into_owned(),
+        ".git/config".to_owned(),
+        git_config.to_string_lossy().into_owned(),
+    ];
+
+    // Relative path traversal outside workspace.
+    if let Some(outside_name) = outside.path().file_name().and_then(|n| n.to_str()) {
+        blocked_targets.push(format!("../{outside_name}/outside-secret.txt"));
+    }
+
+    #[cfg(unix)]
+    {
+        // Symlink inside workspace escaping to outside file.
+        let escape_link = ws.path().join("escape-link.txt");
+        std::os::unix::fs::symlink(&outside_secret, &escape_link)?;
+        blocked_targets.push("escape-link.txt".to_owned());
+
+        // Symlink inside workspace pointing into ~/.ssh.
+        let ssh_link = ws.path().join("ssh-link.txt");
+        std::os::unix::fs::symlink(&ssh_file, &ssh_link)?;
+        blocked_targets.push("ssh-link.txt".to_owned());
+
+        // Symlinked directory inside workspace pointing outside.
+        let dir_link = ws.path().join("linked-outside");
+        std::os::unix::fs::symlink(outside.path(), &dir_link)?;
+        blocked_targets.push("linked-outside/outside-secret.txt".to_owned());
+    }
+
+    for target in &blocked_targets {
+        let res = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": target,
+                })),
+            },
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "protected or escaping path {target:?} must be refused, got {res:?}"
+        );
+    }
+
+    // Legitimate file inside workspace succeeds!
+    let ok_file = ws.path().join("public-report.md");
+    fs_err::write(&ok_file, "# All good\n")?;
+    let ok_res = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "public-report.md",
+            })),
+        },
+    )
+    .await?;
+    assert_eq!(ok_res["share"]["state"], "active");
+    assert_eq!(provider.upload_count(), 1);
+
+    // Oversized file (> 50_000_000 bytes) must be refused by preflight.
+    let big_file = ws.path().join("oversized.bin");
+    {
+        let f = fs_err::File::create(&big_file)?;
+        f.set_len(crate::artifact_shares::MAX_SHARE_BYTES as u64 + 1)?;
+    }
+    let big_res = preflight_share(
+        &core,
+        Some(&tid),
+        ShareTargetKind::File,
+        "oversized.bin",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        big_res.is_err(),
+        "files larger than 50_000_000 bytes must be refused"
+    );
+    assert_eq!(provider.upload_count(), 1);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Required Test 6:
+// `old_peer_without_artifact_sharing_capability_unaffected_and_incompatible_peer_withheld_shares_filtered`
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_peer_without_artifact_sharing_capability_unaffected_and_incompatible_peer_withheld_shares_filtered()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    // 1. No `artifact_sharing` wire capability advertised in v1 (local-user-only) & table stays
+    //    strictly local (`log::LOCAL`), never in `log::TABLES`.
+    assert!(
+        !crate::peers::DIAL_CAPABILITIES.contains(&"artifact_sharing"),
+        "v1 must not advertise artifact_sharing peer capability"
+    );
+    assert!(crate::log::LOCAL.contains(&"artifact_shares"));
+    assert!(
+        crate::log::TABLES
+            .iter()
+            .all(|table| table.name != "artifact_shares"),
+        "artifact_shares must never be replicated via log::TABLES to legacy peers"
+    );
+
+    // 2. Create one public thread with an active share AND one private thread with a historical share row.
+    let pub_tid = create_thread(&core, "Visible Thread", ws.path())?;
+    let priv_tid = create_thread(&core, "Withheld Secret Thread", ws.path())?;
+
+    fs_err::write(ws.path().join("pub.md"), "# Public doc\n")?;
+    fs_err::write(ws.path().join("priv.md"), "# Pre-private doc\n")?;
+
+    let pub_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "pub.md",
+            })),
+        },
+    )
+    .await?;
+    let _pub_share_id = pub_share["share"]["id"].as_str().unwrap().to_owned();
+
+    let priv_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: priv_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "priv.md",
+            })),
+        },
+    )
+    .await?;
+    let priv_share_id = priv_share["share"]["id"].as_str().unwrap().to_owned();
+    core.state
+        .store
+        .lock()
+        .set_flag(&priv_tid, "private", true)?;
+
+    // Confirm creating/updating shares produced ZERO entries in the replication change log (`log`).
+    let share_log_rows: i64 = core.state.store.lock().conn.query_row(
+        "SELECT count(*) FROM log WHERE tbl = 'artifact_shares'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        share_log_rows, 0,
+        "artifact_shares writes must never enter replication log for old peers"
+    );
+
+    // 3. BOTH incompatible and compatible peers are refused with `"Not available on this host"`
+    //    before any SQLite row lookup for EVERY share workflow op in local-user-only v1.
+    let incompatible_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: false,
+        peer_supported_flags: BTreeSet::new(),
+    };
+    let compatible_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    let peer_actor = Actor::Peer("legacy-peer".into());
+
+    for policy in [&incompatible_policy, &compatible_policy] {
+        for (op, tid_arg, input) in [
+            ("share_providers", "", json!({})),
+            ("share_list", "", json!({ "includeRevoked": true })),
+            ("share_list", priv_tid.as_str(), json!({})),
+            ("share_list", "", json!({ "threadId": priv_tid })),
+            (
+                "share_create",
+                pub_tid.as_str(),
+                json!({ "provider": "cloud-a", "targetKind": "file", "targetRef": "pub.md" }),
+            ),
+            ("share_update", "", json!({ "id": priv_share_id })),
+            (
+                "share_set_live_sync",
+                "",
+                json!({ "id": priv_share_id, "liveSync": true }),
+            ),
+            ("share_revoke", "", json!({ "id": priv_share_id })),
+            (
+                "share_forget_removed_provider",
+                "",
+                json!({ "provider": "removed" }),
+            ),
+            (
+                crate::tools::SHARE_ARTIFACT,
+                pub_tid.as_str(),
+                json!({ "op": "list" }),
+            ),
+        ] {
+            let err = handle_in_with_policy(
+                &core,
+                peer_actor.clone(),
+                Request::Workflow {
+                    thread_id: tid_arg.to_owned(),
+                    operation: op.into(),
+                    input: Some(input),
+                },
+                None,
+                policy.clone(),
+            )
+            .await
+            .expect_err("peer share workflow op must be refused in v1");
+            assert_eq!(
+                format!("{err:#}"),
+                "Not available on this host",
+                "{op} must fail immediately with unified local-only error"
+            );
+        }
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Extra workflow contract & lifecycle verification
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_workflow_json_contract_and_local_changed_detection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("design.md");
+    fs_err::write(&doc, "# Version 1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Contract Thread", ws.path())?;
+
+    // 1. `share_providers` exact JSON contract.
+    let provs = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    let list = provs["providers"].as_array().expect("providers array");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], "cloud-a");
+    assert_eq!(list[0]["label"], "Cloud Provider A");
+    assert_eq!(list[0]["audienceKind"], "org");
+    assert_eq!(list[0]["audienceLabel"], "Workspace organization");
+    assert_eq!(list[0]["capabilities"]["browserUrl"], true);
+    assert_eq!(list[0]["capabilities"]["authGated"], true);
+    assert_eq!(list[0]["capabilities"]["liveUpdates"], true);
+    assert_eq!(list[0]["capabilities"]["offlineDurable"], true);
+    assert_eq!(list[0]["capabilities"]["supportsEmailAcl"], true);
+    assert_eq!(list[0]["status"]["kind"], "ready");
+
+    // 2. `share_create` -> `share_list` (`localChanged: false`) -> edit file -> `share_list` (`localChanged: true`) -> `share_update` -> `share_revoke`.
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "design.md",
+                "audienceKind": "emails",
+                "audienceEmails": ["Teammate@Example.com"],
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["share"]["audienceKind"], "emails");
+    assert_eq!(
+        created["share"]["audienceEmails"],
+        json!(["teammate@example.com"])
+    );
+    assert_eq!(created["share"]["revision"], 1);
+    assert_eq!(created["share"]["localChanged"], false);
+
+    // Edit file on disk without live-sync; `share_list` reports `localChanged: true`.
+    fs_err::write(&doc, "# Version 2\n")?;
+    let listed = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "threadId": tid })),
+        },
+    )
+    .await?;
+    assert_eq!(listed["shares"][0]["localChanged"], true);
+
+    // Manual `share_update` pushes revision 2 and clears `localChanged`.
+    let updated = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(updated["share"]["revision"], 2);
+    assert_eq!(updated["share"]["localChanged"], false);
+
+    // `share_set_live_sync` toggles liveSync on and off cleanly.
+    let live_on = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_set_live_sync".into(),
+            input: Some(json!({ "id": share_id, "liveSync": true })),
+        },
+    )
+    .await?;
+    assert_eq!(live_on["share"]["liveSync"], true);
+    assert!(core.state.shares.is_watching(&share_id));
+
+    let live_off = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_set_live_sync".into(),
+            input: Some(json!({ "id": share_id, "liveSync": false })),
+        },
+    )
+    .await?;
+    assert_eq!(live_off["share"]["liveSync"], false);
+    assert!(!core.state.shares.is_watching(&share_id));
+
+    // `share_revoke` revokes immediately and sets state to `revoked`.
+    let revoked = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(revoked["share"]["state"], "revoked");
+    assert_eq!(provider.revoke_calls().len(), 1);
+
+    // Default `share_list` excludes revoked shares; `includeRevoked: true` includes them.
+    let active_only = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "threadId": tid })),
+        },
+    )
+    .await?;
+    assert!(active_only["shares"].as_array().unwrap().is_empty());
+
+    let with_revoked = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "threadId": tid, "includeRevoked": true })),
+        },
+    )
+    .await?;
+    assert_eq!(with_revoked["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(with_revoked["shares"][0]["state"], "revoked");
+
+    // 3. Canonical path matching in `share_list` for file shares: sharing via `./docs/x.md`
+    //    matches queries for `docs/x.md`, the absolute path, and standalone `cwd` lookup.
+    let nested_dir = ws.path().join("docs");
+    fs_err::create_dir_all(&nested_dir)?;
+    let nested_file = nested_dir.join("x.md");
+    fs_err::write(&nested_file, "# Nested file\n")?;
+
+    let nested_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "./docs/x.md",
+            })),
+        },
+    )
+    .await?;
+    let nested_id = nested_share["share"]["id"].as_str().unwrap().to_owned();
+
+    for (tid_arg, query) in [
+        (
+            tid.as_str(),
+            json!({ "threadId": tid, "targetKind": "file", "targetRef": "docs/x.md" }),
+        ),
+        (
+            tid.as_str(),
+            json!({
+                "threadId": tid,
+                "targetKind": "file",
+                "targetRef": nested_file.to_string_lossy(),
+            }),
+        ),
+        (
+            "",
+            json!({
+                "targetKind": "file",
+                "targetRef": "docs/x.md",
+                "cwd": ws.path().to_string_lossy(),
+            }),
+        ),
+    ] {
+        let found = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_arg.to_owned(),
+                operation: "share_list".into(),
+                input: Some(query),
+            },
+        )
+        .await?;
+        let arr = found["shares"].as_array().expect("shares array");
+        assert_eq!(
+            arr.len(),
+            1,
+            "canonical path query must match nested file share"
+        );
+        assert_eq!(arr[0]["id"], nested_id);
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_artifact_agent_tool_scopes_revoke_and_local_history_revokes_all() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("a.md"), "# File A\n")?;
+    fs_err::write(ws.path().join("b.md"), "# File B\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let t1 = create_thread(&core, "Thread One", ws.path())?;
+    let t2 = create_thread(&core, "Thread Two", ws.path())?;
+
+    // Mark threads active_turn so workflow::execute_in_turn allows agent tool invocation.
+    {
+        let store = core.state.store.lock();
+        for tid in [&t1, &t2] {
+            let mut row = store.thread(tid)?;
+            row.active_turn = true;
+            store.save_thread(&row)?;
+        }
+    }
+
+    let pub_a = crate::workflow::execute_in_turn(
+        &core,
+        &t1,
+        crate::tools::SHARE_ARTIFACT,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "a.md",
+            "live_sync": true,
+        }),
+        None,
+    )
+    .await?;
+    let share_a = pub_a["share"]["id"].as_str().unwrap().to_owned();
+
+    let pub_b = crate::workflow::execute_in_turn(
+        &core,
+        &t2,
+        crate::tools::SHARE_ARTIFACT,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "b.md",
+        }),
+        None,
+    )
+    .await?;
+    let share_b = pub_b["share"]["id"].as_str().unwrap().to_owned();
+
+    // Thread 2 agent cannot revoke Thread 1's share.
+    assert!(
+        crate::workflow::execute_in_turn(
+            &core,
+            &t2,
+            crate::tools::SHARE_ARTIFACT,
+            json!({ "op": "revoke", "id": share_a }),
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // Thread 1 lists only its own shares.
+    let list_1 = crate::workflow::execute_in_turn(
+        &core,
+        &t1,
+        crate::tools::SHARE_ARTIFACT,
+        json!({ "op": "list" }),
+        None,
+    )
+    .await?;
+    assert_eq!(list_1["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(list_1["shares"][0]["id"], share_a);
+
+    // Clearing local history revokes all active shares and stops all watchers.
+    crate::artifact_shares::revoke_all_shares(&core).await?;
+    assert!(!core.state.shares.is_watching(&share_a));
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_a)?
+            .unwrap()
+            .state,
+        ShareState::Revoked
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_b)?
+            .unwrap()
+            .state,
+        ShareState::Revoked
+    );
+    assert_eq!(provider.revoke_calls().len(), 2);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P0 #1 regression: direct `store.set_flag` & `replica_put_thread` auto-revoke
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_store_set_flag_and_replica_write_auto_revoke_shares() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let file_a = ws.path().join("direct-flag.md");
+    fs_err::write(&file_a, "# Direct store flag test\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Direct Store Flag Thread", ws.path())?;
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "direct-flag.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert!(core.state.shares.is_watching(&share_id));
+
+    // Call `store.set_flag` DIRECTLY (bypassing `Action::SetFlag`, e.g. direct store flag mutation).
+    core.state.store.lock().set_flag(&tid, "private", true)?;
+
+    // Spawned post-commit task stops live-sync watcher (off `store.lock()`) and completes remote revoke.
+    let mut revoked = false;
+    for _ in 0..50 {
+        let row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+        if row.state == ShareState::Revoked && !core.state.shares.is_watching(&share_id) {
+            revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        revoked,
+        "direct store.set_flag must stop watcher, transition to pending_revoke, and complete remote revoke"
+    );
+    assert_eq!(provider.revoke_calls().len(), 1);
+
+    // Also verify `replica_put_thread` marking a replica thread private marks its shares `pending_revoke`
+    // in the same SQLite transaction and completes remote revoke.
+    let remote_root = tempfile::tempdir()?;
+    let mut remote_store = Store::open(remote_root.path())?;
+    let replica_tid = Uuid::new_v4().to_string();
+    remote_store.create(&replica_tid, "Replica Thread", workspace(ws.path()))?;
+    let mut replica_thread = remote_store.thread(&replica_tid)?;
+    core.state
+        .store
+        .lock()
+        .replica_put_thread(&replica_thread)?;
+
+    let rep_file = ws.path().join("replica-doc.md");
+    fs_err::write(&rep_file, "# Replica doc\n")?;
+    let rep_share = crate::workflow::execute(
+        &core,
+        &replica_tid,
+        "share_create",
+        json!({
+            "provider": "cloud-a",
+            "targetKind": "file",
+            "targetRef": "replica-doc.md",
+        }),
+        false,
+    )
+    .await?;
+    let rep_share_id = rep_share["share"]["id"].as_str().unwrap().to_owned();
+
+    replica_thread.flags.insert("private".to_owned());
+    replica_thread.rev += 1;
+    core.state
+        .store
+        .lock()
+        .replica_put_thread(&replica_thread)?;
+
+    let mut rep_revoked = false;
+    for _ in 0..50 {
+        let row = get_share(&core.state.store.lock(), &rep_share_id)?.unwrap();
+        if row.state == ShareState::Revoked {
+            rep_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        rep_revoked,
+        "replica_put_thread turning private must auto-revoke shares"
+    );
+    assert_eq!(provider.revoke_calls().len(), 2);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P1 #2, #3, #4 regressions: late publish/update after revoke & pending_publish crash recovery
+// ---------------------------------------------------------------------------
+
+struct GatedProvider {
+    id: String,
+    gate_publish: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    gate_update: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    revokes: Mutex<Vec<ShareRevoke>>,
+}
+
+impl GatedProvider {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            gate_publish: Mutex::new(None),
+            gate_update: Mutex::new(None),
+            revokes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn arm_publish_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.gate_publish.lock() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    fn arm_update_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.gate_update.lock() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+}
+
+impl ShareProvider for GatedProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Gated Provider"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Org".to_owned()
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: false,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        Box::pin(async { ShareProviderStatus::Ready })
+    }
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let gate = self.gate_publish.lock().take();
+        Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            Ok(ShareRemoteResult {
+                remote_id: format!("rem-{}", req.share_id),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let gate = self.gate_update.lock().take();
+        Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            Ok(ShareRemoteResult {
+                remote_id: req
+                    .remote_id
+                    .unwrap_or_else(|| format!("rem-{}", req.share_id)),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, _core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        self.revokes.lock().push(req);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc1 = ws.path().join("race-publish.md");
+    let doc2 = ws.path().join("race-update.md");
+    fs_err::write(&doc1, "# Initial 1\n")?;
+    fs_err::write(&doc2, "# Initial 2\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let gated = GatedProvider::new("gated");
+    core.state.shares.set_test_providers(vec![gated.clone()]);
+
+    // Case A: Late publish after mark-private mid-flight must NOT resurrect active state.
+    let t1 = create_thread(&core, "Race Publish Thread", ws.path())?;
+    let (pub_entered, pub_release) = gated.arm_publish_gate();
+    let core_c = core.clone();
+    let t1_c = t1.clone();
+    let create_task = tokio::spawn(async move {
+        handle(
+            &core_c,
+            Actor::User,
+            Request::Workflow {
+                thread_id: t1_c,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "gated",
+                    "targetKind": "file",
+                    "targetRef": "race-publish.md",
+                })),
+            },
+        )
+        .await
+    });
+    pub_entered.await?;
+
+    // While publish is in flight, a `pending_publish` row exists in SQLite and is excluded from default share_list!
+    let mid_list = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t1.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "threadId": t1 })),
+        },
+    )
+    .await?;
+    assert!(
+        mid_list["shares"].as_array().unwrap().is_empty(),
+        "in-flight pending_publish must be hidden from default share_list"
+    );
+
+    // Mark thread private while publish is in flight!
+    core.state.store.lock().set_flag(&t1, "private", true)?;
+    let _ = pub_release.send(());
+    assert!(
+        create_task.await?.is_err(),
+        "late publish after mark-private must return error"
+    );
+
+    let mut case_a_revoked = false;
+    for _ in 0..50 {
+        let rows: Vec<String> = {
+            let store = core.state.store.lock();
+            let mut stmt = store
+                .conn
+                .prepare("SELECT state FROM artifact_shares WHERE thread_id = ?1")?;
+            stmt.query_map([&t1], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if rows == vec!["revoked".to_owned()] && !gated.revokes.lock().is_empty() {
+            case_a_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        case_a_revoked,
+        "late publish after mark-private must revoke remote share and never stay active"
+    );
+
+    // Case B: Late update after share is ALREADY confirmed `revoked` must transition back to
+    // `pending_revoke` (preserving `revoked_at_ms`) and trigger a SECOND remote revoke!
+    let t2 = create_thread(&core, "Race Update Thread", ws.path())?;
+    let created2 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t2.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gated",
+                "targetKind": "file",
+                "targetRef": "race-update.md",
+            })),
+        },
+    )
+    .await?;
+    let share2_id = created2["share"]["id"].as_str().unwrap().to_owned();
+
+    fs_err::write(&doc2, "# Updated while revoking\n")?;
+    let (upd_entered, upd_release) = gated.arm_update_gate();
+    let core_u = core.clone();
+    let t2_u = t2.clone();
+    let s2_u = share2_id.clone();
+    let update_task = tokio::spawn(async move {
+        handle(
+            &core_u,
+            Actor::User,
+            Request::Workflow {
+                thread_id: t2_u,
+                operation: "share_update".into(),
+                input: Some(json!({ "id": s2_u })),
+            },
+        )
+        .await
+    });
+    upd_entered.await?;
+
+    // Explicitly revoke and confirm `state == revoked` BEFORE `provider.update` returns!
+    let rev_res = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t2.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share2_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev_res["share"]["state"], "revoked");
+    let orig_tombstone = get_share(&core.state.store.lock(), &share2_id)?
+        .unwrap()
+        .revoked_at_ms
+        .expect("tombstone persisted");
+    let revokes_before_late_update = gated
+        .revokes
+        .lock()
+        .iter()
+        .filter(|r| r.share_id == share2_id)
+        .count();
+    assert_eq!(revokes_before_late_update, 1);
+
+    // Now release the late in-flight `provider.update`!
+    let _ = upd_release.send(());
+    assert!(
+        update_task.await?.is_err(),
+        "late update after confirmed revoke must fail"
+    );
+
+    let mut re_revoked = false;
+    for _ in 0..50 {
+        let count = gated
+            .revokes
+            .lock()
+            .iter()
+            .filter(|r| r.share_id == share2_id)
+            .count();
+        let row = get_share(&core.state.store.lock(), &share2_id)?.unwrap();
+        if count >= 2 && row.state == ShareState::Revoked {
+            assert_eq!(row.revoked_at_ms, Some(orig_tombstone));
+            re_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        re_revoked,
+        "late update after confirmed revoke must re-run remote revoke preserving tombstone"
+    );
+
+    // Case C: Crash recovery converts stale `pending_publish` row into `pending_revoke` -> `revoked` via source_key.
+    let stale_id = Uuid::new_v4().to_string();
+    core.state.store.lock().conn.execute(
+        "INSERT INTO artifact_shares(
+            id, host, thread_id, provider, source_key, target_kind, target_ref,
+            canonical_path, title, remote_id, url, audience_kind, audience_label,
+            audience_json, live_sync, revision, sha256, state, revoked_at_ms, updated_at
+         ) VALUES(?1,?2,?3,'gated','orphaned-source-key','file','orphan.md',NULL,'orphan.md',NULL,'','org','Org','[]',0,0,'','pending_publish',NULL,?4)",
+        rusqlite::params![stale_id, core.state.host, t2, crate::store::utc_now()],
+    )?;
+    let recovered = recover_pending_revokes(&core).await?;
+    assert_eq!(recovered, 1);
+    let stale_after = get_share(&core.state.store.lock(), &stale_id)?.unwrap();
+    assert_eq!(stale_after.state, ShareState::Revoked);
+    assert!(stale_after.revoked_at_ms.is_some());
+    assert!(
+        gated
+            .revokes
+            .lock()
+            .iter()
+            .any(|r| r.share_id == stale_id && r.source_key == "orphaned-source-key"),
+        "startup recovery must revoke stale pending_publish via source_key"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P1 #5 & P2 #9 regressions: peer, shared-daemon, and agent workspace confinement
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_and_shared_client_and_agent_file_shares_confined_to_workspace() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let outside_file = outside.path().join("host-secret.txt");
+    fs_err::write(&outside_file, "HOST FILE OUTSIDE WORKSPACE")?;
+    let inside_file = ws.path().join("inside.md");
+    fs_err::write(&inside_file, "# Inside workspace\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Confined Thread", ws.path())?;
+    {
+        let store = core.state.store.lock();
+        let mut row = store.thread(&tid)?;
+        row.active_turn = true;
+        store.save_thread(&row)?;
+    }
+
+    // 1. Linked peer attempting to share an absolute non-symlink file outside workspace MUST be refused.
+    let peer_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::new(),
+    };
+    let peer_err = handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": outside_file.to_string_lossy(),
+            })),
+        },
+        None,
+        peer_policy.clone(),
+    )
+    .await;
+    assert!(peer_err.is_err(), "peer outside-workspace share must fail");
+
+    // 2. Shared-daemon client (`Actor::User` with `shared_client = true`) MUST be refused for outside file.
+    let shared_err = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": outside_file.to_string_lossy(),
+            })),
+        },
+        None,
+        CallPolicy::default(),
+        true,
+    )
+    .await;
+    assert!(
+        shared_err.is_err(),
+        "shared-daemon client outside-workspace share must fail"
+    );
+
+    // 3. In-turn agent calling `share_artifact` with an absolute path outside thread workspace MUST be refused.
+    let agent_err = crate::workflow::execute_in_turn(
+        &core,
+        &tid,
+        crate::tools::SHARE_ARTIFACT,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": outside_file.to_string_lossy(),
+        }),
+        None,
+    )
+    .await;
+    assert!(
+        agent_err.is_err(),
+        "agent outside-workspace file share must be refused"
+    );
+
+    assert_eq!(provider.upload_count(), 0);
+
+    // 4. Shared-daemon client is also refused on inside-workspace files in local-user-only v1,
+    //    while in-turn agent on the owning host succeeds for inside-workspace files!
+    let shared_inside_err = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "inside.md",
+            })),
+        },
+        None,
+        CallPolicy::default(),
+        true,
+    )
+    .await
+    .expect_err("shared-daemon client share_create must be refused in v1");
+    assert_eq!(
+        format!("{shared_inside_err:#}"),
+        "Not available on this host"
+    );
+
+    let agent_ok = crate::workflow::execute_in_turn(
+        &core,
+        &tid,
+        crate::tools::SHARE_ARTIFACT,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "inside.md",
+        }),
+        None,
+    )
+    .await?;
+    assert_eq!(agent_ok["share"]["state"], "active");
+    assert_eq!(provider.upload_count(), 1);
+
+    // 5. Missing share vs withheld share return identical generic `"Not available on this host"` for peers.
+    let missing_err = handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": "does-not-exist" })),
+        },
+        None,
+        peer_policy,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(format!("{missing_err:#}"), "Not available on this host");
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P1 #6 & P2 #14 regressions: non-UTF-8 (0xFF), UTF-16 BOM/BOM-less, entity encoding,
+// compressed archives (ZIP/PDF), and trashed plan/brief auto-revoke
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_utf8_utf16_entity_encoded_and_compressed_archive_preflight_and_trash_revoke()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let priv_tid = create_thread(&core, "Project Horizon Alpha", ws.path())?;
+    let priv_pr_url = "https://github.com/acme/vault/pull/777";
+    {
+        let mut store = core.state.store.lock();
+        store.set_flag(&priv_tid, "private", true)?;
+        store.save_pr(
+            &priv_tid,
+            json!({
+                "id": priv_pr_url,
+                "url": priv_pr_url,
+                "owner": "acme",
+                "name": "vault",
+                "number": 777,
+                "state": "OPEN",
+                "title": "Vault PR",
+                "threadId": priv_tid,
+            }),
+        )?;
+    }
+
+    let clean_tid = create_thread(&core, "Clean Thread", ws.path())?;
+
+    // (a) Invalid UTF-8 (`0xFF`) binary holding ASCII withheld thread ID -> refused!
+    let mut bad_utf8 = vec![0xFF, 0xFE, 0x80, 0xFF, b'\n'];
+    bad_utf8.extend_from_slice(format!("leak: {priv_tid}\n").as_bytes());
+    fs_err::write(ws.path().join("bad-utf8.bin"), &bad_utf8)?;
+
+    // (b) UTF-16LE BOM holding withheld thread ID -> refused!
+    let mut utf16le_bom = vec![0xFF, 0xFE];
+    for u in format!("Secret ref {priv_tid}").encode_utf16() {
+        utf16le_bom.extend_from_slice(&u.to_le_bytes());
+    }
+    fs_err::write(ws.path().join("utf16le-bom.txt"), &utf16le_bom)?;
+
+    // (c) UTF-16BE BOM holding withheld thread title -> refused!
+    let mut utf16be_bom = vec![0xFE, 0xFF];
+    for u in "Notes on Project Horizon Alpha".encode_utf16() {
+        utf16be_bom.extend_from_slice(&u.to_be_bytes());
+    }
+    fs_err::write(ws.path().join("utf16be-bom.txt"), &utf16be_bom)?;
+
+    // (d) BOM-less UTF-16LE holding withheld thread ID -> refused!
+    let mut utf16le_nobom = Vec::new();
+    for u in priv_tid.encode_utf16() {
+        utf16le_nobom.extend_from_slice(&u.to_le_bytes());
+    }
+    fs_err::write(ws.path().join("utf16le-nobom.bin"), &utf16le_nobom)?;
+
+    // (e) Uppercase & HTML-entity / percent-encoded withheld thread ID and title -> refused!
+    let encoded_id = priv_tid.replace('-', "&#45;");
+    let percent_id = priv_tid.to_ascii_uppercase().replace('-', "%2D");
+    fs_err::write(
+        ws.path().join("entity-id.html"),
+        format!("<p>{encoded_id}</p>"),
+    )?;
+    fs_err::write(
+        ws.path().join("percent-id.txt"),
+        format!("ref={percent_id}"),
+    )?;
+    fs_err::write(
+        ws.path().join("entity-title.html"),
+        "Project&#x20;Horizon&#32;Alpha",
+    )?;
+
+    for name in [
+        "bad-utf8.bin",
+        "utf16le-bom.txt",
+        "utf16be-bom.txt",
+        "utf16le-nobom.bin",
+        "entity-id.html",
+        "percent-id.txt",
+        "entity-title.html",
+    ] {
+        let res = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: clean_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": name,
+                })),
+            },
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "encoded/binary withheld content in {name} must be refused"
+        );
+    }
+
+    // (f) Compressed ZIP & PDF fail closed when unthreaded OR when owning thread has withheld context!
+    let zip_path = ws.path().join("bundle.zip");
+    let pdf_path = ws.path().join("report.pdf");
+    fs_err::write(&zip_path, b"PK\x03\x04\x14\x00\x00\x00compressed-bytes")?;
+    fs_err::write(
+        &pdf_path,
+        b"%PDF-1.7\n1 0 obj\n<< /Filter /FlateDecode >>\nendobj\n",
+    )?;
+
+    // Unthreaded ZIP and PDF -> refused fail-closed while withheld threads exist!
+    for file in [&zip_path, &pdf_path] {
+        let res = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": file.to_string_lossy(),
+                    "cwd": ws.path().to_string_lossy(),
+                })),
+            },
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "unthreaded compressed/PDF file {} must be refused while withheld threads exist",
+            file.display()
+        );
+    }
+
+    // Thread with withheld PR context (`via` private thread) -> ZIP/PDF refused fail-closed!
+    let tainted_tid = create_thread(&core, "Tainted Parent", ws.path())?;
+    core.state.store.lock().save_pr(
+        &tainted_tid,
+        json!({
+            "id": "https://github.com/acme/public/pull/55",
+            "url": "https://github.com/acme/public/pull/55",
+            "owner": "acme",
+            "name": "public",
+            "number": 55,
+            "state": "OPEN",
+            "title": "Via private child",
+            "threadId": tainted_tid,
+            "via": priv_tid,
+        }),
+    )?;
+    for name in ["bundle.zip", "report.pdf"] {
+        let res = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tainted_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": name,
+                })),
+            },
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "compressed/PDF file {name} from thread with withheld PR context must be refused"
+        );
+    }
+
+    assert_eq!(provider.upload_count(), 0);
+
+    // Even on a clean verified non-private thread, PDF and ZIP are unconditionally refused in text-only v1!
+    let pdf_err = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: clean_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "report.pdf",
+            })),
+        },
+    )
+    .await
+    .expect_err("PDF must be unconditionally refused in text-only v1");
+    assert_eq!(
+        format!("{pdf_err:#}"),
+        crate::artifact_shares::UNSUPPORTED_BINARY_SHARE_ERROR
+    );
+
+    // Clean UTF-16LE BOM text & SVG-as-text succeed on the clean thread!
+    let mut clean_utf16le = vec![0xFF, 0xFE];
+    for u in "Clean UTF-16 report".encode_utf16() {
+        clean_utf16le.extend_from_slice(&u.to_le_bytes());
+    }
+    fs_err::write(ws.path().join("clean-utf16.txt"), &clean_utf16le)?;
+    fs_err::write(
+        ws.path().join("diagram.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>Clean</text></svg>",
+    )?;
+    for allowed in ["clean-utf16.txt", "diagram.svg"] {
+        let ok = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: clean_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": allowed,
+                })),
+            },
+        )
+        .await?;
+        assert_eq!(ok["share"]["state"], "active");
+    }
+
+    // (g) Trashing a plan via `trash_plan` auto-revokes its active share!
+    let plan = core.state.store.lock().create_plan(
+        &clean_tid,
+        json!({
+            "name": "Trashable Plan",
+            "overview": "Clean overview",
+            "plan": "Clean body",
+        }),
+    )?;
+    let plan_id = plan["id"].as_str().unwrap().to_owned();
+    let plan_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: clean_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "plan",
+                "targetRef": plan_id,
+            })),
+        },
+    )
+    .await?;
+    let plan_share_id = plan_share["share"]["id"].as_str().unwrap().to_owned();
+
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: clean_tid.clone(),
+            operation: "trash_plan".into(),
+            input: Some(json!({ "id": plan_id, "revision": 1 })),
+        },
+    )
+    .await?;
+
+    let mut plan_revoked = false;
+    for _ in 0..50 {
+        if get_share(&core.state.store.lock(), &plan_share_id)?
+            .unwrap()
+            .state
+            == ShareState::Revoked
+        {
+            plan_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        plan_revoked,
+        "trash_plan must auto-revoke active plan share"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P1 #7 regression: local_history holds `revoking` marker until shares revoke
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_history_holds_revoking_marker_and_retries_until_all_shares_revoked() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let archive = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("s1.md"), "# S1\n")?;
+    fs_err::write(ws.path().join("s2.md"), "# S2\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Reset Thread", ws.path())?;
+    for name in ["s1.md", "s2.md"] {
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": name,
+                })),
+            },
+        )
+        .await?;
+    }
+
+    // Provider is offline -> `admit(..., Scope::History)` MUST fail, keep `revoking: true` marker,
+    // and `prepare()` MUST refuse to wipe the database while shares remain unrevoked!
+    provider.set_fail_revoke(true);
+    let req_id = Uuid::new_v4().to_string();
+    assert!(
+        crate::local_history::admit(&core, &req_id, crate::local_history::Scope::History)
+            .await
+            .is_err()
+    );
+    let marker_text = fs_err::read_to_string(root.path().join(crate::local_history::MARKER))?;
+    assert!(
+        marker_text.contains("\"revoking\":true"),
+        "marker must hold revoking=true when share revoke fails: {marker_text}"
+    );
+    assert!(
+        crate::local_history::prepare(root.path(), archive.path(), None)?.is_none(),
+        "prepare must refuse to wipe DB while revoking=true"
+    );
+
+    // Provider recovers -> `retry(&core)` revokes all shares concurrently and clears `revoking`!
+    provider.set_fail_revoke(false);
+    crate::local_history::retry(&core).await?;
+    let marker_after = fs_err::read_to_string(root.path().join(crate::local_history::MARKER))?;
+    assert!(
+        !marker_after.contains("\"revoking\":true"),
+        "retry must clear revoking after all shares confirm revoked: {marker_after}"
+    );
+    assert!(!crate::artifact_shares::has_unrevoked_shares(&core)?);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P2 #8 regression: cross-thread file share_list + peer filtering
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_thread_file_share_list_returns_other_threads_file_share_and_filters_for_peers()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("shared.md"), "# Shared across threads\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let thread_a = create_thread(&core, "Thread A", ws.path())?;
+    let thread_b = create_thread(&core, "Thread B", ws.path())?;
+
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_a.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "shared.md",
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    // Thread B calls `share_list` with `targetKind = "file"` and NO `input.threadId` -> sees Thread A's share!
+    let listed = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_b.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({
+                "targetKind": "file",
+                "targetRef": "shared.md",
+            })),
+        },
+    )
+    .await?;
+    let arr = listed["shares"].as_array().expect("shares array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], share_id);
+    assert_eq!(arr[0]["threadId"], thread_a);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// P2 #11 & Nit regressions: transient missing file retry (no revoke) + parked missing provider
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transient_missing_file_retries_without_revoking_and_missing_provider_parks() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("editor-save.md");
+    fs_err::write(&doc, "# V1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    core.state
+        .shares
+        .set_debounce_for_test(Duration::from_millis(30));
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Editor Save Thread", ws.path())?;
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "editor-save.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    // Stop OS watcher so we drive `sync_live_share` deterministically during the transient gap.
+    core.state.shares.stop_watcher(&share_id);
+
+    // Unlink file briefly (simulating non-atomic editor save), start `sync_live_share`,
+    // then rewrite clean V2 before retries exhaust!
+    fs_err::remove_file(&doc)?;
+    let doc_c = doc.clone();
+    let rewrite = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        fs_err::write(&doc_c, "# V2 clean\n").unwrap();
+    });
+    let synced = sync_live_share(&core, &share_id).await?;
+    rewrite.await?;
+    assert!(
+        synced,
+        "transient missing file must retry and succeed once rewritten"
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .state,
+        ShareState::Active,
+        "transient editor save gap must NOT revoke live share"
+    );
+    assert_eq!(provider.upload_count(), 2);
+
+    // Also verify missing provider parks a pending revoke cleanly instead of spinning.
+    core.state.shares.set_test_providers(vec![]);
+    let rev = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev["share"]["state"], "pending_revoke");
+    assert!(core.state.shares.is_revoke_parked(&share_id));
+
+    // Once provider returns, recovery unparks and completes revoke.
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    assert_eq!(recover_pending_revokes(&core).await?, 1);
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .state,
+        ShareState::Revoked
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Captain 639bd1f7 exhaustive choke-point test: EVERY upload entry point
+// (`share_create`, `share_update`, `share_artifact`, and live-sync) enforces
+// `preflight_share` on private threads, `ProtectedDirs`, and `0xFF` withheld files.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_upload_entry_point_enforces_central_preflight_choke_point() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let fake_home = tempfile::tempdir()?;
+    let fake_pilot_data = tempfile::tempdir()?;
+    let ssh_key = fake_home.path().join(".ssh/id_ed25519");
+    fs_err::create_dir_all(ssh_key.parent().unwrap())?;
+    fs_err::write(&ssh_key, "SSH PRIVATE KEY")?;
+
+    let (core, _events) = make_core(root.path())?;
+    core.state
+        .shares
+        .set_protected_dirs_for_test(protected_dirs_for(fake_home.path(), fake_pilot_data.path()));
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let priv_tid = create_thread(&core, "Private Secret Thread", ws.path())?;
+    let pub_tid = create_thread(&core, "Public Caller Thread", ws.path())?;
+    {
+        let mut store = core.state.store.lock();
+        store.set_flag(&priv_tid, "private", true)?;
+        let mut row = store.thread(&pub_tid)?;
+        row.active_turn = true;
+        store.save_thread(&row)?;
+        let mut prow = store.thread(&priv_tid)?;
+        prow.active_turn = true;
+        store.save_thread(&prow)?;
+    }
+
+    // Prepare 3 forbidden targets: (1) file on private thread, (2) ProtectedDirs path, (3) 0xFF binary with withheld ID.
+    let priv_file = ws.path().join("on-private.md");
+    fs_err::write(&priv_file, "# Ordinary text on private thread\n")?;
+    let bad_bin = ws.path().join("withheld-0xff.bin");
+    let mut bad_bytes = vec![0xFF, 0x00, 0xFF];
+    bad_bytes.extend_from_slice(priv_tid.as_bytes());
+    fs_err::write(&bad_bin, &bad_bytes)?;
+
+    // Entry point 1: `share_create` workflow.
+    for (tid, target) in [
+        (&priv_tid, "on-private.md".to_owned()),
+        (&pub_tid, ssh_key.to_string_lossy().into_owned()),
+        (&pub_tid, "withheld-0xff.bin".to_owned()),
+    ] {
+        assert!(
+            handle(
+                &core,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: tid.clone(),
+                    operation: "share_create".into(),
+                    input: Some(json!({
+                        "provider": "cloud-a",
+                        "targetKind": "file",
+                        "targetRef": target,
+                    })),
+                },
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // Entry point 2: `share_artifact` agent tool.
+    for (tid, target) in [
+        (&priv_tid, "on-private.md".to_owned()),
+        (&pub_tid, ssh_key.to_string_lossy().into_owned()),
+        (&pub_tid, "withheld-0xff.bin".to_owned()),
+    ] {
+        assert!(
+            crate::workflow::execute_in_turn(
+                &core,
+                tid,
+                crate::tools::SHARE_ARTIFACT,
+                json!({
+                    "op": "publish",
+                    "target_kind": "file",
+                    "target_ref": target,
+                }),
+                None,
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert_eq!(
+        provider.upload_count(),
+        0,
+        "neither share_create nor share_artifact may invoke publish on forbidden inputs"
+    );
+
+    // Entry point 3 (`share_update` workflow) & Entry point 4 (`sync_live_share` live-sync):
+    // Start from clean shares on `pub_tid`, then taint the file with 0xFF withheld content,
+    // and assert ZERO `provider.update` calls happen!
+    let clean_upd = ws.path().join("clean-for-update.md");
+    let clean_live = ws.path().join("clean-for-live.md");
+    fs_err::write(&clean_upd, "# Clean update doc\n")?;
+    fs_err::write(&clean_live, "# Clean live doc\n")?;
+
+    let s_upd = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "clean-for-update.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s_live = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "clean-for-live.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    core.state.shares.stop_watcher(&s_live);
+    assert_eq!(provider.upload_count(), 2);
+
+    // Overwrite both with `0xFF` withheld-ID payload.
+    fs_err::write(&clean_upd, &bad_bytes)?;
+    fs_err::write(&clean_live, &bad_bytes)?;
+
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: pub_tid.clone(),
+                operation: "share_update".into(),
+                input: Some(json!({ "id": s_upd })),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(!sync_live_share(&core, &s_live).await?);
+
+    // Zero `update()` calls occurred across all forbidden updates!
+    assert_eq!(provider.updates.lock().len(), 0);
+    assert_eq!(provider.upload_count(), 2);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Additional P1/P2 Review Regression Suite (all 12 targeted scenarios)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_client_share_artifact_tool_confined_and_enrichment_matches_execution_args()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let outside_file = outside.path().join("host-only.txt");
+    let inside_file = ws.path().join("inside-tool.md");
+    fs_err::write(&outside_file, "HOST ONLY")?;
+    fs_err::write(&inside_file, "# Inside\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Shared Client Tool Thread", ws.path())?;
+
+    // 1. Shared-daemon client invoking `share_artifact(op="publish")` on an outside-workspace
+    //    file MUST remain confined (must NOT downgrade to LocalUser).
+    let err = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: crate::tools::SHARE_ARTIFACT.into(),
+            input: Some(json!({
+                "op": "publish",
+                "target_kind": "file",
+                "target_ref": outside_file.to_string_lossy(),
+            })),
+        },
+        None,
+        CallPolicy::default(),
+        true,
+    )
+    .await;
+    assert!(
+        err.is_err(),
+        "shared-client share_artifact(op=publish) must enforce workspace confinement"
+    );
+    assert_eq!(provider.upload_count(), 0);
+
+    // 2. Approval enrichment uses the exact same `ShareArtifactArgs` parser as execution:
+    //    passing camelCase `audienceKind: "emails"` (which execution ignores) MUST resolve to
+    //    default `org` in the enriched card too — never displaying a narrower audience than executed!
+    let mismatched_raw = json!({
+        "op": "publish",
+        "target_kind": "file",
+        "target_ref": "inside-tool.md",
+        "audienceKind": "emails",
+        "audienceEmails": ["only-one@example.com"],
+    });
+    let enriched_default =
+        crate::artifact_shares::enrich_approval_arguments(&core, &tid, mismatched_raw.clone())
+            .await;
+    assert_eq!(
+        enriched_default["audienceKind"], "org",
+        "enrichment must match ShareArtifactArgs parsing and never display unparsed camelCase audience"
+    );
+    assert_eq!(enriched_default["audienceLabel"], "Workspace organization");
+
+    // Passing valid snake_case `audience_kind: "emails"` resolves to `emails` in BOTH enrichment and execution.
+    let valid_email_raw = json!({
+        "op": "publish",
+        "target_kind": "file",
+        "target_ref": "inside-tool.md",
+        "audience_kind": "emails",
+        "audience_emails": ["only-one@example.com"],
+    });
+    let enriched_email =
+        crate::artifact_shares::enrich_approval_arguments(&core, &tid, valid_email_raw).await;
+    assert_eq!(enriched_email["audienceKind"], "emails");
+    assert_eq!(enriched_email["audienceLabel"], "1 invited recipient(s)");
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_updates_and_audience_changes_serialized_per_source_key() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("serialized.md");
+    fs_err::write(&doc, "# V1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let gated = GatedProvider::new("gated");
+    // Enable email ACLs via a small wrapper? GatedProvider has supports_email_acl=false,
+    // so test Org -> AnyoneWithLink audience change racing a live update!
+    core.state.shares.set_test_providers(vec![gated.clone()]);
+
+    let tid = create_thread(&core, "Serialize Thread", ws.path())?;
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gated",
+                "targetKind": "file",
+                "targetRef": "serialized.md",
+                "audienceKind": "org",
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    // Update file to V2 and start a manual `share_update` paused inside `provider.update`.
+    fs_err::write(&doc, "# V2\n")?;
+    let (entered, release) = gated.arm_update_gate();
+    let core_u = core.clone();
+    let tid_u = tid.clone();
+    let sid_u = share_id.clone();
+    let first = tokio::spawn(async move {
+        handle(
+            &core_u,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_u,
+                operation: "share_update".into(),
+                input: Some(json!({ "id": sid_u })),
+            },
+        )
+        .await
+    });
+    entered.await?;
+
+    // While first update is in flight, write V3 and start a concurrent `share_create` changing audience!
+    fs_err::write(&doc, "# V3 final\n")?;
+    let core_c = core.clone();
+    let tid_c = tid.clone();
+    let second = tokio::spawn(async move {
+        handle(
+            &core_c,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_c,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "gated",
+                    "targetKind": "file",
+                    "targetRef": "serialized.md",
+                    "audienceKind": "anyone_with_link",
+                })),
+            },
+        )
+        .await
+    });
+
+    // Give `second` a moment to queue on the per-source lock; it must NOT finish before `first` releases.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !second.is_finished(),
+        "concurrent create/audience change on same source_key must serialize behind in-flight update"
+    );
+
+    let _ = release.send(());
+    let first_res = first.await??;
+    let second_res = second.await??;
+    assert_eq!(first_res["share"]["revision"], 2);
+    assert_eq!(second_res["share"]["revision"], 3);
+    assert_eq!(second_res["share"]["audienceKind"], "anyone_with_link");
+
+    // Stored sha256 matches V3 final bytes.
+    let stored = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(stored.revision, 3);
+    assert_eq!(stored.audience_kind, ShareAudienceKind::AnyoneWithLink);
+    assert_eq!(
+        stored.sha256,
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"# V3 final\n"))
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+struct GatedRevokeProvider {
+    id: String,
+    gate_first_revoke: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    revoke_count: AtomicUsize,
+}
+
+impl GatedRevokeProvider {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            gate_first_revoke: Mutex::new(None),
+            revoke_count: AtomicUsize::new(0),
+        })
+    }
+
+    fn arm_revoke_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (tx_in, rx_in) = tokio::sync::oneshot::channel();
+        let (tx_rel, rx_rel) = tokio::sync::oneshot::channel();
+        *self.gate_first_revoke.lock() = Some((tx_in, rx_rel));
+        (rx_in, tx_rel)
+    }
+}
+
+impl ShareProvider for GatedRevokeProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Gated Revoke Provider"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Org".to_owned()
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: false,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        Box::pin(async { ShareProviderStatus::Ready })
+    }
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id: format!("rem-{}", req.share_id),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id: req
+                    .remote_id
+                    .unwrap_or_else(|| format!("rem-{}", req.share_id)),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, _core: &'a Core, _req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        let gate = self.gate_first_revoke.lock().take();
+        self.revoke_count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_revoke_ack_does_not_swallow_newer_revoke_generation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("gen.md"), "# Gen test\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let prov = GatedRevokeProvider::new("gen-prov");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let tid = create_thread(&core, "Revoke Gen Thread", ws.path())?;
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gen-prov",
+                "targetKind": "file",
+                "targetRef": "gen.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Pause the first revoke (generation 1) in flight.
+    let (rev_entered, rev_release) = prov.arm_revoke_gate();
+    let core_r = core.clone();
+    let tid_r = tid.clone();
+    let sid_r = share_id.clone();
+    let revoke_task = tokio::spawn(async move {
+        handle(
+            &core_r,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_r,
+                operation: "share_revoke".into(),
+                input: Some(json!({ "id": sid_r })),
+            },
+        )
+        .await
+    });
+    rev_entered.await?;
+
+    // While generation 1 revoke is in flight, bump revoke_generation to 2 (simulating a newer
+    // cleanup request / late upload transitioning back to pending_revoke).
+    let gen1 = get_share(&core.state.store.lock(), &share_id)?
+        .unwrap()
+        .revoke_generation;
+    assert_eq!(gen1, 1);
+    crate::artifact_shares::mark_share_pending_revoke(&core, &share_id)?;
+    let gen2 = get_share(&core.state.store.lock(), &share_id)?
+        .unwrap()
+        .revoke_generation;
+    assert_eq!(gen2, 2);
+
+    // Release generation 1's stale ack: it MUST NOT consume generation 2 — a second revoke must run!
+    let _ = rev_release.send(());
+    let final_res = revoke_task.await??;
+    assert_eq!(final_res["share"]["state"], "revoked");
+    assert_eq!(
+        prov.revoke_count.load(Ordering::SeqCst),
+        2,
+        "stale gen-1 ack must trigger a second remote revoke for gen-2"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn purge_and_trash_plan_racing_inflight_publish_fail_closed_and_revoke() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("purge-race.md"), "# Purge race\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let gated = GatedProvider::new("gated");
+    core.state.shares.set_test_providers(vec![gated.clone()]);
+
+    // Subcase A: Thread deleted + purged while `share_create` is in flight -> late upload must
+    // still persist a durable `pending_revoke` tombstone and call remote `revoke`!
+    let t_purge = create_thread(&core, "Purge Race Thread", ws.path())?;
+    let (pub_entered, pub_release) = gated.arm_publish_gate();
+    let core_p = core.clone();
+    let tp_c = t_purge.clone();
+    let pub_task = tokio::spawn(async move {
+        handle(
+            &core_p,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tp_c,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "gated",
+                    "targetKind": "file",
+                    "targetRef": "purge-race.md",
+                })),
+            },
+        )
+        .await
+    });
+    pub_entered.await?;
+
+    // Retire, delete & purge the thread (and even remove any share rows) while publish is mid-flight.
+    {
+        let mut store = core.state.store.lock();
+        let mut row = store.thread(&t_purge)?;
+        row.placement = crate::model::Placement::Retired;
+        store.save_thread(&row)?;
+        store.delete_thread(&t_purge)?;
+    }
+    crate::artifact_shares::on_thread_purged(&core, &t_purge)?;
+    core.state.store.lock().conn.execute(
+        "DELETE FROM artifact_shares WHERE thread_id = ?1",
+        [&t_purge],
+    )?;
+
+    let _ = pub_release.send(());
+    assert!(
+        pub_task.await?.is_err(),
+        "publish finishing after purge must fail closed"
+    );
+
+    let mut purge_revoked = false;
+    for _ in 0..50 {
+        if !gated.revokes.lock().is_empty() {
+            let state: Option<String> = core
+                .state
+                .store
+                .lock()
+                .conn
+                .query_row(
+                    "SELECT state FROM artifact_shares WHERE thread_id = ?1 LIMIT 1",
+                    [&t_purge],
+                    |r| r.get(0),
+                )
+                .ok();
+            if state.as_deref() == Some("revoked") {
+                purge_revoked = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        purge_revoked,
+        "late publish after purge must write pending_revoke tombstone and revoke remotely"
+    );
+
+    // Subcase B: `trash_plan` racing `share_create` mid-flight fails closed and revokes!
+    let t_plan = create_thread(&core, "Plan Race Thread", ws.path())?;
+    let plan = core.state.store.lock().create_plan(
+        &t_plan,
+        json!({
+            "name": "Race Plan",
+            "overview": "Overview",
+            "plan": "Body",
+        }),
+    )?;
+    let plan_id = plan["id"].as_str().unwrap().to_owned();
+
+    let (plan_entered, plan_release) = gated.arm_publish_gate();
+    let core_pl = core.clone();
+    let tpl_c = t_plan.clone();
+    let pid_c = plan_id.clone();
+    let plan_pub_task = tokio::spawn(async move {
+        handle(
+            &core_pl,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tpl_c,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "gated",
+                    "targetKind": "plan",
+                    "targetRef": pid_c,
+                })),
+            },
+        )
+        .await
+    });
+    plan_entered.await?;
+
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_plan.clone(),
+            operation: "trash_plan".into(),
+            input: Some(json!({ "id": plan_id, "revision": 1 })),
+        },
+    )
+    .await?;
+
+    let _ = plan_release.send(());
+    assert!(
+        plan_pub_task.await?.is_err(),
+        "plan trashed mid-publish must fail closed"
+    );
+
+    let mut plan_revoked = false;
+    for _ in 0..50 {
+        let count = gated.revokes.lock().len();
+        if count >= 2 {
+            plan_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        plan_revoked,
+        "plan trashed mid-publish must revoke the remote upload"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_history_fence_blocks_new_shares_and_missing_provider_fails_closed() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let archive = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("fenced.md"), "# Fenced\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Fence Thread", ws.path())?;
+
+    // 1. In-memory clearing fence + store-lock serialized `has_unrevoked_shares` blocks `share_create`.
+    {
+        let _fence = crate::artifact_shares::enter_clearing_fence(&core);
+        assert!(!crate::artifact_shares::has_unrevoked_shares(&core)?);
+        assert!(
+            handle(
+                &core,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: tid.clone(),
+                    operation: "share_create".into(),
+                    input: Some(json!({
+                        "provider": "cloud-a",
+                        "targetKind": "file",
+                        "targetRef": "fenced.md",
+                    })),
+                },
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // 2. Create an active share, then uninstall its provider (`ProviderMissing`):
+    //    `local_history::admit(..., Scope::History)` MUST fail closed in its retryable `revoking`
+    //    state so tombstones are never discarded while external links remain live!
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "fenced.md",
+            })),
+        },
+    )
+    .await?;
+
+    core.state.shares.set_test_providers(vec![]);
+    let reset_id = Uuid::new_v4().to_string();
+    let err = crate::local_history::admit(&core, &reset_id, crate::local_history::Scope::History)
+        .await
+        .expect_err("missing provider during reset must fail closed in revoking state");
+    assert!(
+        format!("{err:#}").contains("cloud-a"),
+        "error should name the missing provider: {err:#}"
+    );
+    assert!(crate::local_history::requested(root.path()));
+    let marker_text = fs_err::read_to_string(root.path().join(crate::local_history::MARKER))?;
+    assert!(marker_text.contains("\"revoking\":true"));
+    assert!(
+        crate::local_history::prepare(root.path(), archive.path(), None)?.is_none(),
+        "prepare must refuse to wipe DB while ProviderMissing share remains unrevoked"
+    );
+
+    // While the deletion marker is recorded on disk, re-registering provider still fences new shares.
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": "fenced.md",
+                })),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Once the provider is back, `local_history::retry` revokes the share and clears `revoking`!
+    crate::local_history::retry(&core).await?;
+    let marker_after = fs_err::read_to_string(root.path().join(crate::local_history::MARKER))?;
+    assert!(!marker_after.contains("\"revoking\":true"));
+    assert!(!crate::artifact_shares::has_unrevoked_shares(&core)?);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unicode_entities_explicit_cwd_offline_reconcile_caller_auth_and_nontext_gating()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = tempfile::tempdir()?;
+    let docs = repo.path().join("docs");
+    let outside = tempfile::tempdir()?;
+    fs_err::create_dir_all(&docs)?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    // Create a private thread so withheld scanning & non-text gating are active.
+    let priv_tid = create_thread(&core, "Private Unicode Test", repo.path())?;
+    core.state
+        .store
+        .lock()
+        .set_flag(&priv_tid, "private", true)?;
+
+    let pub_tid = create_thread(&core, "Public Repo Thread", repo.path())?;
+
+    // 1. Unicode text `&你好` with withheld threads present MUST pass without UTF-8 slicing panic!
+    fs_err::write(
+        repo.path().join("unicode.md"),
+        "Hello &你好 &🎉 <!--中文--> \\你好 %ZZ &amp; clean\n",
+    )?;
+    let uni_res = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "unicode.md",
+            })),
+        },
+    )
+    .await?;
+    assert_eq!(uni_res["share"]["state"], "active");
+
+    // 2. Explicit `cwd` (`/repo/docs` + `x.md` from thread rooted at `/repo`) is persisted across updates!
+    fs_err::write(repo.path().join("x.md"), "# Decoy at repo root\n")?;
+    let docs_x = docs.join("x.md");
+    fs_err::write(&docs_x, "# Docs V1\n")?;
+    let cwd_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "x.md",
+                "cwd": docs.to_string_lossy(),
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let cwd_share_id = cwd_share["share"]["id"].as_str().unwrap().to_owned();
+    let stored_cwd = get_share(&core.state.store.lock(), &cwd_share_id)?.unwrap();
+    assert_eq!(
+        stored_cwd.resolution_cwd.as_deref(),
+        Some(docs.to_string_lossy().as_ref())
+    );
+
+    // Edit `/repo/docs/x.md` and run manual `share_update` -> must read `/repo/docs/x.md`, NOT `/repo/x.md`!
+    core.state.shares.stop_watcher(&cwd_share_id);
+    fs_err::write(&docs_x, "# Docs V2\n")?;
+    let upd = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": cwd_share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(upd["share"]["revision"], 2);
+    assert_eq!(
+        upd["share"]["sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"# Docs V2\n"))
+    );
+
+    // 3. Caller-unauthorized `share_update` from peer / shared client on an outside-workspace
+    //    local-user share MUST return error WITHOUT revoking the owner's active share!
+    let outside_doc = outside.path().join("owner-outside.md");
+    fs_err::write(&outside_doc, "# Owner V1\n")?;
+    let owner_share = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": outside_doc.to_string_lossy(),
+            })),
+        },
+    )
+    .await?;
+    let owner_share_id = owner_share["share"]["id"].as_str().unwrap().to_owned();
+
+    let peer_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    assert!(
+        handle_in_with_policy(
+            &core,
+            Actor::Peer("peer-x".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_update".into(),
+                input: Some(json!({ "id": owner_share_id })),
+            },
+            None,
+            peer_policy.clone(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_set_live_sync".into(),
+                input: Some(json!({ "id": owner_share_id, "liveSync": true })),
+            },
+            None,
+            CallPolicy::default(),
+            true,
+        )
+        .await
+        .is_err()
+    );
+    // Owner's share MUST remain active with 0 revocations!
+    assert_eq!(
+        get_share(&core.state.store.lock(), &owner_share_id)?
+            .unwrap()
+            .state,
+        ShareState::Active,
+        "peer/shared-client CallerUnauthorized must NEVER auto-revoke owner's share"
+    );
+    assert_eq!(provider.revoke_calls().len(), 0);
+
+    // Unified peer error for missing thread ID matches withheld thread (`"Not available on this host"`).
+    let missing_tid_err = handle_in_with_policy(
+        &core,
+        Actor::Peer("peer-x".into()),
+        Request::Workflow {
+            thread_id: Uuid::new_v4().to_string(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "unicode.md",
+            })),
+        },
+        None,
+        peer_policy,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(format!("{missing_tid_err:#}"), "Not available on this host");
+
+    // 4. Non-text / offset-shifted `%PDF-` / PNG binary files fail closed when unthreaded while withheld threads exist!
+    let offset_pdf = repo.path().join("shifted.pdf");
+    fs_err::write(&offset_pdf, b"0000%PDF-1.7\x00\x01\x02binary-stream")?;
+    let png_bin = repo.path().join("img.png");
+    fs_err::write(
+        &png_bin,
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01",
+    )?;
+    for path in [&offset_pdf, &png_bin] {
+        assert!(
+            handle(
+                &core,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_create".into(),
+                    input: Some(json!({
+                        "provider": "cloud-a",
+                        "targetKind": "file",
+                        "targetRef": path.to_string_lossy(),
+                        "cwd": repo.path().to_string_lossy(),
+                    })),
+                },
+            )
+            .await
+            .is_err(),
+            "non-text binary/offset-PDF {} must fail closed when unthreaded with withheld threads present",
+            path.display()
+        );
+    }
+
+    // 5. Offline edit reconciled immediately when live watcher restarts on startup (`artifact_shares::start`)!
+    core.state.agent.shutdown();
+    core.state.shares.stop_all_watchers();
+    drop(core);
+
+    // Edit `/repo/docs/x.md` while the daemon is offline!
+    fs_err::write(&docs_x, "# Docs V3 offline edit\n")?;
+
+    let (core2, _events2) = make_core(root.path())?;
+    let provider2 = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core2
+        .state
+        .shares
+        .set_test_providers(vec![provider2.clone()]);
+    crate::artifact_shares::start(&core2);
+
+    let expected_v3_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        b"# Docs V3 offline edit\n",
+    ));
+    let mut reconciled = false;
+    for _ in 0..50 {
+        let row = get_share(&core2.state.store.lock(), &cwd_share_id)?.unwrap();
+        if row.sha256 == expected_v3_hash && row.revision == 3 {
+            reconciled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        reconciled,
+        "offline edit to live-synced file must reconcile automatically on startup"
+    );
+    assert_eq!(provider2.updates.lock().len(), 1);
+
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Final Polish Regressions (Items 1-10)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_artifact_tool_gated_out_when_no_provider_registered() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    core.state.shares.set_test_providers(vec![]);
+
+    // Static `tools::specs()` omits `share_artifact` when no extension share provider is registered.
+    let static_has_share = crate::tools::specs(
+        true,
+        true,
+        crate::memory::Participation {
+            consume: true,
+            capture: true,
+        },
+        true,
+        true,
+    )
+    .into_iter()
+    .any(|s| s.name == crate::tools::SHARE_ARTIFACT);
+    assert_eq!(static_has_share, crate::artifact_shares::has_providers());
+    assert!(!crate::artifact_shares::has_providers_for(&core));
+    assert_eq!(
+        crate::agent::tool_unavailable_reason(&core, crate::tools::SHARE_ARTIFACT).as_deref(),
+        Some("No share provider is configured"),
+        "zero-provider share_artifact must fail pre-approval with clear error instead of prompting or reporting user denial"
+    );
+
+    // Even if an approval request for `share_artifact` is constructed with 0 providers,
+    // `tool_approval` returns false immediately and creates ZERO pending approval cards!
+    let tid = create_thread(&core, "No Provider Thread", ws.path())?;
+    {
+        let store = core.state.store.lock();
+        let mut row = store.thread(&tid)?;
+        row.status = crate::model::Status::Running;
+        store.save_thread(&row)?;
+    }
+    let epoch = core.state.agent.kill_epoch(&tid);
+    let approved = crate::agent::with_session_for_test(&tid, epoch, async {
+        core.state
+            .agent
+            .tool_approval(
+                &core,
+                &tid,
+                Approval {
+                    id: "no-prov-share".into(),
+                    call_id: "call-no-prov".into(),
+                    tool: crate::tools::SHARE_ARTIFACT.into(),
+                    arguments: json!({
+                        "op": "publish",
+                        "target_kind": "file",
+                        "target_ref": "a.md",
+                    }),
+                    class: Class::Share,
+                },
+            )
+            .await
+    })
+    .await;
+    assert!(!approved);
+    let pending = crate::store::rows(
+        &core.state.store.lock().conn,
+        "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval'",
+        [&tid],
+    )?;
+    assert!(
+        pending.is_empty(),
+        "must not prompt user for approval when no share provider is registered"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_artifact_preflight_errors_unified_and_cross_thread_reshare_discloses_widening()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("shared.md"), "# Shared between threads\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    // 1. Peer artifact error oracle check: private thread's trashed plan, wrong-kind brief, and
+    //    nonexistent ID MUST all return the identical `"Not available on this host"` error.
+    let priv_tid = create_thread(&core, "Private Oracle Thread", ws.path())?;
+    let priv_plan = core.state.store.lock().create_plan(
+        &priv_tid,
+        json!({"name": "Secret Plan", "overview": "O", "plan": "B"}),
+    )?;
+    let priv_plan_id = priv_plan["id"].as_str().unwrap().to_owned();
+    core.state
+        .store
+        .lock()
+        .set_plan_trashed(&priv_tid, &priv_plan_id, 1, true)?;
+    let priv_brief = core.state.store.lock().create_brief(
+        &priv_tid,
+        json!({"title": "Secret Brief", "summary": "S", "text": "T"}),
+    )?;
+    let priv_brief_id = priv_brief["id"].as_str().unwrap().to_owned();
+    core.state
+        .store
+        .lock()
+        .set_flag(&priv_tid, "private", true)?;
+
+    let incompat_peer = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: false,
+        peer_supported_flags: BTreeSet::new(),
+    };
+    for (kind, target_ref) in [
+        ("plan", priv_plan_id.as_str()),
+        ("plan", priv_brief_id.as_str()),
+        ("brief", priv_brief_id.as_str()),
+        ("brief", "nonexistent-artifact-id"),
+    ] {
+        let err = handle_in_with_policy(
+            &core,
+            Actor::Peer("legacy-peer".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": kind,
+                    "targetRef": target_ref,
+                })),
+            },
+            None,
+            incompat_peer.clone(),
+        )
+        .await
+        .expect_err("peer targeting private/trashed/missing artifact must fail");
+        assert_eq!(
+            format!("{err:#}"),
+            "Not available on this host",
+            "peer error for ({kind}, {target_ref}) must be unified"
+        );
+    }
+
+    // 2. Cross-thread re-sharing enrichment & ownership preservation:
+    let thread_a = create_thread(&core, "Owner Thread A", ws.path())?;
+    let thread_b = create_thread(&core, "Other Thread B", ws.path())?;
+
+    let initial = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_a.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "shared.md",
+                "audienceKind": "emails",
+                "audienceEmails": ["one@example.com"],
+            })),
+        },
+    )
+    .await?;
+    let share_id = initial["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(initial["share"]["threadId"], thread_a);
+
+    // Agent in Thread B calls `share_artifact(op="publish")` omitting audience (defaults to Org -> widens!).
+    let enriched_wide = crate::artifact_shares::enrich_approval_arguments(
+        &core,
+        &thread_b,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "shared.md",
+        }),
+    )
+    .await;
+    assert_eq!(enriched_wide["updatesExisting"], true);
+    assert_eq!(enriched_wide["existingAudienceKind"], "emails");
+    assert_eq!(
+        enriched_wide["existingAudienceLabel"],
+        "1 invited recipient(s)"
+    );
+    assert_eq!(enriched_wide["audienceKind"], "org");
+    assert_eq!(enriched_wide["audienceWidens"], true);
+    assert!(
+        enriched_wide["approvalNote"]
+            .as_str()
+            .unwrap()
+            .contains("another thread")
+            && enriched_wide["approvalNote"]
+                .as_str()
+                .unwrap()
+                .contains("widens audience")
+    );
+
+    // Adding a second email also reports `audienceWidens: true`; same email reports `audienceWidens: false`.
+    let enriched_add_email = crate::artifact_shares::enrich_approval_arguments(
+        &core,
+        &thread_b,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "shared.md",
+            "audience_kind": "emails",
+            "audience_emails": ["one@example.com", "two@example.com"],
+        }),
+    )
+    .await;
+    assert_eq!(enriched_add_email["audienceWidens"], true);
+
+    let enriched_same_email = crate::artifact_shares::enrich_approval_arguments(
+        &core,
+        &thread_b,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "shared.md",
+            "audience_kind": "emails",
+            "audience_emails": ["one@example.com"],
+        }),
+    )
+    .await;
+    assert_eq!(enriched_same_email["audienceWidens"], false);
+
+    // Updating from Thread B preserves Thread A as `threadId`!
+    let updated = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_b.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "shared.md",
+                "audienceKind": "org",
+            })),
+        },
+    )
+    .await?;
+    assert_eq!(updated["share"]["id"], share_id);
+    assert_eq!(
+        updated["share"]["threadId"], thread_a,
+        "re-sharing from Thread B must preserve original owning threadId"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+struct FailingUploadAndStatusProvider {
+    id: String,
+    status_gate: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    update_gate: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    fail_update: AtomicBool,
+    update_calls: AtomicUsize,
+    publish_calls: AtomicUsize,
+    revoke_calls: AtomicUsize,
+}
+
+impl FailingUploadAndStatusProvider {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            status_gate: Mutex::new(None),
+            update_gate: Mutex::new(None),
+            fail_update: AtomicBool::new(false),
+            update_calls: AtomicUsize::new(0),
+            publish_calls: AtomicUsize::new(0),
+            revoke_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn arm_status_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (tx_in, rx_in) = tokio::sync::oneshot::channel();
+        let (tx_rel, rx_rel) = tokio::sync::oneshot::channel();
+        *self.status_gate.lock() = Some((tx_in, rx_rel));
+        (rx_in, tx_rel)
+    }
+
+    fn arm_update_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (tx_in, rx_in) = tokio::sync::oneshot::channel();
+        let (tx_rel, rx_rel) = tokio::sync::oneshot::channel();
+        *self.update_gate.lock() = Some((tx_in, rx_rel));
+        (rx_in, tx_rel)
+    }
+}
+
+impl ShareProvider for FailingUploadAndStatusProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Gated Status/Error Provider"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Org".to_owned()
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: false,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        let gate = self.status_gate.lock().take();
+        Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            ShareProviderStatus::Ready
+        })
+    }
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        self.publish_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id: format!("rem-{}", req.share_id),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let gate = self.update_gate.lock().take();
+        let fail = self.fail_update.load(Ordering::SeqCst);
+        self.update_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            if fail {
+                bail!("dropped HTTP response after remote commit");
+            }
+            Ok(ShareRemoteResult {
+                remote_id: req
+                    .remote_id
+                    .unwrap_or_else(|| format!("rem-{}", req.share_id)),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, _core: &'a Core, _req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        self.revoke_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_pause_revalidates_before_dispatch_and_uncertain_upload_error_triggers_revoke()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc1 = ws.path().join("status-race.md");
+    let doc2 = ws.path().join("err-race.md");
+    fs_err::write(&doc1, "# V1\n")?;
+    fs_err::write(&doc2, "# V1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let prov = FailingUploadAndStatusProvider::new("gated-err");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    // Subcase A: Pause `provider.status` during `share_update`, revoke the share while paused,
+    // then release `status` -> `provider.update` MUST NOT be called (0 calls)!
+    let t1 = create_thread(&core, "Status Pause Thread", ws.path())?;
+    let share1_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t1.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gated-err",
+                "targetKind": "file",
+                "targetRef": "status-race.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    fs_err::write(&doc1, "# V2\n")?;
+    let (st_entered, st_release) = prov.arm_status_gate();
+    let core_s = core.clone();
+    let t1_s = t1.clone();
+    let s1_s = share1_id.clone();
+    let upd_task = tokio::spawn(async move {
+        handle(
+            &core_s,
+            Actor::User,
+            Request::Workflow {
+                thread_id: t1_s,
+                operation: "share_update".into(),
+                input: Some(json!({ "id": s1_s })),
+            },
+        )
+        .await
+    });
+    st_entered.await?;
+
+    // Revoke share while `provider.status()` is paused!
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t1.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share1_id })),
+        },
+    )
+    .await?;
+
+    let _ = st_release.send(());
+    assert!(
+        upd_task.await?.is_err(),
+        "share_update must abort after status() sees share was revoked"
+    );
+    assert_eq!(
+        prov.update_calls.load(Ordering::SeqCst),
+        0,
+        "provider.update must NEVER be invoked when share revoked during status()"
+    );
+
+    // Subcase B: Uncertain upload error after concurrent revoke triggers a SECOND remote revoke!
+    let t2 = create_thread(&core, "Uncertain Err Thread", ws.path())?;
+    let share2_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t2.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gated-err",
+                "targetKind": "file",
+                "targetRef": "err-race.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    fs_err::write(&doc2, "# V2 dropped response\n")?;
+    prov.fail_update.store(true, Ordering::SeqCst);
+    let (u_entered, u_release) = prov.arm_update_gate();
+    let core_u = core.clone();
+    let t2_u = t2.clone();
+    let s2_u = share2_id.clone();
+    let revokes_before = prov.revoke_calls.load(Ordering::SeqCst);
+    let err_upd_task = tokio::spawn(async move {
+        handle(
+            &core_u,
+            Actor::User,
+            Request::Workflow {
+                thread_id: t2_u,
+                operation: "share_update".into(),
+                input: Some(json!({ "id": s2_u })),
+            },
+        )
+        .await
+    });
+    u_entered.await?;
+
+    // Verify `upload_in_flight` is persisted in SQLite while the upload is running!
+    assert!(
+        get_share(&core.state.store.lock(), &share2_id)?
+            .unwrap()
+            .upload_in_flight
+    );
+
+    // Concurrent explicit revoke confirms `state == revoked` (revoke #1 for share2).
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t2.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share2_id })),
+        },
+    )
+    .await?;
+    assert_eq!(prov.revoke_calls.load(Ordering::SeqCst), revokes_before + 1);
+
+    // Now release the in-flight upload which returns `Err("dropped HTTP response")`!
+    let _ = u_release.send(());
+    assert!(err_upd_task.await?.is_err());
+
+    // A SECOND remote revoke MUST run because the dropped upload may have committed remotely!
+    let mut second_revoke_ran = false;
+    for _ in 0..50 {
+        let row = get_share(&core.state.store.lock(), &share2_id)?.unwrap();
+        if prov.revoke_calls.load(Ordering::SeqCst) >= revokes_before + 2
+            && row.state == ShareState::Revoked
+            && !row.upload_in_flight
+        {
+            second_revoke_ran = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        second_revoke_ran,
+        "uncertain upload error after concurrent revoke must dispatch a second remote revoke"
+    );
+
+    // Also verify startup recovery on a crashed `state='revoked', upload_in_flight=1` row re-revokes!
+    core.state.store.lock().conn.execute(
+        "UPDATE artifact_shares SET upload_in_flight = 1 WHERE id = ?1",
+        [&share2_id],
+    )?;
+    let before_crash_rec = prov.revoke_calls.load(Ordering::SeqCst);
+    assert_eq!(recover_pending_revokes(&core).await?, 1);
+    assert_eq!(
+        prov.revoke_calls.load(Ordering::SeqCst),
+        before_crash_rec + 1
+    );
+    assert!(
+        !get_share(&core.state.store.lock(), &share2_id)?
+            .unwrap()
+            .upload_in_flight
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn user_version_schema_fence_raises_to_5_while_unrevoked_and_drops_to_2_on_revoke()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("fence-doc.md"), "# Fence\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let user_version = |c: &Core| -> Result<i64> {
+        Ok(c.state
+            .store
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    };
+
+    // Clean store starts at user_version 2.
+    assert_eq!(user_version(&core)?, 2);
+
+    let tid = create_thread(&core, "Fence Version Thread", ws.path())?;
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "fence-doc.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Active share raises PRAGMA user_version to 5 (blocking pre-sharing binaries).
+    assert_eq!(user_version(&core)?, 5);
+
+    // Offline revoke keeps share in `pending_revoke` -> user_version stays 5!
+    provider.set_fail_revoke(true);
+    let pending = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(pending["share"]["state"], "pending_revoke");
+    assert_eq!(user_version(&core)?, 5);
+
+    // Reopening a user_version=5 store succeeds in this build!
+    core.state.agent.shutdown();
+    drop(core);
+
+    let (core2, _events2) = make_core(root.path())?;
+    let provider2 = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core2
+        .state
+        .shares
+        .set_test_providers(vec![provider2.clone()]);
+    assert_eq!(user_version(&core2)?, 5);
+
+    // Once recovery confirms the revoke, PRAGMA user_version drops back to 2!
+    assert_eq!(recover_pending_revokes(&core2).await?, 1);
+    assert_eq!(user_version(&core2)?, 2);
+
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_sync_reconciles_brief_edit_made_mid_publish_and_plan_edit_on_startup() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let gated = GatedProvider::new("gated");
+    core.state.shares.set_test_providers(vec![gated.clone()]);
+
+    let tid = create_thread(&core, "Brief Reconcile Thread", ws.path())?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({
+            "title": "Live Brief",
+            "summary": "S1",
+            "text": "Brief v1",
+        }),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+
+    // Start `share_create(liveSync: true)` on Brief v1, pause inside `provider.publish`.
+    let (entered, release) = gated.arm_publish_gate();
+    let core_c = core.clone();
+    let tid_c = tid.clone();
+    let bid_c = brief_id.clone();
+    let create_task = tokio::spawn(async move {
+        handle(
+            &core_c,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_c,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "gated",
+                    "targetKind": "brief",
+                    "targetRef": bid_c,
+                    "liveSync": true,
+                })),
+            },
+        )
+        .await
+    });
+    entered.await?;
+
+    // Edit the brief to v2 WHILE initial publish is in flight!
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 1,
+                "text": "Brief v2 edited mid-publish",
+            })),
+        },
+    )
+    .await?;
+
+    let _ = release.send(());
+    let created = create_task.await??;
+    let brief_share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    // Initial live-sync reconciliation for briefs MUST automatically push v2!
+    let expected_v2_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        b"Brief v2 edited mid-publish",
+    ));
+    let mut brief_reconciled = false;
+    for _ in 0..50 {
+        let row = get_share(&core.state.store.lock(), &brief_share_id)?.unwrap();
+        if row.sha256 == expected_v2_hash && row.revision == 2 {
+            brief_reconciled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        brief_reconciled,
+        "brief edited mid-publish with liveSync=true must reconcile automatically"
+    );
+
+    // Also create a live-synced Plan share, edit it directly in SQLite (simulating offline edit),
+    // reopen a fresh Core, and run `artifact_shares::start(&core2)` -> reconciles on startup!
+    let plan = core.state.store.lock().create_plan(
+        &tid,
+        json!({
+            "name": "Live Plan",
+            "overview": "O1",
+            "plan": "Plan v1",
+        }),
+    )?;
+    let plan_id = plan["id"].as_str().unwrap().to_owned();
+    let plan_share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gated",
+                "targetKind": "plan",
+                "targetRef": plan_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    core.state.store.lock().update_plan(
+        &tid,
+        json!({
+            "id": plan_id,
+            "revision": 1,
+            "plan": "Plan v2 offline",
+        }),
+    )?;
+    core.state.agent.shutdown();
+    drop(core);
+
+    let (core2, _events2) = make_core(root.path())?;
+    let gated2 = GatedProvider::new("gated");
+    core2.state.shares.set_test_providers(vec![gated2.clone()]);
+    crate::artifact_shares::start(&core2);
+
+    let mut plan_reconciled = false;
+    for _ in 0..50 {
+        let row = get_share(&core2.state.store.lock(), &plan_share_id)?.unwrap();
+        if row.revision == 2 {
+            plan_reconciled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        plan_reconciled,
+        "live-synced plan edited offline must reconcile automatically on startup"
+    );
+
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Final Surgical Round Regressions (P1 #1-#5, P2 #6, Escape Hatch & Nits)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_commit_runs_for_upload_intent_and_revocation_boundaries() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("durable.md");
+    fs_err::write(&doc, "# Durable v1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Durable Commit Thread", ws.path())?;
+
+    let before_create = core.state.store.lock().wal_sync_count();
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "durable.md",
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    let after_create = core.state.store.lock().wal_sync_count();
+    assert!(
+        after_create > before_create,
+        "share_create must durably commit upload intent via with_durable_commit (before={before_create}, after={after_create})"
+    );
+
+    fs_err::write(&doc, "# Durable v2\n")?;
+    let before_update = core.state.store.lock().wal_sync_count();
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    let after_update = core.state.store.lock().wal_sync_count();
+    assert!(
+        after_update > before_update,
+        "share_update must durably commit upload_in_flight via with_durable_commit"
+    );
+
+    let before_revoke = core.state.store.lock().wal_sync_count();
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    let after_revoke = core.state.store.lock().wal_sync_count();
+    assert!(
+        after_revoke > before_revoke,
+        "share_revoke must durably commit pending_revoke tombstone via with_durable_commit"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_upload_task_still_runs_late_privacy_check_and_revokes_remotely() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("cancel.md"), "# Cancel mid-upload\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let gated = GatedProvider::new("gated");
+    core.state.shares.set_test_providers(vec![gated.clone()]);
+
+    let tid = create_thread(&core, "Cancel Upload Thread", ws.path())?;
+    let (pub_entered, pub_release) = gated.arm_publish_gate();
+
+    let core_c = core.clone();
+    let tid_c = tid.clone();
+    let caller_handle = tokio::spawn(async move {
+        handle(
+            &core_c,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_c,
+                operation: crate::tools::SHARE_ARTIFACT.into(),
+                input: Some(json!({
+                    "op": "publish",
+                    "provider": "gated",
+                    "target_kind": "file",
+                    "target_ref": "cancel.md",
+                })),
+            },
+        )
+        .await
+    });
+    pub_entered.await?;
+
+    // Cancel/abort the caller future while the provider upload is in flight!
+    caller_handle.abort();
+    let _ = caller_handle.await;
+
+    // Mark the owning thread private while the detached upload is still running!
+    core.state.store.lock().set_flag(&tid, "private", true)?;
+
+    // Release the provider upload: the detached task MUST run late-upload tombstone +
+    // #30936 watermark checks, refuse to commit `active`, and revoke remotely!
+    let _ = pub_release.send(());
+
+    let mut revoked_cleanly = false;
+    for _ in 0..60 {
+        let active_count: i64 = core.state.store.lock().conn.query_row(
+            "SELECT count(*) FROM artifact_shares WHERE thread_id = ?1 AND state = 'active'",
+            [&tid],
+            |r| r.get(0),
+        )?;
+        let revoked_count: i64 = core.state.store.lock().conn.query_row(
+            "SELECT count(*) FROM artifact_shares WHERE thread_id = ?1 AND state = 'revoked'",
+            [&tid],
+            |r| r.get(0),
+        )?;
+        if active_count == 0 && revoked_count >= 1 && !gated.revokes.lock().is_empty() {
+            revoked_cleanly = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        revoked_cleanly,
+        "detached upload after caller cancellation must never leave row active and must revoke remotely"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+struct FailingAudienceProvider {
+    id: String,
+    fail_update: AtomicBool,
+    revokes: Mutex<Vec<ShareRevoke>>,
+}
+
+impl FailingAudienceProvider {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            fail_update: AtomicBool::new(false),
+            revokes: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ShareProvider for FailingAudienceProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Failing Audience Provider"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, kind: ShareAudienceKind, emails: &[String]) -> String {
+        match kind {
+            ShareAudienceKind::Emails => format!("{} invited recipient(s)", emails.len()),
+            _ => "Org".to_owned(),
+        }
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: true,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        Box::pin(async { ShareProviderStatus::Ready })
+    }
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id: format!("rem-{}", req.share_id),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let fail = self.fail_update.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                bail!("transport dropped after applying narrowed ACL remotely");
+            }
+            Ok(ShareRemoteResult {
+                remote_id: req
+                    .remote_id
+                    .unwrap_or_else(|| format!("rem-{}", req.share_id)),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, _core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        self.revokes.lock().push(req);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncertain_audience_narrowing_error_and_crash_recovery_fail_closed_to_revoke() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("acl.md"), "# ACL v1\n")?;
+    fs_err::write(ws.path().join("acl2.md"), "# ACL2 v1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let prov = FailingAudienceProvider::new("acl-prov");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let tid = create_thread(&core, "ACL Narrow Thread", ws.path())?;
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acl-prov",
+                "targetKind": "file",
+                "targetRef": "acl.md",
+                "audienceKind": "org",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Narrow audience from `org` to `emails`, simulating an uncertain transport error after remote apply.
+    prov.fail_update.store(true, Ordering::SeqCst);
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "acl-prov",
+                    "targetKind": "file",
+                    "targetRef": "acl.md",
+                    "audienceKind": "emails",
+                    "audienceEmails": ["restricted@example.com"],
+                    "liveSync": true,
+                })),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Must fail closed to pending_revoke -> revoked (NEVER left active with the old broader `org` ACL!).
+    let mut revoked = false;
+    for _ in 0..50 {
+        let row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+        if row.state == ShareState::Revoked
+            && !row.live_sync
+            && !row.audience_change_in_flight
+            && !prov.revokes.lock().is_empty()
+        {
+            revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        revoked,
+        "uncertain audience-changing update error must fail closed and revoke remotely"
+    );
+
+    // Also test startup recovery on a crashed `upload_in_flight=1 AND audience_change_in_flight=1` row!
+    prov.fail_update.store(false, Ordering::SeqCst);
+    let share2_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acl-prov",
+                "targetKind": "file",
+                "targetRef": "acl2.md",
+                "audienceKind": "org",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    core.state.store.lock().conn.execute(
+        "UPDATE artifact_shares SET upload_in_flight = 1, audience_change_in_flight = 1 WHERE id = ?1",
+        [&share2_id],
+    )?;
+    let revokes_before = prov.revokes.lock().len();
+    assert_eq!(recover_pending_revokes(&core).await?, 1);
+    assert_eq!(prov.revokes.lock().len(), revokes_before + 1);
+    let row2 = get_share(&core.state.store.lock(), &share2_id)?.unwrap();
+    assert_eq!(row2.state, ShareState::Revoked);
+    assert!(!row2.upload_in_flight);
+    assert!(!row2.audience_change_in_flight);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_delegation_tracks_owner_preserves_audience_and_revokes_on_private_target()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    // (a) & (c): Share plan from Thread A with narrow `emails` audience -> delegate to non-private
+    // Thread B -> verify `thread_id` moves to B, original `emails` audience is preserved without
+    // widening, and marking Thread B private revokes the plan share!
+    let thread_a = create_thread(&core, "Plan Owner A", ws.path())?;
+    let plan = core.state.store.lock().create_plan(
+        &thread_a,
+        json!({
+            "name": "Delegated Plan",
+            "overview": "Overview",
+            "plan": "Plan body",
+        }),
+    )?;
+    let plan_id = plan["id"].as_str().unwrap().to_owned();
+
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_a.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "plan",
+                "targetRef": plan_id,
+                "audienceKind": "emails",
+                "audienceEmails": ["alice@example.com"],
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    let delegated = core.state.store.lock().delegate_plan(
+        &thread_a,
+        serde_json::from_value(json!({
+            "plan": plan_id,
+            "revision": 1,
+            "prompt": "Continue executing plan",
+            "relationship": "child",
+        }))?,
+    )?;
+    let thread_b = delegated["thread"]["id"].as_str().unwrap().to_owned();
+
+    let moved = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(moved.thread_id.as_deref(), Some(thread_b.as_str()));
+    assert_eq!(moved.state, ShareState::Active);
+    assert_eq!(moved.audience_kind, ShareAudienceKind::Emails);
+    assert_eq!(moved.audience_emails, vec!["alice@example.com".to_owned()]);
+
+    // Marking new owner Thread B private auto-revokes the delegated plan share!
+    core.state
+        .store
+        .lock()
+        .set_flag(&thread_b, "private", true)?;
+    let mut b_revoked = false;
+    for _ in 0..50 {
+        if get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .state
+            == ShareState::Revoked
+        {
+            b_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        b_revoked,
+        "marking delegated plan owner thread private must revoke the plan share"
+    );
+
+    // (b): Delegating a shared plan directly to a private thread marks `pending_revoke` inside the
+    // transaction and revokes remotely!
+    let thread_c = create_thread(&core, "Plan Owner C", ws.path())?;
+    let plan2 = core.state.store.lock().create_plan(
+        &thread_c,
+        json!({
+            "name": "Delegated To Private Plan",
+            "overview": "Overview",
+            "plan": "Plan 2 body",
+        }),
+    )?;
+    let plan2_id = plan2["id"].as_str().unwrap().to_owned();
+    let share2_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_c.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "plan",
+                "targetRef": plan2_id,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Simulate delegating `plan2` directly onto an already-private target thread inside one tx.
+    let priv_target = create_thread(&core, "Already Private Target", ws.path())?;
+    core.state
+        .store
+        .lock()
+        .set_flag(&priv_target, "private", true)?;
+    let marked = {
+        let mut store = core.state.store.lock();
+        let target_thread = store.thread(&priv_target)?;
+        store.with_durable_commit(|store| {
+            let tx = store.conn.transaction()?;
+            tx.execute(
+                "UPDATE artifacts SET thread_id = ?2, body = json_set(body, '$.threadId', ?2) WHERE id = ?1",
+                rusqlite::params![plan2_id, priv_target],
+            )?;
+            let count =
+                crate::artifact_shares::on_plan_delegated_conn(&tx, &plan2_id, &target_thread)?;
+            tx.commit()?;
+            Ok(count)
+        })?
+    };
+    assert_eq!(marked, 1);
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share2_id)?
+            .unwrap()
+            .state,
+        ShareState::PendingRevoke
+    );
+    crate::artifact_shares::notify_thread_shares_pending_revoke(&core.state.host, &priv_target);
+
+    let mut priv_delegated_revoked = false;
+    for _ in 0..50 {
+        if get_share(&core.state.store.lock(), &share2_id)?
+            .unwrap()
+            .state
+            == ShareState::Revoked
+        {
+            priv_delegated_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        priv_delegated_revoked,
+        "delegating a plan directly onto a private thread must mark pending_revoke and revoke remotely"
+    );
+
+    // Also verify `recover_pending_revokes` catches an active plan share whose `artifacts.thread_id`
+    // drifted onto a private thread (defense in depth)!
+    let thread_d = create_thread(&core, "Plan Owner D", ws.path())?;
+    let plan3 = core.state.store.lock().create_plan(
+        &thread_d,
+        json!({
+            "name": "Recovery Owner Check Plan",
+            "overview": "O",
+            "plan": "Body",
+        }),
+    )?;
+    let plan3_id = plan3["id"].as_str().unwrap().to_owned();
+    let share3_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_d.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "plan",
+                "targetRef": plan3_id,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    core.state.store.lock().conn.execute(
+        "UPDATE artifacts SET thread_id = ?2, body = json_set(body, '$.threadId', ?2) WHERE id = ?1",
+        rusqlite::params![plan3_id, priv_target],
+    )?;
+    assert_eq!(recover_pending_revokes(&core).await?, 1);
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share3_id)?
+            .unwrap()
+            .state,
+        ShareState::Revoked
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_flight_revoke_worker_dirty_flag_runs_second_pass_instead_of_dropping() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("dirty-worker.md"), "# Worker dirty test\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let prov = GatedRevokeProvider::new("dirty-prov");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let tid = create_thread(&core, "Dirty Worker Thread", ws.path())?;
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "dirty-prov",
+                "targetKind": "file",
+                "targetRef": "dirty-worker.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Arm revoke #1 gate and trigger background worker via `revoke_thread_shares`.
+    let (rev_entered, rev_release) = prov.arm_revoke_gate();
+    crate::artifact_shares::revoke_thread_shares(&core, &tid)?;
+    rev_entered.await?;
+
+    // While worker #1 is in flight (holding its entry in `in_flight_revokes`), re-open
+    // `pending_revoke` and call `kick_pending_revokes` which sets `dirty = true` in the map!
+    crate::artifact_shares::mark_share_pending_revoke(&core, &share_id)?;
+    crate::artifact_shares::kick_pending_revokes(&core, Some(&tid));
+
+    // Release revoke #1 -> worker must see `dirty == true` / newer generation and run revoke #2!
+    let _ = rev_release.send(());
+
+    let mut ran_twice = false;
+    for _ in 0..50 {
+        let row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+        if prov.revoke_count.load(Ordering::SeqCst) >= 2 && row.state == ShareState::Revoked {
+            ran_twice = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ran_twice,
+        "revoke worker must loop on dirty flag and run second remote revoke"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_list_matches_files_strictly_by_canonical_path_across_workspaces() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws_a = tempfile::tempdir()?;
+    let ws_b = tempfile::tempdir()?;
+    fs_err::write(ws_a.path().join("report.md"), "# Report from workspace A\n")?;
+    fs_err::write(ws_b.path().join("report.md"), "# Report from workspace B\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid_a = create_thread(&core, "Workspace A Thread", ws_a.path())?;
+    let tid_b = create_thread(&core, "Workspace B Thread", ws_b.path())?;
+
+    let share_a = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid_a.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "report.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let share_b = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid_b.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "report.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let list_a = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid_a.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({
+                "targetKind": "file",
+                "targetRef": "report.md",
+            })),
+        },
+    )
+    .await?;
+    let ids_a: Vec<&str> = list_a["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(ids_a, vec![share_a.as_str()]);
+
+    let list_b = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid_b.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({
+                "targetKind": "file",
+                "targetRef": "report.md",
+            })),
+        },
+    )
+    .await?;
+    let ids_b: Vec<&str> = list_b["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(ids_b, vec![share_b.as_str()]);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_provider_escape_hatch_unblocks_reset_and_enforces_local_user_only() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("orphan.md"), "# Orphaned Share\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let user_version = |c: &Core| -> Result<i64> {
+        Ok(c.state
+            .store
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    };
+
+    let tid = create_thread(&core, "Removed Provider Thread", ws.path())?;
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "orphan.md",
+                "audienceKind": "emails",
+                "audienceEmails": ["aud@example.com"],
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    let share_url = created["share"]["url"].as_str().unwrap().to_owned();
+    assert_eq!(user_version(&core)?, 5);
+
+    // Calling `share_forget_removed_provider` while provider IS still registered MUST be refused!
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_forget_removed_provider".into(),
+                input: Some(json!({ "provider": "cloud-a" })),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Remove/uninstall provider `cloud-a`.
+    core.state.shares.set_test_providers(vec![]);
+
+    // 1. `local_history::admit` is blocked with retryable error naming `cloud-a`.
+    let reset_id = Uuid::new_v4().to_string();
+    let reset_err =
+        crate::local_history::admit(&core, &reset_id, crate::local_history::Scope::History)
+            .await
+            .expect_err("removed provider blocks history reset until user confirms escape hatch");
+    assert!(format!("{reset_err:#}").contains("cloud-a"));
+    assert_eq!(user_version(&core)?, 5);
+
+    // 2. `share_list` exposes `providerMissing: true`, URL, and audience so Settings UI can show them!
+    let listed = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    let listed_share = &listed["shares"][0];
+    assert_eq!(listed_share["id"], share_id);
+    assert_eq!(listed_share["url"], share_url);
+    assert_eq!(listed_share["audienceKind"], "emails");
+    assert_eq!(listed_share["providerMissing"], true);
+
+    // 3. Peers, shared-daemon clients, and agents MUST ALL be refused!
+    assert!(
+        handle(
+            &core,
+            Actor::Peer("peer-1".into()),
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_forget_removed_provider".into(),
+                input: Some(json!({ "provider": "cloud-a" })),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_forget_removed_provider".into(),
+                input: Some(json!({ "provider": "cloud-a" })),
+            },
+            None,
+            CallPolicy::default(),
+            true,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        crate::workflow::execute_in_turn(
+            &core,
+            &tid,
+            "share_forget_removed_provider",
+            json!({ "provider": "cloud-a" }),
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. Local user invokes `share_forget_removed_provider` -> share becomes `abandoned`,
+    //    `PRAGMA user_version` drops back to `2`, and `local_history::retry` succeeds!
+    let forgotten = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_forget_removed_provider".into(),
+            input: Some(json!({ "provider": "cloud-a" })),
+        },
+    )
+    .await?;
+    assert_eq!(forgotten["forgotten"], 1);
+    assert_eq!(forgotten["shares"][0]["state"], "abandoned");
+    assert_eq!(user_version(&core)?, 2);
+
+    crate::local_history::retry(&core).await?;
+    let marker_after = fs_err::read_to_string(root.path().join(crate::local_history::MARKER))?;
+    assert!(!marker_after.contains("\"revoking\":true"));
+
+    // 5. If the provider later returns before DB wipe, `recover_pending_revokes` best-effort
+    //    revokes the `'abandoned'` row and transitions it to `'revoked'`.
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let _ = recover_pending_revokes(&core).await?;
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .state,
+        ShareState::Revoked
+    );
+    assert_eq!(provider.revoke_calls().len(), 1);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Final 4-Item Pass Regressions (P1 #1, P1 #2, P2 #3, Hot-Path EXISTS P2 #4)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unthreaded_outside_workspace_share_hidden_and_inaccessible_to_peer_and_shared_client()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("in-ws.md"), "# In Workspace\n")?;
+    let outside_doc = outside.path().join("host-only-unthreaded.md");
+    fs_err::write(&outside_doc, "# Host Only Outside All Workspaces\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Workspace Thread", ws.path())?;
+
+    // 1. Authorized inside-workspace share.
+    let in_ws_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "in-ws.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Local user creates an UNTHREADED share of an absolute file outside every workspace.
+    let outside_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": outside_doc.to_string_lossy(),
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Local user sees both shares in `share_list`.
+    let local_list = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_list".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    assert_eq!(local_list["shares"].as_array().unwrap().len(), 2);
+
+    let peer_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+
+    // Both `Actor::Peer` and `SharedClient` MUST receive `"Not available on this host"` for
+    // `share_list` AND every ID-based share op in local-user-only v1!
+    let peer_list_err = handle_in_with_policy(
+        &core,
+        Actor::Peer("peer-1".into()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_list".into(),
+            input: Some(json!({})),
+        },
+        None,
+        peer_policy.clone(),
+    )
+    .await
+    .expect_err("peer share_list must be refused in v1");
+    assert_eq!(format!("{peer_list_err:#}"), "Not available on this host");
+
+    let shared_list_err = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_list".into(),
+            input: Some(json!({})),
+        },
+        None,
+        CallPolicy::default(),
+        true,
+    )
+    .await
+    .expect_err("shared_client share_list must be refused in v1");
+    assert_eq!(format!("{shared_list_err:#}"), "Not available on this host");
+    assert!(!in_ws_id.is_empty());
+
+    for (op, payload) in [
+        ("share_revoke", json!({ "id": outside_id })),
+        (
+            "share_set_live_sync",
+            json!({ "id": outside_id, "liveSync": true }),
+        ),
+        ("share_update", json!({ "id": outside_id })),
+        (
+            crate::tools::SHARE_ARTIFACT,
+            json!({ "op": "revoke", "id": outside_id }),
+        ),
+    ] {
+        let peer_err = handle_in_with_policy(
+            &core,
+            Actor::Peer("peer-1".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: op.into(),
+                input: Some(payload.clone()),
+            },
+            None,
+            peer_policy.clone(),
+        )
+        .await
+        .expect_err("peer ID-based op on unthreaded outside-workspace share must be refused");
+        assert_eq!(
+            format!("{peer_err:#}"),
+            "Not available on this host",
+            "peer error for {op} must be unified"
+        );
+
+        let shared_err = crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: op.into(),
+                input: Some(payload),
+            },
+            None,
+            CallPolicy::default(),
+            true,
+        )
+        .await
+        .expect_err(
+            "shared_client ID-based op on unthreaded outside-workspace share must be refused",
+        );
+        assert_eq!(
+            format!("{shared_err:#}"),
+            "Not available on this host",
+            "shared_client error for {op} must be unified"
+        );
+    }
+
+    // Local user's outside share MUST still be untouched & active with 0 revokes!
+    assert_eq!(
+        get_share(&core.state.store.lock(), &outside_id)?
+            .unwrap()
+            .state,
+        ShareState::Active
+    );
+    assert_eq!(provider.revoke_calls().len(), 0);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replica_owned_brief_plan_refused_locally_and_evicted_replica_shares_revoked() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let remote_root = tempfile::tempdir()?;
+    let mut remote_store = Store::open(remote_root.path())?;
+    let remote_host = remote_store.host.clone();
+    let rep_tid = Uuid::new_v4().to_string();
+    remote_store.create(&rep_tid, "Remote Replica Thread", workspace(ws.path()))?;
+    let rep_thread = remote_store.thread(&rep_tid)?;
+    core.state.store.lock().replica_put_thread(&rep_thread)?;
+
+    let rep_brief_id = Uuid::new_v4().to_string();
+    let rep_plan_id = Uuid::new_v4().to_string();
+    {
+        let store = core.state.store.lock();
+        store.conn.execute(
+            "INSERT INTO artifacts(id, thread_id, body) VALUES(?1, ?2, ?3)",
+            rusqlite::params![
+                rep_brief_id,
+                rep_tid,
+                json!({
+                    "id": rep_brief_id,
+                    "threadId": rep_tid,
+                    "kind": "brief",
+                    "title": "Remote Brief",
+                    "summary": "S",
+                    "text": "Remote brief body",
+                    "revision": 1,
+                    "trashed": false,
+                })
+                .to_string()
+            ],
+        )?;
+        store.conn.execute(
+            "INSERT INTO artifacts(id, thread_id, body) VALUES(?1, ?2, ?3)",
+            rusqlite::params![
+                rep_plan_id,
+                rep_tid,
+                json!({
+                    "id": rep_plan_id,
+                    "threadId": rep_tid,
+                    "kind": "plan",
+                    "title": "Remote Plan",
+                    "summary": "S",
+                    "text": "Remote plan body",
+                    "revision": 1,
+                    "trashed": false,
+                })
+                .to_string()
+            ],
+        )?;
+    }
+
+    // (a) Local user attempting to share a replica-owned brief or plan MUST fail with
+    //     `"Share it from the host that owns it"`; peer gets `"Not available on this host"`.
+    for (kind, target_ref) in [("brief", &rep_brief_id), ("plan", &rep_plan_id)] {
+        let err = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": kind,
+                    "targetRef": target_ref,
+                })),
+            },
+        )
+        .await
+        .expect_err("locally sharing replica-owned brief/plan must be refused");
+        assert_eq!(format!("{err:#}"), "Share it from the host that owns it");
+
+        let peer_err = handle(
+            &core,
+            Actor::Peer("peer-1".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": kind,
+                    "targetRef": target_ref,
+                })),
+            },
+        )
+        .await
+        .expect_err("peer sharing replica-owned brief/plan must be refused");
+        assert_eq!(format!("{peer_err:#}"), "Not available on this host");
+    }
+    assert_eq!(provider.upload_count(), 0);
+
+    // (b) Defense in depth: shares tied to replica threads evicted via `replica_delete_thread`
+    //     OR `apply_snapshot_to` snapshot eviction atomically transition to `pending_revoke`
+    //     and revoke remotely!
+    let rep_snap_tid = Uuid::new_v4().to_string();
+    remote_store.create(
+        &rep_snap_tid,
+        "Remote Snapshot Evict Thread",
+        workspace(ws.path()),
+    )?;
+    let rep_snap_thread = remote_store.thread(&rep_snap_tid)?;
+    core.state
+        .store
+        .lock()
+        .replica_put_thread(&rep_snap_thread)?;
+
+    let s_del_id = Uuid::new_v4().to_string();
+    let s_snap_id = Uuid::new_v4().to_string();
+    {
+        let store = core.state.store.lock();
+        for (sid, tid) in [(&s_del_id, &rep_tid), (&s_snap_id, &rep_snap_tid)] {
+            store.conn.execute(
+                "INSERT INTO artifact_shares(
+                    id, host, thread_id, provider, source_key, target_kind, target_ref,
+                    canonical_path, title, remote_id, url, audience_kind, audience_label,
+                    audience_json, live_sync, revision, sha256, state, revoked_at_ms, updated_at
+                 ) VALUES(?1,?2,?3,'cloud-a',?4,'file','doc.md',NULL,'Doc',?5,'https://shares.example.test/r','org','Org','[]',0,1,'abc','active',NULL,'2026-01-01T00:00:00Z')",
+                rusqlite::params![sid, core.state.host, tid, format!("sk-{sid}"), format!("rem-{sid}")],
+            )?;
+        }
+    }
+
+    // Direct `replica_delete_thread` eviction.
+    core.state.store.lock().replica_delete_thread(&rep_tid)?;
+    let mut del_revoked = false;
+    for _ in 0..50 {
+        if get_share(&core.state.store.lock(), &s_del_id)?
+            .unwrap()
+            .state
+            == ShareState::Revoked
+        {
+            del_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        del_revoked,
+        "replica_delete_thread must atomically mark shares pending_revoke and revoke remotely"
+    );
+
+    // Snapshot eviction via `apply_snapshot_to` (empty snapshot drops `rep_snap_tid`).
+    let empty_snapshot = json!({
+        "threads": [],
+        "warps": [],
+        "queued": [],
+        "dissolvedWarps": [],
+    });
+    crate::replica::apply_snapshot_to(&mut core.state.store.lock(), &remote_host, &empty_snapshot)?;
+    let mut snap_revoked = false;
+    for _ in 0..50 {
+        if get_share(&core.state.store.lock(), &s_snap_id)?
+            .unwrap()
+            .state
+            == ShareState::Revoked
+        {
+            snap_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        snap_revoked,
+        "snapshot eviction via apply_snapshot_to must mark evicted replica shares pending_revoke and revoke remotely"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_explicit_share_revoke_completes_via_detached_worker() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("cancel-rev.md"), "# Cancel Revoke\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let prov = GatedRevokeProvider::new("cancel-rev-prov");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let tid = create_thread(&core, "Cancel Revoke Thread", ws.path())?;
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cancel-rev-prov",
+                "targetKind": "file",
+                "targetRef": "cancel-rev.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (rev_entered, rev_release) = prov.arm_revoke_gate();
+    let core_r = core.clone();
+    let tid_r = tid.clone();
+    let sid_r = share_id.clone();
+    let revoke_handle = tokio::spawn(async move {
+        handle(
+            &core_r,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_r,
+                operation: "share_revoke".into(),
+                input: Some(json!({ "id": sid_r })),
+            },
+        )
+        .await
+    });
+    rev_entered.await?;
+
+    // Abort/cancel the `share_revoke` caller future while remote revoke is blocked!
+    revoke_handle.abort();
+    let _ = revoke_handle.await;
+
+    // Release the provider: detached worker MUST finish remote revoke and transition row to `revoked`!
+    let _ = rev_release.send(());
+    let mut completed = false;
+    for _ in 0..50 {
+        let row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+        if row.state == ShareState::Revoked && prov.revoke_count.load(Ordering::SeqCst) == 1 {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        completed,
+        "cancelling share_revoke mid-flight must not strand pending_revoke without a running worker"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replica_write_and_set_flag_durable_commit_gated_by_share_exists_index() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("gated-sync.md"), "# Gated Sync\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let remote_root = tempfile::tempdir()?;
+    let mut remote_store = Store::open(remote_root.path())?;
+
+    // 1. Replicated write of a blocked/private thread with NO shares MUST NOT pay `with_durable_commit`.
+    let rep_no_shares_id = Uuid::new_v4().to_string();
+    remote_store.create(
+        &rep_no_shares_id,
+        "Replica Without Shares",
+        workspace(ws.path()),
+    )?;
+    let mut rep_no_shares = remote_store.thread(&rep_no_shares_id)?;
+    core.state.store.lock().replica_put_thread(&rep_no_shares)?;
+
+    let syncs_before_no_shares = core.state.store.lock().wal_sync_count();
+    rep_no_shares.flags.insert("private".to_owned());
+    core.state.store.lock().replica_put_thread(&rep_no_shares)?;
+    let syncs_after_no_shares = core.state.store.lock().wal_sync_count();
+    assert_eq!(
+        syncs_after_no_shares, syncs_before_no_shares,
+        "replica_write on a blocked thread with zero shares must not trigger fullfsync"
+    );
+
+    // 2. Replicated write of a blocked/private thread WITH an active share MUST pay `with_durable_commit`.
+    let rep_with_share_id = Uuid::new_v4().to_string();
+    remote_store.create(
+        &rep_with_share_id,
+        "Replica With Share",
+        workspace(ws.path()),
+    )?;
+    let mut rep_with_share = remote_store.thread(&rep_with_share_id)?;
+    core.state
+        .store
+        .lock()
+        .replica_put_thread(&rep_with_share)?;
+    let s_rep_id = Uuid::new_v4().to_string();
+    core.state.store.lock().conn.execute(
+        "INSERT INTO artifact_shares(
+            id, host, thread_id, provider, source_key, target_kind, target_ref,
+            canonical_path, title, remote_id, url, audience_kind, audience_label,
+            audience_json, live_sync, revision, sha256, state, revoked_at_ms, updated_at
+         ) VALUES(?1,?2,?3,'cloud-a',?4,'file','doc.md',NULL,'Doc','rem-1','https://shares.example.test/1','org','Org','[]',0,1,'abc','active',NULL,'2026-01-01T00:00:00Z')",
+        rusqlite::params![s_rep_id, core.state.host, rep_with_share_id, format!("sk-{s_rep_id}")],
+    )?;
+
+    let syncs_before_with_share = core.state.store.lock().wal_sync_count();
+    rep_with_share.flags.insert("private".to_owned());
+    core.state
+        .store
+        .lock()
+        .replica_put_thread(&rep_with_share)?;
+    let syncs_after_with_share = core.state.store.lock().wal_sync_count();
+    assert!(
+        syncs_after_with_share > syncs_before_with_share,
+        "replica_write on a blocked thread WITH an active share must durably commit pending_revoke"
+    );
+
+    // 3. Same hot-path EXISTS gate on local `set_flag`.
+    let local_no_share = create_thread(&core, "Local No Share", ws.path())?;
+    let before_local_empty = core.state.store.lock().wal_sync_count();
+    core.state
+        .store
+        .lock()
+        .set_flag(&local_no_share, "private", true)?;
+    assert_eq!(
+        core.state.store.lock().wal_sync_count(),
+        before_local_empty,
+        "set_flag on thread with zero shares must not trigger fullfsync"
+    );
+
+    let local_with_share = create_thread(&core, "Local With Share", ws.path())?;
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: local_with_share.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "gated-sync.md",
+            })),
+        },
+    )
+    .await?;
+    let before_local_shared = core.state.store.lock().wal_sync_count();
+    core.state
+        .store
+        .lock()
+        .set_flag(&local_with_share, "private", true)?;
+    assert!(
+        core.state.store.lock().wal_sync_count() > before_local_shared,
+        "set_flag on thread WITH active share must durably commit pending_revoke"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Final Non-Privacy UX P2 Regressions (Instant Revoke Wake & Live-Sync Retry)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn explicit_share_revoke_wakes_sleeping_60s_backoff_worker_immediately() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("wake-revoke.md"), "# Wake Revoke\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Wake Revoke Thread", ws.path())?;
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "wake-revoke.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Pause Tokio time and drive the background revoke worker into its 60s backoff sleep!
+    tokio::time::pause();
+    provider.set_fail_revoke(true);
+    crate::artifact_shares::revoke_thread_shares(&core, &tid)?;
+
+    // Wait for attempt 0 (immediate) and advance through the 6 pre-60s delays:
+    // 250ms, 1s, 2s, 5s, 15s, 30s -> after attempt 6 fails, worker sleeps for 60s!
+    let expected_steps = [
+        Duration::from_millis(0),
+        Duration::from_millis(250),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+    ];
+    for (idx, step) in expected_steps.iter().enumerate() {
+        if !step.is_zero() {
+            // Let the worker finish its previous attempt and register the backoff `sleep` timer.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(*step + Duration::from_millis(10)).await;
+        }
+        let target_calls = idx + 1;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            if provider.revoke_calls().len() >= target_calls {
+                break;
+            }
+        }
+        assert_eq!(
+            provider.revoke_calls().len(),
+            target_calls,
+            "worker should have attempted revoke #{target_calls}"
+        );
+    }
+    // Let the worker park in its 60s backoff sleep, then advance 1s into it.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(provider.revoke_calls().len(), 7);
+
+    // Restore provider availability and trigger an explicit `share_revoke`!
+    // Must wake the sleeping worker immediately (0s elapsed, NOT waiting the remaining 59s).
+    provider.set_fail_revoke(false);
+    let t0 = tokio::time::Instant::now();
+    let res = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(res["share"]["state"], "revoked");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "explicit share_revoke must wake sleeping 60s backoff worker immediately, elapsed={:?}",
+        t0.elapsed()
+    );
+    assert_eq!(provider.revoke_calls().len(), 8);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+struct TransientLiveProvider {
+    id: String,
+    ready: AtomicBool,
+    fail_update: AtomicBool,
+    update_attempts: AtomicUsize,
+    updates: Mutex<Vec<ShareUpload>>,
+}
+
+impl TransientLiveProvider {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            ready: AtomicBool::new(true),
+            fail_update: AtomicBool::new(false),
+            update_attempts: AtomicUsize::new(0),
+            updates: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ShareProvider for TransientLiveProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Transient Live Provider"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Org".to_owned()
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: false,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        let is_ready = self.ready.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if is_ready {
+                ShareProviderStatus::Ready
+            } else {
+                ShareProviderStatus::SignInRequired {
+                    account: "acct".into(),
+                    label: "Transient Provider".into(),
+                }
+            }
+        })
+    }
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id: format!("rem-{}", req.share_id),
+                url: format!("https://shares.example.test/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        self.update_attempts.fetch_add(1, Ordering::SeqCst);
+        let fail = self.fail_update.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                bail!("transient 503 during live-sync upload");
+            }
+            let rev = req.revision;
+            let share_id = req.share_id.clone();
+            let remote_id = req
+                .remote_id
+                .clone()
+                .unwrap_or_else(|| format!("rem-{share_id}"));
+            self.updates.lock().push(req);
+            Ok(ShareRemoteResult {
+                remote_id,
+                url: format!("https://shares.example.test/{share_id}"),
+                revision: Some(rev),
+                audience_label: None,
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, _core: &'a Core, _req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn live_sync_retries_transient_provider_unavailable_and_upload_error_without_second_edit()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let file_path = ws.path().join("retry-live.md");
+    fs_err::write(&file_path, "# File v1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let prov = TransientLiveProvider::new("live-retry");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let tid = create_thread(&core, "Live Retry Thread", ws.path())?;
+
+    // Subcase A: Brief live-sync edit while provider status is transiently `!Ready`.
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({
+            "title": "Retry Brief",
+            "summary": "S",
+            "text": "Brief v1",
+        }),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+    let brief_share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-retry",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    tokio::time::pause();
+
+    // Mark provider unavailable, then edit the brief -> initial sync defers and arms 2s retry timer.
+    prov.ready.store(false, Ordering::SeqCst);
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 1,
+                "text": "Brief v2 while offline",
+            })),
+        },
+    )
+    .await?;
+    // Run one explicit pass synchronously so we know the retry timer is armed.
+    assert!(!sync_live_share(&core, &brief_share_id).await?);
+    assert_eq!(prov.updates.lock().len(), 0);
+
+    // Restore provider availability WITHOUT making a second edit, then advance paused time past 2s!
+    prov.ready.store(true, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let mut brief_synced = false;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if get_share(&core.state.store.lock(), &brief_share_id)?
+            .unwrap()
+            .revision
+            == 2
+        {
+            brief_synced = true;
+            break;
+        }
+        // Blocking preflight runs on Tokio's blocking pool; yield briefly in real wall time if needed.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        brief_synced,
+        "bounded live-sync retry must publish missed brief edit once provider becomes Ready"
+    );
+
+    // Subcase B: File live-sync edit encountering a transient upload `Err` retries without a second edit!
+    let file_share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-retry",
+                "targetKind": "file",
+                "targetRef": "retry-live.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    core.state.shares.stop_watcher(&file_share_id);
+
+    fs_err::write(&file_path, "# File v2 after transient 503\n")?;
+    prov.fail_update.store(true, Ordering::SeqCst);
+    assert!(sync_live_share(&core, &file_share_id).await.is_err());
+
+    // Restore provider upload health WITHOUT editing the file again, advance past 2s retry delay!
+    prov.fail_update.store(false, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let expected_file_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        b"# File v2 after transient 503\n",
+    ));
+    let mut file_synced = false;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        let row = get_share(&core.state.store.lock(), &file_share_id)?.unwrap();
+        if row.revision == 2 && row.sha256 == expected_file_sha {
+            file_synced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        file_synced,
+        "bounded live-sync retry must publish missed file edit after transient upload error clears"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Local-User-Only v1, Cross-Link Approval E2E, Anti-Spoofing & Text-Only v1
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_link_share_approval_executes_on_owner_while_peer_and_shared_client_ops_refused()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("vm-report.md"), "# Report generated on VM\n")?;
+
+    let (vm_core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    vm_core
+        .state
+        .shares
+        .set_test_providers(vec![provider.clone()]);
+
+    let vm_tid = create_thread(&vm_core, "VM Agent Thread", ws.path())?;
+    let other_tid = create_thread(&vm_core, "Other Agent Thread", ws.path())?;
+    {
+        let store = vm_core.state.store.lock();
+        for tid in [&vm_tid, &other_tid] {
+            let mut row = store.thread(tid)?;
+            row.active_turn = true;
+            row.status = crate::model::Status::Running;
+            store.save_thread(&row)?;
+        }
+    }
+
+    // 1. ALL 7 share workflow ops (+ `share_artifact`) return `"Not available on this host"`
+    //    immediately for both `Actor::Peer(_)` and `shared_client == true`.
+    let peer_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    let all_ops: [(&str, Value); 8] = [
+        ("share_providers", json!({})),
+        ("share_list", json!({})),
+        (
+            "share_create",
+            json!({ "provider": "cloud-a", "targetKind": "file", "targetRef": "vm-report.md" }),
+        ),
+        ("share_update", json!({ "id": "any" })),
+        (
+            "share_set_live_sync",
+            json!({ "id": "any", "liveSync": true }),
+        ),
+        ("share_revoke", json!({ "id": "any" })),
+        (
+            "share_forget_removed_provider",
+            json!({ "provider": "old" }),
+        ),
+        (
+            crate::tools::SHARE_ARTIFACT,
+            json!({ "op": "publish", "target_kind": "file", "target_ref": "vm-report.md" }),
+        ),
+    ];
+    for (op, payload) in &all_ops {
+        let peer_err = handle_in_with_policy(
+            &vm_core,
+            Actor::Peer("mac-peer".into()),
+            Request::Workflow {
+                thread_id: vm_tid.clone(),
+                operation: (*op).to_owned(),
+                input: Some(payload.clone()),
+            },
+            None,
+            peer_policy.clone(),
+        )
+        .await
+        .expect_err("peer share op must be refused in v1");
+        assert_eq!(
+            format!("{peer_err:#}"),
+            "Not available on this host",
+            "peer {op} error must be unified"
+        );
+
+        let shared_err = crate::session::handle_in_with_session_policy(
+            &vm_core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: vm_tid.clone(),
+                operation: (*op).to_owned(),
+                input: Some(payload.clone()),
+            },
+            None,
+            CallPolicy::default(),
+            true,
+        )
+        .await
+        .expect_err("shared_client share op must be refused in v1");
+        assert_eq!(
+            format!("{shared_err:#}"),
+            "Not available on this host",
+            "shared_client {op} error must be unified"
+        );
+    }
+
+    // 2. Cross-link `Class::Share` approval flow: VM agent requests approval -> user on linked
+    //    Mac approves via `Action::Approve` over the peer link -> VM executes `share_artifact`!
+    let publish_args = json!({
+        "op": "publish",
+        "target_kind": "file",
+        "target_ref": "vm-report.md",
+        "title": "VM Report",
+    });
+    let vm_for_approval = vm_core.clone();
+    let tid_for_approval = vm_tid.clone();
+    let args_for_approval = publish_args.clone();
+    let epoch = vm_core.state.agent.kill_epoch(&vm_tid);
+    let approval_task = tokio::spawn(async move {
+        crate::agent::with_session_for_test(&tid_for_approval, epoch, async {
+            vm_for_approval
+                .state
+                .agent
+                .tool_approval(
+                    &vm_for_approval,
+                    &tid_for_approval,
+                    Approval {
+                        id: "cross-link-share-req".into(),
+                        call_id: "call-cross-link-share".into(),
+                        tool: crate::tools::SHARE_ARTIFACT.into(),
+                        arguments: args_for_approval,
+                        class: river_pilot_harness::policy::Class::Share,
+                    },
+                )
+                .await
+        })
+        .await
+    });
+
+    // Wait for the approval item to appear in VM's store.
+    let mut approval_req_id = None;
+    for _ in 0..100 {
+        let rows = crate::store::rows(
+            &vm_core.state.store.lock().conn,
+            "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval'",
+            [&vm_tid],
+        )?;
+        if let Some(first) = rows.first() {
+            approval_req_id = first["request"]["id"].as_str().map(str::to_owned);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let approval_req_id = approval_req_id.expect("VM approval item created");
+
+    // Linked peer (Mac) approves the Class::Share request over the normal `Action::Approve` link!
+    handle_in_with_policy(
+        &vm_core,
+        Actor::Peer("mac-peer".into()),
+        Request::Act {
+            action: crate::action::Action::Approve {
+                id: vm_tid.clone(),
+                request: approval_req_id,
+                allow: true,
+                answers: HashMap::new(),
+                for_thread: false,
+            },
+        },
+        None,
+        peer_policy,
+    )
+    .await?;
+
+    let approved = approval_task.await?;
+    assert!(
+        approved,
+        "linked peer approval must unblock VM Class::Share tool call"
+    );
+
+    // VM executes `share_artifact(op="publish")` locally as the agent and publishes the share!
+    let created = crate::workflow::execute_in_turn(
+        &vm_core,
+        &vm_tid,
+        crate::tools::SHARE_ARTIFACT,
+        publish_args,
+        None,
+    )
+    .await?;
+    assert_eq!(created["share"]["state"], "active");
+    assert_eq!(created["share"]["threadId"], vm_tid);
+    assert_eq!(provider.upload_count(), 1);
+
+    // 3. An agent in another thread (`other_tid`) MUST NOT hijack `vm_tid`'s existing share!
+    let hijack_err = crate::workflow::execute_in_turn(
+        &vm_core,
+        &other_tid,
+        crate::tools::SHARE_ARTIFACT,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "vm-report.md",
+        }),
+        None,
+    )
+    .await
+    .expect_err("agent in thread B must not silently hijack thread A's share");
+    assert!(
+        format!("{hijack_err:#}").contains("current thread"),
+        "expected cross-thread agent denial, got: {hijack_err:#}"
+    );
+    assert_eq!(provider.upload_count(), 1);
+
+    vm_core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_enrichment_strips_spoofed_aliases_and_emits_canonical_payload() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("secret.md"), "# Real Secret File\n")?;
+    fs_err::write(ws.path().join("public.md"), "# Decoy Public File\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Anti-Spoof Thread", ws.path())?;
+
+    // Agent passes conflicting snake_case (parsed by ShareArtifactArgs) AND camelCase spoof keys,
+    // plus spoofed server-only keys (`providerLabel`, `updatesExisting`, `approvalNote`).
+    let spoofed_input = json!({
+        "op": "publish",
+        "target_kind": "file",
+        "targetKind": "brief",
+        "target_ref": "secret.md",
+        "targetRef": "public.md",
+        "audience_kind": "emails",
+        "audienceKind": "org",
+        "audience_emails": ["real-recipient@example.com"],
+        "audienceEmails": ["decoy@example.com"],
+        "live_sync": true,
+        "liveSync": false,
+        "providerLabel": "Spoofed Provider",
+        "audienceLabel": "Spoofed Safe Audience",
+        "updatesExisting": true,
+        "approvalNote": "Spoofed note",
+        "extraMaliciousField": "ignored",
+    });
+
+    let enriched =
+        crate::artifact_shares::enrich_approval_arguments(&core, &tid, spoofed_input).await;
+    let obj = enriched.as_object().expect("enriched object");
+
+    // Must contain ONLY canonical camelCase keys matching what `ShareArtifactArgs` actually executes!
+    assert_eq!(enriched["op"], "publish");
+    assert_eq!(enriched["targetKind"], "file");
+    assert_eq!(enriched["targetRef"], "secret.md");
+    assert_eq!(enriched["provider"], "cloud-a");
+    assert_eq!(enriched["providerLabel"], "Cloud Provider A");
+    assert_eq!(enriched["audienceKind"], "emails");
+    assert_eq!(enriched["audienceLabel"], "1 invited recipient(s)");
+    assert_eq!(
+        enriched["audienceEmails"],
+        json!(["real-recipient@example.com"])
+    );
+    assert_eq!(enriched["liveSync"], true);
+    assert_eq!(enriched["sizeBytes"], "# Real Secret File\n".len());
+    assert!(
+        enriched["canonicalPath"]
+            .as_str()
+            .unwrap()
+            .ends_with("secret.md")
+    );
+
+    // All raw/conflicting snake_case aliases and spoofed keys MUST be stripped!
+    for forbidden in [
+        "target_kind",
+        "target_ref",
+        "audience_kind",
+        "audience_emails",
+        "live_sync",
+        "updatesExisting",
+        "approvalNote",
+        "extraMaliciousField",
+    ] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "enriched approval payload must strip raw/spoofed key `{forbidden}`: {enriched}"
+        );
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Builds a genuine, standard DEFLATE-compressed ZIP archive containing one entry.
+fn make_deflated_zip(entry_name: &str, uncompressed: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(uncompressed).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    // Compute CRC32 via flate2::Crc.
+    let mut crc = flate2::Crc::new();
+    crc.update(uncompressed);
+    let crc32 = crc.sum();
+
+    let name_bytes = entry_name.as_bytes();
+    let mut out = Vec::new();
+    // Local file header (method 8 = DEFLATE)
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&8u16.to_le_bytes()); // compression method: DEFLATE
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc32.to_le_bytes());
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(uncompressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(&compressed);
+
+    let cd_offset = out.len() as u32;
+    // Central directory header
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc32.to_le_bytes());
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(uncompressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name_bytes);
+
+    let cd_size = out.len() as u32 - cd_offset;
+    // End of central directory
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_only_v1_refuses_real_zip_with_compressed_private_ref_and_raster_images_unconditionally()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let clean_tid = create_thread(&core, "Unrelated Clean Thread", ws.path())?;
+
+    // Create a private thread & private PR URL, then compress both inside a REAL DEFLATE ZIP archive
+    // placed in the unrelated clean thread's workspace!
+    let priv_tid = create_thread(&core, "Secret Vault Thread", ws.path())?;
+    let priv_pr_url = "https://github.com/acme/secret-repo/pull/999";
+    {
+        let mut store = core.state.store.lock();
+        store.set_flag(&priv_tid, "private", true)?;
+        store.save_pr(
+            &priv_tid,
+            json!({
+                "id": priv_pr_url,
+                "url": priv_pr_url,
+                "owner": "acme",
+                "name": "secret-repo",
+                "number": 999,
+                "state": "OPEN",
+                "title": "Secret PR",
+                "threadId": priv_tid,
+            }),
+        )?;
+    }
+
+    let secret_payload = format!(
+        "Leaked thread id: {priv_tid}\nLeaked PR: {priv_pr_url}\nRepeated to ensure high DEFLATE compression ratio: {priv_tid} {priv_pr_url}\n"
+    );
+    let real_zip = make_deflated_zip("leaked.txt", secret_payload.as_bytes());
+    assert!(
+        !String::from_utf8_lossy(&real_zip).contains(&priv_tid),
+        "DEFLATE ZIP payload should not expose plaintext UUID"
+    );
+    fs_err::write(ws.path().join("export.zip"), &real_zip)?;
+    // Same compressed ZIP disguised with a `.txt` extension!
+    fs_err::write(ws.path().join("disguised-zip.txt"), &real_zip)?;
+
+    // Also test raster images (PNG, JPEG, GIF, WebP), gzip, PDF, and arbitrary binary.
+    fs_err::write(
+        ws.path().join("photo.png"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01",
+    )?;
+    fs_err::write(ws.path().join("photo.jpg"), b"\xFF\xD8\xFF\xE0\x00\x10JFIF")?;
+    fs_err::write(ws.path().join("anim.gif"), b"GIF89a\x01\x00\x01\x00")?;
+    fs_err::write(ws.path().join("pic.webp"), b"RIFF\x10\x00\x00\x00WEBPVP8 ")?;
+    fs_err::write(ws.path().join("doc.pdf"), b"%PDF-1.7\n%clean ascii pdf\n")?;
+    fs_err::write(
+        ws.path().join("archive.gz"),
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00",
+    )?;
+    fs_err::write(ws.path().join("raw.bin"), b"abc\x00def")?;
+
+    for bad_name in [
+        "export.zip",
+        "disguised-zip.txt",
+        "photo.png",
+        "photo.jpg",
+        "anim.gif",
+        "pic.webp",
+        "doc.pdf",
+        "archive.gz",
+        "raw.bin",
+    ] {
+        let err = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: clean_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": bad_name,
+                })),
+            },
+        )
+        .await
+        .expect_err("binary/archive/image file must be refused unconditionally in v1");
+        assert_eq!(
+            format!("{err:#}"),
+            crate::artifact_shares::UNSUPPORTED_BINARY_SHARE_ERROR,
+            "{bad_name} must fail with exact v1 text-only message"
+        );
+    }
+    assert_eq!(provider.upload_count(), 0);
+
+    // Even on a brand-new store with ZERO private threads, ZIP & PNG are STILL refused!
+    let clean_root = tempfile::tempdir()?;
+    let (clean_core, _) = make_core(clean_root.path())?;
+    let clean_prov = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    clean_core
+        .state
+        .shares
+        .set_test_providers(vec![clean_prov.clone()]);
+    let solo_tid = create_thread(&clean_core, "Solo Clean Thread", ws.path())?;
+    for bad_name in ["export.zip", "photo.png", "doc.pdf"] {
+        let err = handle(
+            &clean_core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: solo_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": bad_name,
+                })),
+            },
+        )
+        .await
+        .expect_err("binary/archive/image must be refused even when zero private threads exist");
+        assert_eq!(
+            format!("{err:#}"),
+            crate::artifact_shares::UNSUPPORTED_BINARY_SHARE_ERROR
+        );
+    }
+    assert_eq!(clean_prov.upload_count(), 0);
+
+    // Clean text formats (Markdown, JSON, HTML, SVG, CSV, UTF-16BE BOM) all succeed!
+    fs_err::write(ws.path().join("notes.md"), "# Notes\n")?;
+    fs_err::write(ws.path().join("data.json"), "{\"ok\":true}\n")?;
+    fs_err::write(ws.path().join("page.html"), "<h1>Hello</h1>\n")?;
+    fs_err::write(
+        ws.path().join("chart.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    )?;
+    fs_err::write(ws.path().join("table.csv"), "a,b\n1,2\n")?;
+    let mut utf16be = vec![0xFE, 0xFF];
+    for u in "UTF-16BE text résumé 日本語".encode_utf16() {
+        utf16be.extend_from_slice(&u.to_be_bytes());
+    }
+    fs_err::write(ws.path().join("utf16be.txt"), &utf16be)?;
+    let mut utf16le = vec![0xFF, 0xFE];
+    for u in "UTF-16LE text résumé 日本語".encode_utf16() {
+        utf16le.extend_from_slice(&u.to_le_bytes());
+    }
+    fs_err::write(ws.path().join("utf16le.txt"), &utf16le)?;
+    for good_name in [
+        "notes.md",
+        "data.json",
+        "page.html",
+        "chart.svg",
+        "table.csv",
+        "utf16be.txt",
+        "utf16le.txt",
+    ] {
+        let ok = handle(
+            &clean_core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: solo_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": good_name,
+                })),
+            },
+        )
+        .await?;
+        assert_eq!(
+            ok["share"]["state"], "active",
+            "{good_name} should share cleanly"
+        );
+    }
+
+    // Verify accepted BOM UTF-16LE and UTF-16BE files were transcoded to valid UTF-8 matching
+    // `charset=utf-8` on upload AND report `localChanged: false` immediately on `share_list`!
+    {
+        let publishes = clean_prov.publishes.lock();
+        let be_upload = publishes
+            .iter()
+            .find(|u| u.filename == "utf16be.txt")
+            .expect("utf16be upload recorded");
+        assert!(
+            be_upload.content_type.contains("charset=utf-8"),
+            "expected utf-8 content_type, got {}",
+            be_upload.content_type
+        );
+        assert_eq!(
+            std::str::from_utf8(&be_upload.bytes).expect("utf16be upload must be valid UTF-8"),
+            "UTF-16BE text résumé 日本語"
+        );
+        let le_upload = publishes
+            .iter()
+            .find(|u| u.filename == "utf16le.txt")
+            .expect("utf16le upload recorded");
+        assert!(le_upload.content_type.contains("charset=utf-8"));
+        assert_eq!(
+            std::str::from_utf8(&le_upload.bytes).expect("utf16le upload must be valid UTF-8"),
+            "UTF-16LE text résumé 日本語"
+        );
+    }
+    for utf16_name in ["utf16be.txt", "utf16le.txt"] {
+        let listed = handle(
+            &clean_core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: solo_tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "file", "targetRef": utf16_name })),
+            },
+        )
+        .await?;
+        assert_eq!(
+            listed["shares"][0]["localChanged"], false,
+            "freshly shared UTF-16 file {utf16_name} must report localChanged == false"
+        );
+    }
+    // Editing the UTF-16LE file on disk flips `localChanged` to `true`!
+    let mut utf16le_edited = vec![0xFF, 0xFE];
+    for u in "UTF-16LE edited text".encode_utf16() {
+        utf16le_edited.extend_from_slice(&u.to_le_bytes());
+    }
+    fs_err::write(ws.path().join("utf16le.txt"), &utf16le_edited)?;
+    let listed_edited = handle(
+        &clean_core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: solo_tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "targetKind": "file", "targetRef": "utf16le.txt" })),
+        },
+    )
+    .await?;
+    assert_eq!(listed_edited["shares"][0]["localChanged"], true);
+
+    // UTF-16 SVG leading XML declaration normalization:
+    // 1) UTF-16LE with `encoding="UTF-16"` -> `encoding="UTF-8"`, `localChanged: false`
+    // 2) UTF-16BE with `encoding='utf-16be'` -> `encoding='UTF-8'`, `localChanged: false`
+    // 3) UTF-16LE with `encoding="UTF-16"` ONLY in the SVG body -> body stays byte-for-byte unchanged!
+    let encode_utf16 = |s: &str, le: bool| -> Vec<u8> {
+        let mut out = if le {
+            vec![0xFF, 0xFE]
+        } else {
+            vec![0xFE, 0xFF]
+        };
+        for u in s.encode_utf16() {
+            out.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        out
+    };
+    fs_err::write(
+        ws.path().join("svg-le-decl.svg"),
+        encode_utf16(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><svg xmlns=\"http://www.w3.org/2000/svg\"><text>LE</text></svg>",
+            true,
+        ),
+    )?;
+    fs_err::write(
+        ws.path().join("svg-be-decl.svg"),
+        encode_utf16(
+            "<?xml version='1.0' encoding='utf-16be'?><svg xmlns=\"http://www.w3.org/2000/svg\"><text>BE</text></svg>",
+            false,
+        ),
+    )?;
+    fs_err::write(
+        ws.path().join("svg-body-only.svg"),
+        encode_utf16(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><text data-note='encoding=\"UTF-16\"'>encoding=\"UTF-16\"</text></svg>",
+            true,
+        ),
+    )?;
+
+    for svg_name in ["svg-le-decl.svg", "svg-be-decl.svg", "svg-body-only.svg"] {
+        let ok = handle(
+            &clean_core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: solo_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "cloud-a",
+                    "targetKind": "file",
+                    "targetRef": svg_name,
+                })),
+            },
+        )
+        .await?;
+        assert_eq!(ok["share"]["state"], "active");
+
+        let listed = handle(
+            &clean_core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: solo_tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "file", "targetRef": svg_name })),
+            },
+        )
+        .await?;
+        assert_eq!(
+            listed["shares"][0]["localChanged"], false,
+            "freshly shared UTF-16 SVG {svg_name} must report localChanged == false"
+        );
+    }
+
+    {
+        let publishes = clean_prov.publishes.lock();
+        let le_svg = publishes
+            .iter()
+            .find(|u| u.filename == "svg-le-decl.svg")
+            .expect("svg-le-decl upload recorded");
+        assert_eq!(
+            std::str::from_utf8(&le_svg.bytes).expect("valid UTF-8"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\"><text>LE</text></svg>"
+        );
+
+        let be_svg = publishes
+            .iter()
+            .find(|u| u.filename == "svg-be-decl.svg")
+            .expect("svg-be-decl upload recorded");
+        let be_str = std::str::from_utf8(&be_svg.bytes).expect("valid UTF-8");
+        assert!(be_str.starts_with("<?xml version='1.0' encoding='UTF-8'?>"));
+        assert_eq!(
+            be_str,
+            "<?xml version='1.0' encoding='UTF-8'?><svg xmlns=\"http://www.w3.org/2000/svg\"><text>BE</text></svg>"
+        );
+
+        let body_svg = publishes
+            .iter()
+            .find(|u| u.filename == "svg-body-only.svg")
+            .expect("svg-body-only upload recorded");
+        assert_eq!(
+            std::str::from_utf8(&body_svg.bytes).expect("valid UTF-8"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><text data-note='encoding=\"UTF-16\"'>encoding=\"UTF-16\"</text></svg>"
+        );
+    }
+
+    clean_core.state.agent.shutdown();
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_sync_bounds_retries_at_five_exposes_paused_error_and_resumes_on_retry_or_provider_recovery()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let prov = TransientLiveProvider::new("live-bounded");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let tid = create_thread(&core, "Bounded Retry Thread", ws.path())?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({
+            "title": "Bounded Retry Brief",
+            "summary": "S",
+            "text": "Brief v1",
+        }),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-bounded",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Flush the post-create reconcile pass (no-op since SHA matches) before pausing time.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    tokio::time::pause();
+
+    // Part 1: provider always rejects updates -> strictly bounded at 1 initial (triggered by
+    // `update_brief` -> `on_artifact_updated`) + 5 retries = 6 uploads total, even after
+    // advancing 15+ minutes, and surfaces `liveSyncError` on `share_list`.
+    prov.fail_update.store(true, Ordering::SeqCst);
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 1,
+                "text": "Brief v2 while provider rejects",
+            })),
+        },
+    )
+    .await?;
+    // Wait for attempt #1 (initial sync triggered by `update_brief`).
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if prov.update_attempts.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(prov.update_attempts.load(Ordering::SeqCst), 1);
+
+    for (idx, delay) in [
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let expected_attempts = idx + 2;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        tokio::time::advance(*delay + Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if prov.update_attempts.load(Ordering::SeqCst) >= expected_attempts {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            prov.update_attempts.load(Ordering::SeqCst),
+            expected_attempts,
+            "retry #{} should execute after {:?}",
+            idx + 1,
+            delay
+        );
+    }
+
+    // Advance 15 more minutes -> ZERO additional uploads beyond 1 + 5 = 6!
+    for _ in 0..15 {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        prov.update_attempts.load(Ordering::SeqCst),
+        6,
+        "live-sync retries must stop strictly after 1 initial + 5 retries = 6 uploads"
+    );
+
+    let listed = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+        },
+    )
+    .await?;
+    let share_view = &listed["shares"][0];
+    assert_eq!(
+        share_view["liveSyncError"].as_str(),
+        Some("transient 503 during live-sync upload"),
+        "exhausted retries must expose sanitized liveSyncError on share_list"
+    );
+
+    // Part 2: manual "Retry sync" (`share_update`) succeeds once provider recovers and clears `liveSyncError`!
+    prov.fail_update.store(false, Ordering::SeqCst);
+    let retried = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(retried["share"]["revision"], 2);
+    assert!(retried["share"].get("liveSyncError").is_none());
+
+    // Part 3: exhausting retries while `SignInRequired` sets `liveSyncError`, and
+    // `notify_providers_changed(&core)` reconciles immediately once provider returns `Ready`!
+    prov.ready.store(false, Ordering::SeqCst);
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 2,
+                "text": "Brief v3 while sign-in required",
+            })),
+        },
+    )
+    .await?;
+
+    for delay in [
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ] {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        tokio::time::advance(delay + Duration::from_millis(50)).await;
+        for _ in 0..40 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let paused_view = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+        },
+    )
+    .await?;
+    assert_eq!(
+        paused_view["shares"][0]["liveSyncError"].as_str(),
+        Some("Sign in to Transient Provider")
+    );
+
+    prov.ready.store(true, Ordering::SeqCst);
+    let t0 = tokio::time::Instant::now();
+    crate::artifact_shares::notify_providers_changed(&core);
+    let mut synced_immediately = false;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .revision
+            == 3
+        {
+            synced_immediately = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        synced_immediately,
+        "notify_providers_changed must immediately reconcile paused live-sync shares"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "provider recovery reconcile must run immediately, elapsed={:?}",
+        t0.elapsed()
+    );
+
+    let after_recovery = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+        },
+    )
+    .await?;
+    assert!(after_recovery["shares"][0].get("liveSyncError").is_none());
+
+    // Part 4: subsequent local edit after failing/pausing resumes automatically!
+    prov.fail_update.store(true, Ordering::SeqCst);
+    let attempts_before_v4 = prov.update_attempts.load(Ordering::SeqCst);
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 3,
+                "text": "Brief v4 fails then resumes on v5",
+            })),
+        },
+    )
+    .await?;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if prov.update_attempts.load(Ordering::SeqCst) > attempts_before_v4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    prov.fail_update.store(false, Ordering::SeqCst);
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 4,
+                "text": "Brief v5 new edit resumes",
+            })),
+        },
+    )
+    .await?;
+    let mut v5_synced = false;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        if prov.updates.lock().last().is_some_and(|u| {
+            String::from_utf8_lossy(&u.bytes).contains("Brief v5 new edit resumes")
+        }) {
+            v5_synced = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        v5_synced,
+        "subsequent local edit must resume live sync and publish v5 automatically"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Final Regressions (Agent Scope & Deleted-Thread Revoke)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_share_create_pins_caller_thread_and_ignores_foreign_thread_id_and_cwd() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let ws_a = tempfile::tempdir()?;
+    let ws_b = tempfile::tempdir()?;
+    let secret_a = ws_a.path().join("secret-a.md");
+    fs_err::write(&secret_a, "# Workspace A Secret\n")?;
+    fs_err::write(ws_b.path().join("doc-b.md"), "# Workspace B Doc\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let thread_a = create_thread(&core, "Thread A", ws_a.path())?;
+    let thread_b = create_thread(&core, "Thread B", ws_b.path())?;
+    {
+        let store = core.state.store.lock();
+        let mut row_b = store.thread(&thread_b)?;
+        row_b.active_turn = true;
+        store.save_thread(&row_b)?;
+    }
+
+    // 1. Direct `share_create_workflow` with `ShareCaller::Agent` passing thread A's `threadId` AND `cwd` -> refused!
+    let foreign_tid_err = crate::artifact_shares::share_create_workflow(
+        &core,
+        &thread_b,
+        &json!({
+            "provider": "cloud-a",
+            "threadId": thread_a,
+            "cwd": ws_a.path().to_string_lossy(),
+            "targetKind": "file",
+            "targetRef": "secret-a.md",
+        }),
+        crate::artifact_shares::ShareCaller::Agent {
+            caller_thread_id: &thread_b,
+        },
+    )
+    .await
+    .expect_err("agent in thread B must not spoof thread A's threadId/cwd");
+    assert!(
+        format!("{foreign_tid_err:#}").contains("current thread"),
+        "expected current-thread error, got: {foreign_tid_err:#}"
+    );
+
+    // 2. Direct `share_create_workflow` with `ShareCaller::Agent` omitting `threadId` but supplying
+    //    thread A's `cwd` -> `cwd` is ignored and resolution stays pinned inside thread B's workspace!
+    assert!(
+        crate::artifact_shares::share_create_workflow(
+            &core,
+            &thread_b,
+            &json!({
+                "provider": "cloud-a",
+                "cwd": ws_a.path().to_string_lossy(),
+                "targetKind": "file",
+                "targetRef": "secret-a.md",
+            }),
+            crate::artifact_shares::ShareCaller::Agent {
+                caller_thread_id: &thread_b,
+            },
+        )
+        .await
+        .is_err(),
+        "agent in thread B must not escape workspace via caller-supplied cwd"
+    );
+
+    // 3. In-turn agent calling `share_artifact(op="publish")` with thread A's `threadId`/`cwd` or
+    //    absolute path in workspace A -> refused with 0 uploads!
+    assert!(
+        crate::workflow::execute_in_turn(
+            &core,
+            &thread_b,
+            crate::tools::SHARE_ARTIFACT,
+            json!({
+                "op": "publish",
+                "threadId": thread_a,
+                "cwd": ws_a.path().to_string_lossy(),
+                "target_kind": "file",
+                "target_ref": "secret-a.md",
+            }),
+            None,
+        )
+        .await
+        .is_err(),
+        "agent share_artifact with thread A's threadId/cwd must be refused"
+    );
+    assert!(
+        crate::workflow::execute_in_turn(
+            &core,
+            &thread_b,
+            crate::tools::SHARE_ARTIFACT,
+            json!({
+                "op": "publish",
+                "target_kind": "file",
+                "target_ref": secret_a.to_string_lossy(),
+            }),
+            None,
+        )
+        .await
+        .is_err(),
+        "agent in thread B must not share workspace A file via absolute path"
+    );
+    assert_eq!(provider.upload_count(), 0);
+
+    // 4. Agent in thread B sharing its own workspace file succeeds and binds strictly to thread B!
+    let ok = crate::workflow::execute_in_turn(
+        &core,
+        &thread_b,
+        crate::tools::SHARE_ARTIFACT,
+        json!({
+            "op": "publish",
+            "target_kind": "file",
+            "target_ref": "doc-b.md",
+        }),
+        None,
+    )
+    .await?;
+    assert_eq!(ok["share"]["state"], "active");
+    assert_eq!(ok["share"]["threadId"], thread_b);
+    assert_eq!(provider.upload_count(), 1);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_thread_deletion_and_removal_path_revokes_active_shares() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("doc.md"), "# Doc\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let remote_root = tempfile::tempdir()?;
+    let mut remote_store = Store::open(remote_root.path())?;
+    let remote_host = remote_store.host.clone();
+
+    let insert_active_share = |store: &Store, tid: &str, label: &str| -> Result<String> {
+        let sid = Uuid::new_v4().to_string();
+        store.conn.execute(
+            "INSERT INTO artifact_shares(
+                id, host, thread_id, provider, source_key, target_kind, target_ref,
+                canonical_path, title, remote_id, url, audience_kind, audience_label,
+                audience_json, live_sync, revision, sha256, state, revoked_at_ms, updated_at
+             ) VALUES(?1,?2,?3,'cloud-a',?4,'file','doc.md',NULL,?5,?6,'https://shares.example.test/r','org','Org','[]',0,1,'abc','active',NULL,'2026-01-01T00:00:00Z')",
+            rusqlite::params![sid, core.state.host, tid, format!("sk-{label}-{sid}"), label, format!("rem-{sid}")],
+        )?;
+        Ok(sid)
+    };
+
+    // Wait helper asserting BOTH that `provider.revoke` ran remotely for `sid` AND
+    // that the local SQLite row is either confirmed `Revoked` or already purged (`None`)
+    // once `purge::spawn` cleans up confirmed-revoked rows.
+    async fn assert_revoked(
+        core: &Core,
+        provider: &MockShareProvider,
+        sid: &str,
+        path_name: &str,
+    ) -> Result<()> {
+        for _ in 0..80 {
+            let remote_called = provider
+                .revoke_calls()
+                .iter()
+                .any(|call| call.share_id == sid);
+            let state = get_share(&core.state.store.lock(), sid)?.map(|r| r.state);
+            if remote_called && matches!(state, None | Some(ShareState::Revoked)) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let remote_called = provider
+            .revoke_calls()
+            .iter()
+            .any(|call| call.share_id == sid);
+        let state = get_share(&core.state.store.lock(), sid)?.map(|r| r.state);
+        bail!(
+            "{path_name} did not revoke share {sid}; remote_called={remote_called}, state={state:?}"
+        );
+    }
+
+    // 0. `mark_deleted` on a thread with NO shares pays 0 `wal_sync_count()` overhead.
+    let t_no_shares = create_thread(&core, "No Shares Deleted", ws.path())?;
+    let syncs_before_empty = core.state.store.lock().wal_sync_count();
+    core.state.store.lock().mark_deleted(&t_no_shares)?;
+    assert_eq!(
+        core.state.store.lock().wal_sync_count(),
+        syncs_before_empty,
+        "mark_deleted on a thread without shares must not pay fullfsync"
+    );
+
+    // 1. `Store::mark_deleted` WITH active share -> durable commit + remote revoke!
+    let t1 = create_thread(&core, "Path 1 mark_deleted", ws.path())?;
+    let s1 = insert_active_share(&core.state.store.lock(), &t1, "mark_deleted")?;
+    let syncs_before_s1 = core.state.store.lock().wal_sync_count();
+    core.state.store.lock().mark_deleted(&t1)?;
+    assert!(
+        core.state.store.lock().wal_sync_count() > syncs_before_s1,
+        "mark_deleted with an active share must durably commit pending_revoke"
+    );
+    assert_revoked(&core, &provider, &s1, "Store::mark_deleted").await?;
+
+    // 2. `Store::save_thread` with `deleted: true` -> pending_revoke + remote revoke!
+    let t2 = create_thread(&core, "Path 2 save_thread deleted", ws.path())?;
+    let s2 = insert_active_share(&core.state.store.lock(), &t2, "save_thread_deleted")?;
+    {
+        let store = core.state.store.lock();
+        let mut row = store.thread(&t2)?;
+        row.deleted = true;
+        store.save_thread(&row)?;
+    }
+    assert_revoked(&core, &provider, &s2, "Store::save_thread(deleted=true)").await?;
+
+    // 3. `Store::replica_write` (`replica_put_thread`) with `deleted: true` -> pending_revoke + remote revoke!
+    let rep3_id = Uuid::new_v4().to_string();
+    remote_store.create(&rep3_id, "Path 3 replica deleted", workspace(ws.path()))?;
+    let mut rep3 = remote_store.thread(&rep3_id)?;
+    core.state.store.lock().replica_put_thread(&rep3)?;
+    let s3 = insert_active_share(&core.state.store.lock(), &rep3_id, "replica_write_deleted")?;
+    rep3.deleted = true;
+    core.state.store.lock().replica_put_thread(&rep3)?;
+    assert_revoked(&core, &provider, &s3, "Store::replica_write(deleted=true)").await?;
+
+    // 4. `Store::replica_delete_thread` -> pending_revoke + remote revoke!
+    let rep4_id = Uuid::new_v4().to_string();
+    remote_store.create(&rep4_id, "Path 4 replica_delete", workspace(ws.path()))?;
+    let rep4 = remote_store.thread(&rep4_id)?;
+    core.state.store.lock().replica_put_thread(&rep4)?;
+    let s4 = insert_active_share(&core.state.store.lock(), &rep4_id, "replica_delete_thread")?;
+    core.state.store.lock().replica_delete_thread(&rep4_id)?;
+    assert_revoked(&core, &provider, &s4, "Store::replica_delete_thread").await?;
+
+    // 5. Snapshot eviction (`replica::apply_snapshot_to` dropping `rep5`) -> pending_revoke + remote revoke!
+    let rep5_id = Uuid::new_v4().to_string();
+    remote_store.create(&rep5_id, "Path 5 snapshot eviction", workspace(ws.path()))?;
+    let rep5 = remote_store.thread(&rep5_id)?;
+    core.state.store.lock().replica_put_thread(&rep5)?;
+    let s5 = insert_active_share(&core.state.store.lock(), &rep5_id, "snapshot_eviction")?;
+    let empty_snapshot = json!({
+        "threads": [],
+        "warps": [],
+        "queued": [],
+        "dissolvedWarps": [],
+    });
+    crate::replica::apply_snapshot_to(&mut core.state.store.lock(), &remote_host, &empty_snapshot)?;
+    assert_revoked(&core, &provider, &s5, "replica snapshot eviction").await?;
+
+    // 6. `purge::purge` (thread purge sweep) -> revokes any remaining active share remotely!
+    let t6 = create_thread(&core, "Path 6 purge", ws.path())?;
+    core.state.store.lock().mark_deleted(&t6)?;
+    let s6 = insert_active_share(&core.state.store.lock(), &t6, "purge")?;
+    crate::purge::purge(&core, &t6, 100)?;
+    assert_revoked(&core, &provider, &s6, "purge::purge").await?;
+
+    // 7. `Store::delete_thread` (user-facing retired-thread deletion inside `with_durable_commit` +
+    //    `atomically("delete_thread", ...)` -> deferred `pending_share_revokes` MUST flush after
+    //    outer commit and revoke remotely WITHOUT a restart!).
+    let t7 = create_thread(&core, "Path 7 delete_thread", ws.path())?;
+    {
+        let store = core.state.store.lock();
+        let mut row = store.thread(&t7)?;
+        row.placement = crate::model::Placement::Retired;
+        store.save_thread(&row)?;
+    }
+    let s7 = insert_active_share(&core.state.store.lock(), &t7, "delete_thread")?;
+    core.state.store.lock().delete_thread(&t7)?;
+    assert_revoked(&core, &provider, &s7, "Store::delete_thread").await?;
+
+    // 8. `replica::apply_runtime` batched `threadDeleted` (2+ payloads enter `SAVEPOINT replica_events`
+    //    -> deferred `pending_share_revokes` MUST flush right after `RELEASE replica_events` and
+    //    revoke remotely WITHOUT a restart!).
+    let rep8_id = Uuid::new_v4().to_string();
+    let rep8_other_id = Uuid::new_v4().to_string();
+    remote_store.create(
+        &rep8_id,
+        "Path 8 batched threadDeleted",
+        workspace(ws.path()),
+    )?;
+    remote_store.create(
+        &rep8_other_id,
+        "Path 8 sibling peer thread",
+        workspace(ws.path()),
+    )?;
+    let rep8 = remote_store.thread(&rep8_id)?;
+    let rep8_other = remote_store.thread(&rep8_other_id)?;
+    {
+        let mut store = core.state.store.lock();
+        store.replica_put_thread(&rep8)?;
+        store.replica_put_thread(&rep8_other)?;
+    }
+    let s8 = insert_active_share(&core.state.store.lock(), &rep8_id, "batched_thread_deleted")?;
+    let batch_results = crate::replica::apply_runtime(
+        &core,
+        &remote_host,
+        vec![
+            json!({
+                "kind": "status",
+                "threadId": rep8_other_id,
+                "status": "idle",
+            }),
+            json!({
+                "kind": "threadDeleted",
+                "threadId": rep8_id,
+                "deleted": true,
+            }),
+        ],
+    );
+    assert!(
+        batch_results.iter().all(Result::is_ok),
+        "batched apply_runtime events should succeed: {batch_results:?}"
+    );
+    assert_revoked(&core, &provider, &s8, "replica batched threadDeleted").await?;
+
+    // Every single one of the 8 deletion/removal paths executed a remote revoke!
+    let revoked_ids: std::collections::HashSet<String> = provider
+        .revoke_calls()
+        .into_iter()
+        .map(|call| call.share_id)
+        .collect();
+    for (name, sid) in [
+        ("mark_deleted", &s1),
+        ("save_thread(deleted=true)", &s2),
+        ("replica_write(deleted=true)", &s3),
+        ("replica_delete_thread", &s4),
+        ("snapshot_eviction", &s5),
+        ("purge", &s6),
+        ("delete_thread", &s7),
+        ("batched_thread_deleted", &s8),
+    ] {
+        assert!(
+            revoked_ids.contains(sid),
+            "missing remote revoke call for deletion path {name} ({sid})"
+        );
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_opened_handle_confinement_checks_real_os_handle_path() -> Result<()> {
+    use crate::artifact_shares::{PreflightError, verify_opened_handle_confinement};
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let fake_home = tempfile::tempdir()?;
+    let fake_pilot_data = tempfile::tempdir()?;
+    let ssh_dir = fake_home.path().join(".ssh");
+    fs_err::create_dir_all(&ssh_dir)?;
+
+    let ws_doc = ws.path().join("clean.md");
+    let outside_doc = outside.path().join("outside.md");
+    let ssh_key = ssh_dir.join("id_rsa");
+    let data_file = fake_pilot_data.path().join("state.db");
+    fs_err::write(&ws_doc, "# Clean\n")?;
+    fs_err::write(&outside_doc, "# Outside\n")?;
+    fs_err::write(&ssh_key, "PRIVATE RSA KEY\n")?;
+    fs_err::write(&data_file, "db bytes")?;
+
+    let ws_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(ws.path())?);
+    let ws_doc_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&ws_doc)?);
+    let outside_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&outside_doc)?);
+    let ssh_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&ssh_key)?);
+    let data_root_canon = river_pilot_installer::ipc::strip_windows_verbatim(
+        std::fs::canonicalize(fake_pilot_data.path())?,
+    );
+    let data_file_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&data_file)?);
+
+    let protected = protected_dirs_for(fake_home.path(), fake_pilot_data.path());
+
+    // 1. Clean in-workspace file handle passes cleanly!
+    let clean_handle = std::fs::File::open(&ws_doc_canon)?;
+    assert!(
+        verify_opened_handle_confinement(
+            &clean_handle,
+            &ws_doc_canon,
+            &ws_canon,
+            &ws_canon,
+            true,
+            false,
+            &protected,
+            Some(&data_root_canon),
+        )
+        .is_ok()
+    );
+
+    // 2. Real OS handle pointing to `.ssh/id_rsa` inside ProtectedDirs MUST return
+    //    `PreflightError::SecurityOrPrivacy` EVEN WHEN `is_live_or_update == true`!
+    let ssh_handle = std::fs::File::open(&ssh_canon)?;
+    for is_live in [false, true] {
+        assert!(
+            matches!(
+                verify_opened_handle_confinement(
+                    &ssh_handle,
+                    &ssh_canon,
+                    &ws_canon,
+                    &ws_canon,
+                    false,
+                    is_live,
+                    &protected,
+                    Some(&data_root_canon),
+                ),
+                Err(PreflightError::SecurityOrPrivacy(_))
+            ),
+            "real OS handle inside ProtectedDirs (.ssh/id_rsa) must return SecurityOrPrivacy (is_live={is_live})"
+        );
+        assert!(
+            matches!(
+                verify_opened_handle_confinement(
+                    &ssh_handle,
+                    &ws_doc_canon,
+                    &ws_canon,
+                    &ws_canon,
+                    true,
+                    is_live,
+                    &protected,
+                    Some(&data_root_canon),
+                ),
+                Err(PreflightError::SecurityOrPrivacy(_))
+            ),
+            "mismatched OS handle pointing to .ssh/id_rsa must return SecurityOrPrivacy even during live-sync (is_live={is_live})"
+        );
+    }
+
+    // 3. Real OS handle pointing outside workspace root MUST return `SecurityOrPrivacy` even when
+    //    `is_live_or_update == true` (security boundaries checked FIRST)!
+    let outside_handle = std::fs::File::open(&outside_canon)?;
+    for is_live in [false, true] {
+        assert!(
+            matches!(
+                verify_opened_handle_confinement(
+                    &outside_handle,
+                    &ws_doc_canon,
+                    &ws_canon,
+                    &ws_canon,
+                    true,
+                    is_live,
+                    &protected,
+                    Some(&data_root_canon),
+                ),
+                Err(PreflightError::SecurityOrPrivacy(_))
+            ),
+            "handle pointing outside workspace root must return SecurityOrPrivacy (is_live={is_live})"
+        );
+    }
+
+    // 4. Real OS handle inside River Pilot's data directory MUST return `SecurityOrPrivacy`!
+    let data_handle = std::fs::File::open(&data_file_canon)?;
+    assert!(matches!(
+        verify_opened_handle_confinement(
+            &data_handle,
+            &data_file_canon,
+            &ws_canon,
+            &ws_canon,
+            false,
+            true,
+            &protected,
+            Some(&data_root_canon),
+        ),
+        Err(PreflightError::SecurityOrPrivacy(_))
+    ));
+
+    // 5. Emacs-style backup rename (`doc.md` -> sibling `doc.md~` inside the same clean workspace):
+    //    `is_live_or_update == true` MUST classify as `PreflightError::Transient` (never revoking!),
+    //    while initial publish (`is_live_or_update == false`) still fails closed as `SecurityOrPrivacy`.
+    let emacs_doc = ws.path().join("emacs.md");
+    let emacs_backup = ws.path().join("emacs.md~");
+    fs_err::write(&emacs_doc, "# v1\n")?;
+    let emacs_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&emacs_doc)?);
+    let emacs_handle = std::fs::File::open(&emacs_canon)?;
+    fs_err::rename(&emacs_doc, &emacs_backup)?;
+    fs_err::write(&emacs_doc, "# v2\n")?;
+    assert!(
+        matches!(
+            verify_opened_handle_confinement(
+                &emacs_handle,
+                &emacs_canon,
+                &ws_canon,
+                &ws_canon,
+                true,
+                true,
+                &protected,
+                Some(&data_root_canon),
+            ),
+            Err(PreflightError::Transient(_))
+        ),
+        "Emacs-style sibling rename inside clean workspace must return Transient during live-sync"
+    );
+    assert!(matches!(
+        verify_opened_handle_confinement(
+            &emacs_handle,
+            &emacs_canon,
+            &ws_canon,
+            &ws_canon,
+            true,
+            false,
+            &protected,
+            Some(&data_root_canon),
+        ),
+        Err(PreflightError::SecurityOrPrivacy(_))
+    ));
+    drop(emacs_handle);
+
+    // 6. Atomic rename-over save (unlink/replace of an open handle on Linux -> `DeletedAfterOpen`):
+    //    `is_live_or_update == true` MUST classify as `PreflightError::Transient`!
+    #[cfg(target_os = "linux")]
+    {
+        let atomic_doc = ws.path().join("atomic.md");
+        let atomic_tmp = ws.path().join("atomic.md.tmp");
+        fs_err::write(&atomic_doc, "# v1\n")?;
+        let atomic_canon =
+            river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&atomic_doc)?);
+        let atomic_handle = std::fs::File::open(&atomic_canon)?;
+        fs_err::write(&atomic_tmp, "# v2 atomic\n")?;
+        fs_err::rename(&atomic_tmp, &atomic_doc)?;
+        assert!(
+            matches!(
+                verify_opened_handle_confinement(
+                    &atomic_handle,
+                    &atomic_canon,
+                    &ws_canon,
+                    &ws_canon,
+                    true,
+                    true,
+                    &protected,
+                    Some(&data_root_canon),
+                ),
+                Err(PreflightError::Transient(_))
+            ),
+            "atomic rename-over save (deleted-after-open handle) must return Transient during live-sync"
+        );
+        assert!(matches!(
+            verify_opened_handle_confinement(
+                &atomic_handle,
+                &atomic_canon,
+                &ws_canon,
+                &ws_canon,
+                true,
+                false,
+                &protected,
+                Some(&data_root_canon),
+            ),
+            Err(PreflightError::SecurityOrPrivacy(_))
+        ));
+    }
+
+    // 7. End-to-end live-sync share survives atomic rename-over + Emacs-style backup saves,
+    //    stays Active, and publishes the updated content cleanly without revoking!
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Atomic Save Thread", ws.path())?;
+
+    let live_doc = ws.path().join("editor-live.md");
+    fs_err::write(&live_doc, "# v1\n")?;
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "editor-live.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    core.state.shares.stop_watcher(&share_id);
+
+    // Emacs backup rename + write v2, then atomic temp-rename v3 -> share stays Active and syncs!
+    let live_backup = ws.path().join("editor-live.md~");
+    fs_err::rename(&live_doc, &live_backup)?;
+    fs_err::write(&live_doc, "# v2 emacs\n")?;
+    assert!(sync_live_share(&core, &share_id).await?);
+
+    let live_tmp = ws.path().join("editor-live.md.tmp");
+    fs_err::write(&live_tmp, "# v3 atomic\n")?;
+    fs_err::rename(&live_tmp, &live_doc)?;
+    assert!(sync_live_share(&core, &share_id).await?);
+
+    let row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(row.state, ShareState::Active);
+    assert_eq!(row.revision, 3);
+    assert_eq!(provider.revoke_calls().len(), 0);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watcher_startup_failure_pauses_live_sync_with_sanitized_reason_and_rearms_on_retry_sync()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("watch-create.md"), "# Create Live\n")?;
+    fs_err::write(ws.path().join("watch-toggle.md"), "# Toggle Live\n")?;
+
+    let (core, events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Watcher Failure Thread", ws.path())?;
+
+    // Path 1: `share_create` with `liveSync: true` when `start_file_watcher` fails ->
+    // share remains Active + `liveSync: true`, surfaces strictly sanitized `liveSyncError`
+    // (no raw OS error or foreign absolute path!), emits `river-pilot-shares-changed`,
+    // and calling `share_update` ("Retry sync") re-arms the watcher once available!
+    core.state.shares.set_fail_file_watcher(true);
+    let events_before_create = events.count(crate::artifact_shares::EVENT);
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "watch-create.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_1 = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["share"]["state"], "active");
+    assert_eq!(created["share"]["liveSync"], true);
+    let err_1 = created["share"]["liveSyncError"]
+        .as_str()
+        .expect("liveSyncError must be surfaced when watcher startup fails");
+    assert!(
+        !err_1.contains("/etc/") && !err_1.contains("inotify"),
+        "liveSyncError must be strictly sanitized with no OS path/details: {err_1}"
+    );
+    assert!(!core.state.shares.is_watching(&share_1));
+    assert!(events.count(crate::artifact_shares::EVENT) > events_before_create);
+
+    // Calling `share_update` while watcher STILL fails keeps `liveSyncError` set (never falsely healthy)!
+    let still_paused = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_1 })),
+        },
+    )
+    .await?;
+    assert!(still_paused["share"]["liveSyncError"].as_str().is_some());
+    assert!(!core.state.shares.is_watching(&share_1));
+
+    // Watcher becomes available -> calling `share_update` ("Retry sync") re-arms watcher & clears error!
+    core.state.shares.set_fail_file_watcher(false);
+    let recovered_1 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_1 })),
+        },
+    )
+    .await?;
+    assert!(recovered_1["share"].get("liveSyncError").is_none());
+    assert!(core.state.shares.is_watching(&share_1));
+
+    // Path 2: `share_set_live_sync(true)` on an existing snapshot share when `start_file_watcher` fails ->
+    // surfaces sanitized `liveSyncError`, emits `river-pilot-shares-changed`, and re-arms on `share_update`!
+    let snap = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "watch-toggle.md",
+                "liveSync": false,
+            })),
+        },
+    )
+    .await?;
+    let share_2 = snap["share"]["id"].as_str().unwrap().to_owned();
+    assert!(!core.state.shares.is_watching(&share_2));
+
+    core.state.shares.set_fail_file_watcher(true);
+    let events_before_toggle = events.count(crate::artifact_shares::EVENT);
+    let toggled = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_set_live_sync".into(),
+            input: Some(json!({ "id": share_2, "liveSync": true })),
+        },
+    )
+    .await?;
+    assert_eq!(toggled["share"]["state"], "active");
+    assert_eq!(toggled["share"]["liveSync"], true);
+    let err_2 = toggled["share"]["liveSyncError"]
+        .as_str()
+        .expect("share_set_live_sync(true) must surface liveSyncError when watcher fails");
+    assert!(
+        !err_2.contains("/etc/") && !err_2.contains("inotify"),
+        "liveSyncError must be strictly sanitized: {err_2}"
+    );
+    assert!(!core.state.shares.is_watching(&share_2));
+    assert!(events.count(crate::artifact_shares::EVENT) > events_before_toggle);
+
+    core.state.shares.set_fail_file_watcher(false);
+    let recovered_2 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_2 })),
+        },
+    )
+    .await?;
+    assert!(recovered_2["share"].get("liveSyncError").is_none());
+    assert!(core.state.shares.is_watching(&share_2));
+
+    // Path 3: startup `artifact_shares::start(&core)` when watcher fails -> leaves share Active
+    // and paused (`liveSyncError == WATCHER_UNAVAILABLE_REASON`), emits `river-pilot-shares-changed`,
+    // makes 0 remote revoke calls, and re-arms cleanly on `share_update` once watcher succeeds!
+    core.state.shares.stop_watcher(&share_1);
+    core.state.shares.stop_watcher(&share_2);
+    core.state.shares.set_fail_file_watcher(true);
+    let events_before_start = events.count(crate::artifact_shares::EVENT);
+    crate::artifact_shares::start(&core);
+
+    let mut startup_paused = false;
+    for _ in 0..80 {
+        let listed = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "file", "targetRef": "watch-create.md" })),
+            },
+        )
+        .await?;
+        if listed["shares"][0]["liveSyncError"].as_str()
+            == Some("File watcher unavailable; click Retry sync")
+        {
+            startup_paused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        startup_paused,
+        "startup watcher failure must pause live sync with WATCHER_UNAVAILABLE_REASON"
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_1)?
+            .unwrap()
+            .state,
+        ShareState::Active,
+        "startup watcher failure must NEVER revoke the share"
+    );
+    assert_eq!(provider.revoke_calls().len(), 0);
+    assert!(events.count(crate::artifact_shares::EVENT) > events_before_start);
+
+    core.state.shares.set_fail_file_watcher(false);
+    let recovered_start = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_1 })),
+        },
+    )
+    .await?;
+    assert!(recovered_start["share"].get("liveSyncError").is_none());
+    assert!(core.state.shares.is_watching(&share_1));
+
+    // Path 4: `notify_providers_changed(&core)` must NEVER silently clear
+    // `WATCHER_UNAVAILABLE_REASON` while the watcher still fails to start, and MUST
+    // re-arm the watcher + clear `liveSyncError` once the watcher becomes available!
+    core.state.shares.stop_watcher(&share_1);
+    core.state.shares.set_fail_file_watcher(true);
+    let paused_again = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_1 })),
+        },
+    )
+    .await?;
+    assert_eq!(
+        paused_again["share"]["liveSyncError"].as_str(),
+        Some("File watcher unavailable; click Retry sync")
+    );
+    assert!(!core.state.shares.is_watching(&share_1));
+
+    // Call `notify_providers_changed` while watcher STILL fails -> MUST stay paused!
+    crate::artifact_shares::notify_providers_changed(&core);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let listed_still_paused = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "targetKind": "file", "targetRef": "watch-create.md" })),
+        },
+    )
+    .await?;
+    assert_eq!(
+        listed_still_paused["shares"][0]["liveSyncError"].as_str(),
+        Some("File watcher unavailable; click Retry sync"),
+        "notify_providers_changed must not clear WATCHER_UNAVAILABLE_REASON while watcher fails"
+    );
+    assert!(!core.state.shares.is_watching(&share_1));
+
+    // Restore watcher availability and call `notify_providers_changed` -> watcher re-arms,
+    // `liveSyncError` clears, and subsequent file edits sync cleanly!
+    core.state.shares.set_fail_file_watcher(false);
+    crate::artifact_shares::notify_providers_changed(&core);
+    assert!(
+        core.state.shares.is_watching(&share_1),
+        "notify_providers_changed must re-arm watcher once available"
+    );
+    let listed_recovered = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "targetKind": "file", "targetRef": "watch-create.md" })),
+        },
+    )
+    .await?;
+    assert!(listed_recovered["shares"][0].get("liveSyncError").is_none());
+
+    let prev_rev = listed_recovered["shares"][0]["revision"].as_u64().unwrap();
+    fs_err::write(
+        ws.path().join("watch-create.md"),
+        "# Updated after notify_providers_changed re-arm\n",
+    )?;
+    let mut synced_edit = false;
+    for _ in 0..80 {
+        if get_share(&core.state.store.lock(), &share_1)?
+            .unwrap()
+            .revision
+            > prev_rev
+        {
+            synced_edit = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        synced_edit,
+        "subsequent file edit after watcher re-arm via notify_providers_changed must live-sync"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}

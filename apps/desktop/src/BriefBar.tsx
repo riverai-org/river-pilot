@@ -1,9 +1,11 @@
 import { useContext, type CSSProperties } from 'react';
 import { briefArchived, useBriefState } from './briefState';
 import { KeyConfig, label as keyLabel } from './keys';
+import { ShareTrigger } from './SharePopover';
 import { Timestamp } from './Timestamp';
 import type { Artifact, PlanSummary, Thread, Warp } from './types';
 import { warpAccent } from './warpStyle';
+import { workspacePath } from './workspace';
 
 const placementRank: Record<Thread['placement'], number> = {
   active: 0,
@@ -339,6 +341,21 @@ export function BriefBar({
               />
             </svg>
           </button>
+        )}
+        {brief && (
+          <ShareTrigger
+            host={brief.host ?? owner?.host}
+            threadId={brief.threadId}
+            threadFlags={owner?.flags}
+            disabledReason={
+              brief.threadId && !owner ? 'Waiting for thread details before sharing' : undefined
+            }
+            targetKind="brief"
+            targetRef={brief.id}
+            cwd={owner ? workspacePath(owner) : undefined}
+            title={brief.title}
+            buttonClassName="brief-bar-icon"
+          />
         )}
         {brief && onToggleArchive && (
           <button

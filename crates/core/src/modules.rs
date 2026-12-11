@@ -183,6 +183,11 @@ pub trait ExtensionModule: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Pluggable artifact share providers contributed by this module.
+    fn share_providers(&self) -> Vec<Arc<dyn crate::artifact_shares::ShareProvider>> {
+        Vec::new()
+    }
+
     /// Optional extra host guidance appended to `RECORD_INSTRUCTIONS`.
     fn host_instructions(&self) -> Option<&'static str> {
         None
@@ -508,6 +513,19 @@ pub(crate) fn shared_config_folders() -> Vec<&'static str> {
         .into_iter()
         .flat_map(|module| module.shared_config_folders())
         .collect()
+}
+
+pub(crate) fn share_providers() -> Vec<Arc<dyn crate::artifact_shares::ShareProvider>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for module in registered_modules() {
+        for provider in module.share_providers() {
+            if seen.insert(provider.id().to_owned()) {
+                out.push(provider);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn on_before_store_open(root: &Path) -> Result<()> {

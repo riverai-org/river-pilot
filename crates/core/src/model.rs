@@ -813,6 +813,8 @@ pub enum ApprovalRule {
     SimulatorDevice,
     /// Permission check for `install`, `launch`, and `open_url` on a simulator.
     SimulatorAction,
+    /// Publishing or sharing a local artifact externally via an agent tool call.
+    Share,
 }
 
 impl ApprovalRule {
@@ -825,6 +827,7 @@ impl ApprovalRule {
             river_pilot_harness::Class::External => Some(Self::External),
             river_pilot_harness::Class::RemoteSpawn => Some(Self::RemoteSpawn),
             river_pilot_harness::Class::SensitiveRead => Some(Self::SensitiveRead),
+            river_pilot_harness::Class::Share => Some(Self::Share),
             _ => None,
         }
     }

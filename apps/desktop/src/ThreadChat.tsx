@@ -1869,6 +1869,7 @@ export function ThreadChat({
         {pendingApprovals.length > 0 && (
           <ApprovalPanel
             threadId={thread.id}
+            host={thread.host}
             items={pendingApprovals}
             fail={fail}
             takeFocus={focused}

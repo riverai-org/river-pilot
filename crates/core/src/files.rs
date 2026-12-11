@@ -1021,6 +1021,21 @@ fn resolve(path: &str, cwd: &str) -> Result<PathBuf> {
     canonicalize_document(&join_path(path, cwd))
 }
 
+pub(crate) fn canonicalize_path(path: &str, cwd: &str) -> Result<PathBuf> {
+    resolve(path, cwd)
+}
+
+pub(crate) fn join_workspace_path(path: &str, cwd: &str) -> PathBuf {
+    join_path(path, cwd)
+}
+
+pub(crate) fn open_canonical_file(
+    canonical: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    open_canonical_regular(canonical, label)
+}
+
 fn canonicalize_document(path: &Path) -> Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Ok(path) => Ok(river_pilot_installer::ipc::strip_windows_verbatim(path)),

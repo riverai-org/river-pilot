@@ -218,6 +218,13 @@ pub trait Host: Send + Sync {
     /// applies to the next call.
     fn policy(&self) -> Policy;
 
+    /// Optional pre-approval availability check for a host tool. Returning
+    /// `Some(reason)` fails the tool call immediately with `Error: {reason}`
+    /// without prompting the user or reporting a user denial.
+    fn tool_unavailable(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     /// The current workspace binding, refreshed before each model call.
     fn workspace(&self) -> Result<Option<std::path::PathBuf>> {
         Ok(None)

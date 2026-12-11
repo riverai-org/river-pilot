@@ -182,11 +182,47 @@ impl Drop for ReaderNotify<'_> {
     }
 }
 
+#[cfg(debug_assertions)]
+std::thread_local! {
+    static STORE_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` when the current thread currently holds a `StoreLock` or
+/// `Readers` guard. Used by debug lock-order assertions (`crate::artifact_shares`).
+#[cfg(debug_assertions)]
+pub(crate) fn store_lock_held() -> bool {
+    STORE_LOCK_DEPTH.with(|depth| depth.get() > 0)
+}
+
+#[cfg(debug_assertions)]
+struct StoreLockDepthGuard;
+
+#[cfg(debug_assertions)]
+impl StoreLockDepthGuard {
+    fn enter() -> Self {
+        debug_assert!(
+            !crate::artifact_shares::shares_lock_held(),
+            "Lock order violation: acquiring Store/Reader lock while holding a Shares mutex"
+        );
+        STORE_LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for StoreLockDepthGuard {
+    fn drop(&mut self) {
+        STORE_LOCK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 pub struct StoreGuard<'a> {
     guard: MutexGuard<'a, Store>,
     /// No program starts while the store is locked: a hung one would hold
     /// every other user of it, the daemon's stop included.
     _spawns: river_pilot_harness::environment::SpawnsForbidden,
+    #[cfg(debug_assertions)]
+    _depth: StoreLockDepthGuard,
     lock: &'a StoreLock,
     site: &'static Location<'static>,
     waited: Duration,
@@ -272,6 +308,8 @@ impl StoreLock {
         StoreGuard {
             guard,
             _spawns: river_pilot_harness::environment::forbid_spawns(site),
+            #[cfg(debug_assertions)]
+            _depth: StoreLockDepthGuard::enter(),
             lock: self,
             site,
             waited: locked - asked,
@@ -308,7 +346,11 @@ impl StoreLock {
         let locked = Instant::now();
         let committed = self.commits.load(Ordering::Relaxed);
         let spawns = river_pilot_harness::environment::forbid_spawns(site);
+        #[cfg(debug_assertions)]
+        let depth = StoreLockDepthGuard::enter();
         let result = work(&mut store);
+        #[cfg(debug_assertions)]
+        drop(depth);
         drop(spawns);
         let held = locked.elapsed();
         MutexGuard::unlock_fair(store);

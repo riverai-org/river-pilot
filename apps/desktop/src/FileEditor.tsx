@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
-import { fileArgs, hostLabel, hostName } from './hosts';
+import { fileArgs, fileHost, hostLabel, hostName } from './hosts';
 import { openLinkOtherCopy } from './linkActions';
 import type { AlternateHost } from './workspace';
 import { documentViewActions, DocumentViewToggle, useDocumentView } from './DocumentView';
@@ -44,8 +44,9 @@ import {
   getCachedDocument,
   rememberCachedDocument,
 } from './documentCache';
-import { DaemonCapabilities } from './hooks';
+import { DaemonCapabilities, FileHost, FileThread } from './hooks';
 import { ownerSupports, useOwnerSupports } from './HostChip';
+import { ShareTrigger } from './SharePopover';
 import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageBridge';
 import { fileReference } from './fileReference';
 import { documentBasename, documentDirectory, isLocalAbsolutePath, onMachineOf } from './workspace';
@@ -89,6 +90,8 @@ export default function FileEditor({
   renamed,
   viewActions,
   fileActions = null,
+  threadId,
+  threadFlags,
   openDocument,
   quoteTarget,
   pageReplies = false,
@@ -107,14 +110,31 @@ export default function FileEditor({
   commands: RefObject<EditorCommands | null>;
   renamed(document: FileDocument): void;
   viewActions: HTMLDivElement | null;
-  /** The right of the document's action row, beside Reveal, where the HTML preview's own icon goes. */
+  /** The right of the document's action row, beside Reveal, where document icons portal. */
   fileActions?: HTMLDivElement | null;
+  /** Owning thread id for thread-scoped sharing workflows; falls back to `FileThread`. */
+  threadId?: string;
+  /** Owning thread flags (e.g. `private`) used to gate sharing on private threads. */
+  threadFlags?: readonly string[];
   openDocument(path: string): void;
   /** Where text selected in the Markdown or HTML preview quotes to; absent with no chat to quote in. */
   quoteTarget?: QuoteTarget;
   /** Opt-in (`config.pageReplies`) enabling HTML preview `river-pilot.reply` messages. */
   pageReplies?: boolean;
 }) {
+  const contextFileHost = useContext(FileHost);
+  const contextThreadId = useContext(FileThread);
+  const normalizedFileHost = host ? (fileHost({ host }) ?? null) : null;
+  const normalizedContextHost = contextFileHost
+    ? (fileHost({ host: contextFileHost }) ?? null)
+    : null;
+  const effectiveThreadId =
+    threadId !== undefined
+      ? threadId
+      : normalizedFileHost === normalizedContextHost
+        ? contextThreadId
+        : undefined;
+  const canRouteShare = normalizedFileHost === null || Boolean(effectiveThreadId);
   const preview = /\.(md|markdown)$/i.test(path)
     ? 'markdown'
     : /\.html?$/i.test(path)
@@ -530,6 +550,21 @@ export default function FileEditor({
             {preview && <DocumentViewToggle mode={mode} onChange={setMode} />}
           </>,
           viewActions,
+        )}
+      {fileActions &&
+        canRouteShare &&
+        createPortal(
+          <ShareTrigger
+            host={normalizedFileHost ?? undefined}
+            threadId={effectiveThreadId}
+            threadFlags={threadFlags}
+            targetKind="file"
+            targetRef={path}
+            resolvedTargetRef={buffer?.base.path}
+            cwd={cwd}
+            title={documentBasename(path, cwd)}
+          />,
+          fileActions,
         )}
       {(error || draftError) && (
         <p className="document-error" role="alert">

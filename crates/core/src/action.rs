@@ -1097,6 +1097,9 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 state.agent.forget_wake_failure(&id);
                 thread
             };
+            if let Err(error) = crate::artifact_shares::revoke_thread_shares(core, &id) {
+                tracing::warn!(thread = %id, error = %format!("{error:#}"), "revoking artifact shares for deleted thread");
+            }
             crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
             crate::needs_human::emit(core)?;
             crate::purge::spawn(core);
@@ -1228,6 +1231,9 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 crate::modules::validate_thread_flag(core, Some(&existing), &flag, enabled)?;
                 store.set_flag(&id, &flag, enabled)?
             };
+            if enabled && crate::artifact_shares::is_thread_blocked_for_sharing(&thread) {
+                crate::artifact_shares::revoke_thread_shares(core, &id)?;
+            }
             crate::warps::emit_thread(core, &thread)?;
             json!(thread)
         }

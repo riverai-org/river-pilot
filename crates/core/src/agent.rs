@@ -68,6 +68,10 @@ pub(crate) struct TurnShape {
     /// The model's `Steering`; a change to `steering.toml` starts a new
     /// session at the thread's next turn.
     sampling_steer: river_pilot_harness::SamplingSteer,
+    /// Active automatic-compaction trigger cap (`compaction_max_tokens`);
+    /// becoming persistent or editing `compaction.toml` starts a new session
+    /// at the thread's next turn.
+    compaction_max_tokens: Option<u64>,
 }
 
 impl TurnShape {
@@ -93,6 +97,7 @@ impl TurnShape {
             } else {
                 &thread.model
             }),
+            compaction_max_tokens: compaction_max_tokens(thread, &config.compaction),
         }
     }
 
@@ -1438,8 +1443,7 @@ impl Agent {
                 .filter(|_| !restricted)
                 .map(|source| (thread.id.as_str(), source.thread_id.as_str())),
         );
-        let (compaction_keep_tokens, compaction_keep_messages) =
-            compaction_keep(thread, &config.harness);
+        let budget = compaction_budget(thread, window, config);
         let settings = Settings {
             thread_id: thread.id.clone(),
             cwd: PathBuf::from(&thread.cwd),
@@ -1450,10 +1454,11 @@ impl Agent {
             scratchpad: thread.scratchpad.clone(),
             global_agents_md: Some(crate::user_context::agents_md()),
             window,
-            compaction_threshold: config.harness.compaction_threshold,
-            compaction_keep_tokens,
-            compaction_keep_messages,
-            reserved_output_tokens: config.harness.reserved_output_tokens,
+            compaction_threshold: budget.threshold,
+            compaction_max_tokens: budget.max_trigger_tokens,
+            compaction_keep_tokens: budget.keep_tokens,
+            compaction_keep_messages: budget.keep_messages,
+            reserved_output_tokens: budget.reserved_output_tokens,
             grace: config.grace(&model),
             wake_during_grace: config.wakes_during_grace(&model),
             slurp: Duration::from_millis(config.harness.slurp_ms),
@@ -1511,8 +1516,7 @@ impl Agent {
             serper: search.serper,
         });
         let (events_tx, events_rx) = mpsc::channel(512);
-        let trigger = ((window as f64 * settings.compaction_threshold) as u64)
-            .saturating_sub(settings.reserved_output_tokens);
+        let trigger = settings.compaction_budget().trigger();
         let runtime = core.runtime();
         let entered = runtime.enter();
         let handle =
@@ -2184,14 +2188,27 @@ impl Agent {
     /// allowed its rule for the rest of `thread_id`. A thread row that
     /// cannot be read allows nothing.
     pub async fn tool_approval(&self, core: &Core, thread_id: &str, request: Approval) -> bool {
+        if request.tool == crate::tools::SHARE_ARTIFACT
+            && !crate::artifact_shares::has_providers_for(core)
+        {
+            return false;
+        }
         let reason = ApprovalRule::of(request.class);
         if granted(core, thread_id, reason) {
             return true;
         }
+        let arguments = if request.class == river_pilot_harness::Class::Share
+            && request.tool == crate::tools::SHARE_ARTIFACT
+        {
+            crate::artifact_shares::enrich_approval_arguments(core, thread_id, request.arguments)
+                .await
+        } else {
+            request.arguments
+        };
         let text = format!(
             "{}\n{}",
             request.tool,
-            serde_json::to_string_pretty(&request.arguments).unwrap_or_default()
+            serde_json::to_string_pretty(&arguments).unwrap_or_default()
         );
         self.approval(core, thread_id, &request.id, text, reason)
             .await
@@ -2892,6 +2909,37 @@ pub fn compaction_keep(thread: &Thread, harness: &crate::config::Harness) -> (u6
     }
 }
 
+/// Persistent threads keep their durable state in the scratchpad, so automatic
+/// compaction caps their trigger token count instead of waiting for a large
+/// context window to fill.
+pub fn compaction_max_tokens(
+    thread: &Thread,
+    compaction: &crate::config::Compaction,
+) -> Option<u64> {
+    thread
+        .persistent
+        .is_some()
+        .then(|| compaction.persistent_max_tokens())
+        .flatten()
+}
+
+/// Compaction budget for `thread` at context `window`.
+pub fn compaction_budget(
+    thread: &Thread,
+    window: u64,
+    config: &crate::config::Config,
+) -> river_pilot_harness::compaction::Budget {
+    let (keep_tokens, keep_messages) = compaction_keep(thread, &config.harness);
+    river_pilot_harness::compaction::Budget {
+        window,
+        threshold: config.harness.compaction_threshold,
+        reserved_output_tokens: config.harness.reserved_output_tokens,
+        keep_tokens,
+        keep_messages,
+        max_trigger_tokens: compaction_max_tokens(thread, &config.compaction),
+    }
+}
+
 struct RiverPilotHost {
     core: Core,
     agent: std::sync::Weak<Agent>,
@@ -3128,6 +3176,24 @@ impl Host for RiverPilotHost {
         if self.rich_html_briefs {
             crate::tools::apply_rich_html_brief_descriptions(&mut specs);
         }
+        // Align `share_artifact` with this `Core`'s configured providers (honoring both
+        // registered extension modules and per-`Core` test provider overrides).
+        let restrict_builtins = self
+            .session_profile
+            .as_ref()
+            .and_then(|p| p.allowed_builtin_tools.as_ref())
+            .is_some();
+        if !self.published && !self.memory_agent && !restrict_builtins {
+            if crate::artifact_shares::has_providers_for(&self.core) {
+                if !specs.iter().any(|s| s.name == crate::tools::SHARE_ARTIFACT)
+                    && let Some(share_spec) = crate::tools::share_artifact_spec()
+                {
+                    specs.push(share_spec);
+                }
+            } else {
+                specs.retain(|s| s.name != crate::tools::SHARE_ARTIFACT);
+            }
+        }
         specs
     }
 
@@ -3249,6 +3315,17 @@ impl Host for RiverPilotHost {
             }),
         )
     }
+
+    fn tool_unavailable(&self, name: &str) -> Option<String> {
+        tool_unavailable_reason(&self.core, name)
+    }
+}
+
+pub(crate) fn tool_unavailable_reason(core: &Core, name: &str) -> Option<String> {
+    if name == crate::tools::SHARE_ARTIFACT && !crate::artifact_shares::has_providers_for(core) {
+        return Some("No share provider is configured".to_owned());
+    }
+    None
 }
 
 #[derive(Default)]

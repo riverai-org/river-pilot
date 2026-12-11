@@ -996,7 +996,8 @@ impl Store {
 
     pub fn save_thread(&self, thread: &Thread) -> Result<()> {
         let now_flagged = !thread.flags.is_empty();
-        crate::store::atomically_conn(&self.conn, "save_thread", |conn| {
+        let blocked_for_sharing = crate::artifact_shares::is_thread_blocked_for_sharing(thread);
+        let revoked_shares = crate::store::atomically_conn(&self.conn, "save_thread", |conn| {
             self.writable(&thread.id)?;
             // Preserve one-way `privacy_locked` and its locked model if a stale
             // snapshot attempts to clear `privacy_locked` after an overflow,
@@ -1028,9 +1029,21 @@ impl Store {
                 "UPDATE threads SET body=?2 WHERE id=?1",
                 params![thread.id, body],
             )?;
-            crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)
+            let marked = if blocked_for_sharing {
+                crate::artifact_shares::mark_thread_shares_pending_revoke_conn(conn, &thread.id)?
+            } else {
+                0
+            };
+            crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)?;
+            if marked > 0 {
+                crate::store::sync_flag_schema_version_conn(conn)?;
+            }
+            Ok(marked)
         })?;
         crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
+        if revoked_shares > 0 {
+            self.queue_share_revoke_notify(&thread.id);
+        }
         Ok(())
     }
 
@@ -2622,7 +2635,14 @@ impl Store {
         if changed && self.owns(&thread) {
             thread.rev += 1;
         }
-        self.save_thread(&thread)?;
+        if self.conn.is_autocommit()
+            && crate::artifact_shares::is_thread_blocked_for_sharing(&thread)
+            && crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(&self.conn, id)?
+        {
+            self.with_durable_commit(|store| store.save_thread(&thread))?;
+        } else {
+            self.save_thread(&thread)?;
+        }
         if changed {
             self.journal(
                 id,

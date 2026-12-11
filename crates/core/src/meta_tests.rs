@@ -172,6 +172,7 @@ fn meta_reasoning_survives_store_reopen_and_recent_turn_compaction() -> Result<(
             reserved_output_tokens: 20_000,
             keep_tokens: 1,
             keep_messages: 1,
+            max_trigger_tokens: None,
         },
     )
     .unwrap();
@@ -301,6 +302,7 @@ async fn meta_live_tool_loop_cache_persistence_and_compaction() -> Result<()> {
                     reserved_output_tokens: 20_000,
                     keep_tokens: 1,
                     keep_messages: 1,
+                    max_trigger_tokens: None,
                 },
             )
             .context("fixture history must be large enough to compact")?;

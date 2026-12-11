@@ -35,6 +35,9 @@ pub mod api_keys;
 pub mod app;
 #[cfg(test)]
 mod approval_grant_tests;
+pub mod artifact_shares;
+#[cfg(test)]
+mod artifact_shares_tests;
 pub mod badge;
 #[cfg(test)]
 mod big_host_load_tests;

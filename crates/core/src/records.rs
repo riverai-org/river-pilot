@@ -1903,20 +1903,41 @@ impl Store {
                 }
             }
         }
-        let tx = self.conn.transaction()?;
-        tx.execute("INSERT INTO artifacts VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,owner,artifact.to_string()])?;
-        if artifact["trashed"] == true {
-            tx.execute("UPDATE threads SET body=json_set(body,'$.document','') WHERE id=?1 AND json_extract(body,'$.document')=?2", params![owner,format!("artifact:{id}")])?;
+        let write_artifact = |store: &mut Self| -> Result<usize> {
+            let tx = store.conn.transaction()?;
+            tx.execute("INSERT INTO artifacts VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,owner,artifact.to_string()])?;
+            let mut revoked_shares = 0usize;
+            if artifact["trashed"] == true {
+                tx.execute("UPDATE threads SET body=json_set(body,'$.document','') WHERE id=?1 AND json_extract(body,'$.document')=?2", params![owner,format!("artifact:{id}")])?;
+                revoked_shares =
+                    crate::artifact_shares::mark_target_shares_pending_revoke_conn(&tx, kind, &id)?;
+                if revoked_shares > 0 {
+                    crate::store::sync_flag_schema_version_conn(&tx)?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO artifact_revisions VALUES(?1,?2,?3)",
+                params![id, revision, artifact.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'artifact',?2,?3)",
+                params![owner, format!("{title}: {summary}"), artifact.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(revoked_shares)
+        };
+        let revoked_shares = if self.conn.is_autocommit()
+            && artifact["trashed"] == true
+            && crate::artifact_shares::target_has_active_or_in_flight_shares_conn(
+                &self.conn, kind, &id,
+            )? {
+            self.with_durable_commit(write_artifact)?
+        } else {
+            write_artifact(self)?
+        };
+        if revoked_shares > 0 {
+            self.queue_target_share_revoke_notify(kind, &id);
         }
-        tx.execute(
-            "INSERT INTO artifact_revisions VALUES(?1,?2,?3)",
-            params![id, revision, artifact.to_string()],
-        )?;
-        tx.execute(
-            "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'artifact',?2,?3)",
-            params![owner, format!("{title}: {summary}"), artifact.to_string()],
-        )?;
-        tx.commit()?;
         Ok(artifact)
     }
 

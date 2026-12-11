@@ -34,6 +34,11 @@ export const SETTINGS_INDEX = [
   { page: 'hosts', label: 'Hosts', groups: [], also: 'connections' },
   { page: 'phones', label: 'Phones', groups: [], also: 'connections' },
   {
+    page: 'sharing',
+    label: 'Sharing',
+    groups: ['Active Shares'],
+  },
+  {
     page: 'privacy',
     label: 'Privacy',
     groups: [

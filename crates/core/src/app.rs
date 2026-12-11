@@ -70,6 +70,7 @@ pub struct State {
     pub(crate) previews: crate::next_message::Previews,
     pub watcher: Mutex<Option<crate::config::ConfigWatcher>>,
     pub files: crate::files::Files,
+    pub shares: crate::artifact_shares::Shares,
     pub root: PathBuf,
     /// The app bundle's resources; `daemon/` holds the `river-pilot-daemon` binaries.
     pub resource_dir: PathBuf,
@@ -221,6 +222,7 @@ impl State {
             config: crate::store_lock::TimedMutex::new(config),
             watcher: Mutex::new(None),
             files: crate::files::Files::default(),
+            shares: crate::artifact_shares::Shares::default(),
             root: install.root,
             resource_dir: install.resource_dir,
             system_config_dir: install.system_config_dir,
@@ -478,6 +480,12 @@ impl Core {
                     if withdraw {
                         crate::errors::withdraw_account(&core, account);
                     }
+                    if ready {
+                        let shares_core = core.clone();
+                        core.runtime().spawn(async move {
+                            crate::artifact_shares::notify_providers_changed(&shares_core);
+                        });
+                    }
                     crate::providers::sync_session_source(&core, account, || {
                         match core.state.sign_ins.get(account) {
                             Ok(session) => session.source_revision(),
@@ -492,6 +500,7 @@ impl Core {
                 }
                 linked.own_changed(account);
             }));
+        crate::artifact_shares::register_active_core(&core);
         core
     }
 
@@ -604,6 +613,7 @@ pub fn start(core: &Core) {
     crate::gateway::start(core);
     crate::remote_control::start(core);
     crate::modules::on_core_start(core);
+    crate::artifact_shares::start(core);
     crate::keep_awake::refresh(core);
     crate::process::start(core);
     // The Linux daemon's installer follows this host's update setting, also

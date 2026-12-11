@@ -33,6 +33,7 @@ import './dock.css';
 import './decisionDock.css';
 import './sidebar-focus.css';
 import './themes.css';
+import './share.css';
 import './sortie.css';
 import './userthemes.css';
 

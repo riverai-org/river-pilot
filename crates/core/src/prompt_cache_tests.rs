@@ -499,6 +499,7 @@ fn settings(cwd: &Path) -> Settings {
         global_agents_md: None,
         window: 0,
         compaction_threshold: 0.0,
+        compaction_max_tokens: None,
         compaction_keep_tokens: 0,
         compaction_keep_messages: 1,
         reserved_output_tokens: 0,
@@ -1358,6 +1359,7 @@ fn compaction_preserves_tool_choice_only_for_open_weights_and_keeps_prefix_byte_
         reserved_output_tokens: 2_000,
         keep_tokens: 100,
         keep_messages: 1,
+        max_trigger_tokens: None,
     };
     let mut to_compact = turn_history;
     to_compact.push(Item::user_text("Please compact now."));

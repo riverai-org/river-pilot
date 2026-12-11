@@ -304,3 +304,281 @@ async fn a_queue_send_to_a_delegating_thread_is_delivered_at_once() -> Result<()
     core.state.agent.shutdown();
     Ok(())
 }
+
+/// Every WAL commit during `queue::submit_as` for a user steer send — including
+/// `Status::Delegating` promotion and `RequestOrigin::PageReply` — must already
+/// carry `steer == true` (and `PageReply`'s structured `page` payload) when
+/// observed by a concurrent `core.state.reader` / `sync::replica` snapshot.
+#[tokio::test]
+async fn concurrent_reader_never_observes_steer_send_without_steer_flag_or_page_reply() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let (model, _requests) = hanging_model()?;
+    let id = create(&mut Store::open(root.path())?, "Atomic Steer")?;
+    let core = core_with_model(root.path(), &model.url)?;
+    // Keep the thread busy so the steer rows remain in `queued_messages` across
+    // all commits without needing a real session turn to run.
+    core.state
+        .store
+        .lock()
+        .event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
+
+    let observed = std::sync::Arc::new(parking_lot::Mutex::new(
+        Vec::<(String, bool, bool, bool)>::new(),
+    ));
+    let replica_seen_unsteered = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    {
+        let mut store = core.state.store.lock();
+        let state_arc = core.state.clone();
+        let thread_id = id.clone();
+        let observed = observed.clone();
+        let replica_seen_unsteered = replica_seen_unsteered.clone();
+        store.conn.wal_hook(Some(
+            move |_: &mut rusqlite::hooks::Wal, _: i32| {
+                let reader = state_arc.reader.lock();
+                if let Ok(queued) = reader.queued(Some(&thread_id)) {
+                    for msg in queued {
+                        let has_page = matches!(
+                            msg.message,
+                            Some(crate::message::Message::Text { page: Some(_), .. })
+                        );
+                        let typed: bool = reader
+                            .conn
+                            .query_row(
+                                "SELECT coalesce(json_extract(body,'$.typed'),0) FROM requests WHERE id=?1",
+                                [&msg.id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(false);
+                        observed.lock().push((msg.id.clone(), msg.steer, has_page, typed));
+                    }
+                }
+                if let Ok(reply) = crate::sync::replica(
+                    &reader,
+                    &crate::sync::ReplicaArgs {
+                        full: true,
+                        ..Default::default()
+                    },
+                ) && let Some(entries) = reply["entries"].as_array()
+                {
+                    for entry in entries {
+                        if entry["tbl"] == "queued"
+                            && entry["thread"] == thread_id
+                            && entry["row"]["steer"].as_bool() != Some(true)
+                            && let Some(mid) = entry["key"].as_str()
+                        {
+                            replica_seen_unsteered.lock().push(mid.to_owned());
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ))?;
+    }
+
+    // 1. Plain user steer send on a busy thread.
+    let steer_id = uuid::Uuid::new_v4().to_string();
+    let (_, handle1) = crate::queue::submit_as(
+        &core,
+        &id,
+        "steer-one".into(),
+        Vec::new(),
+        Vec::new(),
+        Delivery::Steer,
+        crate::queue::RequestOrigin::Send {
+            request: Some(steer_id.clone()),
+            from: None,
+        },
+        true,
+        core.state.agent.epochs(&id),
+    )?;
+    let _ = handle1.await;
+
+    // 2. PageReply sent as steer: both `steer: true` and `message.page: Some(_)`
+    //    must be present on the very first committed snapshot.
+    let page_id = uuid::Uuid::new_v4().to_string();
+    let page = crate::message::PageReply {
+        host: None,
+        path: "briefs/report.html".into(),
+        sha256: "a".repeat(64),
+        text: "page-steer".into(),
+        data: Some(json!({"ok": true})),
+        reviewed: false,
+    };
+    let (_, handle2) = crate::queue::submit_as(
+        &core,
+        &id,
+        "page-steer".into(),
+        Vec::new(),
+        Vec::new(),
+        Delivery::Steer,
+        crate::queue::RequestOrigin::PageReply {
+            request: Some(page_id.clone()),
+            page,
+        },
+        true,
+        core.state.agent.epochs(&id),
+    )?;
+    let _ = handle2.await;
+
+    // 3. Delegating thread promotes a user `Delivery::Queue` send to `Steer`.
+    core.state
+        .store
+        .lock()
+        .event(&json!({"kind":"status","threadId":id,"status":"delegating","turn":false}))?;
+    let delegating_id = uuid::Uuid::new_v4().to_string();
+    let (_, handle3) = crate::queue::submit_as(
+        &core,
+        &id,
+        "delegating-send".into(),
+        Vec::new(),
+        Vec::new(),
+        Delivery::Queue,
+        crate::queue::RequestOrigin::Send {
+            request: Some(delegating_id.clone()),
+            from: None,
+        },
+        true,
+        core.state.agent.epochs(&id),
+    )?;
+    let _ = handle3.await;
+
+    core.state
+        .store
+        .lock()
+        .conn
+        .wal_hook(None::<fn(&mut rusqlite::hooks::Wal, i32) -> rusqlite::Result<()>>)?;
+
+    let snapshots = observed.lock().clone();
+    for expected_id in [&steer_id, &page_id, &delegating_id] {
+        let rows_for_id: Vec<_> = snapshots
+            .iter()
+            .filter(|(mid, _, _, _)| mid == expected_id)
+            .collect();
+        assert!(
+            !rows_for_id.is_empty(),
+            "wal_hook must observe at least one committed snapshot containing {expected_id}"
+        );
+        for &(_, steer, _, typed) in &rows_for_id {
+            assert!(
+                steer,
+                "concurrent reader observed {expected_id} committed with steer=false: {rows_for_id:?}"
+            );
+            assert!(
+                typed,
+                "concurrent reader observed {expected_id} committed with typed=false: {rows_for_id:?}"
+            );
+        }
+    }
+    let page_rows: Vec<_> = snapshots
+        .iter()
+        .filter(|(mid, _, _, _)| mid == &page_id)
+        .collect();
+    for &(_, _, has_page, _) in &page_rows {
+        assert!(
+            has_page,
+            "concurrent reader observed PageReply {page_id} committed without page payload: {page_rows:?}"
+        );
+    }
+    assert!(
+        replica_seen_unsteered.lock().is_empty(),
+        "sync::replica observed steer sends without steer=true: {:?}",
+        *replica_seen_unsteered.lock()
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// If the process crashes immediately after the first SQLite commit of a user
+/// `Delivery::Steer` send, reopening the store from that exact DB+WAL snapshot
+/// must recover the row with `steer == true`, never persisted as a non-steer
+/// queued send.
+#[tokio::test]
+async fn reopened_store_after_first_commit_of_steer_send_preserves_steer_flag() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let crash_dir = tempfile::tempdir()?;
+    let (model, _requests) = hanging_model()?;
+    let id = create(&mut Store::open(root.path())?, "Crash Steer")?;
+    let core = core_with_model(root.path(), &model.url)?;
+    core.state
+        .store
+        .lock()
+        .event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
+
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let captured = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut store = core.state.store.lock();
+        let state_arc = core.state.clone();
+        let thread_id = id.clone();
+        let target_id = req_id.clone();
+        let src_dir = root.path().to_path_buf();
+        let dst_dir = crash_dir.path().to_path_buf();
+        let captured = captured.clone();
+        store
+            .conn
+            .wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _: i32| {
+                if captured.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let present = state_arc
+                    .reader
+                    .lock()
+                    .queued(Some(&thread_id))
+                    .map(|rows| rows.iter().any(|m| m.id == target_id))
+                    .unwrap_or(false);
+                if present {
+                    for name in [
+                        "remote-control-host-id",
+                        "threads.sqlite",
+                        "threads.sqlite-wal",
+                    ] {
+                        let src = src_dir.join(name);
+                        if src.exists() {
+                            let _ = std::fs::copy(&src, dst_dir.join(name));
+                        }
+                    }
+                    captured.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }))?;
+    }
+
+    let (_, handle) = crate::queue::submit_as(
+        &core,
+        &id,
+        "crash-after-commit-1".into(),
+        Vec::new(),
+        Vec::new(),
+        Delivery::Steer,
+        crate::queue::RequestOrigin::Send {
+            request: Some(req_id.clone()),
+            from: None,
+        },
+        true,
+        core.state.agent.epochs(&id),
+    )?;
+    let _ = handle.await;
+    core.state
+        .store
+        .lock()
+        .conn
+        .wal_hook(None::<fn(&mut rusqlite::hooks::Wal, i32) -> rusqlite::Result<()>>)?;
+    assert!(
+        captured.load(Ordering::SeqCst),
+        "wal_hook must snapshot DB+WAL at the first commit containing {req_id}"
+    );
+
+    let reopened = Store::open(crash_dir.path())?;
+    let recovered = reopened
+        .queued(Some(&id))?
+        .into_iter()
+        .find(|m| m.id == req_id)
+        .expect("reopened store must hold the committed steer send");
+    assert!(
+        recovered.steer,
+        "reopened store after first commit lost steer=true: {recovered:?}"
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}

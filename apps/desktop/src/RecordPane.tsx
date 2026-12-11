@@ -1548,7 +1548,16 @@ export function RecordPane({
       (activeTab.kind === 'file' &&
         (/\.(md|markdown|html?)$/i.test(activeTab.path) || Boolean(activeTab.alternateHost)))),
   );
-  const hasDocumentActions = Boolean(hasViewActions || activeFile);
+  const activeThreadFileHost = thread ? (fileHost(thread) ?? null) : null;
+  const activeTabFileHost =
+    activeTab?.kind === 'file' && activeTab.host
+      ? (fileHost({ host: activeTab.host }) ?? null)
+      : null;
+  const activeFileRoutable =
+    activeTab?.kind === 'file' &&
+    (activeTabFileHost === null || (Boolean(thread) && activeTabFileHost === activeThreadFileHost));
+  const activeFileCanShare = activeFileRoutable;
+  const hasDocumentActions = Boolean(hasViewActions || activeFile || activeFileCanShare);
   // Automatically mark a brief read only once its body is loaded at the current revision and visible.
   useEffect(() => {
     if (!visible || !activeBriefLoaded || activeBriefLoaded.kind !== 'brief') return;
@@ -3181,6 +3190,10 @@ export function RecordPane({
           )}
           {tabs.map((tab) => {
             const inlineBriefId = tab.kind === 'briefs' ? tab.briefId : undefined;
+            const tabFileSameHost =
+              tab.kind === 'file' &&
+              Boolean(thread) &&
+              (tab.host ? (fileHost({ host: tab.host }) ?? null) : null) === activeThreadFileHost;
             const planEntry =
               tab.kind === 'plan'
                 ? openPlans.plan(tab.artifactId)
@@ -3392,6 +3405,7 @@ export function RecordPane({
                               commands={commandsFor(tab.id)}
                               viewActions={workspace.active === tab.id ? briefView : null}
                               documentActions={workspace.active === tab.id ? briefView : null}
+                              hideShare
                               active={visible && workspace.active === tab.id}
                               changed={(dirty) => editorChanged(tab.id, dirty)}
                               view={(path) => void view(path, owner).catch(fail)}
@@ -3601,6 +3615,7 @@ export function RecordPane({
                                   ? briefView
                                   : documentIcons
                             }
+                            hideShare={isBriefTab}
                             active={visible && workspace.active === tab.id}
                             changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
                             view={(path) => void view(path, owner).catch(fail)}
@@ -3716,6 +3731,8 @@ export function RecordPane({
                       path={tab.path}
                       viewActions={workspace.active === tab.id ? viewActions : null}
                       fileActions={workspace.active === tab.id ? documentIcons : null}
+                      threadId={tabFileSameHost ? thread?.id : undefined}
+                      threadFlags={tabFileSameHost ? thread?.flags : undefined}
                       openDocument={(path) =>
                         void view(path, thread, tab.cwd, tabMachine(tab)).catch(fail)
                       }

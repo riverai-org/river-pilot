@@ -1,0 +1,533 @@
+/*
+ * Artifact sharing trigger, visible Live indicator pill, share popover,
+ * approval share summary, and Settings → Sharing → Active Shares list.
+ * All colors derive strictly from theme tokens so light, dark, and custom
+ * user themes preserve contrast automatically.
+ */
+
+.share-trigger-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.share-trigger-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.share-trigger-button:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+.share-trigger-button.active {
+  color: var(--brief);
+  border-color: color-mix(in srgb, var(--brief) 35%, var(--border));
+  background: color-mix(in srgb, var(--brief) 10%, var(--canvas));
+}
+.share-trigger-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.share-trigger-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.share-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--success) 38%, transparent);
+  background: var(--success-bg);
+  color: var(--success);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  user-select: none;
+}
+button.share-live-pill {
+  cursor: pointer;
+}
+button.share-live-pill:hover {
+  border-color: var(--success);
+}
+.share-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+}
+
+.share-popover {
+  position: fixed;
+  z-index: 60;
+  width: 332px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--canvas);
+  color: var(--text);
+  box-shadow: 0 10px 30px var(--overlay);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+:root[data-theme='dark'] .share-popover {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--border) 75%, var(--control) 25%);
+}
+
+.share-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.share-popover-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.share-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  color: var(--muted);
+}
+.share-spinner {
+  width: 13px;
+  height: 13px;
+  border: 1.5px solid var(--border);
+  border-top-color: var(--muted);
+  border-radius: 50%;
+  flex: none;
+  animation: share-spin 0.7s linear infinite;
+}
+@keyframes share-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .share-spinner {
+    animation: none;
+  }
+}
+
+.share-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.share-field > span {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.share-field select,
+.share-field input[type='text'] {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+}
+.share-field select:focus-visible,
+.share-field input[type='text']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.share-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.share-provider-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.share-audience-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.share-audience-warning {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-weight: 600;
+}
+.share-audience-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--warning);
+}
+
+.share-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+.share-toggle input[type='checkbox'] {
+  margin-top: 2px;
+  flex: none;
+  accent-color: var(--accent);
+}
+.share-toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.share-toggle-label {
+  font-weight: 500;
+  color: var(--text);
+}
+.share-toggle-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.share-url-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.share-url-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.share-url-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+}
+.share-url-open:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.share-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+  border-radius: 7px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 11px;
+}
+.share-update-row button {
+  flex: none;
+}
+.active-share-main .share-paused-row {
+  margin-top: 4px;
+}
+
+.share-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.share-actions .primary {
+  width: 100%;
+  justify-content: center;
+}
+
+.share-setup-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.share-setup-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.share-setup-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.share-setup-label {
+  font-weight: 600;
+  color: var(--text);
+}
+.share-setup-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.share-revoke-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.share-revoke-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.share-revoke-button {
+  border: 1px solid color-mix(in srgb, var(--error) 45%, var(--border));
+  background: transparent;
+  color: var(--error);
+}
+.share-revoke-button:hover:not(:disabled) {
+  border-color: var(--error);
+  background: var(--error-bg);
+}
+.share-revoke-button:disabled {
+  opacity: 0.5;
+}
+.share-revoke-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.share-pending-revoke-note {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.share-status-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.share-error {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
+  background: var(--error-bg);
+  color: var(--error);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+/* Settings → Sharing → Active Shares */
+.active-shares-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.active-shares-providers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.active-shares-provider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.active-shares-provider-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.active-shares-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.active-share-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.active-share-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.active-share-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.active-share-title {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.active-share-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.active-share-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.active-shares-forget-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.active-shares-forget-confirm {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--error) 35%, var(--border));
+  border-radius: 8px;
+  background: var(--panel);
+}
+.active-shares-forget-warning {
+  margin: 0;
+  font-size: 12px;
+  color: var(--error);
+  line-height: 1.45;
+}
+.active-shares-forget-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.active-shares-forget-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.active-shares-forget-url {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  word-break: break-all;
+}
+.active-shares-forget-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Approval card structured share view */
+.approval-share dd {
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.approval-share-ref {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.approval-share-kind {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+}

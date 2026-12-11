@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use crate::{
     agent::{
-        Agent, CallTiming, RELEASE_AFTER, ViewedImage, compaction_keep, emit, next_rev,
-        persist_item, record_call, record_viewed_image, release_after, try_emit, ui_item, ui_items,
+        Agent, CallTiming, RELEASE_AFTER, ViewedImage, compaction_budget, compaction_keep, emit,
+        next_rev, persist_item, record_call, record_viewed_image, release_after, try_emit, ui_item,
+        ui_items,
     },
     app::{Core, Events, Install, NoopPlatform, State},
     config::Config,
@@ -504,6 +505,81 @@ fn a_persistent_thread_keeps_its_history_past_its_own_tick() -> Result<()> {
         crate::agent::TurnShape::of(&thread, &config),
         "becoming persistent starts a session with the longer wait"
     );
+    Ok(())
+}
+
+#[test]
+fn persistent_compaction_trigger_caps_large_windows_and_respects_overrides() -> Result<()> {
+    let (_root, store, id) = store()?;
+    let mut config = Config::default();
+    let mut thread = store.thread(&id)?;
+
+    // (a) Non-persistent 1M thread still compacts at 780k.
+    assert_eq!(
+        compaction_budget(&thread, 1_000_000, &config).trigger(),
+        780_000
+    );
+    let non_persistent_shape = crate::agent::TurnShape::of(&thread, &config);
+
+    // (b) Persistent 1M thread compacts at 180k (below 200k).
+    thread.persistent = Some(crate::model::Persistence::new(3600));
+    let persistent_1m = compaction_budget(&thread, 1_000_000, &config);
+    assert_eq!(persistent_1m.trigger(), 180_000);
+    assert!(persistent_1m.trigger() < 200_000);
+    assert!(persistent_1m.trigger() > persistent_1m.keep_tokens);
+
+    // (c) Persistent smaller-window threads keep their 0.8 * window - reserved trigger.
+    let persistent_200k = compaction_budget(&thread, 200_000, &config);
+    assert_eq!(persistent_200k.trigger(), 140_000);
+    let persistent_128k = compaction_budget(&thread, 128_000, &config);
+    assert_eq!(persistent_128k.trigger(), 82_400);
+    assert!(persistent_128k.trigger() > persistent_128k.keep_tokens);
+    let persistent_32k = compaction_budget(&thread, 32_000, &config);
+    assert_eq!(persistent_32k.trigger(), 5_600);
+    assert!(persistent_32k.trigger() > persistent_32k.keep_tokens);
+
+    // (d) Explicit config overrides apply to persistent threads and restart only their sessions.
+    let persistent_shape = crate::agent::TurnShape::of(&thread, &config);
+    config.compaction.persistent_compaction_max_tokens = Some(250_000);
+    assert_eq!(
+        compaction_budget(&thread, 1_000_000, &config).trigger(),
+        250_000
+    );
+    assert_ne!(
+        persistent_shape,
+        crate::agent::TurnShape::of(&thread, &config),
+        "changing the cap starts a fresh session for persistent threads"
+    );
+
+    // Non-persistent threads are unaffected by compaction.toml overrides.
+    thread.persistent = None;
+    assert_eq!(
+        compaction_budget(&thread, 1_000_000, &config).trigger(),
+        780_000
+    );
+    assert_eq!(
+        non_persistent_shape,
+        crate::agent::TurnShape::of(&thread, &config),
+        "changing persistent cap does not restart non-persistent threads"
+    );
+
+    // Some(0) and None disable the cap.
+    thread.persistent = Some(crate::model::Persistence::new(3600));
+    config.compaction.persistent_compaction_max_tokens = Some(0);
+    assert_eq!(
+        compaction_budget(&thread, 1_000_000, &config).trigger(),
+        780_000
+    );
+    config.compaction.persistent_compaction_max_tokens = None;
+    assert_eq!(
+        compaction_budget(&thread, 1_000_000, &config).trigger(),
+        780_000
+    );
+
+    // A cap set below keep_tokens stays strictly above keep_tokens.
+    config.compaction.persistent_compaction_max_tokens = Some(1_000);
+    let tiny = compaction_budget(&thread, 1_000_000, &config);
+    assert_eq!(tiny.trigger(), tiny.keep_tokens + 1);
     Ok(())
 }
 

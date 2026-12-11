@@ -641,6 +641,13 @@ pub const DEFINITIONS: &[Definition] = &[
         schema: schema::<crate::web_search::Args>,
     },
     Definition {
+        name: SHARE_ARTIFACT,
+        operation: SHARE_ARTIFACT,
+        description: "Share a workspace file, brief, or plan through a configured share provider, list this thread's shares, or revoke an active share. op=publish always prompts the user for explicit approval before uploading any bytes, and refuses private or restricted threads, protected credential or configuration directories, and artifacts referencing withheld threads. op=list returns shares for this thread; op=revoke stops live-sync and revokes a share belonging to this thread.",
+        class: Class::Share,
+        schema: schema::<crate::artifact_shares::ShareArtifactArgs>,
+    },
+    Definition {
         name: "ui",
         operation: "ui",
         description: "Drive the River Pilot UI for this thread: open a document in the workspace pane, change mode, placement, hold, or title. Retiring yourself schedules retirement after your final reply; finish delegated work first. A delegated child also waits for parent acceptance. New requests, Stop, or a failed turn cancel pending retirement. Input is one action object.",
@@ -648,6 +655,9 @@ pub const DEFINITIONS: &[Definition] = &[
         schema: schema::<crate::action::AgentAction>,
     },
 ];
+
+/// Built-in agent tool for publishing, listing, and revoking artifact shares (`crate::artifact_shares`).
+pub const SHARE_ARTIFACT: &str = "share_artifact";
 
 /// Offered to threads on a host with Xcode (macOS) or the Android SDK (`simulator::tool::available`).
 pub const SIMULATOR: &str = "simulator";
@@ -775,6 +785,7 @@ pub fn specs(
         .filter(|d| warp_styling || ![STYLE_WARP, STYLE_THREAD].contains(&d.name))
         .filter(|d| daily || d.name != DAILY)
         .filter(|d| d.name != SIMULATOR || crate::simulator::tool::available())
+        .filter(|d| d.name != SHARE_ARTIFACT || crate::artifact_shares::has_providers())
         .filter(|d| memory.consume || d.name != RECALL)
         .filter(|d| memory.capture || ![REMEMBER, FORGET].contains(&d.name))
         .filter(|d| delegate || d.name != STATE)
@@ -803,6 +814,10 @@ pub(crate) fn specs_named(names: &[String]) -> Vec<Spec> {
         .filter(|d| names.iter().any(|name| name == d.name))
         .map(spec)
         .collect()
+}
+
+pub(crate) fn share_artifact_spec() -> Option<Spec> {
+    definitions().find(|d| d.name == SHARE_ARTIFACT).map(spec)
 }
 
 fn spec(d: &Definition) -> Spec {

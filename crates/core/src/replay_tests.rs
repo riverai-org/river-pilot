@@ -122,6 +122,10 @@ const ADDED_SAFE: [&str; 5] = [
     "extension_metadata",
 ];
 
+/// Workflow operations added since every method declared its replay, which no
+/// earlier daemon answered; each only reads, so each is safe.
+const ADDED_WORKFLOW_SAFE: [&str; 2] = ["share_providers", "share_list"];
+
 /// The variant names serde knows for an enum tagged by `tag`, from the
 /// error naming them when it meets one it does not know.
 fn variants<T: serde::de::DeserializeOwned>(tag: &str) -> BTreeSet<String> {
@@ -499,7 +503,14 @@ fn every_request_replays_as_it_did_but_methods_that_only_read() {
         .map(|(method, _)| *method)
         .filter(|method| NOW_SAFE.contains(method) || ADDED_SAFE.contains(method))
         .collect();
-    expected.extend(["no_such_method", "no_such_operation"]);
+    expected.push("no_such_method");
+    expected.extend(
+        crate::workflow::REPLAY
+            .iter()
+            .map(|(operation, _)| *operation)
+            .filter(|operation| ADDED_WORKFLOW_SAFE.contains(operation)),
+    );
+    expected.push("no_such_operation");
     assert_eq!(changed, expected);
 }
 

@@ -3257,6 +3257,100 @@ fn find_overflow_target(
         .cloned()
 }
 
+fn patch_missing_sign_in(
+    current: &Config,
+    account: &str,
+    oauth: &crate::oauth::SignInConfig,
+) -> Option<Value> {
+    if current.sign_ins.contains_key(account) {
+        return None;
+    }
+    let mut sign_ins = current.sign_ins.clone();
+    sign_ins.insert(account.to_owned(), oauth.clone());
+    Some(json!({ "signIns": sign_ins }))
+}
+
+/// Resolves a built-in preset matching `account`.
+/// Returns `Ok(Some(oauth))` when the preset defines an `[oauth]` table, or
+/// `Ok(None)` for built-in sign-ins that need no `[signIns.<account>]` entry
+/// in `config.toml` (for example ChatGPT).
+fn resolve_builtin_sign_in(account: &str) -> Result<Option<crate::oauth::SignInConfig>> {
+    let preset = crate::provider::presets()
+        .iter()
+        .find(|preset| preset.sign_in == account)
+        .with_context(|| format!("Unknown built-in sign-in account: {account}"))?;
+    let Some(oauth) = preset.oauth.clone() else {
+        return Ok(None);
+    };
+    if let Some(vendor) = crate::oauth::left_out(&oauth) {
+        bail!("{}", crate::oauth::left_out_reason(vendor));
+    }
+    Ok(Some(oauth))
+}
+
+/// Atomically ensures a built-in OAuth `[signIns.<account>]` entry is present
+/// in `config.toml` under the config save lock without adding or modifying any
+/// `[[providers]]`, leaving model routing untouched.
+pub async fn ensure_sign_in(core: &Core, account: &str) -> Result<Value> {
+    ensure_sign_in_with(core, account, |build_patch| async move {
+        crate::config::patch_with(core, build_patch).await
+    })
+    .await
+}
+
+async fn ensure_sign_in_with<F, Fut>(core: &Core, account: &str, patch_config: F) -> Result<Value>
+where
+    F: FnOnce(Box<dyn FnOnce(&Config) -> Result<Option<Value>> + Send>) -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let account = account.trim();
+    anyhow::ensure!(!account.is_empty(), "Sign-in account name is required");
+    let oauth = match resolve_builtin_sign_in(account) {
+        Ok(Some(oauth)) => oauth,
+        Ok(None) => {
+            return Ok(json!({
+                "account": account,
+                "added": false,
+            }));
+        }
+        Err(err) => {
+            if core.state.config.lock().sign_ins.contains_key(account) {
+                return Ok(json!({
+                    "account": account,
+                    "added": false,
+                }));
+            }
+            return Err(err);
+        }
+    };
+    let account_owned = account.to_owned();
+    let added = patch_config(Box::new(move |current: &Config| {
+        Ok(patch_missing_sign_in(current, &account_owned, &oauth))
+    }))
+    .await?;
+    Ok(json!({
+        "account": account,
+        "added": added,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) async fn ensure_sign_in_at_for_test(
+    core: &Core,
+    config_path: &std::path::Path,
+    account: &str,
+) -> Result<Value> {
+    ensure_sign_in_with(core, account, |build_patch| async move {
+        let current = crate::config::load(config_path)?;
+        let Some(patch) = build_patch(&current)? else {
+            return Ok(false);
+        };
+        crate::config::patch_at(core, config_path, patch)?;
+        Ok(true)
+    })
+    .await
+}
+
 /// Atomically ensures a built-in OAuth `[wallet]` preset is present in
 /// `config.toml` under the config save lock so a UI click never overwrites
 /// concurrent provider edits with a stale window snapshot.
@@ -3284,12 +3378,7 @@ pub async fn ensure_wallet_preset(core: &Core, preset_id: &str) -> Result<Value>
             if let Some(account) = existing.account() {
                 resolved_account = account.to_owned();
             }
-            if current.sign_ins.contains_key(&resolved_account) {
-                return Ok(None);
-            }
-            let mut sign_ins = current.sign_ins.clone();
-            sign_ins.insert(resolved_account.clone(), oauth.clone());
-            return Ok(Some(json!({ "signIns": sign_ins })));
+            return Ok(patch_missing_sign_in(current, &resolved_account, &oauth));
         }
         let mut providers = current.providers.clone();
         let next_id = |existing: &[Provider], base: &str| {

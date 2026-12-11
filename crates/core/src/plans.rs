@@ -276,54 +276,77 @@ impl Store {
                 .map(|warp| warp.name)
         };
         let transfer = json!({"plan":input.plan,"from":owner,"to":id,"revision":plan["revision"],"itemId":request.id,"warp":thread.warp,"warpName":warp_name});
-        let tx = self.conn.transaction()?;
-        if let Some(warp) = new_warp {
-            tx.execute(
-                "INSERT INTO warps VALUES(?1,?2)",
-                params![warp.id, serde_json::to_string(&warp)?],
-            )?;
-            for member in &warp_family {
+        let run_tx = |store: &mut Self| -> Result<usize> {
+            let tx = store.conn.transaction()?;
+            if let Some(warp) = &new_warp {
                 tx.execute(
-                    "UPDATE threads SET body=json_set(body,'$.warp',?2) WHERE id=?1",
-                    params![member, warp.id],
+                    "INSERT INTO warps VALUES(?1,?2)",
+                    params![warp.id, serde_json::to_string(warp)?],
+                )?;
+                for member in &warp_family {
+                    tx.execute(
+                        "UPDATE threads SET body=json_set(body,'$.warp',?2) WHERE id=?1",
+                        params![member, warp.id],
+                    )?;
+                }
+            }
+            tx.execute("UPDATE threads SET body=json_set(body,'$.position',json_extract(body,'$.position')+1) WHERE json_extract(body,'$.placement')=?1 AND json_extract(body,'$.position')>=?2", params![serde_json::to_value(thread.placement)?.as_str(), thread.position])?;
+            tx.execute(
+                "INSERT INTO threads VALUES(?1,?2)",
+                params![id, serde_json::to_string(&thread)?],
+            )?;
+            tx.execute(
+                "INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)",
+                params![id, serde_json::to_string(&workspace)?],
+            )?;
+            tx.execute(
+                "UPDATE artifacts SET thread_id=?2,body=?3 WHERE id=?1",
+                params![input.plan, id, plan.to_string()],
+            )?;
+            let revoked_shares =
+                crate::artifact_shares::on_plan_delegated_conn(&tx, &input.plan, &thread)?;
+            tx.execute(
+                "INSERT INTO artifact_revisions VALUES(?1,?2,?3)",
+                params![input.plan, revision, plan.to_string()],
+            )?;
+            tx.execute("UPDATE threads SET body=json_set(body,'$.document','') WHERE id=?1 AND json_extract(body,'$.document')=?2", params![owner, thread.document])?;
+            for participant in [owner, &id] {
+                tx.execute(
+                    "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'plan_delegated',?2,?3)",
+                    params![participant, title, transfer.to_string()],
                 )?;
             }
-        }
-        tx.execute("UPDATE threads SET body=json_set(body,'$.position',json_extract(body,'$.position')+1) WHERE json_extract(body,'$.placement')=?1 AND json_extract(body,'$.position')>=?2", params![serde_json::to_value(thread.placement)?.as_str(), thread.position])?;
-        tx.execute(
-            "INSERT INTO threads VALUES(?1,?2)",
-            params![id, serde_json::to_string(&thread)?],
-        )?;
-        tx.execute(
-            "INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)",
-            params![id, serde_json::to_string(&workspace)?],
-        )?;
-        tx.execute(
-            "UPDATE artifacts SET thread_id=?2,body=?3 WHERE id=?1",
-            params![input.plan, id, plan.to_string()],
-        )?;
-        tx.execute(
-            "INSERT INTO artifact_revisions VALUES(?1,?2,?3)",
-            params![input.plan, revision, plan.to_string()],
-        )?;
-        tx.execute("UPDATE threads SET body=json_set(body,'$.document','') WHERE id=?1 AND json_extract(body,'$.document')=?2", params![owner, thread.document])?;
-        for participant in [owner, &id] {
             tx.execute(
-                "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'plan_delegated',?2,?3)",
-                params![participant, title, transfer.to_string()],
+                "INSERT INTO queued_messages VALUES(?1,?2,?3)",
+                params![message.id, id, serde_json::to_string(&message)?],
             )?;
-        }
-        tx.execute(
-            "INSERT INTO queued_messages VALUES(?1,?2,?3)",
-            params![message.id, id, serde_json::to_string(&message)?],
-        )?;
-        tx.execute(
-            "INSERT INTO requests VALUES(?1,?2,?3)",
-            params![request.id, id, serde_json::to_string(&request)?],
-        )?;
-        crate::store::sync_flag_schema_version_for_change(&tx, false, !thread.flags.is_empty())?;
-        tx.commit()?;
+            tx.execute(
+                "INSERT INTO requests VALUES(?1,?2,?3)",
+                params![request.id, id, serde_json::to_string(&request)?],
+            )?;
+            crate::store::sync_flag_schema_version_for_change(
+                &tx,
+                false,
+                !thread.flags.is_empty(),
+            )?;
+            tx.commit()?;
+            Ok(revoked_shares)
+        };
+        let revoked_shares = if self.conn.is_autocommit()
+            && crate::artifact_shares::is_thread_blocked_for_sharing(&thread)
+            && crate::artifact_shares::target_has_active_or_in_flight_shares_conn(
+                &self.conn,
+                "plan",
+                &input.plan,
+            )? {
+            self.with_durable_commit(run_tx)?
+        } else {
+            run_tx(self)?
+        };
         crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
+        if revoked_shares > 0 {
+            self.queue_share_revoke_notify(&thread.id);
+        }
         Ok(json!({"thread":thread,"plan":plan,"requestId":request.id}))
     }
 

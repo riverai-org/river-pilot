@@ -168,6 +168,22 @@ pub fn submit(
     )
 }
 
+/// Fields written atomically into the initial `queued_messages`, `requests`,
+/// and `threads` rows inside `Store::enqueue_request_with` so concurrent
+/// SQLite readers and crash recovery never observe a half-populated row (for
+/// example, a user `Delivery::Steer` send committed with `steer: false`).
+#[derive(Default)]
+struct EnqueueFields {
+    scheduled: bool,
+    steer: bool,
+    typed: bool,
+    joined: bool,
+    resume: bool,
+    typed_to: bool,
+    interrupted_at: Option<String>,
+    message: Option<crate::message::Message>,
+}
+
 /// As `submit`, from an action someone took: `by_user` when the user took
 /// it themself (`Actor::for_user`), whose delivery carries along a steer
 /// they are editing again (`claim_steer`). Any other request, `submit`'s,
@@ -219,7 +235,15 @@ pub(crate) fn submit_as(
     let (message, dismissed_alerts, pick) = {
         let mut store = state.store.lock();
         store.writable(id)?;
-        let (mut message, mut dismissed_alerts) = match origin {
+        let status = store.thread(id)?.status;
+        // Decided on the delivery the user chose: Send after turn asks for a
+        // turn of its own even where a delegating thread takes it at once.
+        let joins = from_user && delivery == Delivery::Steer && status.busy();
+        if status == Status::Delegating && from_user {
+            delivery = Delivery::Steer;
+        }
+        let steer = from_user && delivery == Delivery::Steer;
+        let (message, mut dismissed_alerts) = match origin {
             RequestOrigin::Resume { request } => {
                 let (message, alerts) = store.enqueue_resume(id, request)?;
                 // The recovery already recorded for this interruption and
@@ -253,18 +277,19 @@ pub(crate) fn submit_as(
                         core.runtime().spawn(async { Ok(()) }),
                     ));
                 }
-                let (mut message, alerts) = store.enqueue_request(
+                store.enqueue_request_with(
                     id,
                     prompt,
                     skills,
                     attachments,
                     crate::delegation::Caller::User,
                     request,
-                )?;
-                message.scheduled = true;
-                message.message = Some(crate::message::Message::Notice { notice });
-                store.save_queued(&message)?;
-                (message, alerts)
+                    EnqueueFields {
+                        scheduled: true,
+                        message: Some(crate::message::Message::Notice { notice }),
+                        ..Default::default()
+                    },
+                )?
             }
             RequestOrigin::PageReply { request, page } => {
                 page.validate()?;
@@ -274,23 +299,29 @@ pub(crate) fn submit_as(
                     .transpose()?
                     .flatten()
                     .is_some();
-                let (mut message, alerts) = store.enqueue_sent(
+                let display = page.display_text();
+                let (message, alerts) = store.enqueue_request_with(
                     id,
-                    page.display_text(),
+                    display.clone(),
                     skills,
                     attachments,
-                    None,
+                    crate::delegation::Caller::User,
                     request,
+                    EnqueueFields {
+                        steer,
+                        typed: true,
+                        joined: joins,
+                        typed_to: true,
+                        message: Some(crate::message::Message::Text {
+                            text: display,
+                            page: Some(page),
+                        }),
+                        ..Default::default()
+                    },
                 )?;
                 if repeat {
                     return Ok((message.id, core.runtime().spawn(async { Ok(()) })));
                 }
-                message.message = Some(crate::message::Message::Text {
-                    text: message.prompt.clone(),
-                    page: Some(page),
-                });
-                store.save_queued(&message)?;
-                store.typed_to(id)?;
                 (message, alerts)
             }
             RequestOrigin::Send { request, from } => {
@@ -300,15 +331,29 @@ pub(crate) fn submit_as(
                     .transpose()?
                     .flatten()
                     .is_some();
-                let (message, alerts) =
-                    store.enqueue_sent(id, prompt, skills, attachments, from, request)?;
+                let caller = match from {
+                    Some(thread) => crate::delegation::Caller::Thread { thread },
+                    None => crate::delegation::Caller::User,
+                };
+                let (message, alerts) = store.enqueue_request_with(
+                    id,
+                    prompt,
+                    skills,
+                    attachments,
+                    caller,
+                    request,
+                    EnqueueFields {
+                        steer,
+                        typed: from_user,
+                        joined: joins,
+                        typed_to: from_user,
+                        ..Default::default()
+                    },
+                )?;
                 if repeat {
                     // The host already has this message: acknowledge it
                     // without touching delivery or the queue again.
                     return Ok((message.id, core.runtime().spawn(async { Ok(()) })));
-                }
-                if from_user {
-                    store.typed_to(id)?;
                 }
                 (message, alerts)
             }
@@ -319,19 +364,8 @@ pub(crate) fn submit_as(
         for item in &mut dismissed_alerts {
             store.set_item_seq(item)?;
         }
-        let status = store.thread(id)?.status;
-        // Decided on the delivery the user chose: Send after turn asks for a
-        // turn of its own even where a delegating thread takes it at once.
-        let joins = from_user && delivery == Delivery::Steer && status.busy();
         if status == Status::Delegating && message.from.is_none() {
             delivery = Delivery::Steer;
-        }
-        if from_user && delivery == Delivery::Steer {
-            message.steer = true;
-            store.save_queued(&message)?;
-        }
-        if joins {
-            store.mark_joined(id, &message.id)?;
         }
         let pick = match delivery {
             Delivery::Queue => Pick::Next,
@@ -1331,8 +1365,24 @@ impl Store {
         let carried = !self
             .requests(id, crate::delegation::RequestState::Active)?
             .is_empty();
-        let (mut message, alerts) =
-            self.enqueue_request(id, prompt, Vec::new(), Vec::new(), caller, Some(request))?;
+        let (message, alerts) = self.enqueue_request_with(
+            id,
+            prompt,
+            Vec::new(),
+            Vec::new(),
+            caller,
+            Some(request),
+            EnqueueFields {
+                resume: carried,
+                interrupted_at: Some(interrupted_at.clone()),
+                message: Some(crate::message::Message::Notice {
+                    notice: crate::message::Notice::Interrupted {
+                        since: interrupted_at,
+                    },
+                }),
+                ..Default::default()
+            },
+        )?;
         if quota {
             let mut updated = self.thread(id)?;
             if let Some(persistent) = &mut updated.persistent {
@@ -1341,19 +1391,6 @@ impl Store {
                 persistent.quiet_ticks = 0;
             }
             self.save_thread(&updated)?;
-        }
-        message.message = Some(crate::message::Message::Notice {
-            notice: crate::message::Notice::Interrupted {
-                since: interrupted_at.clone(),
-            },
-        });
-        message.interrupted_at = Some(interrupted_at);
-        self.save_queued(&message)?;
-        if carried {
-            self.conn.execute(
-                "UPDATE requests SET body=json_set(body,'$.resume',json('true')) WHERE id=?1",
-                [&message.id],
-            )?;
         }
         Ok((message, alerts))
     }
@@ -1447,15 +1484,18 @@ impl Store {
             Some(thread) => crate::delegation::Caller::Thread { thread },
             None => crate::delegation::Caller::User,
         };
-        let (message, alerts) =
-            self.enqueue_request(id, prompt, skills, attachments, caller, request)?;
-        if typed {
-            self.conn.execute(
-                "UPDATE requests SET body=json_set(body,'$.typed',json('true')) WHERE id=?1 AND thread_id=?2",
-                params![message.id, id],
-            )?;
-        }
-        Ok((message, alerts))
+        self.enqueue_request_with(
+            id,
+            prompt,
+            skills,
+            attachments,
+            caller,
+            request,
+            EnqueueFields {
+                typed,
+                ..Default::default()
+            },
+        )
     }
 
     /// Records that request `request`, a message the user typed, was sent
@@ -1479,6 +1519,28 @@ impl Store {
         attachments: Vec<Attachment>,
         caller: crate::delegation::Caller,
         request: Option<String>,
+    ) -> Result<(QueuedMessage, Vec<Value>)> {
+        self.enqueue_request_with(
+            id,
+            prompt,
+            skills,
+            attachments,
+            caller,
+            request,
+            EnqueueFields::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_request_with(
+        &mut self,
+        id: &str,
+        prompt: String,
+        skills: Vec<Skill>,
+        attachments: Vec<Attachment>,
+        caller: crate::delegation::Caller,
+        request: Option<String>,
+        fields: EnqueueFields,
     ) -> Result<(QueuedMessage, Vec<Value>)> {
         self.writable(id)?;
         let thread = self.thread(id)?;
@@ -1558,7 +1620,7 @@ impl Store {
             }
             .to_string(),
             thread_id: id.to_owned(),
-            message: Some(match &caller {
+            message: Some(fields.message.unwrap_or_else(|| match &caller {
                 crate::delegation::Caller::User | crate::delegation::Caller::Team { .. } => {
                     crate::message::Message::Text {
                         text: prompt.clone(),
@@ -1569,15 +1631,15 @@ impl Store {
                     from: thread.clone(),
                     text: prompt.clone(),
                 },
-            }),
+            })),
             prompt,
             skills,
             attachments,
             state: QueueState::Queued,
             answer_to: None,
-            interrupted_at: None,
-            scheduled: false,
-            steer: false,
+            interrupted_at: fields.interrupted_at,
+            scheduled: fields.scheduled,
+            steer: fields.steer,
             from: match &caller {
                 crate::delegation::Caller::User | crate::delegation::Caller::Team { .. } => None,
                 crate::delegation::Caller::Thread { thread } => Some(thread.clone()),
@@ -1589,9 +1651,9 @@ impl Store {
             caller,
             state: crate::delegation::RequestState::Queued,
             skills: message.skills.clone(),
-            resume: false,
-            typed: false,
-            joined: false,
+            resume: fields.resume,
+            typed: fields.typed,
+            joined: fields.joined,
         };
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -1625,6 +1687,12 @@ impl Store {
             }
             tx.execute(
                 "UPDATE threads SET body=json_set(body,'$.lastUsedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1",
+                [id],
+            )?;
+        }
+        if fields.typed_to {
+            tx.execute(
+                "UPDATE threads SET body=json_set(body,'$.userModelAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1 AND json_type(body,'$.userModelAt')='text'",
                 [id],
             )?;
         }

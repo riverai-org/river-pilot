@@ -863,6 +863,7 @@ impl ForkConnection {
             watch_outbox: Vec::new(),
             settled_outbox: None,
             needs_outbox: Default::default(),
+            pending_share_revokes: Default::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
             replicas: self.replicas,
             shared_pin_epochs: self.shared_pin_epochs,

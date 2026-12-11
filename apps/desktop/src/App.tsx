@@ -340,6 +340,7 @@ import {
   OpenRiverPilotLink,
   OpenBrowserTab,
   OpenBrief,
+  OpenSettings,
   OpenThread,
   OpenWarp,
   ThreadDirectory,
@@ -6203,15 +6204,17 @@ export function App() {
             <OpenBrief value={openBriefInSidePane}>
               <OpenRiverPilotLink value={triggerRiverPilotLink}>
                 <OpenBrowserTab value={openBrowserTab}>
-                  <ProviderSetup value={providerSetup}>
-                    <NeedsShown value={reportNeedsShown}>
-                      <RepoUrls value={state.repoUrls ?? noRepoUrls}>
-                        <SetupBack value={offerSetupBack}>
-                          <SetupPresets value={presets}>{content}</SetupPresets>
-                        </SetupBack>
-                      </RepoUrls>
-                    </NeedsShown>
-                  </ProviderSetup>
+                  <OpenSettings value={(target) => setSettings(target ?? 'general')}>
+                    <ProviderSetup value={providerSetup}>
+                      <NeedsShown value={reportNeedsShown}>
+                        <RepoUrls value={state.repoUrls ?? noRepoUrls}>
+                          <SetupBack value={offerSetupBack}>
+                            <SetupPresets value={presets}>{content}</SetupPresets>
+                          </SetupBack>
+                        </RepoUrls>
+                      </NeedsShown>
+                    </ProviderSetup>
+                  </OpenSettings>
                 </OpenBrowserTab>
               </OpenRiverPilotLink>
             </OpenBrief>

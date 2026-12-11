@@ -4,6 +4,7 @@ import { heldImage, readImage } from './imageReads';
 import { launchCommitted } from './compose';
 import { submit, submitAnswer } from './outbox';
 import type { Location } from './navigation';
+import type { SettingTarget } from './settingsIndex';
 import type { MentionCandidate } from './threadMentions';
 import type { Action, Answer, Attachment, NeedsHuman, PlanSummary } from './types';
 import { showTranscriptItem } from './transcriptAnchor';
@@ -109,6 +110,10 @@ export const OpenThread = createContext<
 export const OpenBrief = createContext<((brief: PlanSummary) => void) | undefined>(undefined);
 /** Opens a warp filter in the sidebar (`warp:<id>` links). */
 export const OpenWarp = createContext<((id: string) => void) | undefined>(undefined);
+/** Opens Settings, on `target` when given. */
+export const OpenSettings = createContext<((target?: SettingTarget) => void) | undefined>(
+  undefined,
+);
 /** Navigates an in-app `river-pilot://thread/<id>` deep link. */
 export const OpenRiverPilotLink = createContext<((url: string) => void) | undefined>(undefined);
 /**

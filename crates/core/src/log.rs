@@ -85,6 +85,8 @@ pub const OPEN_ITEM: &str = "r.rowid IN (
     UNION ALL SELECT rowid FROM items WHERE json_extract(body,'$.kind')='tool' AND json_extract(body,'$.state') IN ('pending','running'))";
 /// Tables that stay on this host.
 pub const LOCAL: &[&str] = &[
+    // Local ledger of externally shared artifacts and crash-safe revocation tombstones (`crate::artifact_shares`).
+    "artifact_shares",
     // Receipts of the commands this host ran, so a repeat runs nothing.
     "command_receipts",
     "daily_blocks",

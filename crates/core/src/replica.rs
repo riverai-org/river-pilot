@@ -606,14 +606,40 @@ impl Store {
     fn replica_write(&mut self, thread: &Thread, was_flagged: bool) -> Result<()> {
         let body = serde_json::to_string(thread)?;
         let now_flagged = !thread.flags.is_empty();
-        crate::store::atomically_conn(&self.conn, "replica_write", |conn| {
-            conn.execute(
-                "INSERT INTO threads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-                params![thread.id, body],
-            )?;
-            crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)
-        })?;
+        let blocked_for_sharing = crate::artifact_shares::is_thread_blocked_for_sharing(thread);
+        let write_fn = |store: &mut Self| -> Result<usize> {
+            crate::store::atomically_conn(&store.conn, "replica_write", |conn| {
+                conn.execute(
+                    "INSERT INTO threads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                    params![thread.id, body],
+                )?;
+                let marked = if blocked_for_sharing {
+                    crate::artifact_shares::mark_thread_shares_pending_revoke_conn(
+                        conn, &thread.id,
+                    )?
+                } else {
+                    0
+                };
+                crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)?;
+                if marked > 0 {
+                    crate::store::sync_flag_schema_version_conn(conn)?;
+                }
+                Ok(marked)
+            })
+        };
+        let revoked_shares = if self.conn.is_autocommit()
+            && blocked_for_sharing
+            && crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(
+                &self.conn, &thread.id,
+            )? {
+            self.with_durable_commit(write_fn)?
+        } else {
+            write_fn(self)?
+        };
         crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
+        if revoked_shares > 0 {
+            self.queue_share_revoke_notify(&thread.id);
+        }
         self.replicas
             .lock()
             .insert(thread.id.clone(), thread.host.clone());
@@ -1217,10 +1243,31 @@ impl Store {
         if thread.deleted {
             return Ok(());
         }
-        self.atomically("replica_delete_thread", |store| {
-            crate::records::delete_thread_rows(&store.conn, thread_id)
-        })?;
+        let has_shares = crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(
+            &self.conn, thread_id,
+        )?;
+        let delete_tx = |store: &mut Self| -> Result<usize> {
+            store.atomically("replica_delete_thread", |store| {
+                crate::records::delete_thread_rows(&store.conn, thread_id)?;
+                let marked = crate::artifact_shares::mark_thread_shares_pending_revoke_conn(
+                    &store.conn,
+                    thread_id,
+                )?;
+                if marked > 0 {
+                    crate::store::sync_flag_schema_version_conn(&store.conn)?;
+                }
+                Ok(marked)
+            })
+        };
+        let revoked_shares = if self.conn.is_autocommit() && has_shares {
+            self.with_durable_commit(delete_tx)?
+        } else {
+            delete_tx(self)?
+        };
         self.replicas.lock().remove(thread_id);
+        if revoked_shares > 0 {
+            self.queue_share_revoke_notify(thread_id);
+        }
         Ok(())
     }
 
@@ -1762,6 +1809,7 @@ fn write_runtime_run_mode(
             if store.take_deferred_flag_clear() {
                 let _ = store.reload_flagged_threads_cache();
             }
+            store.flush_pending_share_revokes();
             written
         }
         // Writing a payload again is safe: the thread it carries already
@@ -1771,6 +1819,7 @@ fn write_runtime_run_mode(
             if !store.conn.is_autocommit() {
                 let _ = store.conn.execute_batch("ROLLBACK");
             }
+            store.clear_pending_share_revokes();
             let _ = store.reload_flagged_threads_cache();
             if let Err(error) = store.reload_replica_owners() {
                 return payloads.iter().map(|_| Err(anyhow!("{error:#}"))).collect();
@@ -2202,16 +2251,30 @@ pub(crate) fn apply_snapshot_to_mode(
     flags: Option<&str>,
 ) -> Result<Applied> {
     let owners = store.replicas.lock().clone();
-    store.conn.execute_batch("SAVEPOINT apply_snapshot")?;
-    let applied = write_snapshot(store, peer, snapshot, shared, pre_existing, eager, flags)
-        .and_then(|applied| {
-            store.conn.execute_batch("RELEASE apply_snapshot")?;
-            Ok(applied)
-        });
+    let has_peer_shares = store.conn.is_autocommit()
+        && crate::artifact_shares::host_replica_has_active_or_in_flight_shares_conn(
+            &store.conn,
+            peer,
+        )?;
+    let run_snapshot = |store: &mut Store| -> Result<Applied> {
+        store.conn.execute_batch("SAVEPOINT apply_snapshot")?;
+        write_snapshot(store, peer, snapshot, shared, pre_existing, eager, flags).and_then(
+            |applied| {
+                store.conn.execute_batch("RELEASE apply_snapshot")?;
+                Ok(applied)
+            },
+        )
+    };
+    let applied = if has_peer_shares {
+        store.with_durable_commit(run_snapshot)
+    } else {
+        run_snapshot(store)
+    };
     let Err(error) = applied else {
         if store.conn.is_autocommit() && store.take_deferred_flag_clear() {
             let _ = store.reload_flagged_threads_cache();
         }
+        store.flush_pending_share_revokes();
         if let Ok(Applied {
             confirmed: Some((refreshed, differed)),
             ..
@@ -2230,6 +2293,7 @@ pub(crate) fn apply_snapshot_to_mode(
     } else {
         Ok(())
     };
+    store.clear_pending_share_revokes();
     if store.conn.is_autocommit() {
         let _ = store.reload_flagged_threads_cache();
     } else {

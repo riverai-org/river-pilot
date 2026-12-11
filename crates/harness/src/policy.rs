@@ -98,6 +98,10 @@ pub enum Class {
     /// Always requires explicit one-time user approval, regardless of `policy.edits`,
     /// `policy.shell`, or thread grants.
     RestrictedEdit,
+    /// Publishing or sharing an artifact externally (`share_artifact(op="publish")`).
+    /// Always requires explicit one-time user approval, regardless of `policy.edits`,
+    /// `policy.shell`, or thread grants.
+    Share,
     Shell,
     /// Spawning a thread on another host via `warp(op="spawn", host=...)`.
     RemoteSpawn,
@@ -117,7 +121,7 @@ impl Policy {
         match class {
             Class::Read | Class::Scratch | Class::Record | Class::Result | Class::Ui => false,
             Class::Edit => self.edits == Auto::Ask,
-            Class::RestrictedEdit => true,
+            Class::RestrictedEdit | Class::Share => true,
             Class::Shell | Class::RemoteSpawn => self.shell == Auto::Ask,
             Class::External | Class::SensitiveRead => {
                 self.edits == Auto::Ask || self.shell == Auto::Ask
@@ -1693,16 +1697,28 @@ fn needs_protected_dirs(operation: &Operation, capture_read: bool) -> bool {
     )
 }
 
+fn classify_share_artifact(arguments: &Value) -> Class {
+    match arguments.get("op").and_then(Value::as_str) {
+        Some("list") => Class::Read,
+        Some("revoke") => Class::Record,
+        _ => Class::Share,
+    }
+}
+
 pub(crate) fn fast_effective_class(operation: &Operation, base_class: Class) -> Class {
-    if let Operation::Host { name, arguments } = operation
-        && name == "warp"
-        && arguments.get("op").and_then(Value::as_str) == Some("spawn")
-        && arguments
-            .get("host")
-            .and_then(Value::as_str)
-            .is_some_and(|host| !host.trim().is_empty())
-    {
-        return Class::RemoteSpawn;
+    if let Operation::Host { name, arguments } = operation {
+        if name == "share_artifact" {
+            return classify_share_artifact(arguments);
+        }
+        if name == "warp"
+            && arguments.get("op").and_then(Value::as_str) == Some("spawn")
+            && arguments
+                .get("host")
+                .and_then(Value::as_str)
+                .is_some_and(|host| !host.trim().is_empty())
+        {
+            return Class::RemoteSpawn;
+        }
     }
     base_class
 }
@@ -1854,6 +1870,9 @@ fn effective_host_class(
     base_class: Class,
     protected: &ProtectedDirs,
 ) -> Class {
+    if name == "share_artifact" {
+        return classify_share_artifact(arguments);
+    }
     if name == "switch_workspace" {
         let Some(target) = arguments
             .get("cwd")
@@ -4401,6 +4420,52 @@ mod tests {
         assert!(
             strip_windows_verbatim_str(&over_utf16).is_none(),
             ">=248 UTF-16 units must retain \\\\?\\ prefix for Win32 APIs"
+        );
+    }
+
+    #[test]
+    fn share_class_always_needs_approval_and_share_artifact_ops_classify_accurately() {
+        for edits in [Auto::Auto, Auto::Ask] {
+            for shell in [Auto::Auto, Auto::Ask] {
+                let policy = Policy { edits, shell };
+                assert!(
+                    policy.needs_approval(Class::Share),
+                    "Class::Share must always prompt under {policy:?}"
+                );
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let publish = Operation::Host {
+            name: "share_artifact".into(),
+            arguments: json!({"op": "publish", "target_kind": "file", "target_ref": "a.md"}),
+        };
+        let list = Operation::Host {
+            name: "share_artifact".into(),
+            arguments: json!({"op": "list"}),
+        };
+        let revoke = Operation::Host {
+            name: "share_artifact".into(),
+            arguments: json!({"op": "revoke", "id": "s1"}),
+        };
+        let unknown = Operation::Host {
+            name: "share_artifact".into(),
+            arguments: json!({"op": "unexpected"}),
+        };
+        assert_eq!(fast_effective_class(&publish, Class::Share), Class::Share);
+        assert_eq!(fast_effective_class(&list, Class::Share), Class::Read);
+        assert_eq!(fast_effective_class(&revoke, Class::Share), Class::Record);
+        assert_eq!(fast_effective_class(&unknown, Class::Share), Class::Share);
+        assert_eq!(
+            effective_class(dir.path(), None, &publish, Class::Share, false),
+            Class::Share
+        );
+        assert_eq!(
+            effective_class(dir.path(), None, &list, Class::Share, false),
+            Class::Read
+        );
+        assert_eq!(
+            effective_class(dir.path(), None, &revoke, Class::Share, false),
+            Class::Record
         );
     }
 }

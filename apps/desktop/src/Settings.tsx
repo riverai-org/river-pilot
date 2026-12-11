@@ -38,6 +38,7 @@ import { PrivacySettings } from './PrivacySettings';
 import { SharedWithProviders } from './ProviderSharing';
 import { deleteLocalHistory } from './DeleteHistoryDialog';
 import { HostsSettings } from './HostsSettings';
+import { ActiveSharesSettings } from './SharePopover';
 import { MemoryUsageSettings } from './MemoryUsageSettings';
 import { EditorFontSetting } from './EditorFontSetting';
 import { FullScreenSetting } from './FullScreenSetting';
@@ -138,6 +139,7 @@ const PAGES = [
   ['endpoints', 'Providers'],
   ['hosts', 'Hosts'],
   ['phones', 'Phones'],
+  ['sharing', 'Sharing'],
   ['privacy', 'Privacy'],
   ['keys', 'Keyboard'],
   ['about', 'About'],
@@ -167,7 +169,11 @@ export function resolveSettingTarget(target: SettingsSectionInput): {
   }
   const normalizedGroup = target.group?.trim().toLowerCase();
   if (target.page === 'connections') {
-    return normalizedGroup === 'phones' ? { page: 'phones' } : { page: 'hosts' };
+    if (normalizedGroup === 'phones') return { page: 'phones' };
+    if (normalizedGroup === 'active shares' || normalizedGroup === 'sharing') {
+      return { page: 'sharing', group: 'Active Shares' };
+    }
+    return { page: 'hosts' };
   }
   // Single-group pages (`Hosts`, `Phones`) use an untitled group, so a target
   // naming the page's own title lands on its top group.
@@ -1162,6 +1168,16 @@ export function Settings({
                     setPhone={(key, value) => set(['phones', key], value)}
                     fail={fail}
                   />
+                </SettingsGroup>
+              </SettingsPage>
+            )}
+            {shown('sharing') && (
+              <SettingsPage {...page('sharing')} reveal={reveal}>
+                <SettingsGroup
+                  title="Active Shares"
+                  data-search-also="sharing shared links live sync"
+                >
+                  <ActiveSharesSettings fail={fail} />
                 </SettingsGroup>
               </SettingsPage>
             )}

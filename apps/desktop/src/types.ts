@@ -2172,3 +2172,58 @@ export interface ProcessMemory {
     swapFreeBytes: number;
   };
 }
+
+/** Audience scope supported by an artifact sharing provider. */
+export type ShareAudienceKind = 'org' | 'emails' | 'repo_access' | 'anyone_with_link' | 'custom';
+
+/** Artifact types that can be shared via daemon sharing workflows. */
+export type ShareTargetKind = 'file' | 'brief' | 'plan';
+
+/** Feature capabilities reported by a sharing provider. */
+export interface ShareProviderCapabilities {
+  browserUrl: boolean;
+  authGated: boolean;
+  liveUpdates: boolean;
+  offlineDurable: boolean;
+  supportsEmailAcl: boolean;
+}
+
+/** Availability and setup state of a sharing provider. */
+export type ShareProviderStatus =
+  | { kind: 'ready' }
+  | { kind: 'sign_in_required'; account: string; label: string }
+  | { kind: 'unconfigured'; hint: string };
+
+/** Metadata and current readiness of one sharing provider (`share_providers`). */
+export interface ShareProviderInfo {
+  id: string;
+  label: string;
+  audienceKind: ShareAudienceKind;
+  audienceLabel: string;
+  capabilities: ShareProviderCapabilities;
+  status: ShareProviderStatus;
+}
+
+/** One shared artifact link tracked by a daemon (`share_list`, `share_create`, etc.). */
+export interface ArtifactShare {
+  id: string;
+  host: string;
+  threadId?: string | null;
+  provider: string;
+  providerLabel: string;
+  targetKind: ShareTargetKind;
+  targetRef: string;
+  title: string;
+  url: string;
+  audienceKind: ShareAudienceKind;
+  audienceLabel: string;
+  audienceEmails: string[];
+  liveSync: boolean;
+  liveSyncError?: string;
+  revision: number;
+  sha256: string;
+  localChanged: boolean;
+  state: 'active' | 'pending_publish' | 'pending_revoke' | 'revoked' | 'abandoned';
+  providerMissing?: boolean;
+  updatedAt: string;
+}

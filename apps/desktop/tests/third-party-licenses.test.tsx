@@ -17,7 +17,10 @@ import { defaultConfig } from '../src/types';
 import type { Updates } from '../src/UpdateControls';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
-vi.mock('../src/report', () => ({ report: vi.fn(() => Promise.resolve()) }));
+vi.mock('../src/report', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/report')>()),
+  report: vi.fn(() => Promise.resolve()),
+}));
 vi.mock('../src/api', () => ({ act: vi.fn(), backend: vi.fn() }));
 vi.mock('../src/WorkingFolder', () => ({ WorkingFolder: () => null }));
 vi.mock('../src/EditorFontSetting', () => ({ EditorFontSetting: () => null }));

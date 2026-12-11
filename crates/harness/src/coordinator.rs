@@ -44,6 +44,10 @@ pub struct Settings {
     pub global_agents_md: Option<PathBuf>,
     pub window: u64,
     pub compaction_threshold: f64,
+    /// Optional cap on automatic compaction's trigger token count (e.g. for
+    /// persistent threads on large context windows). `None` or `Some(0)`
+    /// disables the cap.
+    pub compaction_max_tokens: Option<u64>,
     pub compaction_keep_tokens: u64,
     pub compaction_keep_messages: usize,
     pub reserved_output_tokens: u64,
@@ -68,6 +72,20 @@ pub struct Settings {
     /// idle with no call running. It then drops it and reloads it from
     /// `Host::history` before its next input. `None` keeps it.
     pub release_after: Option<Duration>,
+}
+
+impl Settings {
+    /// Compaction budget derived from these session settings.
+    pub fn compaction_budget(&self) -> compaction::Budget {
+        compaction::Budget {
+            window: self.window,
+            threshold: self.compaction_threshold,
+            reserved_output_tokens: self.reserved_output_tokens,
+            keep_tokens: self.compaction_keep_tokens,
+            keep_messages: self.compaction_keep_messages,
+            max_trigger_tokens: self.compaction_max_tokens,
+        }
+    }
 }
 
 /// What `Loop::user` does with a model call in flight that has shown no
@@ -1160,13 +1178,7 @@ impl Loop {
     }
 
     fn budget(&self) -> compaction::Budget {
-        compaction::Budget {
-            window: self.settings.window,
-            threshold: self.settings.compaction_threshold,
-            reserved_output_tokens: self.settings.reserved_output_tokens,
-            keep_tokens: self.settings.compaction_keep_tokens,
-            keep_messages: self.settings.compaction_keep_messages,
-        }
+        self.settings.compaction_budget()
     }
 
     fn sampling(&self) -> bool {
@@ -2662,6 +2674,13 @@ impl Loop {
                                         ..Outcome::default()
                                     };
                                 };
+                                if let Some(reason) = host.tool_unavailable(&name) {
+                                    return Outcome {
+                                        output: format!("Error: {reason}"),
+                                        is_error: true,
+                                        ..Outcome::default()
+                                    };
+                                }
                                 let approval = policy.needs_approval(class);
                                 if approval
                                     && !host

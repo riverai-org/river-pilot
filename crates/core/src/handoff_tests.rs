@@ -1200,7 +1200,20 @@ impl tracing::Subscriber for Capture {
 }
 
 /// Each file under `root` whose bytes hold `canary`.
-fn files_holding(root: &Path, canary: &str) -> Result<Vec<String>> {
+///
+/// While a SQLite WAL store is open, pass `skip_open_sqlite_shm = true` to skip
+/// `*.sqlite-shm` files: on Windows, SQLite WAL mode places mandatory Win32
+/// byte-range locks (`LockFileEx`) on bytes 120..128 of the WAL-index file
+/// during transactions and background checkpoints, so reading it from a
+/// separate handle fails intermittently with `ERROR_LOCK_VIOLATION`
+/// (`os error 33`). Per SQLite's WAL-index format, `*.sqlite-shm` holds only
+/// the WAL-index header, 32-bit database page numbers, and 16-bit frame-hash
+/// slots — never database page contents or row strings (which live in
+/// `*.sqlite` and `*.sqlite-wal`, both still scanned byte-for-byte). Once the
+/// stores close (checkpointing the WAL and removing the sidecars), the caller
+/// runs a final unfiltered scan (`skip_open_sqlite_shm = false`) over every
+/// surviving file with zero exclusions.
+fn files_holding(root: &Path, canary: &str, skip_open_sqlite_shm: bool) -> Result<Vec<String>> {
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1208,6 +1221,13 @@ fn files_holding(root: &Path, canary: &str) -> Result<Vec<String>> {
             let path = entry?.path();
             if path.is_dir() {
                 stack.push(path);
+            } else if skip_open_sqlite_shm
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".sqlite-shm"))
+            {
+                continue;
             } else if fs_err::read(&path)?
                 .windows(canary.len())
                 .any(|window| window == canary.as_bytes())
@@ -1292,7 +1312,7 @@ async fn a_canary_credential_in_an_origin_never_leaves_its_host() -> Result<()> 
             );
         }
         for root in [a_root.path(), b_root.path()] {
-            let files = files_holding(root, CANARY)?;
+            let files = files_holding(root, CANARY, true)?;
             assert!(files.is_empty(), "{when}: the canary is in {files:?}");
         }
         Ok(())
@@ -1428,6 +1448,40 @@ async fn a_canary_credential_in_an_origin_never_leaves_its_host() -> Result<()> 
         );
     }
     clean("the synced copy on a linked host", &synced)?;
+
+    // Retain sole ownership of both `State`s until every detached task drops
+    // its `Arc<State>`, then synchronously drop each `State` here so SQLite
+    // finishes joining its WAL checkpointer and closing every connection before
+    // the final unfiltered scan runs over all surviving files.
+    let mut states = std::collections::VecDeque::from([a.state.clone(), b.state.clone()]);
+    drop((a, b));
+    let closed_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Some(state) = states.pop_front() {
+        match Arc::try_unwrap(state) {
+            Ok(owned) => drop(owned),
+            Err(shared) => {
+                assert!(
+                    tokio::time::Instant::now() < closed_deadline,
+                    "timed out waiting for detached tasks to release Core state (strong_count={})",
+                    Arc::strong_count(&shared)
+                );
+                states.push_back(shared);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    }
+    for root in [a_root.path(), b_root.path()] {
+        assert!(
+            root.join("threads.sqlite").exists(),
+            "expected threads.sqlite under {}",
+            root.display()
+        );
+        let files = files_holding(root, CANARY, false)?;
+        assert!(
+            files.is_empty(),
+            "after closing cores: the canary is in {files:?}"
+        );
+    }
 
     // The log capture saw this test's work, and keeps what it is asked to.
     tracing::warn!(probe = format!("{CAPTURED}Probe"), "log capture probe");

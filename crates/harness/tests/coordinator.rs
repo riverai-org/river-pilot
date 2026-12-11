@@ -315,6 +315,7 @@ fn settings(dir: &std::path::Path) -> Settings {
         global_agents_md: None,
         window: 0,
         compaction_threshold: 0.0,
+        compaction_max_tokens: None,
         compaction_keep_tokens: 0,
         compaction_keep_messages: 1,
         reserved_output_tokens: 0,
@@ -1170,6 +1171,42 @@ async fn context_events_name_the_item_where_compaction_rewrote_the_prefix() {
         "the first request carried the user message and durable workspace binding"
     );
     assert!(!recorded[0].system_changed);
+}
+
+#[tokio::test]
+async fn compaction_max_tokens_triggers_before_window_ratio_on_large_windows() {
+    let run = |max_tokens: Option<u64>| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Scripted::new(vec![vec![assistant("one")], vec![assistant("two")]]);
+        *client.usage.lock() = Usage {
+            total_tokens: 190_000,
+            ..Usage::default()
+        };
+        let (tx, mut events) = mpsc::channel(256);
+        let mut cfg = settings(dir.path());
+        cfg.window = 1_000_000;
+        cfg.compaction_threshold = 0.8;
+        cfg.reserved_output_tokens = 20_000;
+        cfg.compaction_keep_tokens = 5_000;
+        cfg.compaction_keep_messages = 1;
+        cfg.compaction_max_tokens = max_tokens;
+        let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+        say(&handle, &format!("first {}", "x".repeat(40_000))).await;
+        drain_until(&mut events, idle).await;
+        say(&handle, "second").await;
+        drain_until(&mut events, idle)
+            .await
+            .into_iter()
+            .any(|event| matches!(event, Event::Compacted(_)))
+    };
+    assert!(
+        run(Some(180_000)).await,
+        "capped 1M session must compact once usage reaches the 180k cap"
+    );
+    assert!(
+        !run(None).await,
+        "uncapped 1M session must not compact at 190k when the window trigger is 780k"
+    );
 }
 
 #[tokio::test]

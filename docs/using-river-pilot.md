@@ -595,6 +595,10 @@ less of their conversation verbatim: `[harness]`
 `persistentCompactionKeepMessages` (default 1) replace the ordinary
 `compactionKeepTokens` and `compactionKeepMessages` for them, and the summary
 request is told to summarize only what the scratchpad does not already hold.
+Automatic compaction on persistent threads also caps its trigger at 180,000
+tokens by default (configurable in `compaction.toml` via
+`persistentCompactionMaxTokens`; `0` disables the cap), while smaller context
+windows keep their window-based threshold.
 
 ## Context and compaction
 

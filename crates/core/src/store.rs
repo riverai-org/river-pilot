@@ -41,6 +41,12 @@ const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// samples, so this is when it last ran.
 pub(crate) const LAST_ACTIVITY: &str = "SELECT max(at) FROM (SELECT (SELECT at FROM events ORDER BY seq DESC LIMIT 1) AS at UNION ALL SELECT (SELECT at FROM journal ORDER BY id DESC LIMIT 1) UNION ALL SELECT (SELECT at FROM process_samples ORDER BY seq DESC LIMIT 1) UNION ALL SELECT (SELECT at FROM daemon_ran) UNION ALL SELECT max(json_extract(body,'$.lastUsedAt')) FROM threads)";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingShareRevoke {
+    Thread(String),
+    Target(String, String),
+}
+
 pub struct Store {
     /// The connection to the database, holding the store's lock when this
     /// process holds one (`connect`).
@@ -71,6 +77,9 @@ pub struct Store {
     /// to modules once it commits; `None` outside one.
     pub(crate) settled_outbox: Option<Vec<crate::delegation::SettledEntry>>,
     pub(crate) needs_outbox: RefCell<BTreeMap<(String, String), Value>>,
+    /// Share-revocation notifications queued inside an open transaction/savepoint
+    /// and dispatched once the outermost commit becomes visible.
+    pub(crate) pending_share_revokes: RefCell<Vec<PendingShareRevoke>>,
     /// Seconds an idle thread sits on an open task before its nudge fires;
     /// 0 disables nudging (`config.nudge`).
     pub nudge_after_secs: u64,
@@ -1189,6 +1198,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY, thread_id TEXT REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifact_revisions(id TEXT REFERENCES artifacts(id), revision INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,revision));
+            CREATE TABLE IF NOT EXISTS artifact_shares(id TEXT PRIMARY KEY, host TEXT NOT NULL, thread_id TEXT, provider TEXT NOT NULL, source_key TEXT NOT NULL, target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, canonical_path TEXT, resolution_cwd TEXT, title TEXT NOT NULL, remote_id TEXT, url TEXT NOT NULL DEFAULT '', audience_kind TEXT NOT NULL, audience_label TEXT NOT NULL DEFAULT '', audience_json TEXT NOT NULL DEFAULT '[]', live_sync INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, revoked_at_ms INTEGER, revoke_generation INTEGER NOT NULL DEFAULT 0, upload_in_flight INTEGER NOT NULL DEFAULT 0, audience_change_in_flight INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS milestones(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS milestone_revisions(id TEXT REFERENCES milestones(id), revision INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,revision));
             CREATE TABLE IF NOT EXISTS prs(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
@@ -1266,6 +1276,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS purged_threads(thread_id TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS workspaces_thread ON workspaces(thread_id);
             CREATE INDEX IF NOT EXISTS artifacts_thread ON artifacts(thread_id);
+            CREATE INDEX IF NOT EXISTS artifact_shares_thread ON artifact_shares(thread_id);
+            CREATE INDEX IF NOT EXISTS artifact_shares_state ON artifact_shares(state);
+            CREATE INDEX IF NOT EXISTS artifact_shares_source ON artifact_shares(provider, source_key);
             CREATE INDEX IF NOT EXISTS milestones_thread ON milestones(thread_id);
             CREATE INDEX IF NOT EXISTS prs_thread ON prs(thread_id);
             CREATE INDEX IF NOT EXISTS prs_lower_id ON prs(lower(id));
@@ -1292,6 +1305,7 @@ impl Store {
             crate::search::schema(&tx)?;
             tx.execute_batch(crate::events_archive::SCHEMA)?;
             Self::add_peer_cursors_flags(&tx)?;
+            Self::add_artifact_shares_columns(&tx)?;
             tx.execute_batch(crate::turn_rows::ITEMS_MOVED)?;
             tx.execute_batch(crate::records::ITEMS_CHANGES)?;
             tx.execute_batch(crate::records::THREAD_STATS_SCHEMA)?;
@@ -1350,6 +1364,7 @@ impl Store {
             watch_outbox: Vec::new(),
             settled_outbox: None,
             needs_outbox: RefCell::default(),
+            pending_share_revokes: RefCell::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
             replicas: Arc::default(),
             shared_pin_epochs: Arc::default(),
@@ -1764,7 +1779,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=4 => return Ok(()),
+            2..=5 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -1836,6 +1851,22 @@ impl Store {
             Err(err) if err.to_string().contains("duplicate column") => Ok(()),
             Err(err) => Err(err.into()),
         }
+    }
+
+    fn add_artifact_shares_columns(conn: &Connection) -> Result<()> {
+        for ddl in [
+            "ALTER TABLE artifact_shares ADD COLUMN resolution_cwd TEXT",
+            "ALTER TABLE artifact_shares ADD COLUMN revoke_generation INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE artifact_shares ADD COLUMN upload_in_flight INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE artifact_shares ADD COLUMN audience_change_in_flight INTEGER NOT NULL DEFAULT 0",
+        ] {
+            match conn.execute_batch(ddl) {
+                Ok(()) => {}
+                Err(err) if err.to_string().contains("duplicate column") => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
     }
 
     fn read_flagged_threads_for_cache(
@@ -1934,6 +1965,7 @@ impl Store {
             watch_outbox: Vec::new(),
             settled_outbox: None,
             needs_outbox: RefCell::default(),
+            pending_share_revokes: RefCell::default(),
             nudge_after_secs: self.nudge_after_secs,
             replicas: self.replicas.clone(),
             shared_pin_epochs: self.shared_pin_epochs.clone(),
@@ -2048,7 +2080,13 @@ impl Store {
             "with_durable_commit must wrap an outermost SQLite transaction"
         );
         if !self.uses_normal_sync() {
-            return f(self);
+            let outcome = f(self);
+            if outcome.is_ok() {
+                self.flush_pending_share_revokes();
+            } else {
+                self.clear_pending_share_revokes();
+            }
+            return outcome;
         }
         #[cfg(target_os = "macos")]
         self.conn.pragma_update(None, "fullfsync", true)?;
@@ -2070,6 +2108,11 @@ impl Store {
             && let Some(cp) = &self.conn.checkpointer
         {
             cp.tracker.wal_syncs.fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.is_ok() {
+            self.flush_pending_share_revokes();
+        } else {
+            self.clear_pending_share_revokes();
         }
         outcome
     }
@@ -2513,21 +2556,39 @@ impl Store {
         if !started || finished {
             return Ok(false);
         }
-        let tx = self.conn.transaction()?;
-        let flags = row_flags_for_delete(&tx, id)?;
-        let was_flagged = !flags.is_empty();
-        for table in ["items", "events", "journal", "workspaces"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
-        }
-        tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
-        sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
-        if was_flagged {
-            record_flagged_deletion_conn(&tx, &self.host, id, &flags)?;
-        }
-        tx.commit()?;
+        let has_shares =
+            crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(&self.conn, id)?;
+        let discard_tx = |store: &mut Self| -> Result<usize> {
+            let tx = store.conn.transaction()?;
+            let flags = row_flags_for_delete(&tx, id)?;
+            let was_flagged = !flags.is_empty();
+            for table in ["items", "events", "journal", "workspaces"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
+            }
+            tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
+            let marked = crate::artifact_shares::mark_thread_shares_pending_revoke_conn(&tx, id)?;
+            if marked > 0 {
+                sync_flag_schema_version_conn(&tx)?;
+            } else {
+                sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
+            }
+            if was_flagged {
+                record_flagged_deletion_conn(&tx, &store.host, id, &flags)?;
+            }
+            tx.commit()?;
+            Ok(marked)
+        };
+        let revoked_shares = if self.conn.is_autocommit() && has_shares {
+            self.with_durable_commit(discard_tx)?
+        } else {
+            discard_tx(self)?
+        };
         clear_flagged_thread(&self.host, id);
         if self.viewing.as_deref() == Some(id) {
             self.viewing = None;
+        }
+        if revoked_shares > 0 {
+            self.queue_share_revoke_notify(id);
         }
         Ok(true)
     }
@@ -3389,6 +3450,7 @@ impl Store {
         }
         let queued = self.watch_outbox.len();
         let settled = self.settled_outbox.as_ref().map_or(0, Vec::len);
+        let share_revokes_len = self.pending_share_revokes.borrow().len();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(self)));
         let rollback = |this: &mut Self| {
             this.threads.writes.fetch_add(1, Ordering::Relaxed);
@@ -3396,6 +3458,9 @@ impl Store {
             if let Some(outbox) = &mut this.settled_outbox {
                 outbox.truncate(settled);
             }
+            this.pending_share_revokes
+                .borrow_mut()
+                .truncate(share_revokes_len);
             let res = if this.conn.is_autocommit() {
                 Ok(())
             } else if outer {
@@ -3446,6 +3511,9 @@ impl Store {
                 ended?;
                 if let (Some(settled), Ok(_)) = (settled, &result) {
                     crate::delegation::announce_settled(settled);
+                }
+                if outer && result.is_ok() {
+                    self.flush_pending_share_revokes();
                 }
                 result
             }
@@ -3513,11 +3581,30 @@ impl Store {
         thread.scratchpad.clear();
         let body = serde_json::to_string(&thread)?;
         let flagged = !thread.flags.is_empty();
-        atomically_conn(&self.conn, "mark_deleted", |conn| {
-            conn.execute("UPDATE threads SET body=?2 WHERE id=?1", params![id, body])?;
-            sync_flag_schema_version_for_change(conn, flagged, flagged)
-        })?;
+        let has_shares =
+            crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(&self.conn, id)?;
+        let mark_tx = |store: &mut Self| -> Result<usize> {
+            atomically_conn(&store.conn, "mark_deleted", |conn| {
+                conn.execute("UPDATE threads SET body=?2 WHERE id=?1", params![id, body])?;
+                let marked =
+                    crate::artifact_shares::mark_thread_shares_pending_revoke_conn(conn, id)?;
+                if marked > 0 {
+                    sync_flag_schema_version_conn(conn)?;
+                } else {
+                    sync_flag_schema_version_for_change(conn, flagged, flagged)?;
+                }
+                Ok(marked)
+            })
+        };
+        let revoked_shares = if self.conn.is_autocommit() && has_shares {
+            self.with_durable_commit(mark_tx)?
+        } else {
+            mark_tx(self)?
+        };
         record_flagged_thread(&self.host, &thread.id, &thread.flags);
+        if revoked_shares > 0 {
+            self.queue_share_revoke_notify(id);
+        }
         Ok(thread)
     }
 
@@ -4089,35 +4176,53 @@ impl Store {
     }
 
     fn delete_closable(&mut self, id: &str) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
-        let recipients = {
-            let mut statement = tx.prepare(
-                "DELETE FROM peer_inbox WHERE consumed=0 AND json_extract(body,'$.from')=?1 AND json_extract(body,'$.kind')='watch' RETURNING recipient",
-            )?;
-            let mut recipients = statement
-                .query_map([id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            recipients.sort();
-            recipients.dedup();
-            recipients
+        let has_shares =
+            crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(&self.conn, id)?;
+        let close_tx = |store: &mut Self| -> Result<(Vec<String>, usize)> {
+            let tx = store.conn.transaction()?;
+            let recipients = {
+                let mut statement = tx.prepare(
+                    "DELETE FROM peer_inbox WHERE consumed=0 AND json_extract(body,'$.from')=?1 AND json_extract(body,'$.kind')='watch' RETURNING recipient",
+                )?;
+                let mut recipients = statement
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                recipients.sort();
+                recipients.dedup();
+                recipients
+            };
+            let flags = row_flags_for_delete(&tx, id)?;
+            let was_flagged = !flags.is_empty();
+            for table in ["events", "journal", "workspaces"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
+            }
+            tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
+            let marked = crate::artifact_shares::mark_thread_shares_pending_revoke_conn(&tx, id)?;
+            if marked > 0 {
+                sync_flag_schema_version_conn(&tx)?;
+            } else {
+                sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
+            }
+            if was_flagged {
+                record_flagged_deletion_conn(&tx, &store.host, id, &flags)?;
+            }
+            tx.commit()?;
+            Ok((recipients, marked))
         };
-        let flags = row_flags_for_delete(&tx, id)?;
-        let was_flagged = !flags.is_empty();
-        for table in ["events", "journal", "workspaces"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
-        }
-        tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
-        sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
-        if was_flagged {
-            record_flagged_deletion_conn(&tx, &self.host, id, &flags)?;
-        }
-        tx.commit()?;
+        let (recipients, revoked_shares) = if self.conn.is_autocommit() && has_shares {
+            self.with_durable_commit(close_tx)?
+        } else {
+            close_tx(self)?
+        };
         clear_flagged_thread(&self.host, id);
         if self.viewing.as_deref() == Some(id) {
             self.viewing = None;
         }
         self.archived.remove(id);
         self.archived_at.remove(id);
+        if revoked_shares > 0 {
+            self.queue_share_revoke_notify(id);
+        }
         Ok(recipients)
     }
 
@@ -5486,6 +5591,67 @@ pub(crate) fn row_flags_for_delete(
 }
 
 impl Store {
+    /// Dispatches a thread share-revocation wake-up immediately when at
+    /// autocommit, or queues it to fire once the outermost enclosing
+    /// transaction commits.
+    pub(crate) fn queue_share_revoke_notify(&self, thread_id: &str) {
+        if self.conn.is_autocommit() {
+            crate::artifact_shares::notify_thread_shares_pending_revoke(&self.host, thread_id);
+        } else {
+            self.pending_share_revokes
+                .borrow_mut()
+                .push(PendingShareRevoke::Thread(thread_id.to_owned()));
+        }
+    }
+
+    /// Dispatches an artifact-target share-revocation wake-up immediately when
+    /// at autocommit, or queues it to fire once the outermost enclosing
+    /// transaction commits.
+    pub(crate) fn queue_target_share_revoke_notify(&self, kind: &str, target_ref: &str) {
+        if self.conn.is_autocommit() {
+            crate::artifact_shares::notify_target_shares_pending_revoke(
+                &self.host, kind, target_ref,
+            );
+        } else {
+            self.pending_share_revokes
+                .borrow_mut()
+                .push(PendingShareRevoke::Target(
+                    kind.to_owned(),
+                    target_ref.to_owned(),
+                ));
+        }
+    }
+
+    /// Dispatches all queued share-revocation wake-ups once the outermost
+    /// transaction has committed (no-op while still inside a transaction).
+    pub(crate) fn flush_pending_share_revokes(&self) {
+        if !self.conn.is_autocommit() {
+            return;
+        }
+        let pending = std::mem::take(&mut *self.pending_share_revokes.borrow_mut());
+        for entry in pending {
+            match entry {
+                PendingShareRevoke::Thread(tid) => {
+                    crate::artifact_shares::notify_thread_shares_pending_revoke(&self.host, &tid);
+                }
+                PendingShareRevoke::Target(kind, target_ref) => {
+                    crate::artifact_shares::notify_target_shares_pending_revoke(
+                        &self.host,
+                        &kind,
+                        &target_ref,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Clears queued share-revocation wake-ups after an outermost rollback.
+    pub(crate) fn clear_pending_share_revokes(&self) {
+        if self.conn.is_autocommit() {
+            self.pending_share_revokes.borrow_mut().clear();
+        }
+    }
+
     pub(crate) fn take_deferred_flag_clear(&self) -> bool {
         if self.store_id == 0
             || DEFERRED_FLAG_CLEAR_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
@@ -5498,6 +5664,10 @@ impl Store {
         } else {
             false
         }
+    }
+
+    pub(crate) fn privacy_epoch(&self) -> Result<i64> {
+        self.max_flagged_deletion_seq()
     }
 
     pub(crate) fn max_flagged_deletion_seq(&self) -> Result<i64> {
@@ -5580,7 +5750,9 @@ pub(crate) fn ensure_flag_schema_version_conn(
     conn: &rusqlite::Connection,
     target: i64,
 ) -> Result<()> {
-    let target = target.max(crate::events_archive::fence(conn)?);
+    let target = target
+        .max(crate::events_archive::fence(conn)?)
+        .max(crate::artifact_shares::fence(conn)?);
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current != target {
         #[cfg(test)]

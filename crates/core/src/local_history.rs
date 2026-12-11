@@ -402,17 +402,36 @@ pub async fn admit(core: &Core, id: &str, scope: Scope) -> Result<String> {
     };
     // Tab suggestions were made from the history being deleted.
     core.state.previews.clear();
-    if scope == Scope::History {
+    // Fence new share uploads while history deletion/reset is checked, recorded, and revoked.
+    let _share_fence = crate::artifact_shares::enter_clearing_fence(core);
+    let has_shares = crate::artifact_shares::has_unrevoked_shares(core)?;
+    if scope == Scope::History && !has_shares {
         return request(core, id);
     }
-    let (recorded, fresh) = record(
+    let (recorded, fresh) = record_with_revoking(
         root,
         id,
         scope,
         settings.map(|owned| owned.path().to_owned()),
+        scope == Scope::Everything || has_shares,
     )?;
     if fresh {
-        revoke_sign_ins(core).await;
+        if let Err(error) = crate::artifact_shares::revoke_all_shares(core).await {
+            let _marker = MARKER_LOCK.lock();
+            if let Ok(Some(mut marker)) = read_marker(root)
+                && marker.id == recorded
+            {
+                marker.revoking = true;
+                marker.error = Some(format!(
+                    "Revoking shared artifacts did not finish: {error:#}"
+                ));
+                note_error_held(root, &marker);
+            }
+            return Err(error);
+        }
+        if scope == Scope::Everything {
+            revoke_sign_ins(core).await;
+        }
         revoked(root, &recorded)?;
         restart(core);
     }
@@ -516,12 +535,16 @@ pub async fn revoke_sign_ins(core: &Core) {
 /// done but whose receipt cannot be read has its receipt written again.
 pub async fn retry(core: &Core) -> Result<()> {
     let root = &core.state.root;
-    let revoking = {
+    let (revoking_sign_ins, revoking_shares) = {
         let _marker = MARKER_LOCK.lock();
         match read_marker(root)? {
             // Every full reset revokes again on Retry: revoking twice is no
             // harm, and a record that could not say so is no excuse.
-            Some(marker) => marker.revoking || marker.scope == Scope::Everything,
+            Some(marker) => {
+                let sign_ins = marker.scope == Scope::Everything;
+                let shares = marker.revoking || sign_ins;
+                (sign_ins, shares)
+            }
             None => {
                 // Done, its marker gone, but its receipt unreadable: nothing
                 // of the deletion is left to do, and a readable receipt takes
@@ -537,7 +560,21 @@ pub async fn retry(core: &Core) -> Result<()> {
             }
         }
     };
-    if revoking {
+    let _share_fence = crate::artifact_shares::enter_clearing_fence(core);
+    if (revoking_shares || crate::artifact_shares::has_unrevoked_shares(core)?)
+        && let Err(error) = crate::artifact_shares::revoke_all_shares(core).await
+    {
+        let _marker = MARKER_LOCK.lock();
+        if let Ok(Some(mut marker)) = read_marker(root) {
+            marker.revoking = true;
+            marker.error = Some(format!(
+                "Revoking shared artifacts did not finish: {error:#}"
+            ));
+            note_error_held(root, &marker);
+        }
+        return Err(error);
+    }
+    if revoking_sign_ins {
         revoke_sign_ins(core).await;
     }
     {
@@ -570,6 +607,16 @@ pub(crate) fn record(
     scope: Scope,
     settings: Option<PathBuf>,
 ) -> Result<(String, bool)> {
+    record_with_revoking(root, id, scope, settings, scope == Scope::Everything)
+}
+
+fn record_with_revoking(
+    root: &Path,
+    id: &str,
+    scope: Scope,
+    settings: Option<PathBuf>,
+    revoking: bool,
+) -> Result<(String, bool)> {
     uuid::Uuid::parse_str(id).context("the request's id must be a UUID")?;
     let _marker = MARKER_LOCK.lock();
     if let Some(marker) = read_marker(root)? {
@@ -581,7 +628,7 @@ pub(crate) fn record(
         phase: Phase::Requested,
         scope,
         settings,
-        revoking: scope == Scope::Everything,
+        revoking,
         error: None,
         failed_at: None,
     };
@@ -907,14 +954,20 @@ pub fn prepare(root: &Path, archive: &Path, legacy: Option<&Path>) -> Result<Opt
     let Some(mut marker) = read_marker(root)? else {
         return Ok(None);
     };
-    // A full reset deletes nothing until its sign-ins are revoked: Retry
-    // revokes them and goes on.
+    // A deletion waits while sign-ins or shared artifacts still need revoking:
+    // Retry revokes them and goes on.
     if marker.revoking {
         if marker.error.is_none() {
-            marker.error = Some(
-                "Signing out of every provider did not finish. Try again signs out and goes on."
-                    .to_owned(),
-            );
+            marker.error = Some(match marker.scope {
+                Scope::Everything => {
+                    "Signing out of every provider did not finish. Try again signs out and goes on."
+                        .to_owned()
+                }
+                Scope::History => {
+                    "Revoking shared artifacts did not finish. Try again revokes them and goes on."
+                        .to_owned()
+                }
+            });
         }
         note_error(root, &marker);
         return Ok(None);

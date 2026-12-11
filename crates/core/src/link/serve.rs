@@ -2903,6 +2903,14 @@ impl PeerFlagFilter {
                     }
                     Some(line)
                 }
+                crate::artifact_shares::EVENT => {
+                    if let Some(thread_id) = payload["threadId"].as_str()
+                        && !thread_allowed(thread_id, None)
+                    {
+                        return None;
+                    }
+                    Some(line)
+                }
                 _ => Some(line),
             },
             Frame::Call(_) | Frame::Reply { .. } => Some(line),

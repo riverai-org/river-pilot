@@ -141,6 +141,14 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("merge_pr", Replay::Unsafe),
     ("discover_prs", Replay::Unsafe),
     ("refresh_prs", Replay::Unsafe),
+    ("share_providers", Replay::Safe),
+    ("share_list", Replay::Safe),
+    ("share_create", Replay::Unsafe),
+    ("share_update", Replay::Unsafe),
+    ("share_set_live_sync", Replay::Unsafe),
+    ("share_revoke", Replay::Unsafe),
+    ("share_forget_removed_provider", Replay::Unsafe),
+    (crate::tools::SHARE_ARTIFACT, Replay::Unsafe),
 ];
 
 /// Built-in workflow operation `operation`'s `Replay`; `None` for any name
@@ -267,6 +275,7 @@ const AGENT_OPERATIONS: &[&str] = &[
     "merge_pr",
     "create_worktree",
     crate::web_search::TOOL,
+    crate::tools::SHARE_ARTIFACT,
 ];
 
 fn simulator_consent_lock(
@@ -616,7 +625,34 @@ pub async fn execute(
     input: Value,
     agent: bool,
 ) -> Result<Value> {
-    Box::pin(execute_inner(core, id, operation, input, agent, None, None)).await
+    Box::pin(execute_inner(
+        core, id, operation, input, agent, false, None, None,
+    ))
+    .await
+}
+
+pub(crate) async fn execute_for_session(
+    core: &Core,
+    id: &str,
+    operation: &str,
+    input: Value,
+    agent: bool,
+    shared_client: bool,
+) -> Result<Value> {
+    if shared_client && crate::artifact_shares::is_share_workflow_op(operation) {
+        bail!("Not available on this host");
+    }
+    Box::pin(execute_inner(
+        core,
+        id,
+        operation,
+        input,
+        agent,
+        shared_client,
+        None,
+        None,
+    ))
+    .await
 }
 
 #[derive(Default)]
@@ -636,11 +672,15 @@ pub(crate) async fn execute_for_peer(
     peer_policy: &crate::session::CallPolicy,
     out: &mut PeerExecOut,
 ) -> Result<Value> {
+    if crate::artifact_shares::is_share_workflow_op(operation) {
+        bail!("Not available on this host");
+    }
     Box::pin(execute_inner(
         core,
         id,
         operation,
         input,
+        false,
         false,
         Some((peer_actor, peer_policy)),
         Some(out),
@@ -678,12 +718,14 @@ fn details_for_workflow(
     Ok(reply)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_inner(
     core: &Core,
     id: &str,
     operation: &str,
     input: Value,
     agent: bool,
+    shared_client: bool,
     peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
     peer_out: Option<&mut PeerExecOut>,
 ) -> Result<Value> {
@@ -2394,13 +2436,21 @@ async fn execute_inner(
                 .with_journal_actor(actor, |store| store.create_brief(id, input.clone()))?,
             agent,
         ),
-        "update_brief" => plan_result(
-            state
+        "update_brief" => {
+            let brief = state
                 .store
                 .lock()
-                .with_journal_actor(actor, |store| store.update_brief(id, input.clone()))?,
-            agent,
-        ),
+                .with_journal_actor(actor, |store| store.update_brief(id, input.clone()))?;
+            if let Some(artifact_id) = brief["id"].as_str() {
+                crate::artifact_shares::on_artifact_updated(
+                    core,
+                    id,
+                    crate::artifact_shares::ShareTargetKind::Brief,
+                    artifact_id,
+                );
+            }
+            plan_result(brief, agent)
+        }
         "set_brief_state" => state.store.lock().set_brief_state(id, input)?,
         "set_brief_states" => crate::briefs::set_states(core, input).await?,
         "read_brief" => crate::briefs::read_for(core, agent.then_some(id), input).await?,
@@ -2493,31 +2543,59 @@ async fn execute_inner(
             }
             reply
         }
-        "update_plan" => plan_result(
-            state
+        "update_plan" => {
+            let plan = state
                 .store
                 .lock()
-                .with_journal_actor(actor, |store| store.update_plan(id, input.clone()))?,
-            agent,
-        ),
+                .with_journal_actor(actor, |store| store.update_plan(id, input.clone()))?;
+            if let Some(artifact_id) = plan["id"].as_str() {
+                crate::artifact_shares::on_artifact_updated(
+                    core,
+                    id,
+                    crate::artifact_shares::ShareTargetKind::Plan,
+                    artifact_id,
+                );
+            }
+            plan_result(plan, agent)
+        }
         "update_note" => {
             if agent {
                 bail!("Only the user can edit saved notes");
             }
-            state.store.lock().update_note(id, &input)?
+            let saved = state.store.lock().update_note(id, &input)?;
+            if saved["kind"] == "brief"
+                && let Some(artifact_id) = saved["id"].as_str()
+            {
+                crate::artifact_shares::on_artifact_updated(
+                    core,
+                    id,
+                    crate::artifact_shares::ShareTargetKind::Brief,
+                    artifact_id,
+                );
+            }
+            saved
         }
         "trash_plan" | "restore_plan" => {
             if agent {
                 bail!("Only the user can move a plan to or from Trash");
             }
-            state.store.lock().set_plan_trashed(
+            let plan_id = required(&input, "id")?;
+            let saved = state.store.lock().set_plan_trashed(
                 id,
-                required(&input, "id")?,
+                plan_id,
                 input["revision"]
                     .as_u64()
                     .context("Plan revision is required")?,
                 operation == "trash_plan",
-            )?
+            )?;
+            if operation == "trash_plan" {
+                crate::artifact_shares::revoke_target_shares(
+                    core,
+                    crate::artifact_shares::ShareTargetKind::Plan,
+                    plan_id,
+                )?;
+            }
+            saved
         }
         "build_plan" => {
             let epochs = state.agent.epochs(id);
@@ -3627,6 +3705,25 @@ async fn execute_inner(
             }
             details_for_workflow(&state.reader, id, peer_policy, snapshot_withheld)?
         }
+        "share_providers"
+        | "share_list"
+        | "share_create"
+        | "share_update"
+        | "share_set_live_sync"
+        | "share_revoke"
+        | "share_forget_removed_provider"
+        | crate::tools::SHARE_ARTIFACT => {
+            crate::artifact_shares::execute_workflow(
+                core,
+                id,
+                operation,
+                input,
+                agent,
+                shared_client,
+                peer_policy,
+            )
+            .await?
+        }
         _ => bail!("Unknown River Pilot operation: {operation}"),
     };
     if ![
@@ -3655,6 +3752,14 @@ async fn execute_inner(
         "thread_diff",
         "thread_prs",
         "resolved_decisions",
+        "share_providers",
+        "share_list",
+        "share_create",
+        "share_update",
+        "share_set_live_sync",
+        "share_revoke",
+        "share_forget_removed_provider",
+        crate::tools::SHARE_ARTIFACT,
     ]
     .contains(&operation)
     {
