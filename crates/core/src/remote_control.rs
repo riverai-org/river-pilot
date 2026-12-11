@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::LazyLock,
 };
 
@@ -412,14 +412,120 @@ pub(crate) fn title_only(thread: &Value, id: &str, open: &HashSet<&str>) -> bool
 }
 
 pub(crate) fn phone_snapshot(store: &Store, args: SnapshotArgs) -> Result<Value> {
+    if args.retired == Some(false) {
+        return phone_snapshot_live_only(store);
+    }
+    phone_snapshot_via_startup(store, args)
+}
+
+/// Resolves display names for `sidebarThreads` (`host_id -> display name`):
+/// remembered peers plus this daemon's own computer name.
+pub(crate) fn sidebar_host_names(store: &Store) -> Result<HashMap<String, String>> {
+    Ok(with_own_host_name(
+        &store.host,
+        store.remembered_peer_names()?,
+    ))
+}
+
+fn with_own_host_name(
+    own_host: &str,
+    mut names: HashMap<String, String>,
+) -> HashMap<String, String> {
+    let own = computer_name();
+    let trimmed = own.trim();
+    if !trimmed.is_empty() && trimmed != own_host {
+        names.insert(own_host.to_owned(), trimmed.to_owned());
+    }
+    names
+}
+
+fn phone_capabilities() -> Value {
+    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true})
+}
+
+/// Fast, dedicated read-only snapshot for phones asking for `retired: false`:
+/// avoids running `closable_ids` and avoids deserializing retired read idle
+/// threads' JSON bodies while matching `phone_snapshot_via_startup` identically.
+fn phone_snapshot_live_only(store: &Store) -> Result<Value> {
+    let data = store.phone_live_snapshot()?;
+    let host_names = with_own_host_name(&store.host, data.peer_names);
+    let open: HashSet<&str> = data
+        .items
+        .iter()
+        .chain(data.queued.iter())
+        .filter_map(|row| row["threadId"].as_str())
+        .collect();
+    let mut sidebar_threads = Vec::new();
+    let mut owned = HashSet::new();
+    let mut owned_threads = Vec::new();
+    let mut retired_titles = data.retired_titles;
+    let mut repo_urls = HashMap::new();
+    for thread in &data.live_threads {
+        let mut value = serde_json::to_value(thread)?;
+        if let Some(row) = sidebar_thread(&value, &host_names) {
+            sidebar_threads.push(row);
+        }
+        if thread.host != store.host {
+            continue;
+        }
+        if title_only(&value, &thread.id, &open) {
+            retired_titles.insert(thread.id.clone(), value["title"].clone());
+            continue;
+        }
+        owned.insert(thread.id.clone());
+        let repo_key = json!([thread.remote.as_deref(), &thread.cwd]).to_string();
+        if let Some(url) = data.known_repo_urls.get(&repo_key) {
+            repo_urls.insert(thread.id.clone(), url.clone());
+        }
+        phone_thread(&mut value);
+        owned_threads.push(value);
+    }
+    let mut items = data.items;
+    items.retain(|row| {
+        row["threadId"]
+            .as_str()
+            .is_some_and(|id| owned.contains(id))
+    });
+    for entry in &mut items {
+        phone_item_answer_fallback(entry);
+    }
+    let mut queued = data.queued;
+    queued.retain(|row| {
+        row["threadId"]
+            .as_str()
+            .is_some_and(|id| owned.contains(id))
+    });
+    for entry in &mut queued {
+        phone_item_answer_fallback(entry);
+    }
+    Ok(json!({
+        "threads": owned_threads,
+        "items": items,
+        "queued": queued,
+        "alerts": data.alerts,
+        "inboxPending": data.inbox_pending,
+        "outstandingRequests": data.outstanding_requests,
+        "sidebarThreads": sidebar_threads,
+        "repoUrls": repo_urls,
+        "warps": data.warps,
+        "retired": false,
+        "retiredTitles": Value::Object(retired_titles),
+        "capabilities": phone_capabilities(),
+    }))
+}
+
+/// Legacy phone snapshot path backed by `store.startup_snapshot()`, kept for
+/// phones that omit `retired: false` and for equivalence testing.
+pub(crate) fn phone_snapshot_via_startup(store: &Store, args: SnapshotArgs) -> Result<Value> {
     let mut snapshot = store.startup_snapshot()?;
     crate::client_view::snapshot(&mut snapshot);
+    let host_names = sidebar_host_names(store)?;
     snapshot["sidebarThreads"] = json!(
         snapshot["threads"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(sidebar_thread)
+            .filter_map(|thread| sidebar_thread(thread, &host_names))
             .collect::<Vec<_>>()
     );
     let open: HashSet<&str> = ["items", "queued"]
@@ -471,6 +577,9 @@ pub(crate) fn phone_snapshot(store: &Store, args: SnapshotArgs) -> Result<Value>
     let mut repo_urls = phone_repo_urls(store)?;
     if live_only {
         repo_urls.retain(|id, _| owned.contains(id));
+        if let Some(map) = snapshot.as_object_mut() {
+            map.remove("activity");
+        }
     } else {
         snapshot["activity"] = json!(store.edit_activity(None)?);
     }
@@ -480,7 +589,7 @@ pub(crate) fn phone_snapshot(store: &Store, args: SnapshotArgs) -> Result<Value>
         snapshot["retired"] = json!(false);
         snapshot["retiredTitles"] = Value::Object(retired_titles);
     }
-    snapshot["capabilities"] = json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true});
+    snapshot["capabilities"] = phone_capabilities();
     Ok(snapshot)
 }
 
@@ -876,7 +985,10 @@ fn announce_import(
     crate::warps::emit_warps(core)
 }
 
-pub(crate) fn sidebar_thread(thread: &Value) -> Option<Value> {
+pub(crate) fn sidebar_thread(
+    thread: &Value,
+    host_names: &HashMap<String, String>,
+) -> Option<Value> {
     if thread["deleted"] == true
         || !matches!(thread["placement"].as_str(), Some("active" | "backlog"))
     {
@@ -899,6 +1011,23 @@ pub(crate) fn sidebar_thread(thread: &Value) -> Option<Value> {
             row.insert(field.into(), value.clone());
         }
     }
+    let host = thread.get("host").and_then(Value::as_str);
+    let resolved_name = thread
+        .get("hostName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && host != Some(*name))
+        .or_else(|| {
+            let host = host?;
+            host_names
+                .get(host)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && *name != host)
+        });
+    if let Some(name) = resolved_name {
+        row.insert("hostName".into(), Value::String(name.to_owned()));
+    }
     Some(Value::Object(row))
 }
 
@@ -909,13 +1038,38 @@ pub(crate) fn sidebar_thread(thread: &Value) -> Option<Value> {
 pub(crate) struct SidebarChanges {
     visible: HashSet<String>,
     pending: BTreeMap<String, Value>,
+    host_names: HashMap<String, String>,
 }
 
 impl SidebarChanges {
+    #[cfg(test)]
     pub(crate) fn new(ids: impl Iterator<Item = String>) -> Self {
-        Self {
+        Self::with_host_names(ids, HashMap::new())
+    }
+
+    pub(crate) fn with_host_names(
+        ids: impl Iterator<Item = String>,
+        host_names: HashMap<String, String>,
+    ) -> Self {
+        let mut tracker = Self {
             visible: ids.collect(),
             pending: BTreeMap::new(),
+            host_names: HashMap::new(),
+        };
+        tracker.merge_host_names(host_names);
+        tracker
+    }
+
+    pub(crate) fn merge_host_names(&mut self, names: HashMap<String, String>) {
+        for (host, name) in names {
+            self.set_host_name(&host, &name);
+        }
+    }
+
+    pub(crate) fn set_host_name(&mut self, host: &str, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && trimmed != host {
+            self.host_names.insert(host.to_owned(), trimmed.to_owned());
         }
     }
 
@@ -927,7 +1081,7 @@ impl SidebarChanges {
             return;
         };
         let update = match payload["kind"].as_str() {
-            Some("thread") => match sidebar_thread(&payload["thread"]) {
+            Some("thread") => match sidebar_thread(&payload["thread"], &self.host_names) {
                 Some(thread) => {
                     self.visible.insert(id.to_owned());
                     json!({"id": id, "thread": thread})

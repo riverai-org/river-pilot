@@ -3651,3 +3651,148 @@ async fn a_reconfiguring_endpoint_is_not_ready_and_refuses_pairing_while_shuttin
 
     Ok(())
 }
+
+#[test]
+fn retryable_bind_error_only_matches_addr_in_use_and_addr_not_available() {
+    let addr_in_use = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "address in use",
+    ))
+    .context("binding the Iroh endpoint");
+    let addr_not_avail = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        "cannot assign requested address",
+    ))
+    .context("binding the Iroh endpoint");
+    let permission_denied = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "permission denied",
+    ))
+    .context("binding the Iroh endpoint");
+    let invalid_input = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "invalid argument",
+    ));
+    let generic = anyhow::anyhow!("corrupt key file");
+
+    assert!(crate::phone_endpoint::retryable_bind_error(&addr_in_use));
+    assert!(crate::phone_endpoint::retryable_bind_error(&addr_not_avail));
+    assert!(!crate::phone_endpoint::retryable_bind_error(
+        &permission_denied
+    ));
+    assert!(!crate::phone_endpoint::retryable_bind_error(&invalid_input));
+    assert!(!crate::phone_endpoint::retryable_bind_error(&generic));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_retries_when_saved_udp_port_is_taken_and_recovers_on_release() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Hold a free UDP port BEFORE the supervisor ever starts, modelling a fast
+    // daemon restart/update handover where the previous process still holds the port.
+    let taken = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
+    let port = taken.local_addr()?.port();
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    crate::config::patch(
+        &core,
+        json!({"connections": {"phones": true, "relays": "none", "listen": ["127.0.0.1"], "port": port}}),
+    )
+    .await?;
+    let supervise = spawn_supervised(crate::phones::supervise(core.clone()));
+    wait_until(|| {
+        matches!(
+            crate::phone_endpoint::state(),
+            EndpointState::Failed {
+                port_in_use: true,
+                ..
+            }
+        )
+    })
+    .await?;
+
+    // Release the port without touching settings: startup backoff must recover automatically.
+    drop(taken);
+    wait_until(|| {
+        matches!(
+            crate::phone_endpoint::state(),
+            EndpointState::Ready { port: bound, .. } if bound == port
+        )
+    })
+    .await?;
+    supervise.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_retries_when_listen_address_is_unavailable_and_logs_warning_once() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::phone_endpoint::START_FAILURE_WARNINGS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    // 192.0.2.1 (RFC 5737 TEST-NET-1) is not assigned to any interface, yielding AddrNotAvailable.
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    crate::config::patch(
+        &core,
+        json!({"connections": {"phones": true, "relays": "none", "listen": ["192.0.2.1"], "port": 0}}),
+    )
+    .await?;
+    let supervise = spawn_supervised(crate::phones::supervise(core.clone()));
+    wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Failed { .. })).await?;
+
+    // Intercept the next two retry attempts via START_GATE to prove the timer fires
+    // automatically on AddrNotAvailable while logging the warning only once.
+    for attempt in 0..2 {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let go = Arc::new(tokio::sync::Notify::new());
+        *crate::phone_endpoint::START_GATE.lock() = Some((reached.clone(), go.clone()));
+        timeout(WAIT, reached.notified())
+            .await
+            .with_context(|| format!("retry attempt {attempt} never fired on AddrNotAvailable"))?;
+        assert!(
+            matches!(crate::phone_endpoint::state(), EndpointState::Failed { .. }),
+            "retrying the same bind failure must not thrash EndpointState back to Starting"
+        );
+        go.notify_one();
+    }
+    // Wait briefly so the 3rd attempt finishes its warn check.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        crate::phone_endpoint::START_FAILURE_WARNINGS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "consecutive identical startup bind failures must log once, not on every retry"
+    );
+    supervise.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_does_not_retry_non_retryable_failure() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::phone_endpoint::START_ATTEMPTS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let root = tempfile::tempdir()?;
+    let left = [9u8; crate::iroh_key::KEY_BYTES];
+    crate::private_file::write(&crate::iroh_key::path(root.path()), &left, "test key")?;
+    crate::iroh_key::record_host(root.path(), "the-host-before-the-reset")?;
+    fs_err::create_dir_all(root.path().join("phones-relays-notice").join("not-a-file"))?;
+    let core = core(root.path())?;
+    crate::config::patch(&core, json!({"connections": direct_only(0)})).await?;
+    let supervise = spawn_supervised(crate::phones::supervise(core.clone()));
+    wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Failed { .. })).await?;
+
+    // Non-retryable failures must stay Failed without firing the 250ms backoff timer.
+    assert_eq!(
+        crate::phone_endpoint::START_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        crate::phone_endpoint::START_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a non-retryable startup failure must fail straight away without retrying"
+    );
+    supervise.abort();
+    Ok(())
+}

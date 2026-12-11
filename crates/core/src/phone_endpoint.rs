@@ -1297,10 +1297,14 @@ pub(crate) fn resume(token: HaltToken) {
 pub(crate) async fn supervise(core: Core) {
     let mut wanted = CONTROL.wanted.subscribe();
     let mut halt = CONTROL.halt.subscribe();
-    // While replacing an endpoint iroh ended: the settings revision that
-    // endpoint ran at, and how long until the next start if one fails. A
-    // start at another revision is a change of settings, and has no timer.
-    let mut lost_retry: Option<(u64, Duration)> = None;
+    // Retry state for the current settings revision: `(revision, wait, from_lost)`
+    // armed after an endpoint iroh ended (`endpoint.lost()`, `from_lost = true`)
+    // or after a transient OS bind error (`AddrInUse` / `AddrNotAvailable`) on
+    // startup (`from_lost = false`). A revision change clears it.
+    let mut retry_state: Option<(u64, Duration, bool)> = None;
+    // Last `(revision, error)` logged at warn level, so consecutive identical
+    // bind failures during backoff log once instead of every retry tick.
+    let mut logged_failure: Option<(u64, String)> = None;
     loop {
         let wanted_now = wanted.borrow_and_update().clone();
         let halt_state = halt.borrow_and_update().clone();
@@ -1309,6 +1313,7 @@ pub(crate) async fn supervise(core: Core) {
             .clone()
             .filter(|_| halt_state.close.is_none())
         else {
+            logged_failure = None;
             set_state_at(&core, wanted_now.revision, false, EndpointState::Off);
             tokio::select! {
                 changed = wanted.changed() => if changed.is_err() { return },
@@ -1344,7 +1349,11 @@ pub(crate) async fn supervise(core: Core) {
         if after_down.generation != started_generation || after_down.close.is_some() {
             continue;
         }
-        mark_starting(&core, needs.phones);
+        let retrying_same_failure = retry_state.as_ref().is_some_and(|(r, _, _)| *r == rev)
+            && logged_failure.as_ref().is_some_and(|(r, _)| *r == rev);
+        if !retrying_same_failure {
+            mark_starting(&core, needs.phones);
+        }
         let endpoint = match start(&core, &needs, rev).await {
             Ok(endpoint) => endpoint,
             Err(error) => {
@@ -1357,12 +1366,23 @@ pub(crate) async fn supervise(core: Core) {
                     continue;
                 }
                 let port_in_use = in_use(&error);
+                let transient_bind = retryable_bind_error(&error);
                 let error = format!("{error:#}");
-                warn!(
-                    port = needs.settings.port,
-                    %error,
-                    "Iroh endpoint failed to start"
-                );
+                if logged_failure
+                    .as_ref()
+                    .is_none_or(|(logged_rev, logged_err)| {
+                        *logged_rev != rev || *logged_err != error
+                    })
+                {
+                    warn!(
+                        port = needs.settings.port,
+                        %error,
+                        "Iroh endpoint failed to start"
+                    );
+                    #[cfg(test)]
+                    START_FAILURE_WARNINGS.fetch_add(1, Ordering::SeqCst);
+                    logged_failure = Some((rev, error.clone()));
+                }
                 set_state_at(
                     &core,
                     rev,
@@ -1374,28 +1394,41 @@ pub(crate) async fn supervise(core: Core) {
                     },
                 );
                 drop(mark_down);
-                // It starts again once something changes. Only a start that
-                // replaces an endpoint iroh ended also has a timer: what
-                // ended that one (its address gone for a moment, its port
-                // still held by a process being started) passes with no
-                // change here to wait for.
-                let retry = lost_retry
-                    .filter(|(lost_at, _)| *lost_at == rev)
-                    .map(|(_, wait)| wait);
+                // Retry automatically on transient startup bind failures
+                // (`AddrInUse` during restart/update handover or
+                // `AddrNotAvailable` while an interface is still coming up) and
+                // when replacing an endpoint iroh ended. If a subsequent start
+                // fails for a non-retryable reason, clear the startup bind
+                // retry timer and fail straight away until settings change.
+                let retry = match retry_state.filter(|(armed_rev, _, _)| *armed_rev == rev) {
+                    Some((_, wait, true)) => Some((wait, true)),
+                    Some((_, wait, false)) if transient_bind => Some((wait, false)),
+                    None if transient_bind => {
+                        retry_state = Some((rev, LOST_RETRY_FIRST, false));
+                        Some((LOST_RETRY_FIRST, false))
+                    }
+                    _ => {
+                        retry_state = None;
+                        None
+                    }
+                };
                 // A change that leaves the revision as it was, as a host
                 // link's probe makes, starts it again at once and keeps the
                 // timer for the start after.
                 tokio::select! {
                     changed = wanted.changed() => if changed.is_err() { return },
                     changed = halt.changed() => if changed.is_err() { return },
-                    () = tokio::time::sleep(retry.unwrap_or_default()), if retry.is_some() => {
-                        lost_retry = retry.map(|waited| (rev, (waited * 2).min(LOST_RETRY_MAX)));
+                    () = tokio::time::sleep(retry.map_or_else(Duration::default, |(w, _)| w)), if retry.is_some() => {
+                        retry_state = retry.map(|(waited, from_lost)| {
+                            (rev, (waited * 2).min(LOST_RETRY_MAX), from_lost)
+                        });
                     }
                 }
                 continue;
             }
         };
-        lost_retry = None;
+        retry_state = None;
+        logged_failure = None;
         // If halted or reconfigured while `start()` ran, shut down the
         // just-bound endpoint immediately without entering `serve()` or
         // exposing `Ready`.
@@ -1440,7 +1473,8 @@ pub(crate) async fn supervise(core: Core) {
         // Also when `serve` ended first: what ended the endpoint may keep
         // the next one from starting.
         if endpoint.is_lost() {
-            lost_retry = Some((rev, LOST_RETRY_FIRST));
+            retry_state = Some((rev, LOST_RETRY_FIRST, true));
+            logged_failure = None;
         }
         // Immediately drop out of `Ready`, clear stale offer/reach, and drain
         // the outbound dialer + warm SSH pool BEFORE awaiting
@@ -1496,6 +1530,8 @@ pub(crate) fn reset_for_test() {
     CALLS_SKIPPED.store(0, Ordering::SeqCst);
     CALLS_FAILED.store(0, Ordering::SeqCst);
     ANSWERS_DROPPED.store(0, Ordering::SeqCst);
+    START_FAILURE_WARNINGS.store(0, Ordering::SeqCst);
+    START_ATTEMPTS.store(0, Ordering::SeqCst);
     DIRECT_ONLY.store(false, Ordering::SeqCst);
     DUPLICATE_KEY_AT_RESUME.store(false, Ordering::SeqCst);
     *TEST_RELAY_ROOT.lock() = None;
@@ -1579,6 +1615,15 @@ pub(crate) static CALLS_FAILED: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 pub(crate) static ANSWERS_DROPPED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+/// Startup bind-failure warnings emitted by `supervise`.
+#[cfg(test)]
+pub(crate) static START_FAILURE_WARNINGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Total invocations of `start()`, incremented before key loading so tests can
+/// observe non-retryable startup failures that return before `START_GATE`.
+#[cfg(test)]
+pub(crate) static START_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Builds every endpoint with no relay and no lookup, whatever the settings
 /// say, so a test of settings that name n0's never reaches them.
@@ -1596,6 +1641,8 @@ pub(crate) static TEST_RELAY_ROOT: parking_lot::Mutex<Option<Vec<u8>>> =
 /// key, registering `river-pilot/phone/1` ONLY when `needs.phones`, and
 /// `river-pilot/ssh/1` and `river-pilot/link/1` ONLY when `needs.ssh_inbound`.
 async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endpoint> {
+    #[cfg(test)]
+    START_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     let settings = &needs.settings;
     #[cfg(test)]
     let direct;
@@ -2156,6 +2203,19 @@ fn in_use(error: &anyhow::Error) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
             || cause.to_string().to_ascii_lowercase().contains("in use")
+    })
+}
+
+/// Whether `error` is a transient OS bind error (`AddrInUse` or
+/// `AddrNotAvailable`) that warrants automatic exponential retry on startup.
+pub(crate) fn retryable_bind_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+            )
+        })
     })
 }
 

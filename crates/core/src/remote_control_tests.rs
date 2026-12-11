@@ -1239,3 +1239,321 @@ fn a_phone_is_told_needs_you_changed_without_being_sent_the_desktops_list() {
         "the event that asks a phone to call `needs` carries nothing"
     );
 }
+
+#[test]
+fn live_only_snapshot_matches_startup_snapshot_with_thousands_of_retired_threads() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let cwd = root.path().to_string_lossy().into_owned();
+    store.conn.execute(
+        "INSERT INTO repo_urls VALUES(?1,json_object('checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'),'url','https://github.com/org/repo'))",
+        [json!([null, cwd]).to_string()],
+    )?;
+    store.remember_peer("peer-named", "build-vm", &[])?;
+    store.remember_peer("peer-blank", "   ", &[])?;
+
+    // Active, backlog, and open retired owned threads.
+    let active = thread(&mut store, root.path(), "Active")?;
+    let backlog = thread(&mut store, root.path(), "Backlog")?;
+    store.patch(json!({"id": backlog, "placement": "backlog"}))?;
+    let retired_unread = thread(&mut store, root.path(), "Retired unread")?;
+    store.patch(json!({"id": retired_unread, "placement": "retired"}))?;
+    store.set_unread(&retired_unread, true)?;
+    let retired_queued = thread(&mut store, root.path(), "Retired queued")?;
+    store.patch(json!({"id": retired_queued, "placement": "retired"}))?;
+    let q_msg = json!({"id": "q-1", "threadId": retired_queued, "prompt": "hi", "skills": [], "attachments": [], "state": "queued"});
+    store.conn.execute(
+        "INSERT INTO queued_messages VALUES('q-1', ?1, ?2)",
+        [&retired_queued, &q_msg.to_string()],
+    )?;
+    let retired_setup = thread(&mut store, root.path(), "Retired setup")?;
+    store.patch(json!({"id": retired_setup, "placement": "retired"}))?;
+    store.conn.execute(
+        "UPDATE threads SET body = json_set(body, '$.setup', json(?2)) WHERE id = ?1",
+        rusqlite::params![
+            retired_setup,
+            json!({"state": "preparing", "detail": "Init"}).to_string()
+        ],
+    )?;
+    let retired_approval = thread(&mut store, root.path(), "Retired approval")?;
+    store.patch(json!({"id": retired_approval, "placement": "retired"}))?;
+    store.conn.execute(
+        "INSERT INTO items(thread_id, id, body, seq) VALUES(?1, 'appr-1', ?2, 9)",
+        rusqlite::params![
+            retired_approval,
+            json!({"id": "appr-1", "threadId": retired_approval, "kind": "approval", "state": "pending", "text": "Allow"}).to_string()
+        ],
+    )?;
+    let retired_tool = thread(&mut store, root.path(), "Retired tool")?;
+    store.patch(json!({"id": retired_tool, "placement": "retired"}))?;
+    store.conn.execute(
+        "INSERT INTO items(thread_id, id, body, seq) VALUES(?1, 'tool-1', ?2, 8)",
+        rusqlite::params![
+            retired_tool,
+            json!({"id": "tool-1", "threadId": retired_tool, "kind": "tool", "state": "running", "text": "bash"}).to_string()
+        ],
+    )?;
+    let retired_question = thread(&mut store, root.path(), "Retired pending question")?;
+    store.patch(json!({"id": retired_question, "placement": "retired"}))?;
+    store.conn.execute(
+        "INSERT INTO items(thread_id, id, body, seq) VALUES(?1, 'q-item', ?2, 10)",
+        rusqlite::params![
+            retired_question,
+            json!({
+                "id": "q-item",
+                "threadId": retired_question,
+                "kind": "question",
+                "state": "pending",
+                "text": "Pick",
+                "request": {"questions": [{"id": "q1", "question": "Pick", "answer": {"attachments": [{"name": "pic.png"}]}}]}
+            })
+            .to_string()
+        ],
+    )?;
+    let retired_alert = thread(&mut store, root.path(), "Retired alert")?;
+    store.patch(json!({"id": retired_alert, "placement": "retired"}))?;
+    store.conn.execute(
+        "INSERT INTO items(thread_id, id, body, seq) VALUES(?1, 'sys-1', ?2, 11)",
+        rusqlite::params![
+            retired_alert,
+            json!({"id": "sys-1", "threadId": retired_alert, "kind": "system", "state": "open", "text": "Heads up"}).to_string()
+        ],
+    )?;
+
+    // Deleted tombstone with dangling open item/queued/alert/inbox rows.
+    let deleted = thread(&mut store, root.path(), "Deleted")?;
+    store.mark_deleted(&deleted)?;
+    store.conn.execute(
+        "INSERT INTO items(thread_id, id, body, seq) VALUES(?1, 'del-sys', ?2, 12)",
+        rusqlite::params![
+            deleted,
+            json!({"id": "del-sys", "threadId": deleted, "kind": "system", "state": "open", "text": "Gone"}).to_string()
+        ],
+    )?;
+    let del_q = json!({"id": "q-del", "threadId": deleted, "prompt": "gone", "skills": [], "attachments": [], "state": "queued"});
+    store.conn.execute(
+        "INSERT INTO queued_messages VALUES('q-del', ?1, ?2)",
+        [&deleted, &del_q.to_string()],
+    )?;
+
+    let template = store.thread(&active)?;
+
+    // Replicated peer threads: one remembered peer, one blank name, one unremembered peer, one retired replica.
+    for (id, host, placement, title) in [
+        (
+            "peer-t1",
+            "peer-named",
+            crate::model::Placement::Active,
+            "Remote active",
+        ),
+        (
+            "peer-t2",
+            "peer-blank",
+            crate::model::Placement::Backlog,
+            "Remote blank",
+        ),
+        (
+            "peer-t3",
+            "peer-unknown",
+            crate::model::Placement::Active,
+            "Remote unknown",
+        ),
+        (
+            "peer-t4",
+            "peer-named",
+            crate::model::Placement::Retired,
+            "Remote retired",
+        ),
+    ] {
+        let mut row = template.clone();
+        row.id = id.into();
+        row.host = host.into();
+        row.placement = placement;
+        row.title = title.into();
+        row.position = 50;
+        store.conn.execute(
+            "INSERT INTO threads(id, body) VALUES(?1, ?2)",
+            rusqlite::params![id, serde_json::to_string(&row)?],
+        )?;
+    }
+
+    // 2,500 retired read idle owned threads with bulky bodies.
+    {
+        let tx = store.conn.transaction()?;
+        let padding = "x".repeat(512);
+        for n in 0..2500 {
+            let id = format!("ret-{n:04}");
+            let mut row = template.clone();
+            row.id = id.clone();
+            row.host = store.host.clone();
+            row.title = format!("Retired {n}");
+            row.placement = crate::model::Placement::Retired;
+            row.position = 1000 + n;
+            row.scratchpad = padding.clone();
+            tx.execute(
+                "INSERT INTO threads(id, body) VALUES(?1, ?2)",
+                rusqlite::params![id, serde_json::to_string(&row)?],
+            )?;
+        }
+        tx.commit()?;
+    }
+
+    let lean = phone_snapshot(&store, serde_json::from_value(json!({"retired": false}))?)?;
+    let legacy = crate::remote_control::phone_snapshot_via_startup(
+        &store,
+        serde_json::from_value(json!({"retired": false}))?,
+    )?;
+    let mut lean_keys: Vec<&String> = lean.as_object().unwrap().keys().collect();
+    let mut legacy_keys: Vec<&String> = legacy.as_object().unwrap().keys().collect();
+    lean_keys.sort();
+    legacy_keys.sort();
+    assert_eq!(lean_keys, legacy_keys, "snapshot top-level keys differ");
+    for key in &lean_keys {
+        assert_eq!(
+            lean.get(key.as_str()),
+            legacy.get(key.as_str()),
+            "mismatch on snapshot field `{key}`"
+        );
+    }
+    assert_eq!(
+        lean, legacy,
+        "lean retired:false snapshot must match startup_snapshot() filtered path identically"
+    );
+    assert_eq!(lean["retired"], json!(false));
+    assert_eq!(
+        lean["retiredTitles"].as_object().map(|rows| rows.len()),
+        Some(2500)
+    );
+
+    // Verify optional hostName on sidebarThreads rows.
+    let sidebar = lean["sidebarThreads"]
+        .as_array()
+        .context("sidebarThreads")?;
+    let by_id: std::collections::HashMap<&str, &serde_json::Value> = sidebar
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
+    assert_eq!(
+        by_id[active.as_str()]["hostName"],
+        json!(crate::remote_control::computer_name()),
+        "owned sidebar row carries local computer name"
+    );
+    assert_eq!(
+        by_id["peer-t1"]["hostName"],
+        json!("build-vm"),
+        "remembered peer sidebar row carries peer name"
+    );
+    assert!(
+        by_id["peer-t2"].get("hostName").is_none(),
+        "blank peer name is omitted"
+    );
+    assert!(
+        by_id["peer-t3"].get("hostName").is_none(),
+        "unremembered peer omits hostName instead of sending raw host id"
+    );
+    assert!(!by_id.contains_key("peer-t4"), "retired replica excluded");
+    assert!(!by_id.contains_key(deleted.as_str()), "deleted excluded");
+
+    // Verify SidebarChanges live updates also attach hostName and omit raw host ids.
+    let mut changes = crate::remote_control::SidebarChanges::with_host_names(
+        std::iter::empty(),
+        std::collections::HashMap::from([
+            ("peer-named".into(), "build-vm".into()),
+            ("peer-raw".into(), "peer-raw".into()),
+        ]),
+    );
+    changes.push(
+        &json!({
+            "kind": "thread",
+            "threadId": "peer-live",
+            "thread": {"id": "peer-live", "host": "peer-named", "title": "Live", "placement": "active"}
+        }),
+        true,
+    );
+    changes.push(
+        &json!({
+            "kind": "thread",
+            "threadId": "peer-raw-live",
+            "thread": {"id": "peer-raw-live", "host": "peer-raw", "title": "Raw", "placement": "active"}
+        }),
+        true,
+    );
+    let batch = changes.take().context("sidebar batch")?;
+    let updates: std::collections::HashMap<&str, &serde_json::Value> = batch["sidebar"]
+        .as_array()
+        .context("sidebar array")?
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
+    assert_eq!(
+        updates["peer-live"]["thread"]["hostName"],
+        json!("build-vm")
+    );
+    assert!(
+        updates["peer-raw-live"]["thread"].get("hostName").is_none(),
+        "raw host id equal to name must never be emitted as hostName"
+    );
+
+    // Reopen the store so `seed_remembered_peers` runs on `peer-unknown` (which
+    // seeds `peers.body.name = host_id`). `hostName` must still be omitted so
+    // raw host UUIDs never leak to phones after a restart.
+    drop(store);
+    let reopened = Store::open(root.path())?;
+    let reopened_snap = phone_snapshot(
+        &reopened,
+        serde_json::from_value(json!({"retired": false}))?,
+    )?;
+    let reopened_by_id: std::collections::HashMap<&str, &serde_json::Value> =
+        reopened_snap["sidebarThreads"]
+            .as_array()
+            .context("reopened sidebarThreads")?
+            .iter()
+            .filter_map(|row| Some((row["id"].as_str()?, row)))
+            .collect();
+    assert_eq!(
+        reopened_by_id["peer-t1"]["hostName"],
+        json!("build-vm"),
+        "remembered peer keeps display name across restart"
+    );
+    assert!(
+        reopened_by_id["peer-t3"].get("hostName").is_none(),
+        "seeded fallback peer row (name == host_id) must not leak raw host id as hostName"
+    );
+    Ok(())
+}
+
+/// Proves the lean `retired: false` path reads retired read idle rows purely
+/// from SQLite metadata without deserializing their full `Thread` JSON body
+/// (unlike `startup_snapshot()`, which fails if any retired row omits required
+/// `Thread` fields).
+#[test]
+fn live_only_snapshot_never_deserializes_retired_read_idle_bodies() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let active = thread(&mut store, root.path(), "Active")?;
+    store.conn.execute(
+        "INSERT INTO threads(id, body) VALUES('retired-minimal', ?1)",
+        [json!({
+            "id": "retired-minimal",
+            "host": store.host,
+            "placement": "retired",
+            "title": "Retired minimal",
+            "position": 500,
+            "unread": false,
+        })
+        .to_string()],
+    )?;
+    assert!(
+        store.startup_snapshot().is_err(),
+        "startup_snapshot() deserializes every retired thread body"
+    );
+    let live = phone_snapshot(&store, serde_json::from_value(json!({"retired": false}))?)?;
+    assert_eq!(live["retired"], json!(false));
+    assert_eq!(
+        live["retiredTitles"],
+        json!({"retired-minimal": "Retired minimal"})
+    );
+    assert_eq!(live["threads"].as_array().map(Vec::len), Some(1));
+    assert_eq!(live["threads"][0]["id"], json!(active));
+    Ok(())
+}

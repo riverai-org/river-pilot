@@ -47,6 +47,21 @@ pub(crate) enum PendingShareRevoke {
     Target(String, String),
 }
 
+/// Lean read-only snapshot payload backing `remote_control::phone_snapshot`
+/// when a phone requests `retired: false`.
+pub(crate) struct PhoneLiveSnapshot {
+    pub(crate) live_threads: Vec<Thread>,
+    pub(crate) retired_titles: serde_json::Map<String, Value>,
+    pub(crate) items: Vec<Value>,
+    pub(crate) queued: Vec<Value>,
+    pub(crate) alerts: HashMap<String, i64>,
+    pub(crate) inbox_pending: HashMap<String, i64>,
+    pub(crate) outstanding_requests: Vec<Value>,
+    pub(crate) known_repo_urls: HashMap<String, String>,
+    pub(crate) warps: Vec<crate::warps::Warp>,
+    pub(crate) peer_names: HashMap<String, String>,
+}
+
 pub struct Store {
     /// The connection to the database, holding the store's lock when this
     /// process holds one (`connect`).
@@ -2504,6 +2519,157 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()
             .map_err(Into::into)
+    }
+
+    /// Display names remembered in `peers`, omitting blank entries and
+    /// fallback rows where `seed_remembered_peers` stored the raw host id as
+    /// the name.
+    pub(crate) fn remembered_peer_names(&self) -> Result<HashMap<String, String>> {
+        let mut query = self
+            .conn
+            .prepare("SELECT host_id, json_extract(body,'$.name') FROM peers")?;
+        let mut names = HashMap::new();
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let host_id: String = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            if let Some(name) = name
+                .map(|n| n.trim().to_owned())
+                .filter(|n| !n.is_empty() && n != &host_id)
+            {
+                names.insert(host_id, name);
+            }
+        }
+        Ok(names)
+    }
+
+    /// Dedicated read-only snapshot for phones requesting `retired: false`.
+    /// Reads open items, active/backlog/open threads, and retired titles inside
+    /// a single SQLite read transaction without running `closable_ids` or
+    /// deserializing full `Thread` JSON bodies for retired read idle threads.
+    pub(crate) fn phone_live_snapshot(&self) -> Result<PhoneLiveSnapshot> {
+        let _tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        let deleted: HashSet<String> = self
+            .conn
+            .prepare(
+                "SELECT id FROM threads WHERE coalesce(json_extract(body,'$.deleted'), 0) != 0",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut items = rows(
+            &self.conn,
+            "SELECT json_set(body,'$.seq',seq) FROM (
+                SELECT body,seq FROM items INDEXED BY items_active_alerts WHERE json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved'
+                UNION ALL
+                SELECT body,seq FROM items INDEXED BY items_pending_approvals WHERE json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'
+                UNION ALL
+                SELECT body,seq FROM items INDEXED BY items_pending_questions WHERE json_extract(body,'$.kind')='question' AND json_extract(body,'$.state')='pending'
+                UNION ALL
+                SELECT body,seq FROM items INDEXED BY items_active_tools WHERE json_extract(body,'$.kind')='tool' AND json_extract(body,'$.state') IN ('pending','running')
+            ) ORDER BY seq",
+            [],
+        )?;
+        let mut queued = self.queued(None)?;
+        let mut alerts = self.alert_counts()?;
+        let mut inbox_pending = self.inbox_counts()?;
+        let mut outstanding_requests = self.outstanding_requests()?;
+        if !deleted.is_empty() {
+            items.retain(|row| {
+                row["threadId"]
+                    .as_str()
+                    .is_none_or(|id| !deleted.contains(id))
+            });
+            queued.retain(|row| !deleted.contains(&row.thread_id));
+            alerts.retain(|id, _| !deleted.contains(id));
+            inbox_pending.retain(|id, _| !deleted.contains(id));
+            outstanding_requests.retain(|request| {
+                request["callerId"]
+                    .as_str()
+                    .is_none_or(|id| !deleted.contains(id))
+                    && request["threadId"]
+                        .as_str()
+                        .is_none_or(|id| !deleted.contains(id))
+            });
+        }
+        let open_json = {
+            let open: Vec<&str> = items
+                .iter()
+                .filter_map(|row| row["threadId"].as_str())
+                .chain(queued.iter().map(|row| row.thread_id.as_str()))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            serde_json::to_string(&open)?
+        };
+        let queued: Vec<Value> = queued
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<_, _>>()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                id,
+                coalesce(json_extract(body,'$.host'), ''),
+                coalesce(json_extract(body,'$.title'), ''),
+                CASE
+                    WHEN coalesce(json_extract(body,'$.deleted'), 0) != 0 THEN NULL
+                    WHEN json_extract(body,'$.placement')='retired'
+                         AND coalesce(json_extract(body,'$.unread'), 0) = 0
+                         AND json_extract(body,'$.setup') IS NULL
+                         AND id NOT IN (SELECT value FROM json_each(?1))
+                    THEN NULL
+                    ELSE body
+                END
+            FROM threads
+            WHERE coalesce(json_extract(body,'$.deleted'), 0) = 0
+            ORDER BY json_extract(body,'$.position'), id",
+        )?;
+        let mut live_threads = Vec::new();
+        let mut retired_titles = serde_json::Map::new();
+        let mut rows = stmt.query([&open_json])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let host: String = row.get(1)?;
+            let title: String = row.get(2)?;
+            let body: Option<String> = row.get(3)?;
+            match body {
+                Some(body) => {
+                    let thread: Thread = serde_json::from_str(&body)?;
+                    if !thread.deleted {
+                        live_threads.push(thread);
+                    }
+                }
+                None => {
+                    if host == self.host {
+                        retired_titles.insert(id, Value::String(title));
+                    }
+                }
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        let known_repo_urls: HashMap<String, String> = self
+            .conn
+            .prepare("SELECT id, json_extract(body,'$.url') FROM repo_urls WHERE json_extract(body,'$.url') IS NOT NULL")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let warps = self.warps()?;
+        let peer_names = self.remembered_peer_names()?;
+        Ok(PhoneLiveSnapshot {
+            live_threads,
+            retired_titles,
+            items,
+            queued,
+            alerts,
+            inbox_pending,
+            outstanding_requests,
+            known_repo_urls,
+            warps,
+            peer_names,
+        })
     }
 
     pub fn now(&self) -> Result<String> {

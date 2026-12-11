@@ -32,7 +32,7 @@ use tracing::warn;
 use crate::{
     app::Core,
     model::Placement,
-    remote_control::{SidebarChanges, for_phone, phone_repo_urls},
+    remote_control::{SidebarChanges, for_phone, phone_repo_urls, sidebar_host_names},
     store::Store,
     store_lock::TimedMutex,
 };
@@ -163,6 +163,14 @@ impl Feed {
         }
     }
 
+    /// Records a peer host's display name for live sidebar updates while a
+    /// phone sidebar tracker is active.
+    pub(crate) fn remember_host_name(&self, host: &str, name: &str) {
+        if let Some(changes) = self.sidebar.lock().as_mut() {
+            changes.set_host_name(host, name);
+        }
+    }
+
     /// Subscribes a transport whose outbound frames go through `tx`.
     /// `host` is the host id its event frames name. It
     /// starts with no phone watching.
@@ -175,11 +183,13 @@ impl Feed {
         // Read before the sidebar lock: an emit holding the store lock
         // takes it.
         let threads = store.threads()?;
-        let visible = SidebarChanges::new(
+        let host_names = sidebar_host_names(store)?;
+        let visible = SidebarChanges::with_host_names(
             threads
                 .iter()
                 .filter(|thread| !thread.deleted && thread.placement != Placement::Retired)
                 .map(|thread| thread.id.clone()),
+            host_names.clone(),
         );
         let sink = Arc::new(Sink {
             tx,
@@ -191,8 +201,9 @@ impl Feed {
         let mut sinks = self.sinks.lock();
         sinks.insert(id, sink.clone());
         let mut sidebar = self.sidebar.lock();
-        if sidebar.is_none() {
-            *sidebar = Some(visible);
+        match sidebar.as_mut() {
+            Some(existing) => existing.merge_host_names(host_names),
+            None => *sidebar = Some(visible),
         }
         Ok(Subscription {
             feed: self.clone(),

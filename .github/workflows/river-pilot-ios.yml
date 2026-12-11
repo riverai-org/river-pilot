@@ -38,10 +38,6 @@ jobs:
 
       - uses: ./.github/actions/river-pilot-ios-sync-binding
 
-      - name: Test RiverPilotKit
-        working-directory: apps/ios/RiverPilotKit
-        run: swift test
-
       - name: Pick an iPhone simulator
         run: |
           set -euo pipefail
@@ -62,6 +58,28 @@ jobs:
           ')"
           echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
 
+      - name: Test RiverPilotKit
+        working-directory: apps/ios/RiverPilotKit
+        run: |
+          set -euo pipefail
+          rm -rf "${{ runner.temp }}/kit-simulator.xcresult"
+          xcodebuild test -scheme RiverPilotKit-Package \
+            -destination "id=$SIMULATOR_UDID" \
+            -derivedDataPath "${{ runner.temp }}/kit-simulator" \
+            -resultBundlePath "${{ runner.temp }}/kit-simulator.xcresult" \
+            -maximum-concurrent-test-simulator-destinations 1 \
+            -parallel-testing-enabled NO \
+            IPHONEOS_DEPLOYMENT_TARGET=18.0 \
+            CODE_SIGNING_ALLOWED=NO -quiet
+          xcrun xcresulttool get test-results summary --path "${{ runner.temp }}/kit-simulator.xcresult" | python3 -c '
+          import json, sys
+          summary = json.load(sys.stdin)
+          passed, failed = summary.get("passedTests"), summary.get("failedTests")
+          print(f"RiverPilotKit simulator: {passed} tests passed, {failed} failed")
+          if not passed or failed:
+              sys.exit(f"RiverPilotKit tests failed: {json.dumps(summary)[:2000]}")
+          '
+
       - name: Test
         env:
           TEST_RUNNER_RIVER_PILOT_IOS_RENDERS: ${{ runner.temp }}/river-pilot-ios-renders
@@ -72,6 +90,8 @@ jobs:
           -configuration Debug
           -destination "id=$SIMULATOR_UDID"
           -derivedDataPath "$RUNNER_TEMP/river-pilot-ios-test"
+          -maximum-concurrent-test-simulator-destinations 1
+          -parallel-testing-enabled NO
           CODE_SIGNING_ALLOWED=NO
 
       - name: Keep the view renders

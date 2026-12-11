@@ -279,3 +279,37 @@ async fn a_transport_that_joins_a_busy_feed_hears_the_head_at_once() -> Result<(
     runner.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn sidebar_updates_attach_remembered_host_names_and_omit_raw_host_ids() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let feed = Arc::new(Feed::new());
+    let (tx, mut rx) = mpsc::channel(16);
+    let sub = feed.subscribe(&core.state.store.lock(), tx, "h1".into())?;
+    sub.watch(true);
+
+    feed.remember_host_name("peer-1", "dev-vm");
+    feed.remember_host_name("peer-2", "peer-2");
+    feed.forward_sidebar(
+        "river-pilot-event",
+        &json!({"kind": "thread", "threadId": "t1", "thread": {"id": "t1", "host": "peer-1", "placement": "active", "title": "Named"}}),
+    );
+    feed.forward_sidebar(
+        "river-pilot-event",
+        &json!({"kind": "thread", "threadId": "t2", "thread": {"id": "t2", "host": "peer-2", "placement": "active", "title": "Raw"}}),
+    );
+    feed.flush_sidebar();
+    let sent = frames(&mut rx)?;
+    assert_eq!(sent.len(), 1);
+    let rows = sent[0]["payload"]["sidebar"]
+        .as_array()
+        .context("sidebar rows")?;
+    let by_id: std::collections::HashMap<&str, &Value> = rows
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
+    assert_eq!(by_id["t1"]["thread"]["hostName"], json!("dev-vm"));
+    assert!(by_id["t2"]["thread"].get("hostName").is_none());
+    Ok(())
+}

@@ -512,12 +512,17 @@ impl Core {
         let forward_phones = crate::phones::phone_test_owns(self);
         #[cfg(not(test))]
         let forward_phones = true;
-        if forward_phones {
-            self.state.phone_feed.forward_sidebar(name, &payload);
-        }
         let from = payload["threadId"]
             .as_str()
             .and_then(|id| self.state.replicas.lock().get(id).cloned());
+        if forward_phones {
+            if let Some(host) = &from
+                && let Some(peer) = self.state.peers.get(host)
+            {
+                self.state.phone_feed.remember_host_name(host, &peer.name);
+            }
+            self.state.phone_feed.forward_sidebar(name, &payload);
+        }
         match from {
             Some(host) => self.events.emit_from(&host, name, payload),
             None => {
@@ -549,6 +554,9 @@ impl Core {
         #[cfg(not(test))]
         let forward_phones = true;
         if forward_phones {
+            if let Some(peer) = self.state.peers.get(from) {
+                self.state.phone_feed.remember_host_name(from, &peer.name);
+            }
             self.state.phone_feed.forward_sidebar(name, &payload);
             if name == "river-pilot-warps" {
                 self.state.phone_feed.forward(name, &payload);

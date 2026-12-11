@@ -37,12 +37,27 @@ fn fixtures_dir() -> PathBuf {
         .join("../apps/ios/Fixtures")
 }
 
-/// Replaces every RFC 3339 timestamp so fixtures are stable across runs.
+/// Replaces every RFC 3339 timestamp and local `sidebarThreads` `hostName` so
+/// fixtures stay deterministic across developer machines and CI runners.
 fn normalize(value: &mut Value) {
     match value {
         Value::String(text) if is_timestamp(text) => *text = AT.to_owned(),
         Value::Array(items) => items.iter_mut().for_each(normalize),
-        Value::Object(fields) => fields.values_mut().for_each(normalize),
+        Value::Object(fields) => {
+            if let Some(Value::String(host)) = fields.get("host").cloned()
+                && fields.contains_key("hostName")
+            {
+                let stable = match host.as_str() {
+                    MAC => Some("Ada's MacBook Pro"),
+                    SECOND_MAC => Some("Mac mini"),
+                    _ => None,
+                };
+                if let Some(name) = stable {
+                    fields.insert("hostName".into(), Value::String(name.to_owned()));
+                }
+            }
+            fields.values_mut().for_each(normalize);
+        }
         _ => {}
     }
 }
@@ -259,7 +274,8 @@ fn sidebar_order_fixture() -> Result<Value> {
             display.replica_put_thread(&owner.thread(id)?)?;
         }
     }
-    let sidebar = snapshot(&display)?["sidebarThreads"].clone();
+    let mut sidebar = snapshot(&display)?["sidebarThreads"].clone();
+    normalize(&mut sidebar);
     display.arrange(Placement::Active)?;
     let expected_order: Vec<_> = display
         .threads()?

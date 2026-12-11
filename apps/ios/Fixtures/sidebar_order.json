@@ -23,6 +23,7 @@
     {
       "compacting": false,
       "host": "7b2c9e40-5a3d-4c8e-b1f2-0d9e8c7b6a5f",
+      "hostName": "Mac mini",
       "id": "66666666-6666-4666-8666-666666666666",
       "parent": null,
       "placement": "active",
