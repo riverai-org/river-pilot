@@ -210,6 +210,31 @@ The verdicts are the iPhone app's:
   (`android:allowBackup="false"`, `data_extraction_rules`), so neither the
   pairing nor anything else reaches another phone.
 
+## In-app updates
+
+Signed release builds check `https://api.github.com/repos/riverai-org/river-pilot/releases/tags/river-pilot-android/latest`
+over HTTPS (using `If-None-Match` ETags and a four-hour cadence, toggleable in
+**Settings → Updates**) and download `SHA256SUMS` and `river-pilot-android.apk`
+directly from GitHub Releases. Every initial URL and every HTTP redirect hop
+(bounded to five hops, with API headers stripped on redirects) is validated to
+use HTTPS on the default port with no userinfo and a host in `github.com`,
+`api.github.com`, `objects.githubusercontent.com`,
+`release-assets.githubusercontent.com`, or
+`github-releases.githubusercontent.com`. Downloads go into app-private cache
+(`cacheDir/river-pilot-updates`) with a 256 MiB cap and constant-time streaming
+SHA-256 integrity verification against `SHA256SUMS`. Authenticity comes from
+the signing key: before starting Android's `PackageInstaller`
+(`REQUEST_INSTALL_PACKAGES`), the app verifies via `PackageManager` that the
+APK's package name matches `ai.river.pilot`, its `versionCode` matches the
+release metadata and strictly exceeds the installed build, and its signing
+certificate (including APK Signature Scheme v3 rotation lineage) matches the
+currently installed build; Android enforces the same-signer and monotonic
+version rules again at install time. Any mismatch deletes the cached APK and
+aborts. The installer streams bytes directly into a `PackageInstaller.Session`
+without exposing a file URI and delivers commit results to an unexported
+`UpdateInstallReceiver` checked against a persisted per-session random nonce.
+Debug and `dev` checkout builds disable in-app updates.
+
 ## Libraries
 
 The release build carries no Google Play services and no Firebase: the

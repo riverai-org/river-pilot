@@ -89,6 +89,14 @@
     "opens": false,
     "repeats": true
   },
+  "toggle_unread": {
+    "scope": "app",
+    "label": "Mark thread as unread or read",
+    "keys": ["cmd+u"],
+    "yields": true,
+    "opens": false,
+    "repeats": true
+  },
   "navigate_back": {
     "scope": "app",
     "label": "Go back",

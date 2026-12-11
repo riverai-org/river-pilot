@@ -865,6 +865,7 @@ impl ForkConnection {
             needs_outbox: Default::default(),
             pending_share_revokes: Default::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
+            ticks: crate::config::Ticks::default(),
             replicas: self.replicas,
             shared_pin_epochs: self.shared_pin_epochs,
             boot_tail_key: std::sync::Arc::new(crate::sync::BootTailKey::random()),

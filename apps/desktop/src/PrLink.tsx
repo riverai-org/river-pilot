@@ -29,9 +29,7 @@ import type { PullRequest } from './types';
 /**
  * A link to a pull request. A dot after its text shows the PR's status in the colors of the
  * sidebar's PR icon, and hovering or focusing it shows the PR's title, status and branches.
- * Where its text does not name the PR's repository, the repository's name follows it, so a link
- * to another repository than the reader expects shows at a glance. That name is drawn by the
- * style sheet (`data-repository`), so it never joins the message's text when selected or copied.
+ * Where its text does not name the PR's repository, its accessible name adds `owner/repo#N`.
  */
 export function PrLink({
   url,
@@ -161,9 +159,6 @@ export function PrLink({
         }}
       >
         {children}
-        {unnamed && (
-          <span className="pr-reference-repo" data-repository={repository} aria-hidden="true" />
-        )}
         <span
           className={`pr-reference-dot ${status?.tone ?? 'unknown'}${status?.stale ? ' stale' : ''}`}
           aria-hidden="true"

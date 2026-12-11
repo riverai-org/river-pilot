@@ -15,9 +15,9 @@ import { registerFrameFind } from './frameFind';
 import { onFrameKey } from './frameKeys';
 import { backend, workflow } from './api';
 import { Actions, DaemonCapabilities, FileHost, FileThread, ThreadTitles } from './hooks';
-import { useOwnerSupports } from './HostChip';
+import { ownerSupports, useOwnerSupports } from './HostChip';
 import { ThreadReference } from './ThreadReference';
-import { fileArgs, selfHostId } from './hosts';
+import { fileArgs, hostsSnapshot, selfHostId, subscribeHosts } from './hosts';
 import { hostInvoke } from './provisional';
 import type { TranscriptPage } from './transcripts';
 import { KeyConfig } from './keys';
@@ -53,6 +53,7 @@ import {
   extractBriefExplicitDecisionIds,
   formatUnmatchedBriefReply,
   matchBriefSubmissionToOpenNeeds,
+  needLinksBrief,
   type BriefCardDescriptor,
   type MatchedDecisionResolution,
 } from './briefDecisions';
@@ -69,7 +70,7 @@ import {
 } from './outbox';
 import { quotePreviewSelection, type QuoteTarget } from './QuoteSelection';
 import { report } from './report';
-import { rowsStore } from './rows';
+import { peerThreadsStore, rowsStore } from './rows';
 import type { Answer, Item, NeedsHuman } from './types';
 
 /** What `page_preview_open` answers: the session, its URL, and the SHA-256 of the bytes it serves. */
@@ -205,6 +206,8 @@ interface RecordedNonceAck {
 interface PendingLinkedNeed {
   needId: string;
   questionItemId?: string;
+  /** The decision card's thread; absent means the brief's thread. */
+  threadId?: string;
 }
 interface PersistedPendingRequest {
   nonce: string;
@@ -231,11 +234,23 @@ interface CompletedLinkedRecord {
   briefQuestionId: string;
   needId: string;
   questionItemId?: string;
+  threadId?: string;
 }
 const completedNonceAcks = new Map<string, RecordedNonceAck[]>();
 const persistedPendingRequests = new Map<string, PersistedPendingRequest[]>();
 /** Completed linked brief questions per `(docKey, nonce)` with need/question identity so refused answers invalidate cleanly. */
 const completedLinkedQuestions = new Map<string, CompletedLinkedRecord[]>();
+/** A daemon runs the `resolved_decisions` workflow (`crate::link::RESOLVED_DECISIONS`). */
+const RESOLVED_DECISIONS = 'resolved_decisions';
+
+/** The linked hosts this window can ask for resolved decisions, one id a line. */
+function resolvingPeers(hub: readonly string[]): string {
+  return hostsSnapshot()
+    .hosts.flatMap((link) =>
+      link.id && ownerSupports(link.id, RESOLVED_DECISIONS, hub) ? [link.id] : [],
+    )
+    .join('\n');
+}
 /** Cached per-thread resolved decision cards loaded via `resolved_decisions`. */
 const resolvedDecisionsCache = new Map<string, NeedsHuman[]>();
 /** Threads deleted in this session whose late unmount/async callbacks must never recreate ledger entries. */
@@ -378,6 +393,9 @@ function loadCompletedNonceAcks(): void {
               ...(typeof entry.questionItemId === 'string' && entry.questionItemId
                 ? { questionItemId: entry.questionItemId }
                 : {}),
+              ...(typeof entry.threadId === 'string' && entry.threadId
+                ? { threadId: entry.threadId }
+                : {}),
             });
           }
         }
@@ -440,7 +458,7 @@ function hasUnsettledLinkedNeeds(
   if (!linkedNeeds?.length) return false;
   for (const entry of linkedNeeds) {
     if (entry.questionItemId) {
-      const outboxState = answerSnapshot(threadId, entry.questionItemId);
+      const outboxState = answerSnapshot(entry.threadId ?? threadId, entry.questionItemId);
       if (outboxState?.state === 'refused') return true;
       if (outboxState) continue;
     }
@@ -568,7 +586,7 @@ function getCompletedLinkedQuestions(
   let pruned = false;
   for (const entry of list) {
     if (entry.questionItemId) {
-      const outboxState = answerSnapshot(threadId, entry.questionItemId);
+      const outboxState = answerSnapshot(entry.threadId ?? threadId, entry.questionItemId);
       if (outboxState?.state === 'refused') {
         pruned = true;
         continue;
@@ -612,6 +630,7 @@ function recordCompletedLinkedQuestion(
     briefQuestionId: resolution.briefQuestionId,
     needId: resolution.need.id,
     ...(resolution.kind === 'answer' ? { questionItemId: resolution.questionItemId } : {}),
+    threadId: resolution.need.threadId,
   };
   completedLinkedQuestions.delete(key);
   completedLinkedQuestions.set(key, [...filtered, next].slice(-32));
@@ -768,6 +787,7 @@ function recordNonceAck(
         mergedLinkedMap.set(entry.needId, {
           needId: entry.needId,
           ...(entry.questionItemId ? { questionItemId: entry.questionItemId } : {}),
+          ...(entry.threadId ? { threadId: entry.threadId } : {}),
         });
       }
     }
@@ -1053,10 +1073,6 @@ export function HtmlPreview({
           (programmaticBindings.ids.length > 0 || programmaticBindings.cards.length > 0))),
     [syntheticBrief, html, shown, programmaticBindings],
   );
-  const heldAnswers = useThreadHeldAnswerValues(hasBriefQuestions ? stateThreadId : undefined);
-  const refusedQuestionIds = useThreadRefusedAnswerQuestionIds(
-    hasBriefQuestions ? stateThreadId : undefined,
-  );
   const [fetchedResolved, setFetchedResolved] = useState<{
     threadId: string;
     items: NeedsHuman[];
@@ -1073,15 +1089,20 @@ export function HtmlPreview({
   const prevOpenNeedIds = useRef<Set<string>>(new Set());
   const resolvedFetchSeq = useRef(0);
 
-  // Remember open decision cards seen on this thread so a live resolution
-  // arriving via `rowsStore` or `outbox` stays linked with zero gap while
-  // `resolved_decisions` refreshes in the background.
+  // Remember open decision cards seen on this thread, or on another thread
+  // that names this brief, so a live resolution arriving via `rowsStore` or
+  // `outbox` stays linked with zero gap while `resolved_decisions` refreshes
+  // in the background.
   const threadNeeds = useMemo(
     () =>
       syntheticBrief && stateThreadId && needsHuman?.length
-        ? needsHuman.filter((need) => need.threadId === stateThreadId)
+        ? needsHuman.filter(
+            (need) =>
+              need.threadId === stateThreadId ||
+              (briefId !== undefined && needLinksBrief(need, briefId, stateThreadId)),
+          )
         : [],
-    [syntheticBrief, stateThreadId, needsHuman],
+    [syntheticBrief, stateThreadId, briefId, needsHuman],
   );
   const openNeedSignature = useMemo(
     () =>
@@ -1095,9 +1116,34 @@ export function HtmlPreview({
 
   const refreshResolvedDecisions = useEffectEvent((tid: string) => {
     const seq = ++resolvedFetchSeq.current;
-    void workflow<NeedsHuman[]>(tid, 'resolved_decisions', {}).then(
-      (list) => {
-        if (seq !== resolvedFetchSeq.current || !Array.isArray(list)) return;
+    // `brief` adds resolved cards on other threads that name this brief by
+    // full ID; a daemon that predates it ignores it and answers for `tid` alone.
+    // Each host answers for its own threads, so with linked hosts the others
+    // (this window's daemon among them) are asked too, for their cards on
+    // other threads.
+    const input = { brief: briefId };
+    const peers = resolvingPeers(hub);
+    const owner =
+      peerThreadsStore.get().find((peer) => peer.id === tid)?.host ||
+      rowsStore.get().threads.get(tid)?.host ||
+      selfHostId();
+    const asked = peers ? [selfHostId(), ...peers.split('\n')].filter((h) => h !== owner) : [];
+    const elsewhere = asked.map((host) =>
+      workflow<NeedsHuman[]>(tid, 'resolved_decisions', { ...input, host }).then(
+        (list) => (Array.isArray(list) ? list.filter((need) => need.threadId !== tid) : []),
+        () => [],
+      ),
+    );
+    void Promise.all([workflow<NeedsHuman[]>(tid, 'resolved_decisions', input), ...elsewhere]).then(
+      ([owned, ...others]) => {
+        if (seq !== resolvedFetchSeq.current || !Array.isArray(owned)) return;
+        const list = [...owned];
+        const seen = new Set(owned.map((need) => need.id));
+        for (const need of others.flat()) {
+          if (seen.has(need.id)) continue;
+          seen.add(need.id);
+          list.push(need);
+        }
         setResolvedDecisionsCache(tid, list);
         if (stateThreadId === tid) {
           setFetchedResolved({ threadId: tid, items: list });
@@ -1140,28 +1186,28 @@ export function HtmlPreview({
     return rowsStore.onChanges((changes) => {
       const candidateItems: Item[] = [...changes.items];
       for (const ev of changes.events) {
-        if (ev.threadId !== stateThreadId) continue;
         if (ev.body?.kind === 'item' && isPlainObject(ev.body.item)) {
           candidateItems.push(ev.body.item as unknown as Item);
         }
       }
       let sawResolvedQuestion = false;
       for (const item of candidateItems) {
-        if (item.threadId !== stateThreadId || item.kind !== 'question' || item.state !== 'resolved')
-          continue;
+        if (item.kind !== 'question' || item.state !== 'resolved') continue;
+        // Another thread's question counts only as a linked card seen naming this brief.
+        const prior = seenNeedsByQuestion.current.get(item.id);
+        if (item.threadId !== stateThreadId && item.threadId !== prior?.threadId) continue;
         sawResolvedQuestion = true;
         // Agent withdrawals (`resolve_need`) and replacements set `request.skipReason`
         // with a synthetic skipped answer. Record withdrawals under `prior.id` and
-        // replacements under `decision:${stateThreadId}:replaced:${item.id}`
+        // replacements under `decision:${prior.threadId}:replaced:${item.id}`
         // (matching `Store::resolved_decisions`) so live and fetched records
         // share one identity without colliding with the new open replacement card.
         const skipReason = item.request?.skipReason;
         const isReplacement = Boolean(skipReason && skipReason.includes('replaced'));
-        const prior = seenNeedsByQuestion.current.get(item.id);
         if (prior) {
           const resolvedNeed: NeedsHuman = {
             ...prior,
-            id: isReplacement ? `decision:${stateThreadId}:replaced:${item.id}` : prior.id,
+            id: isReplacement ? `decision:${prior.threadId}:replaced:${item.id}` : prior.id,
             question: item,
             resolved: true,
             resolution: skipReason
@@ -1185,9 +1231,11 @@ export function HtmlPreview({
           });
         }
       }
+      // Any thread loading again from a snapshot may be a linked host coming
+      // back with cards on its threads.
       const snapshotReloaded =
         changes.everything === true ||
-        Boolean(changes.reloaded?.includes(stateThreadId)) ||
+        Boolean(changes.reloaded?.length) ||
         Boolean(
           changes.touched.get('items')?.has(stateThreadId) &&
             changes.items.length === 0 &&
@@ -1195,7 +1243,20 @@ export function HtmlPreview({
         );
       if (sawResolvedQuestion || snapshotReloaded) refreshResolvedDecisions(stateThreadId);
     });
-  }, [hasBriefQuestions, stateThreadId]);
+  }, [hasBriefQuestions, stateThreadId, briefId]);
+
+  // A linked host coming up holds cards this brief may not have heard of yet.
+  const peers = useSyncExternalStore(
+    subscribeHosts,
+    () => resolvingPeers(hub),
+    () => resolvingPeers(hub),
+  );
+  const askedPeers = useRef(peers);
+  useEffect(() => {
+    if (askedPeers.current === peers) return;
+    askedPeers.current = peers;
+    if (hasBriefQuestions && stateThreadId) refreshResolvedDecisions(stateThreadId);
+  }, [peers, hasBriefQuestions, stateThreadId]);
 
   useEffect(() => {
     if (!hasBriefQuestions || !stateThreadId) return;
@@ -1232,6 +1293,17 @@ export function HtmlPreview({
         : [],
     [hasBriefQuestions, stateThreadId, liveResolved],
   );
+  // This thread and the threads of cards elsewhere that name this brief: their
+  // outbox answers show in the brief.
+  const linkedThreadIds = useMemo(() => {
+    if (!hasBriefQuestions || !stateThreadId) return [];
+    const ids = new Set([stateThreadId]);
+    for (const need of [...threadNeeds, ...activeFetchedResolved]) {
+      if (briefId && needLinksBrief(need, briefId, stateThreadId)) ids.add(need.threadId);
+    }
+    return [...ids];
+  }, [hasBriefQuestions, stateThreadId, briefId, threadNeeds, activeFetchedResolved]);
+  const heldAnswers = useThreadHeldAnswerValues(linkedThreadIds);
 
   const briefCardDescriptors = useMemo(() => {
     const prog =
@@ -1252,6 +1324,13 @@ export function HtmlPreview({
     return base.size > 0 ? base : undefined;
   }, [hasBriefQuestions, html, shown, programmaticBindings]);
 
+  // A card gone from Needs you may still have an answer the host refuses: the
+  // question IDs the brief holds (synced this session, or registered from its
+  // saved answers after a reload) keep that refusal reaching it.
+  const refusedQuestionIds = useThreadRefusedAnswerQuestionIds(
+    linkedThreadIds,
+    explicitDecisionIds,
+  );
   const decisionSyncEntries = useMemo(() => {
     if (!hasBriefQuestions || !briefId || !stateThreadId) return [];
     // Live resolved items from `rowsStore` / `rowsStore.peer` supersede a lagging
@@ -1505,7 +1584,7 @@ export function HtmlPreview({
           ? 'already_matched'
           : 'stale_conflict';
       }
-      const outboxState = answerSnapshot(draft.threadId, resolution.questionItemId);
+      const outboxState = answerSnapshot(resolution.need.threadId, resolution.questionItemId);
       if (outboxState?.state === 'saving' || outboxState?.state === 'waiting') {
         return answerMapsMatch(outboxState.answers, resolution.answers)
           ? 'already_matched'
@@ -1605,6 +1684,7 @@ export function HtmlPreview({
       ? draft.allLinkedResolutions.map((resolution) => ({
           needId: resolution.need.id,
           ...(resolution.kind === 'answer' ? { questionItemId: resolution.questionItemId } : {}),
+          threadId: resolution.need.threadId,
         }))
       : undefined;
     if (draft.nonce) {
@@ -1666,7 +1746,7 @@ export function HtmlPreview({
           try {
             if (resolution.kind === 'answer') {
               const answerId = await actions.answer(
-                draft.threadId,
+                resolution.need.threadId,
                 resolution.questionItemId,
                 resolution.answers,
               );
@@ -1732,7 +1812,7 @@ export function HtmlPreview({
         const answerId = submittedAnswerIds.get(resolution.questionItemId);
         const wasRefused =
           (answerId !== undefined && answerRefused(answerId)) ||
-          answerSnapshot(draft.threadId, resolution.questionItemId)?.state === 'refused';
+          answerSnapshot(resolution.need.threadId, resolution.questionItemId)?.state === 'refused';
         const postStatus = checkLinkedResolutionStatus(draft, resolution);
         if (postStatus === 'stale_conflict') {
           removeCompletedLinkedQuestion(docKey, draft.nonce, resolution.briefQuestionId);
@@ -2826,7 +2906,9 @@ export function HtmlPreview({
         >
           <RepliesIcon className="html-preview-permission-icon" />
           <span className="html-preview-permission-question">
-            {(pendingConfirm.linkedResolutions ?? []).map(describeDecisionResolution).join('; ')}
+            {(pendingConfirm.linkedResolutions ?? [])
+              .map((resolution) => describeDecisionResolution(resolution, pendingConfirm.threadId))
+              .join('; ')}
             {!pendingConfirm.skipOutbox && pendingConfirm.text
               ? ` · Also send reply: ${pendingConfirm.text}`
               : ''}

@@ -358,26 +358,23 @@ fn rich_html_briefs_default_off_and_live_in_their_own_file() {
 }
 
 #[test]
-fn compaction_cap_defaults_to_180k_and_lives_in_its_own_file() {
+fn compaction_cap_defaults_off_and_lives_in_its_own_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let setting = dir.path().join("compaction.toml");
     let initial = "defaultModel = \"gpt-5.5\"\n";
     fs_err::write(&path, initial).unwrap();
 
-    // Missing compaction.toml defaults to 180k without touching config.toml.
+    // Missing compaction.toml leaves the cap off without touching config.toml.
     let config = load(&path).unwrap();
-    assert_eq!(
-        config.compaction.persistent_compaction_max_tokens,
-        Some(180_000)
-    );
-    assert_eq!(config.compaction.persistent_max_tokens(), Some(180_000));
+    assert_eq!(config.compaction.persistent_compaction_max_tokens, None);
+    assert_eq!(config.compaction.persistent_max_tokens(), None);
 
-    // Empty compaction.toml keeps the 180k default.
+    // Empty compaction.toml keeps the cap off.
     fs_err::write(&setting, "").unwrap();
     assert_eq!(
         load(&path).unwrap().compaction.persistent_max_tokens(),
-        Some(180_000)
+        None
     );
 
     // Explicit positive override works while config.toml stays rollback-readable,
@@ -412,12 +409,38 @@ fn compaction_cap_defaults_to_180k_and_lives_in_its_own_file() {
     assert_eq!(from_null.persistent_max_tokens(), None);
 
     let from_empty_json: crate::config::Compaction = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(from_empty_json.persistent_max_tokens(), Some(180_000));
+    assert_eq!(from_empty_json.persistent_max_tokens(), None);
 
     // Unknown keys are rejected.
     fs_err::write(&setting, "unknownKey = 123\n").unwrap();
     let error = format!("{:#}", load(&path).unwrap_err());
     assert!(error.contains("compaction.toml"), "{error}");
+}
+
+#[test]
+fn ticks_toml_sets_the_backoff_cap_and_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("ticks.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+
+    assert_eq!(load(&path).unwrap().ticks, crate::config::Ticks::default());
+
+    fs_err::write(
+        &setting,
+        "tickBackoffMaxMinutes = 0\ntickPrompt = \"Check CI.\"\n",
+    )
+    .unwrap();
+    let ticks = load(&path).unwrap().ticks;
+    assert_eq!(ticks.tick_backoff_max_minutes, 0);
+    assert_eq!(ticks.tick_prompt, "Check CI.");
+
+    fs_err::write(&setting, "tickPrompt = \"Check CI.\"\n").unwrap();
+    assert_eq!(load(&path).unwrap().ticks.tick_backoff_max_minutes, 480);
+
+    fs_err::write(&setting, "maxQuietTickMinutes = 60\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("ticks.toml"), "{error}");
 }
 
 #[test]

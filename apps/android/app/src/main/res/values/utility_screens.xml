@@ -20,4 +20,27 @@
     <string name="arrange_up">Move up</string>
     <string name="arrange_down">Move down</string>
     <string name="arrange_saving">Saving…</string>
+    <string name="update_banner_title">Update available</string>
+    <string name="update_version_ready">Version %1$d is ready to install.</string>
+    <string name="update_action_update">Update</string>
+    <string name="update_action_later">Later</string>
+    <string name="update_action_allow">Allow</string>
+    <string name="update_action_cancel">Cancel</string>
+    <string name="update_action_continue">Continue</string>
+    <string name="update_action_check">Check</string>
+    <string name="update_downloading">Downloading version %1$d…</string>
+    <string name="update_downloading_percent">Downloading version %1$d… %2$d%%</string>
+    <string name="update_installing">Installing version %1$d…</string>
+    <string name="update_permission_title">Allow app updates</string>
+    <string name="update_permission_detail">Allow River Pilot to install updates for version %1$d.</string>
+    <string name="update_confirm_title">Confirm update</string>
+    <string name="update_confirm_detail">Confirm Android’s prompt to install version %1$d.</string>
+    <string name="update_failed_title">Update failed</string>
+    <string name="update_settings_label">Updates</string>
+    <string name="update_auto_check_label">Check automatically</string>
+    <string name="update_auto_check_detail">Check GitHub Releases for newer signed builds.</string>
+    <string name="update_status_version">Version %1$d</string>
+    <string name="update_status_checking">Checking for updates…</string>
+    <string name="update_status_up_to_date">Up to date</string>
+    <string name="update_dev_disabled">Off in dev builds</string>
 </resources>

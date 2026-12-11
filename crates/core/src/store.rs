@@ -83,6 +83,8 @@ pub struct Store {
     /// Seconds an idle thread sits on an open task before its nudge fires;
     /// 0 disables nudging (`config.nudge`).
     pub nudge_after_secs: u64,
+    /// Safety-net tick settings (`config.ticks`).
+    pub ticks: crate::config::Ticks,
     pub(crate) threads: ThreadCache,
     /// Which host owns each replica thread here, readable without the
     /// store lock: `Core::emit` marks events about them so a peer never
@@ -1198,7 +1200,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY, thread_id TEXT REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifact_revisions(id TEXT REFERENCES artifacts(id), revision INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,revision));
-            CREATE TABLE IF NOT EXISTS artifact_shares(id TEXT PRIMARY KEY, host TEXT NOT NULL, thread_id TEXT, provider TEXT NOT NULL, source_key TEXT NOT NULL, target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, canonical_path TEXT, resolution_cwd TEXT, title TEXT NOT NULL, remote_id TEXT, url TEXT NOT NULL DEFAULT '', audience_kind TEXT NOT NULL, audience_label TEXT NOT NULL DEFAULT '', audience_json TEXT NOT NULL DEFAULT '[]', live_sync INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, revoked_at_ms INTEGER, revoke_generation INTEGER NOT NULL DEFAULT 0, upload_in_flight INTEGER NOT NULL DEFAULT 0, audience_change_in_flight INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS artifact_shares(id TEXT PRIMARY KEY, host TEXT NOT NULL, thread_id TEXT, provider TEXT NOT NULL, source_key TEXT NOT NULL, target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, canonical_path TEXT, resolution_cwd TEXT, title TEXT NOT NULL, remote_id TEXT, url TEXT NOT NULL DEFAULT '', audience_kind TEXT NOT NULL, audience_label TEXT NOT NULL DEFAULT '', audience_json TEXT NOT NULL DEFAULT '[]', live_sync INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, revoked_at_ms INTEGER, revoke_generation INTEGER NOT NULL DEFAULT 0, upload_in_flight INTEGER NOT NULL DEFAULT 0, audience_change_in_flight INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, upload_uncertain INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS milestones(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS milestone_revisions(id TEXT REFERENCES milestones(id), revision INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,revision));
             CREATE TABLE IF NOT EXISTS prs(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
@@ -1366,6 +1368,7 @@ impl Store {
             needs_outbox: RefCell::default(),
             pending_share_revokes: RefCell::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
+            ticks: crate::config::Ticks::default(),
             replicas: Arc::default(),
             shared_pin_epochs: Arc::default(),
             boot_tail_key: Arc::new(crate::sync::BootTailKey::random()),
@@ -1854,16 +1857,21 @@ impl Store {
     }
 
     fn add_artifact_shares_columns(conn: &Connection) -> Result<()> {
-        for ddl in [
-            "ALTER TABLE artifact_shares ADD COLUMN resolution_cwd TEXT",
-            "ALTER TABLE artifact_shares ADD COLUMN revoke_generation INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE artifact_shares ADD COLUMN upload_in_flight INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE artifact_shares ADD COLUMN audience_change_in_flight INTEGER NOT NULL DEFAULT 0",
+        let existing: std::collections::HashSet<String> = conn
+            .prepare("PRAGMA table_info(artifact_shares)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (col, ty) in [
+            ("resolution_cwd", "TEXT"),
+            ("revoke_generation", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_in_flight", "INTEGER NOT NULL DEFAULT 0"),
+            ("audience_change_in_flight", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_uncertain", "INTEGER NOT NULL DEFAULT 0"),
         ] {
-            match conn.execute_batch(ddl) {
-                Ok(()) => {}
-                Err(err) if err.to_string().contains("duplicate column") => {}
-                Err(err) => return Err(err.into()),
+            if !existing.contains(col) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE artifact_shares ADD COLUMN {col} {ty}"
+                ))?;
             }
         }
         Ok(())
@@ -1967,6 +1975,7 @@ impl Store {
             needs_outbox: RefCell::default(),
             pending_share_revokes: RefCell::default(),
             nudge_after_secs: self.nudge_after_secs,
+            ticks: self.ticks.clone(),
             replicas: self.replicas.clone(),
             shared_pin_epochs: self.shared_pin_epochs.clone(),
             boot_tail_key: self.boot_tail_key.clone(),
@@ -3692,16 +3701,6 @@ impl Store {
         Ok(thread)
     }
 
-    /// The user typed a new message to `id`: a use of its model when that is
-    /// one the user chose (`Thread::user_model_at`).
-    pub(crate) fn typed_to(&mut self, id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET body=json_set(body,'$.userModelAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1 AND json_type(body,'$.userModelAt')='text'",
-            [id],
-        )?;
-        Ok(())
-    }
-
     /// Saves text instructions, or with `file` points the thread at an
     /// instructions file and saves its contents as the text; an empty `file`
     /// returns it to text instructions. `previous` and `previous_file` must
@@ -4756,10 +4755,10 @@ impl Store {
                 if completion == Status::Idle
                     && !sleeping
                     && event["status"] == "idle"
-                    && before.persistent.as_ref().is_some_and(|persistent| {
-                        persistent.failures == 0
-                            && persistent.tick_secs >= crate::sleep::DEFAULT_TICK_SECS
-                    })
+                    && before
+                        .persistent
+                        .as_ref()
+                        .is_some_and(|persistent| persistent.failures == 0)
                 {
                     let active = self.requests(id, RequestState::Active)?;
                     quiet_tick = self.quiet_tick_turn(id, &active)?;
@@ -4810,7 +4809,7 @@ impl Store {
                 if turn_ended {
                     persistent.failures = 0;
                     persistent.retry_after = None;
-                    if quiet_tick && persistent.tick_secs >= crate::sleep::DEFAULT_TICK_SECS {
+                    if quiet_tick {
                         persistent.quiet_ticks = persistent.quiet_ticks.saturating_add(1);
                     } else {
                         persistent.quiet_ticks = 0;
@@ -5149,27 +5148,38 @@ impl Store {
     pub fn set_unread(&mut self, id: &str, unread: bool) -> Result<Option<Thread>> {
         self.writable(id)?;
         let mut thread = self.thread(id)?;
-        if !unread {
-            self.conn.execute(
-                "UPDATE requests SET body=json_set(body,'$.readSeq',coalesce((SELECT max(seq) FROM events WHERE thread_id=?2),0)) WHERE id=?1 AND thread_id=?2",
-                params![thread.request_id, id],
-            ).context("Recording viewed completion reply")?;
-        }
-        if thread.unread == unread {
+        let changed = thread.unread != unread;
+        if !changed && unread {
             return Ok(None);
         }
-        thread.unread = unread;
-        if self.owns(&thread) {
-            thread.rev += 1;
-            if unread {
-                thread.raise_unread();
+        if changed {
+            thread.unread = unread;
+            if self.owns(&thread) {
+                thread.rev += 1;
+                if unread {
+                    thread.raise_unread();
+                }
             }
         }
-        self.conn.execute(
-            "UPDATE threads SET body=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&thread)?],
-        )?;
-        Ok(Some(thread))
+        let body = changed
+            .then(|| serde_json::to_string(&thread))
+            .transpose()?;
+        self.atomically("set_unread", |store| {
+            if !unread {
+                store.conn.execute(
+                    "UPDATE requests SET body=json_set(body,'$.readSeq',coalesce((SELECT max(seq) FROM events WHERE thread_id=?2),0)) WHERE id=?1 AND thread_id=?2",
+                    params![thread.request_id, id],
+                ).context("Recording viewed completion reply")?;
+            }
+            if let Some(body) = &body {
+                store.conn.execute(
+                    "UPDATE threads SET body=?2 WHERE id=?1",
+                    params![id, body],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(changed.then_some(thread))
     }
 
     pub fn unread_count(&self) -> Result<i64> {

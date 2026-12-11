@@ -281,11 +281,7 @@ message source or look up GitHub. Without a known repository, the number stays
 plain text. Existing links, headings, code, and escaped references stay
 unchanged.
 
-In the chat, a link to a GitHub pull request whose text does not name its
-repository, such as `#42`, is followed by the repository's name in muted text,
-so a link to another repository than you expect shows at a glance; the name is
-not part of the text you select or copy. Every link to a GitHub pull request
-ends in a status dot in the
+In the chat, every link to a GitHub pull request ends in a status dot in the
 colors of the sidebar's PR icon: green when checks pass, orange while they or
 the CI review are pending, red when they fail or the review blocks it, purple
 once merged, and grey for a draft, a closed PR, or one River Pilot cannot read; it
@@ -595,10 +591,22 @@ less of their conversation verbatim: `[harness]`
 `persistentCompactionKeepMessages` (default 1) replace the ordinary
 `compactionKeepTokens` and `compactionKeepMessages` for them, and the summary
 request is told to summarize only what the scratchpad does not already hold.
-Automatic compaction on persistent threads also caps its trigger at 180,000
-tokens by default (configurable in `compaction.toml` via
-`persistentCompactionMaxTokens`; `0` disables the cap), while smaller context
-windows keep their window-based threshold.
+Automatic compaction on persistent threads uses the same window-based trigger
+as other threads. Set `persistentCompactionMaxTokens` in `compaction.toml` to
+cap that trigger for persistent threads (for example `180000`); `0` or an
+absent key leaves it uncapped.
+
+`ticks.toml` sets how persistent threads tick:
+
+```toml
+# Longest interval quiet ticks back off to, in minutes; 0 turns backoff off.
+tickBackoffMaxMinutes = 480
+# What the tick prompt asks after "Tick: no event woke you for N minutes."
+tickPrompt = "Check what you are waiting on; if nothing needs action, end your turn with no text."
+```
+
+A thread's own `persist { tick_backoff_max_minutes }` overrides the backoff
+cap. Changes apply from each thread's next tick.
 
 ## Context and compaction
 

@@ -8,6 +8,7 @@ use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -23,10 +24,9 @@ use crate::{
 };
 
 pub const DEFAULT_TICK_SECS: u64 = 60 * 60;
-/// Longest interval a quiet persistent thread backs off to before checking
-/// again on its safety-net tick (8 hours). Threads configured with an even
-/// longer `tick_secs` keep their configured interval.
-pub const MAX_QUIET_TICK_SECS: u64 = 8 * 60 * 60;
+/// Shortest cooldown after a quota-exhausted failure whose error names no
+/// reset time (8 hours).
+pub const MIN_QUOTA_COOLDOWN_SECS: u64 = 8 * 60 * 60;
 /// Upper bound on a server-supplied `reset_at` / `retry_after_seconds`
 /// cooldown (7 days) so a missing, corrupted, or absurd timestamp can never
 /// stall a persistent thread indefinitely.
@@ -34,6 +34,19 @@ pub const MAX_QUOTA_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
 const TICK_REMINDER: &str = "tick";
 /// Most a tick waits past its interval (`tick_delay`).
 const MAX_TICK_PHASE: Duration = Duration::from_secs(10 * 60);
+/// Initial retry delay when waking a due reminder, sleep, or nudge fails.
+pub(crate) const WAKE_FAILURE_BACKOFF_MIN_SECS: u64 = 30;
+/// Maximum retry delay for repeated due wake failures (1 hour).
+pub(crate) const WAKE_FAILURE_BACKOFF_MAX_SECS: u64 = 60 * 60;
+
+/// Exponential capped backoff in seconds for repeated per-thread due-wake
+/// failures (`30s`, `60s`, `120s`, …, capped at 1 hour).
+pub(crate) fn wake_failure_backoff_secs(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(20);
+    WAKE_FAILURE_BACKOFF_MIN_SECS
+        .saturating_mul(1u64 << shift)
+        .min(WAKE_FAILURE_BACKOFF_MAX_SECS)
+}
 
 /// Persistent threads whose reminder is due at `?1`, on host `?2`. Each
 /// `DUE_` query searches a deadline index: `check_due` runs them after
@@ -156,19 +169,19 @@ pub fn local_time() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-/// Seconds until the next safety-net tick: the configured interval after an
-/// active turn, doubling on consecutive zero-tool silent ticks up to
-/// `MAX_QUIET_TICK_SECS` (or `tick_secs` if larger) when `tick_secs >=
-/// DEFAULT_TICK_SECS`, keeping explicit short intervals (`tick_secs <
-/// DEFAULT_TICK_SECS`) fixed at `tick_secs`, or 1, 2, 4… minutes (capped at
-/// `tick_secs`) after consecutive transient failures.
-pub fn tick_interval(persistent: &Persistence) -> u64 {
+/// Seconds until the next safety-net tick: `tick_secs` after an active turn,
+/// doubling on consecutive zero-tool silent ticks up to the backoff cap
+/// (`Persistence::tick_backoff_max_minutes`, else `backoff_max_minutes`; 0
+/// keeps `tick_secs`, and a longer `tick_secs` is never shortened), or 1, 2,
+/// 4… minutes (capped at `tick_secs`) after consecutive transient failures.
+pub fn tick_interval(persistent: &Persistence, backoff_max_minutes: u64) -> u64 {
     match persistent.failures {
         0 => {
-            if persistent.tick_secs < DEFAULT_TICK_SECS {
-                return persistent.tick_secs;
-            }
-            let cap = persistent.tick_secs.max(MAX_QUIET_TICK_SECS);
+            let cap = persistent
+                .tick_backoff_max_minutes
+                .unwrap_or(backoff_max_minutes)
+                .saturating_mul(60)
+                .max(persistent.tick_secs);
             persistent
                 .tick_secs
                 .saturating_mul(1u64 << persistent.quiet_ticks.min(16))
@@ -204,7 +217,7 @@ pub(crate) fn quota_retry_after(
         let clamped = secs.min(MAX_QUOTA_COOLDOWN_SECS);
         return Some(now + chrono::Duration::seconds(clamped as i64));
     }
-    let cooldown = tick_secs.clamp(MAX_QUIET_TICK_SECS, MAX_QUOTA_COOLDOWN_SECS);
+    let cooldown = tick_secs.clamp(MIN_QUOTA_COOLDOWN_SECS, MAX_QUOTA_COOLDOWN_SECS);
     Some(now + chrono::Duration::seconds(cooldown as i64))
 }
 
@@ -225,8 +238,13 @@ fn is_tick_user_item(item: &Value) -> bool {
 /// fires: the interval, then a fixed `phase` under the interval and under
 /// `MAX_TICK_PHASE`. Threads that go idle together, or fail on the same
 /// outage, on one host or many, then tick apart, never before the interval.
-pub fn tick_delay(host: &str, id: &str, persistent: &Persistence) -> Duration {
-    let interval = Duration::from_secs(tick_interval(persistent));
+pub fn tick_delay(
+    host: &str,
+    id: &str,
+    persistent: &Persistence,
+    backoff_max_minutes: u64,
+) -> Duration {
+    let interval = Duration::from_secs(tick_interval(persistent, backoff_max_minutes));
     interval + phase(host, id, interval.min(MAX_TICK_PHASE))
 }
 
@@ -268,6 +286,7 @@ impl Store {
             thread.reminder = Some(ThreadReminder {
                 until: until.to_rfc3339_opts(SecondsFormat::Millis, true),
                 text: reminder.trim().to_owned(),
+                failures: 0,
             });
             self.save_thread(&thread)?;
             return Ok(thread);
@@ -290,6 +309,8 @@ impl Store {
             reminder: reminder.trim().to_owned(),
             pending,
             tick: false,
+            failures: 0,
+            interval_secs: None,
         });
         self.save_thread(&thread)?;
         Ok(thread)
@@ -360,19 +381,38 @@ impl Store {
     }
 
     pub(crate) fn enqueue_reminder(&mut self, id: &str, notice: Notice) -> Result<QueuedMessage> {
+        self.enqueue_reminder_with(id, notice, false)
+    }
+
+    fn enqueue_reminder_with(
+        &mut self,
+        id: &str,
+        notice: Notice,
+        clear_reminder: bool,
+    ) -> Result<QueuedMessage> {
         let message = Message::Notice { notice };
         let prompt = message.body(self, id, &self.now()?)?;
-        let (mut queued, _) =
-            self.enqueue_request(id, prompt, Vec::new(), Vec::new(), Caller::User, None)?;
-        queued.scheduled = true;
-        if let Message::Notice {
-            notice: Notice::Interrupted { since },
-        } = &message
-        {
-            queued.interrupted_at = Some(since.clone());
-        }
-        queued.message = Some(message);
-        self.save_queued(&queued)?;
+        let interrupted_at = match &message {
+            Message::Notice {
+                notice: Notice::Interrupted { since },
+            } => Some(since.clone()),
+            _ => None,
+        };
+        let (queued, _) = self.enqueue_request_with(
+            id,
+            prompt,
+            Vec::new(),
+            Vec::new(),
+            Caller::User,
+            None,
+            crate::queue::EnqueueFields {
+                scheduled: true,
+                clear_reminder,
+                interrupted_at,
+                message: Some(message),
+                ..Default::default()
+            },
+        )?;
         Ok(queued)
     }
 
@@ -587,6 +627,7 @@ impl Store {
             _ => return Ok(()),
         }
         let now = Utc::now();
+        let interval_secs = tick_interval(&persistent, self.ticks.tick_backoff_max_minutes);
         let until = if thread.status == Status::Failed
             && let Some(retry_at) = persistent
                 .retry_after
@@ -598,8 +639,13 @@ impl Store {
             retry_at.max(now)
                 + chrono::Duration::from_std(stagger).context("Tick delay out of range")?
         } else {
-            now + chrono::Duration::from_std(tick_delay(&self.host, &thread.id, &persistent))
-                .context("Tick delay out of range")?
+            now + chrono::Duration::from_std(tick_delay(
+                &self.host,
+                &thread.id,
+                &persistent,
+                self.ticks.tick_backoff_max_minutes,
+            ))
+            .context("Tick delay out of range")?
         };
         thread.persistent = Some(persistent);
         thread.sleep = Some(ThreadSleep {
@@ -607,8 +653,53 @@ impl Store {
             reminder: TICK_REMINDER.to_owned(),
             pending: false,
             tick: true,
+            failures: 0,
+            interval_secs: Some(interval_secs),
         });
         Ok(())
+    }
+
+    /// Advances a failed due deadline (`reminder.until`, `sleep.until`, or
+    /// `nudge.due`) with exponential capped backoff and increments its failure
+    /// counter in a single transaction so one persistently failing thread never
+    /// starves other threads on this host or tight-loops `check_due`.
+    pub(crate) fn backoff_due_deadline(
+        &mut self,
+        id: &str,
+        object_key: &str,
+        deadline_field: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(u32, String)> {
+        let obj_path = format!("$.{object_key}");
+        let deadline_path = format!("$.{object_key}.{deadline_field}");
+        let failures_path = format!("$.{object_key}.failures");
+        self.atomically("backoff_due_deadline", |store| {
+            let current: u32 = store
+                .conn
+                .query_row(
+                    "SELECT coalesce(json_extract(body,?2),0) FROM threads WHERE id=?1",
+                    params![id, &failures_path],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let next_failures = current.saturating_add(1);
+            let delay_secs = wake_failure_backoff_secs(next_failures);
+            let next_deadline = (now + chrono::Duration::seconds(delay_secs as i64))
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            store.conn.execute(
+                "UPDATE threads SET body=json_set(body,?2,?3,?4,?5) WHERE id=?1 AND json_type(body,?6)='object'",
+                params![
+                    id,
+                    &deadline_path,
+                    &next_deadline,
+                    &failures_path,
+                    next_failures,
+                    &obj_path
+                ],
+            )?;
+            Ok((next_failures, next_deadline))
+        })
     }
 
     /// Due deadlines that start a turn: a persistent thread's reminder or
@@ -627,67 +718,123 @@ impl Store {
         let mut woke = Vec::new();
         let reminders = rows(&self.conn, DUE_REMINDERS, [&now, &self.host])?;
         for value in reminders {
-            let mut thread: Thread = serde_json::from_value(value)?;
-            let reminder = thread
-                .reminder
-                .take()
-                .context("Due thread has no reminder")?;
-            self.save_thread(&thread)?;
-            let message = self.enqueue_reminder(
-                &thread.id,
-                Notice::Reminder {
-                    text: reminder.text,
-                },
-            )?;
-            woke.push((self.thread(&thread.id)?, message));
+            let thread_id = value["id"].as_str().unwrap_or_default().to_owned();
+            let step = (|| -> Result<(Thread, QueuedMessage)> {
+                let mut thread: Thread = serde_json::from_value(value)?;
+                let reminder = thread
+                    .reminder
+                    .take()
+                    .context("Due thread has no reminder")?;
+                let message = self.enqueue_reminder_with(
+                    &thread.id,
+                    Notice::Reminder {
+                        text: reminder.text,
+                    },
+                    true,
+                )?;
+                Ok((self.thread(&thread.id)?, message))
+            })();
+            match step {
+                Ok(entry) => woke.push(entry),
+                Err(error) => {
+                    let backed_off =
+                        self.backoff_due_deadline(&thread_id, "reminder", "until", now_utc);
+                    match backed_off {
+                        Ok((failures, retry_at)) => warn!(
+                            thread = %thread_id,
+                            failures,
+                            retry_at = %retry_at,
+                            error = %format!("{error:#}"),
+                            "waking due reminder failed; backing off and continuing"
+                        ),
+                        Err(backoff_error) => warn!(
+                            thread = %thread_id,
+                            error = %format!("{error:#}"),
+                            backoff_error = %format!("{backoff_error:#}"),
+                            "waking due reminder failed and backoff update also failed; skipping thread"
+                        ),
+                    }
+                }
+            }
         }
         let candidates = rows(&self.conn, DUE_SLEEPS, [&now, &self.host])?;
         for value in candidates {
-            let thread: Thread = serde_json::from_value(value)?;
-            let sleep = thread
-                .sleep
-                .as_ref()
-                .context("Due thread has no deadline")?;
-            let Some(persistent) = thread.persistent else {
-                if self.sleep_resumes(&thread.id)? {
-                    let message = self.enqueue_reminder(
-                        &thread.id,
-                        Notice::Reminder {
-                            text: sleep.reminder.clone(),
+            let thread_id = value["id"].as_str().unwrap_or_default().to_owned();
+            let step = (|| -> Result<Option<(Thread, QueuedMessage)>> {
+                let thread: Thread = serde_json::from_value(value)?;
+                let sleep = thread
+                    .sleep
+                    .as_ref()
+                    .context("Due thread has no deadline")?;
+                let Some(persistent) = thread.persistent else {
+                    if self.sleep_resumes(&thread.id)? {
+                        let message = self.enqueue_reminder(
+                            &thread.id,
+                            Notice::Reminder {
+                                text: sleep.reminder.clone(),
+                            },
+                        )?;
+                        return Ok(Some((self.thread(&thread.id)?, message)));
+                    }
+                    return Ok(None);
+                };
+                let interrupted_at = (sleep.tick && thread.status == Status::Disconnected)
+                    .then(|| self.interrupted_at(&thread.id))
+                    .transpose()?;
+                let notice = match interrupted_at {
+                    Some(since) => Notice::Interrupted { since },
+                    None if sleep.tick => Notice::Tick {
+                        minutes: if persistent.retry_after.is_some() {
+                            persistent
+                                .last_failure
+                                .as_ref()
+                                .and_then(|failure| DateTime::parse_from_rfc3339(&failure.at).ok())
+                                .map(|at| {
+                                    let elapsed = now_utc
+                                        .signed_duration_since(at.with_timezone(&Utc))
+                                        .num_seconds();
+                                    (elapsed.max(1) as u64).div_ceil(60)
+                                })
+                                .unwrap_or_else(|| persistent.tick_secs.div_ceil(60))
+                        } else {
+                            sleep
+                                .interval_secs
+                                .unwrap_or_else(|| {
+                                    tick_interval(&persistent, self.ticks.tick_backoff_max_minutes)
+                                })
+                                .div_ceil(60)
                         },
-                    )?;
-                    woke.push((self.thread(&thread.id)?, message));
-                }
-                continue;
-            };
-            let interrupted_at = (sleep.tick && thread.status == Status::Disconnected)
-                .then(|| self.interrupted_at(&thread.id))
-                .transpose()?;
-            let notice = match interrupted_at {
-                Some(since) => Notice::Interrupted { since },
-                None if sleep.tick => Notice::Tick {
-                    minutes: if persistent.retry_after.is_some() {
-                        persistent
-                            .last_failure
-                            .as_ref()
-                            .and_then(|failure| DateTime::parse_from_rfc3339(&failure.at).ok())
-                            .map(|at| {
-                                let elapsed = now_utc
-                                    .signed_duration_since(at.with_timezone(&Utc))
-                                    .num_seconds();
-                                (elapsed.max(1) as u64).div_ceil(60)
-                            })
-                            .unwrap_or_else(|| persistent.tick_secs.div_ceil(60))
-                    } else {
-                        tick_interval(&persistent).div_ceil(60)
                     },
-                },
-                None => Notice::Reminder {
-                    text: sleep.reminder.clone(),
-                },
-            };
-            let message = self.enqueue_reminder(&thread.id, notice)?;
-            woke.push((self.thread(&thread.id)?, message));
+                    None => Notice::Reminder {
+                        text: sleep.reminder.clone(),
+                    },
+                };
+                let message = self.enqueue_reminder(&thread.id, notice)?;
+                Ok(Some((self.thread(&thread.id)?, message)))
+            })();
+            match step {
+                Ok(Some(entry)) => woke.push(entry),
+                Ok(None) => {}
+                Err(error) => {
+                    let backed_off =
+                        self.backoff_due_deadline(&thread_id, "sleep", "until", now_utc);
+                    match backed_off {
+                        Ok((failures, retry_at)) => warn!(
+                            thread = %thread_id,
+                            failures,
+                            retry_at = %retry_at,
+                            error = %format!("{error:#}"),
+                            "waking due sleep/tick failed; backing off and continuing"
+                        ),
+                        Err(backoff_error) => warn!(
+                            thread = %thread_id,
+                            error = %format!("{error:#}"),
+                            backoff_error = %format!("{backoff_error:#}"),
+                            "waking due sleep/tick failed and backoff update also failed; skipping thread"
+                        ),
+                    }
+                }
+            }
         }
         Ok(woke)
     }
@@ -933,12 +1080,15 @@ pub fn resume_persistent(core: &Core) -> Result<()> {
                         message.message = Some(Message::Notice {
                             notice: Notice::Restart { text: text.clone() },
                         });
-                        store.save_queued(&message)?;
-                        let mut woken = store.thread(id)?;
-                        if woken.armed_tick() {
-                            woken.sleep = None;
-                            store.save_thread(&woken)?;
-                        }
+                        store.atomically("rewrite_restart_notice", |store| {
+                            store.save_queued(&message)?;
+                            let mut woken = store.thread(id)?;
+                            if woken.armed_tick() {
+                                woken.sleep = None;
+                                store.save_thread(&woken)?;
+                            }
+                            Ok(())
+                        })?;
                         true
                     }
                     None => false,

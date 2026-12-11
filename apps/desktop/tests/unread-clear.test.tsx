@@ -340,3 +340,24 @@ it('ends the hold on a thread left before the host read it', async () => {
   expect(unread('news')).toBe(true);
   vi.useRealTimers();
 });
+
+it('toggles unread on the active thread with the keyboard shortcut', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  await start([thread('home'), thread('news')]);
+  await select('news');
+  expect(unread('news')).toBe(false);
+  const press = (repeat = false) =>
+    act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'u', code: 'KeyU', metaKey: true, repeat, cancelable: true }),
+      );
+    });
+  await press();
+  expect(unread('news')).toBe(true);
+  expect(calls('set_unread')).toEqual([{ action: 'set_unread', id: 'news', unread: true }]);
+  await press(true);
+  expect(unread('news')).toBe(true);
+  expect(calls('set_unread')).toEqual([{ action: 'set_unread', id: 'news', unread: true }]);
+  await press();
+  expect(unread('news')).toBe(false);
+});

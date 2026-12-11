@@ -120,6 +120,8 @@ fn a_restart_marks_running_threads_interrupted_and_leaves_stopped_held_and_sleep
         reminder: "later".into(),
         pending: false,
         tick: false,
+        failures: 0,
+        interval_secs: None,
     });
     assert!(!interrupted(&sleeping));
     Ok(())
@@ -886,6 +888,8 @@ async fn kill_thread_clears_a_sleep_so_its_reminder_never_fires() -> Result<()> 
             reminder: "Check the run".into(),
             pending: false,
             tick: false,
+            failures: 0,
+            interval_secs: None,
         });
         store.save_thread(&thread)?;
         id
@@ -2938,6 +2942,7 @@ async fn a_stop_as_a_delegating_threads_tick_is_chosen_leaves_it_unmarked_and_un
         thread.reminder = Some(crate::model::ThreadReminder {
             until: "2000-01-01T00:00:00Z".into(),
             text: "Check on the children".into(),
+            failures: 0,
         });
         store.save_thread(&thread)?;
     }
@@ -3167,6 +3172,7 @@ async fn a_tick_due_on_a_delegating_thread_stop_all_stopped_starts_nothing() -> 
         thread.reminder = Some(crate::model::ThreadReminder {
             until: "2000-01-01T00:00:00Z".into(),
             text: "Check on the children".into(),
+            failures: 0,
         });
         store.save_thread(&thread)?;
     }
@@ -5331,6 +5337,7 @@ async fn stop_all_at_the_gate(start: TurnStart) -> Result<()> {
                 thread.reminder = Some(crate::model::ThreadReminder {
                     until: "2000-01-01T00:00:00Z".into(),
                     text: "Check in".into(),
+                    failures: 0,
                 });
             }
             _ => {}
@@ -6345,6 +6352,7 @@ async fn a_delegating_threads_reminder_due_during_a_drain_counts_no_running_turn
         thread.reminder = Some(crate::model::ThreadReminder {
             until: "2000-01-01T00:00:00.000Z".into(),
             text: "Check the children".into(),
+            failures: 0,
         });
         store.save_thread(&thread)?;
         id

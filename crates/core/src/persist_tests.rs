@@ -12,14 +12,16 @@ use crate::{
     model::{Delegation, ItemKind, Persistence, Placement, Status, Workspace},
     queue::QueueState,
     sleep::{
-        DEFAULT_TICK_SECS, MAX_QUIET_TICK_SECS, MAX_QUOTA_COOLDOWN_SECS, phase, resume_persistent,
-        tick_delay, tick_interval,
+        DEFAULT_TICK_SECS, MAX_QUOTA_COOLDOWN_SECS, MIN_QUOTA_COOLDOWN_SECS, phase,
+        resume_persistent, tick_delay, tick_interval,
     },
     store::Store,
 };
 
 const FAR: &str = "2099-06-15T16:00:00.000Z";
 const TICK: Persistence = Persistence::new(600);
+const BACKOFF_MAX_MINUTES: u64 = 8 * 60;
+const BACKOFF_MAX_SECS: u64 = BACKOFF_MAX_MINUTES * 60;
 
 #[test]
 fn idle_arms_the_tick_and_wake_delivers_a_request_not_an_alert() -> Result<()> {
@@ -33,7 +35,7 @@ fn idle_arms_the_tick_and_wake_delivers_a_request_not_an_alert() -> Result<()> {
     assert!(store.caller_available(&id));
     let until = DateTime::parse_from_rfc3339(&sleep.until)?.with_timezone(&Utc);
     let delay = (until - Utc::now()).num_seconds();
-    let expected = tick_delay(&store.host, &id, &TICK).as_secs() as i64;
+    let expected = tick_delay(&store.host, &id, &TICK, BACKOFF_MAX_MINUTES).as_secs() as i64;
     assert!((expected - 10..=expected).contains(&delay), "{delay}");
     assert!(store.wake_due(FAR)?.is_empty());
     let woke = store.wake_requests_due(FAR)?;
@@ -404,6 +406,7 @@ fn reminder_accepts_open_work_and_the_thread_keeps_waking_on_events() -> Result<
         Some(crate::model::ThreadReminder {
             until: "2099-06-15T17:00:00.000Z".into(),
             text: "Check it again".into(),
+            failures: 0,
         })
     );
     store
@@ -581,7 +584,10 @@ fn failure_rearms_with_backoff_until_a_successful_idle() -> Result<()> {
         let thread = store.thread(&id)?;
         assert_eq!(thread.status, Status::Failed);
         assert!(thread.armed_tick());
-        intervals.push(tick_interval(&thread.persistent.unwrap()));
+        intervals.push(tick_interval(
+            &thread.persistent.unwrap(),
+            BACKOFF_MAX_MINUTES,
+        ));
         let woke = store.wake_requests_due(FAR)?;
         assert_eq!(woke.len(), 1);
         assert!(woke[0].1.prompt.starts_with("Tick:"));
@@ -593,7 +599,7 @@ fn failure_rearms_with_backoff_until_a_successful_idle() -> Result<()> {
     let thread = store.thread(&id)?;
     let persistent = thread.persistent.expect("persistent");
     assert_eq!(persistent.failures, 0);
-    assert_eq!(tick_interval(&persistent), 300);
+    assert_eq!(tick_interval(&persistent, BACKOFF_MAX_MINUTES), 300);
     Ok(())
 }
 
@@ -731,7 +737,7 @@ fn restart_rearms_an_interrupted_persistent_thread_with_the_recovery_prompt() ->
     assert!(thread.armed_tick());
     let persistent = thread.persistent.expect("persistent");
     assert_eq!(persistent.failures, 1);
-    assert_eq!(tick_interval(&persistent), 60);
+    assert_eq!(tick_interval(&persistent, BACKOFF_MAX_MINUTES), 60);
     assert_eq!(
         persistent.last_failure.expect("restart recorded").reason,
         "River Pilot restarted during a turn"
@@ -764,11 +770,15 @@ fn disconnected_and_killed_rearm_with_backoff_unless_the_user_did_it() -> Result
         store.event(&json!({"kind":"status","threadId":id,"status":status}))?;
         let thread = store.thread(&id)?;
         assert!(thread.armed_tick(), "{status}");
-        assert_eq!(tick_interval(&thread.persistent.unwrap()), 60, "{status}");
+        assert_eq!(
+            tick_interval(&thread.persistent.unwrap(), BACKOFF_MAX_MINUTES),
+            60,
+            "{status}"
+        );
         running(&mut store, &id)?;
         store.event(&json!({"kind":"status","threadId":id,"status":status}))?;
         assert_eq!(
-            tick_interval(&store.thread(&id)?.persistent.unwrap()),
+            tick_interval(&store.thread(&id)?.persistent.unwrap(), BACKOFF_MAX_MINUTES),
             120,
             "{status}"
         );
@@ -1038,9 +1048,12 @@ fn restart_sends_each_unpaused_persistent_thread_one_notice_naming_interrupted_t
 fn ticks_wait_a_fixed_phase_per_host_and_thread_and_never_fire_early() {
     for failures in 0..4 {
         let persistent = Persistence { failures, ..TICK };
-        let interval = Duration::from_secs(tick_interval(&persistent));
-        let delay = tick_delay("vm-ada", "thread", &persistent);
-        assert_eq!(delay, tick_delay("vm-ada", "thread", &persistent));
+        let interval = Duration::from_secs(tick_interval(&persistent, BACKOFF_MAX_MINUTES));
+        let delay = tick_delay("vm-ada", "thread", &persistent, BACKOFF_MAX_MINUTES);
+        assert_eq!(
+            delay,
+            tick_delay("vm-ada", "thread", &persistent, BACKOFF_MAX_MINUTES)
+        );
         assert!(
             delay >= interval && delay < interval * 2,
             "{failures} failures: {delay:?} for a {interval:?} interval"
@@ -1048,7 +1061,14 @@ fn ticks_wait_a_fixed_phase_per_host_and_thread_and_never_fire_early() {
     }
     let hourly = Persistence::new(crate::sleep::DEFAULT_TICK_SECS);
     let delays: Vec<Duration> = (0..50)
-        .map(|host| tick_delay(&format!("host-{host}"), "thread", &hourly))
+        .map(|host| {
+            tick_delay(
+                &format!("host-{host}"),
+                "thread",
+                &hourly,
+                BACKOFF_MAX_MINUTES,
+            )
+        })
         .collect();
     let hour = Duration::from_secs(60 * 60);
     assert!(
@@ -1060,8 +1080,8 @@ fn ticks_wait_a_fixed_phase_per_host_and_thread_and_never_fire_early() {
     let distinct: std::collections::BTreeSet<Duration> = delays.iter().copied().collect();
     assert!(distinct.len() >= 45, "{delays:?}");
     assert_ne!(
-        tick_delay("vm-ada", "one", &hourly),
-        tick_delay("vm-ada", "two", &hourly)
+        tick_delay("vm-ada", "one", &hourly, BACKOFF_MAX_MINUTES),
+        tick_delay("vm-ada", "two", &hourly, BACKOFF_MAX_MINUTES)
     );
     assert_eq!(phase("vm-ada", "thread", Duration::ZERO), Duration::ZERO);
 }
@@ -1558,7 +1578,10 @@ fn quiet_ticks_back_off_exponentially_up_to_eight_hours() -> Result<()> {
     run_tick(&mut store, &id, |_, _| Ok(()))?;
     let p = store.thread(&id)?.persistent.expect("persistent");
     assert_eq!(p.quiet_ticks, 1);
-    assert_eq!(tick_interval(&p), 2 * DEFAULT_TICK_SECS);
+    assert_eq!(
+        tick_interval(&p, BACKOFF_MAX_MINUTES),
+        2 * DEFAULT_TICK_SECS
+    );
 
     // Tick 2: another zero-tool silent tick -> 2h -> 4h. Notice::Tick reports 120 minutes.
     let woke = store.wake_requests_due(FAR)?;
@@ -1577,26 +1600,78 @@ fn quiet_ticks_back_off_exponentially_up_to_eight_hours() -> Result<()> {
     store.event(&json!({"kind":"status","threadId":id,"status":"idle"}))?;
     let p = store.thread(&id)?.persistent.expect("persistent");
     assert_eq!(p.quiet_ticks, 2);
-    assert_eq!(tick_interval(&p), 4 * DEFAULT_TICK_SECS);
+    assert_eq!(
+        tick_interval(&p, BACKOFF_MAX_MINUTES),
+        4 * DEFAULT_TICK_SECS
+    );
 
     // Tick 3: quiet -> 4h -> 8h cap.
     run_tick(&mut store, &id, |_, _| Ok(()))?;
     let p = store.thread(&id)?.persistent.expect("persistent");
     assert_eq!(p.quiet_ticks, 3);
-    assert_eq!(tick_interval(&p), MAX_QUIET_TICK_SECS);
+    assert_eq!(tick_interval(&p, BACKOFF_MAX_MINUTES), BACKOFF_MAX_SECS);
 
     // Tick 4: stays capped at 8h.
     run_tick(&mut store, &id, |_, _| Ok(()))?;
     let p = store.thread(&id)?.persistent.expect("persistent");
     assert_eq!(p.quiet_ticks, 4);
-    assert_eq!(tick_interval(&p), MAX_QUIET_TICK_SECS);
+    assert_eq!(tick_interval(&p, BACKOFF_MAX_MINUTES), BACKOFF_MAX_SECS);
 
     // Custom interval longer than 8h keeps its configured base interval.
     let slow = Persistence {
         quiet_ticks: 3,
         ..Persistence::new(12 * 3600)
     };
-    assert_eq!(tick_interval(&slow), 12 * 3600);
+    assert_eq!(tick_interval(&slow, BACKOFF_MAX_MINUTES), 12 * 3600);
+    Ok(())
+}
+
+#[test]
+fn tick_backoff_doubles_any_interval_up_to_its_cap() {
+    let quiet = |tick_secs, quiet_ticks, tick_backoff_max_minutes| Persistence {
+        quiet_ticks,
+        tick_backoff_max_minutes,
+        ..Persistence::new(tick_secs)
+    };
+    assert_eq!(tick_interval(&quiet(60, 3, None), 480), 8 * 60);
+    assert_eq!(tick_interval(&quiet(5 * 60, 2, None), 480), 20 * 60);
+    assert_eq!(tick_interval(&quiet(3600, 10, None), 480), 8 * 3600);
+    assert_eq!(tick_interval(&quiet(3600, 10, None), 120), 2 * 3600);
+    assert_eq!(tick_interval(&quiet(3600, 3, None), 0), 3600);
+    assert_eq!(tick_interval(&quiet(3600, 3, Some(0)), 480), 3600);
+    assert_eq!(tick_interval(&quiet(3600, 3, Some(180)), 480), 3 * 3600);
+    assert_eq!(tick_interval(&quiet(3600, 3, Some(24 * 60)), 0), 8 * 3600);
+    assert_eq!(tick_interval(&quiet(12 * 3600, 3, None), 480), 12 * 3600);
+}
+
+#[test]
+fn a_tick_reports_the_interval_it_was_armed_with_across_a_cap_change() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    store.ticks.tick_backoff_max_minutes = 90;
+    let id = create(&mut store)?;
+    store.set_persistent(&id, Some(Persistence::new(DEFAULT_TICK_SECS)))?;
+    run_tick(&mut store, &id, |_, _| Ok(()))?;
+    run_tick(&mut store, &id, |_, _| Ok(()))?;
+    let armed = store.thread(&id)?.sleep.expect("armed");
+    assert_eq!(armed.interval_secs, Some(90 * 60));
+
+    store.ticks.tick_backoff_max_minutes = 0;
+    let woke = store.wake_requests_due(FAR)?;
+    assert_eq!(woke.len(), 1);
+    assert!(
+        woke[0]
+            .1
+            .prompt
+            .starts_with("Tick: no event woke you for 90 minutes."),
+        "{}",
+        woke[0].1.prompt
+    );
+    consume(&mut store, &id)?;
+    running(&mut store, &id)?;
+    store.event(&json!({"kind":"status","threadId":id,"status":"idle"}))?;
+    let rearmed = store.thread(&id)?.sleep.expect("rearmed");
+    assert_eq!(rearmed.interval_secs, Some(DEFAULT_TICK_SECS));
     Ok(())
 }
 
@@ -1613,7 +1688,10 @@ fn active_work_and_every_non_tick_wake_reset_quiet_backoff() -> Result<()> {
         run_tick(store, &id, |_, _| Ok(()))?;
         let p = store.thread(&id)?.persistent.expect("persistent");
         assert_eq!(p.quiet_ticks, 2);
-        assert_eq!(tick_interval(&p), 4 * DEFAULT_TICK_SECS);
+        assert_eq!(
+            tick_interval(&p, BACKOFF_MAX_MINUTES),
+            4 * DEFAULT_TICK_SECS
+        );
         Ok(())
     };
 
@@ -1641,7 +1719,7 @@ fn active_work_and_every_non_tick_wake_reset_quiet_backoff() -> Result<()> {
             p.quiet_ticks, 0,
             "mutating tool {name} must reset quiet_ticks"
         );
-        assert_eq!(tick_interval(&p), DEFAULT_TICK_SECS);
+        assert_eq!(tick_interval(&p, BACKOFF_MAX_MINUTES), DEFAULT_TICK_SECS);
     }
 
     // 2. User message wakes immediately (clears armed tick) and resets backoff.
@@ -1696,7 +1774,7 @@ fn active_work_and_every_non_tick_wake_reset_quiet_backoff() -> Result<()> {
 }
 
 #[test]
-fn only_zero_tool_ticks_back_off_and_short_tick_minutes_stay_fixed() -> Result<()> {
+fn only_zero_tool_ticks_back_off_and_short_tick_minutes_back_off_too() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
     let id = create(&mut store)?;
@@ -1717,7 +1795,10 @@ fn only_zero_tool_ticks_back_off_and_short_tick_minutes_stay_fixed() -> Result<(
         run_tick(&mut store, &id, |_, _| Ok(()))?;
         let backed_off = store.thread(&id)?.persistent.expect("persistent");
         assert_eq!(backed_off.quiet_ticks, 2);
-        assert_eq!(tick_interval(&backed_off), 4 * DEFAULT_TICK_SECS);
+        assert_eq!(
+            tick_interval(&backed_off, BACKOFF_MAX_MINUTES),
+            4 * DEFAULT_TICK_SECS
+        );
 
         run_tick(&mut store, &id, |store, id| {
             tool_call(store, id, call_id, name, args)
@@ -1727,40 +1808,17 @@ fn only_zero_tool_ticks_back_off_and_short_tick_minutes_stay_fixed() -> Result<(
             p.quiet_ticks, 0,
             "tool call {name} must reset quiet_ticks instead of backing off"
         );
-        assert_eq!(tick_interval(&p), DEFAULT_TICK_SECS);
+        assert_eq!(tick_interval(&p, BACKOFF_MAX_MINUTES), DEFAULT_TICK_SECS);
     }
 
-    // Explicit short intervals (`tick_minutes < 60`) must never back off past
-    // their configured interval, even across consecutive zero-tool silent ticks.
-    for short_secs in [5 * 60, 15 * 60, 59 * 60] {
-        let short_id = create(&mut store)?;
-        store.set_persistent(&short_id, Some(Persistence::new(short_secs)))?;
-        for tick in 0..5 {
-            run_tick(&mut store, &short_id, |_, _| Ok(()))?;
-            let thread = store.thread(&short_id)?;
-            let p = thread.persistent.expect("persistent");
-            assert_eq!(
-                p.quiet_ticks, 0,
-                "short interval {short_secs}s must not accumulate quiet_ticks on tick {tick}"
-            );
-            assert_eq!(tick_interval(&p), short_secs);
-            let until = DateTime::parse_from_rfc3339(&thread.sleep.expect("armed").until)?
-                .with_timezone(&Utc);
-            let remaining = (until - Utc::now()).num_seconds();
-            // Fixed interval + phase (capped at min(interval, 10m)).
-            let max_expected = short_secs as i64 + (short_secs.min(10 * 60) as i64) + 10;
-            assert!(
-                remaining <= max_expected,
-                "short interval {short_secs}s must not stretch past {max_expected}s, got {remaining}s"
-            );
-        }
-        // Even if a persisted record carried non-zero `quiet_ticks`, `tick_interval`
-        // keeps `tick_secs < DEFAULT_TICK_SECS` fixed.
-        let persisted = Persistence {
-            quiet_ticks: 4,
-            ..Persistence::new(short_secs)
-        };
-        assert_eq!(tick_interval(&persisted), short_secs);
+    // Short intervals back off too, up to the cap, like any other.
+    let short_id = create(&mut store)?;
+    store.set_persistent(&short_id, Some(Persistence::new(5 * 60)))?;
+    for (tick, expected) in [10 * 60, 20 * 60, 40 * 60].into_iter().enumerate() {
+        run_tick(&mut store, &short_id, |_, _| Ok(()))?;
+        let p = store.thread(&short_id)?.persistent.expect("persistent");
+        assert_eq!(p.quiet_ticks, tick as u32 + 1);
+        assert_eq!(tick_interval(&p, BACKOFF_MAX_MINUTES), expected);
     }
     Ok(())
 }
@@ -2016,7 +2074,7 @@ fn quota_exhausted_cools_down_until_reset_at_with_cap_and_no_watch_storm() -> Re
     let t = store.thread(&worker)?;
     let until = DateTime::parse_from_rfc3339(&t.sleep.expect("sleep").until)?.with_timezone(&Utc);
     assert!(
-        until >= now + chrono::Duration::seconds(MAX_QUIET_TICK_SECS as i64 - 5),
+        until >= now + chrono::Duration::seconds(MIN_QUOTA_COOLDOWN_SECS as i64 - 5),
         "missing reset_at must wait at least 8h: {until}"
     );
 
@@ -2114,7 +2172,7 @@ fn mixed_version_persistence_fields_round_trip_cleanly() -> Result<()> {
     let parsed: Persistence = serde_json::from_value(old_json.clone())?;
     assert_eq!(parsed.quiet_ticks, 0);
     assert_eq!(parsed.retry_after, None);
-    assert_eq!(tick_interval(&parsed), 3600);
+    assert_eq!(tick_interval(&parsed, BACKOFF_MAX_MINUTES), 3600);
     assert_eq!(serde_json::to_value(&parsed)?, old_json);
 
     // Old daemon struct (without `quietTicks` or `retryAfter`) ignores the
@@ -2130,6 +2188,7 @@ fn mixed_version_persistence_fields_round_trip_cleanly() -> Result<()> {
         tick_secs: 3600,
         failures: 1,
         quiet_ticks: 3,
+        tick_backoff_max_minutes: Some(120),
         retry_after: Some("2026-12-10T05:00:00.000Z".into()),
         last_failure: None,
     })?;
@@ -2235,7 +2294,8 @@ fn e2e_overnight_multi_thread_cos_wake_count_before_and_after() -> Result<()> {
             // Re-pin armed tick relative to simulated clock `now` using the
             // real `tick_interval` computed by `Store`.
             let mut t = store.thread(id)?;
-            let interval = tick_interval(t.persistent.as_ref().expect("p")) as i64;
+            let interval =
+                tick_interval(t.persistent.as_ref().expect("p"), BACKOFF_MAX_MINUTES) as i64;
             t.sleep.as_mut().expect("rearmed").until = (now + chrono::Duration::seconds(interval))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             store.save_thread(&t)?;
@@ -2253,7 +2313,7 @@ fn e2e_overnight_multi_thread_cos_wake_count_before_and_after() -> Result<()> {
     for id in [&cos, &janitor, &captain] {
         let p = store.thread(id)?.persistent.expect("p");
         assert_eq!(p.quiet_ticks, 3);
-        assert_eq!(tick_interval(&p), MAX_QUIET_TICK_SECS);
+        assert_eq!(tick_interval(&p, BACKOFF_MAX_MINUTES), BACKOFF_MAX_SECS);
     }
 
     // Morning human message wakes CoS immediately and resets backoff to 60m.
@@ -2261,7 +2321,10 @@ fn e2e_overnight_multi_thread_cos_wake_count_before_and_after() -> Result<()> {
     store.event(&json!({"kind":"status","threadId":cos,"status":"idle"}))?;
     let morning = store.thread(&cos)?.persistent.expect("p");
     assert_eq!(morning.quiet_ticks, 0);
-    assert_eq!(tick_interval(&morning), DEFAULT_TICK_SECS);
+    assert_eq!(
+        tick_interval(&morning, BACKOFF_MAX_MINUTES),
+        DEFAULT_TICK_SECS
+    );
     Ok(())
 }
 

@@ -3889,3 +3889,221 @@ async fn resolved_decisions_carry_recorded_answer_payload_and_backfill_legacy_ro
     assert_eq!(peer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn resolved_decisions_brief_adds_cards_on_other_threads_naming_its_id() -> Result<()> {
+    const BRIEF: &str = "a1b2c3d4-5678-4abc-9def-0123456789ab";
+    const NEXT_BRIEF: &str = "f0e1d2c3-b4a5-4968-8776-655443322110";
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let lane = create(&mut store, root.path())?;
+    let staff = create(&mut store, root.path())?;
+    let other = create(&mut store, root.path())?;
+    let away = create(&mut store, root.path())?;
+    let again = create(&mut store, root.path())?;
+    let older = create(&mut store, root.path())?;
+    let card = |title: &str, context: &str| DeclaredNeed {
+        options: vec!["Canary".into(), "Cutover".into()],
+        context: Some(context.into()),
+        ..declaration(&format!("thread:{lane}"), title)
+    };
+    store.declare_needs(
+        &staff,
+        Some("staff-cards"),
+        &[
+            card(
+                "Named in a link",
+                &format!("Trade-offs.\n\nDetails: [Rollout brief](brief:{BRIEF})"),
+            ),
+            card("Named by prefix", &format!("See brief:{}", &BRIEF[..8])),
+            card("Longer ID", &format!("See brief:{BRIEF}-v2")),
+            card("Still open", &format!("Details: brief:{BRIEF}")),
+        ],
+    )?;
+    store.declare_needs(
+        &other,
+        Some("other-cards"),
+        &[card("Same question, no brief", "Unrelated")],
+    )?;
+    store.declare_needs(
+        &away,
+        Some("away-cards"),
+        &[card("On a linked host", &format!("Details: brief:{BRIEF}"))],
+    )?;
+    let asked = card("Asked again", &format!("Details: brief:{BRIEF}"));
+    store.declare_needs(&again, Some("again-1"), std::slice::from_ref(&asked))?;
+    let before = card(
+        "Asked before the upgrade",
+        &format!("Details: brief:{BRIEF}"),
+    );
+    store.declare_needs(&older, Some("older-1"), std::slice::from_ref(&before))?;
+    let mut first_ask = String::new();
+    let mut older_ask = String::new();
+    for (thread, title) in [
+        (&staff, "Named in a link"),
+        (&staff, "Named by prefix"),
+        (&staff, "Longer ID"),
+        (&other, "Same question, no brief"),
+        (&away, "On a linked host"),
+        (&again, "Asked again"),
+        (&older, "Asked before the upgrade"),
+    ] {
+        let need = store
+            .needs_human(Some(thread))?
+            .into_iter()
+            .find(|need| need.title == title)
+            .context("declared card")?;
+        let item: Item = serde_json::from_value(need.question.context("question item")?)?;
+        if thread == &again {
+            first_ask.clone_from(&item.id);
+        }
+        if thread == &older {
+            older_ask.clone_from(&item.id);
+        }
+        let field = item.request.context("request")?.questions[0].id.clone();
+        store.answer_question(
+            thread,
+            &item.id,
+            std::collections::BTreeMap::from([(
+                field,
+                serde_json::from_value(json!({"selected": ["Canary"], "text": "Start at 5%"}))?,
+            )]),
+        )?;
+    }
+    // As a daemon from before `brief_links` left the older card: no link.
+    store
+        .conn
+        .execute("DELETE FROM brief_links WHERE thread_id=?1", [&older])?;
+    // Each asked again about the next brief: the new card overwrites the
+    // answered one's row, which named this brief.
+    for (thread, earlier) in [(&again, asked), (&older, before)] {
+        let key = format!("{thread}-again");
+        store.declare_needs(
+            thread,
+            Some(key.as_str()),
+            &[DeclaredNeed {
+                options: vec!["Canary v2".into(), "Cutover".into()],
+                context: Some(format!("Republished: brief:{NEXT_BRIEF}")),
+                ..earlier
+            }],
+        )?;
+    }
+    // A thread another host owns: that host answers for its cards.
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.host','linked-host') WHERE id=?1",
+        [&away],
+    )?;
+
+    let state = State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        store,
+        Default::default(),
+        None,
+    )?;
+    let (events, _) = tokio::sync::watch::channel(Value::Null);
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(DisplayedNeeds(events)),
+        Arc::new(NoopPlatform),
+    );
+
+    let linked = crate::workflow::execute(
+        &core,
+        &lane,
+        "resolved_decisions",
+        json!({"brief": BRIEF}),
+        false,
+    )
+    .await?;
+    let linked = linked.as_array().context("list")?;
+    let on = |thread: &str| linked.iter().find(|need| need["threadId"] == thread);
+    assert_eq!(linked.len(), 3, "{linked:?}");
+    let named = on(staff.as_str()).context("the answered card naming the full ID")?;
+    assert_eq!(named["title"], "Named in a link");
+    assert_eq!(
+        named["answer"],
+        json!({"selected": ["Canary"], "text": "Start at 5%"})
+    );
+    // The earlier question of each re-pointed card, linked when declared or,
+    // for the card from before `brief_links`, when its row was overwritten.
+    for (thread, first) in [(&again, &first_ask), (&older, &older_ask)] {
+        let earlier = on(thread.as_str()).context("the earlier question")?;
+        assert_eq!(earlier["id"], format!("decision:{thread}:replaced:{first}"));
+        assert_eq!(
+            earlier["answer"],
+            json!({"selected": ["Canary"], "text": "Start at 5%"})
+        );
+        assert_eq!(
+            earlier["context"],
+            json!(format!("Details: brief:{BRIEF}")),
+            "named as the card that asked it was"
+        );
+    }
+    let next = crate::workflow::execute(
+        &core,
+        &lane,
+        "resolved_decisions",
+        json!({"brief": NEXT_BRIEF}),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        next,
+        json!([]),
+        "the next brief's card is still open, and the earlier question never named it"
+    );
+
+    let own =
+        crate::workflow::execute(&core, &lane, "resolved_decisions", json!({}), false).await?;
+    assert_eq!(
+        own,
+        json!([]),
+        "without `brief`, only the thread's own cards"
+    );
+
+    // The link travels with the card's thread through an archive.
+    let archive = {
+        let mut store = core.state.store.lock();
+        store.archive_thread(&again)?;
+        store.archive_dir(&again)
+    };
+    let fresh = tempfile::tempdir()?;
+    let mut restored = Store::open(fresh.path())?;
+    restored.restore_archive(&archive)?;
+    let after = restored.resolved_decisions(&lane, Some(BRIEF))?;
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(
+        after[0]["id"],
+        format!("decision:{again}:replaced:{first_ask}")
+    );
+    assert_eq!(
+        after[0]["answer"],
+        json!({"selected": ["Canary"], "text": "Start at 5%"})
+    );
+
+    // An archive whose link names another thread's question is refused
+    // whole, so the thread that asked it keeps its link.
+    let forged_root = {
+        let mut store = core.state.store.lock();
+        store.archive_thread(&older)?;
+        store.archive_dir(&older)
+    };
+    let manifest_path = forged_root.join("manifest.json");
+    let mut manifest: Value = serde_json::from_str(&fs_err::read_to_string(&manifest_path)?)?;
+    manifest["details"]["briefLinks"]
+        .as_array_mut()
+        .context("brief links")?
+        .push(json!({"briefId": BRIEF, "questionId": first_ask, "card": {}}));
+    fs_err::write(&manifest_path, serde_json::to_string(&manifest)?)?;
+    assert!(restored.restore_archive(&forged_root).is_err());
+    assert!(restored.thread(&older).is_err(), "refused whole");
+    let kept = restored.resolved_decisions(&lane, Some(BRIEF))?;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["threadId"], again.as_str());
+    Ok(())
+}

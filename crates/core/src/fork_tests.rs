@@ -149,6 +149,8 @@ fn fork_copies_context_and_settings_without_ownership_or_live_state() -> Result<
         reminder: "Reminder".into(),
         pending: false,
         tick: false,
+        failures: 0,
+        interval_secs: None,
     });
     original.scroll = 450.0;
     original.scroll_anchor = Some(crate::model::ScrollAnchor {

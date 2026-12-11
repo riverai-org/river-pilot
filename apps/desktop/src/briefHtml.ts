@@ -765,6 +765,7 @@ html, body {
 a { color: var(--green); }
 svg { max-width: 100%; height: auto; }
 img { max-width: 100%; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 details > summary { cursor: pointer; }
 table { border-collapse: collapse; }
 .rp-question-card,

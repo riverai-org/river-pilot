@@ -2037,7 +2037,7 @@ impl ShareProvider for GatedProvider {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery() -> Result<()> {
     let root = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
@@ -2049,6 +2049,9 @@ async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery
     let (core, _events) = make_core(root.path())?;
     let gated = GatedProvider::new("gated");
     core.state.shares.set_test_providers(vec![gated.clone()]);
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
 
     // Case A: Late publish after mark-private mid-flight must NOT resurrect active state.
     let t1 = create_thread(&core, "Race Publish Thread", ws.path())?;
@@ -2097,22 +2100,26 @@ async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery
         "late publish after mark-private must return error"
     );
 
-    let mut case_a_revoked = false;
-    for _ in 0..50 {
+    assert!(
+        poll_paused_until(|| !gated.revokes.lock().is_empty()).await,
+        "immediate revoke must run after late publish hits mark-private"
+    );
+    advance_past_grace(Duration::from_secs(6)).await;
+    let case_a_revoked = poll_paused_until(|| {
         let rows: Vec<String> = {
             let store = core.state.store.lock();
-            let mut stmt = store
+            store
                 .conn
-                .prepare("SELECT state FROM artifact_shares WHERE thread_id = ?1")?;
-            stmt.query_map([&t1], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
+                .prepare("SELECT state FROM artifact_shares WHERE thread_id = ?1")
+                .and_then(|mut s| {
+                    s.query_map([&t1], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()
+                })
+                .unwrap_or_default()
         };
-        if rows == vec!["revoked".to_owned()] && !gated.revokes.lock().is_empty() {
-            case_a_revoked = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        rows == vec!["revoked".to_owned()] && !gated.revokes.lock().is_empty()
+    })
+    .await;
     assert!(
         case_a_revoked,
         "late publish after mark-private must revoke remote share and never stay active"
@@ -2156,7 +2163,8 @@ async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery
     });
     upd_entered.await?;
 
-    // Explicitly revoke and confirm `state == revoked` BEFORE `provider.update` returns!
+    // Explicitly revoke while `provider.update` is in flight (`upload_uncertain == true`):
+    // immediate remote revoke #1 runs, and state stays `pending_revoke` until post-grace confirmation.
     let rev_res = handle(
         &core,
         Actor::User,
@@ -2167,7 +2175,7 @@ async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery
         },
     )
     .await?;
-    assert_eq!(rev_res["share"]["state"], "revoked");
+    assert_eq!(rev_res["share"]["state"], "pending_revoke");
     let orig_tombstone = get_share(&core.state.store.lock(), &share2_id)?
         .unwrap()
         .revoked_at_ms
@@ -2178,7 +2186,7 @@ async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery
         .iter()
         .filter(|r| r.share_id == share2_id)
         .count();
-    assert_eq!(revokes_before_late_update, 1);
+    assert!(revokes_before_late_update >= 1);
 
     // Now release the late in-flight `provider.update`!
     let _ = upd_release.send(());
@@ -2187,28 +2195,45 @@ async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery
         "late update after confirmed revoke must fail"
     );
 
-    let mut re_revoked = false;
-    for _ in 0..50 {
+    assert!(
+        poll_paused_until(|| {
+            gated
+                .revokes
+                .lock()
+                .iter()
+                .filter(|r| r.share_id == share2_id)
+                .count()
+                >= 2
+        })
+        .await,
+        "late update after revoke must dispatch another revoke pass"
+    );
+    advance_past_grace(Duration::from_secs(6)).await;
+    let re_revoked = poll_paused_until(|| {
         let count = gated
             .revokes
             .lock()
             .iter()
             .filter(|r| r.share_id == share2_id)
             .count();
-        let row = get_share(&core.state.store.lock(), &share2_id)?.unwrap();
-        if count >= 2 && row.state == ShareState::Revoked {
-            assert_eq!(row.revoked_at_ms, Some(orig_tombstone));
-            re_revoked = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        get_share(&core.state.store.lock(), &share2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                count >= 2
+                    && row.state == ShareState::Revoked
+                    && row.revoked_at_ms == Some(orig_tombstone)
+            })
+    })
+    .await;
     assert!(
         re_revoked,
         "late update after confirmed revoke must re-run remote revoke preserving tombstone"
     );
 
-    // Case C: Crash recovery converts stale `pending_publish` row into `pending_revoke` -> `revoked` via source_key.
+    // Case C: Crash recovery converts stale `pending_publish` row into `pending_revoke` with
+    // `upload_uncertain = 1`, dispatches immediate revoke via source_key, waits out the monotonic
+    // grace window, and finalizes `revoked` with `upload_uncertain = 0`.
     let stale_id = Uuid::new_v4().to_string();
     core.state.store.lock().conn.execute(
         "INSERT INTO artifact_shares(
@@ -2219,17 +2244,39 @@ async fn late_publish_and_update_after_revoke_and_pending_publish_crash_recovery
         rusqlite::params![stale_id, core.state.host, t2, crate::store::utc_now()],
     )?;
     let recovered = recover_pending_revokes(&core).await?;
-    assert_eq!(recovered, 1);
-    let stale_after = get_share(&core.state.store.lock(), &stale_id)?.unwrap();
-    assert_eq!(stale_after.state, ShareState::Revoked);
-    assert!(stale_after.revoked_at_ms.is_some());
+    assert_eq!(
+        recovered, 0,
+        "stale pending_publish must wait out monotonic grace before confirming revoked"
+    );
     assert!(
         gated
             .revokes
             .lock()
             .iter()
             .any(|r| r.share_id == stale_id && r.source_key == "orphaned-source-key"),
-        "startup recovery must revoke stale pending_publish via source_key"
+        "startup recovery must immediately revoke stale pending_publish via source_key"
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &stale_id)?
+            .unwrap()
+            .state,
+        ShareState::PendingRevoke
+    );
+    advance_past_grace(Duration::from_secs(6)).await;
+    let stale_confirmed = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &stale_id)
+            .ok()
+            .flatten()
+            .is_some_and(|stale_after| {
+                stale_after.state == ShareState::Revoked
+                    && !stale_after.upload_uncertain
+                    && stale_after.revoked_at_ms.is_some()
+            })
+    })
+    .await;
+    assert!(
+        stale_confirmed,
+        "post-grace confirmation must finalize stale pending_publish to revoked"
     );
 
     core.state.agent.shutdown();
@@ -4302,7 +4349,7 @@ impl ShareProvider for FailingUploadAndStatusProvider {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn status_pause_revalidates_before_dispatch_and_uncertain_upload_error_triggers_revoke()
 -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -4315,6 +4362,9 @@ async fn status_pause_revalidates_before_dispatch_and_uncertain_upload_error_tri
     let (core, _events) = make_core(root.path())?;
     let prov = FailingUploadAndStatusProvider::new("gated-err");
     core.state.shares.set_test_providers(vec![prov.clone()]);
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
 
     // Subcase A: Pause `provider.status` during `share_update`, revoke the share while paused,
     // then release `status` -> `provider.update` MUST NOT be called (0 calls)!
@@ -4445,39 +4495,50 @@ async fn status_pause_revalidates_before_dispatch_and_uncertain_upload_error_tri
     assert!(err_upd_task.await?.is_err());
 
     // A SECOND remote revoke MUST run because the dropped upload may have committed remotely!
-    let mut second_revoke_ran = false;
-    for _ in 0..50 {
-        let row = get_share(&core.state.store.lock(), &share2_id)?.unwrap();
-        if prov.revoke_calls.load(Ordering::SeqCst) >= revokes_before + 2
-            && row.state == ShareState::Revoked
-            && !row.upload_in_flight
-        {
-            second_revoke_ran = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        poll_paused_until(|| prov.revoke_calls.load(Ordering::SeqCst) >= revokes_before + 2).await,
+        "uncertain upload error after concurrent revoke must dispatch a second remote revoke"
+    );
+    advance_past_grace(Duration::from_secs(6)).await;
+    let second_revoke_ran = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &share2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                prov.revoke_calls.load(Ordering::SeqCst) >= revokes_before + 2
+                    && row.state == ShareState::Revoked
+                    && !row.upload_in_flight
+            })
+    })
+    .await;
     assert!(
         second_revoke_ran,
         "uncertain upload error after concurrent revoke must dispatch a second remote revoke"
     );
 
-    // Also verify startup recovery on a crashed `state='revoked', upload_in_flight=1` row re-revokes!
+    // Also verify startup recovery on a crashed `state='revoked', upload_in_flight=1` row re-revokes
+    // immediately and finalizes `revoked` after monotonic grace elapses!
     core.state.store.lock().conn.execute(
         "UPDATE artifact_shares SET upload_in_flight = 1 WHERE id = ?1",
         [&share2_id],
     )?;
     let before_crash_rec = prov.revoke_calls.load(Ordering::SeqCst);
-    assert_eq!(recover_pending_revokes(&core).await?, 1);
-    assert_eq!(
-        prov.revoke_calls.load(Ordering::SeqCst),
-        before_crash_rec + 1
-    );
-    assert!(
-        !get_share(&core.state.store.lock(), &share2_id)?
-            .unwrap()
-            .upload_in_flight
-    );
+    assert_eq!(recover_pending_revokes(&core).await?, 0);
+    assert!(prov.revoke_calls.load(Ordering::SeqCst) > before_crash_rec);
+    advance_past_grace(Duration::from_secs(6)).await;
+    let crash_confirmed = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &share2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.state == ShareState::Revoked
+                    && !row.upload_in_flight
+                    && !row.upload_uncertain
+                    && prov.revoke_calls.load(Ordering::SeqCst) >= before_crash_rec + 2
+            })
+    })
+    .await;
+    assert!(crash_confirmed);
 
     core.state.agent.shutdown();
     Ok(())
@@ -4941,7 +5002,7 @@ impl ShareProvider for FailingAudienceProvider {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn uncertain_audience_narrowing_error_and_crash_recovery_fail_closed_to_revoke() -> Result<()>
 {
     let root = tempfile::tempdir()?;
@@ -4952,6 +5013,9 @@ async fn uncertain_audience_narrowing_error_and_crash_recovery_fail_closed_to_re
     let (core, _events) = make_core(root.path())?;
     let prov = FailingAudienceProvider::new("acl-prov");
     core.state.shares.set_test_providers(vec![prov.clone()]);
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
 
     let tid = create_thread(&core, "ACL Narrow Thread", ws.path())?;
     let share_id = handle(
@@ -4998,19 +5062,23 @@ async fn uncertain_audience_narrowing_error_and_crash_recovery_fail_closed_to_re
     );
 
     // Must fail closed to pending_revoke -> revoked (NEVER left active with the old broader `org` ACL!).
-    let mut revoked = false;
-    for _ in 0..50 {
-        let row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
-        if row.state == ShareState::Revoked
-            && !row.live_sync
-            && !row.audience_change_in_flight
-            && !prov.revokes.lock().is_empty()
-        {
-            revoked = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        poll_paused_until(|| !prov.revokes.lock().is_empty()).await,
+        "immediate revoke must run after uncertain audience-changing error"
+    );
+    advance_past_grace(Duration::from_secs(6)).await;
+    let revoked = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &share_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.state == ShareState::Revoked
+                    && !row.live_sync
+                    && !row.audience_change_in_flight
+                    && !prov.revokes.lock().is_empty()
+            })
+    })
+    .await;
     assert!(
         revoked,
         "uncertain audience-changing update error must fail closed and revoke remotely"
@@ -5042,12 +5110,23 @@ async fn uncertain_audience_narrowing_error_and_crash_recovery_fail_closed_to_re
         [&share2_id],
     )?;
     let revokes_before = prov.revokes.lock().len();
-    assert_eq!(recover_pending_revokes(&core).await?, 1);
-    assert_eq!(prov.revokes.lock().len(), revokes_before + 1);
-    let row2 = get_share(&core.state.store.lock(), &share2_id)?.unwrap();
-    assert_eq!(row2.state, ShareState::Revoked);
-    assert!(!row2.upload_in_flight);
-    assert!(!row2.audience_change_in_flight);
+    assert_eq!(recover_pending_revokes(&core).await?, 0);
+    assert!(prov.revokes.lock().len() > revokes_before);
+    advance_past_grace(Duration::from_secs(6)).await;
+    let row2_confirmed = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &share2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row2| {
+                row2.state == ShareState::Revoked
+                    && !row2.upload_in_flight
+                    && !row2.audience_change_in_flight
+                    && !row2.upload_uncertain
+                    && prov.revokes.lock().len() >= revokes_before + 2
+            })
+    })
+    .await;
+    assert!(row2_confirmed);
 
     core.state.agent.shutdown();
     Ok(())
@@ -8325,5 +8404,1101 @@ async fn watcher_startup_failure_pauses_live_sync_with_sanitized_reason_and_rear
     );
 
     core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Uncertain-upload monotonic grace window & atomic upload_started_at_ms tests
+// ---------------------------------------------------------------------------
+
+struct GraceTestProvider {
+    id: String,
+    remote_objects: Mutex<HashMap<String, Vec<u8>>>,
+    publishes: Mutex<Vec<ShareUpload>>,
+    revokes: Mutex<Vec<ShareRevoke>>,
+    fail_update: AtomicBool,
+    next_remote: AtomicUsize,
+}
+
+impl GraceTestProvider {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            remote_objects: Mutex::new(HashMap::new()),
+            publishes: Mutex::new(Vec::new()),
+            revokes: Mutex::new(Vec::new()),
+            fail_update: AtomicBool::new(false),
+            next_remote: AtomicUsize::new(1),
+        })
+    }
+
+    fn revoke_count_for(&self, share_id: &str) -> usize {
+        self.revokes
+            .lock()
+            .iter()
+            .filter(|r| r.share_id == share_id)
+            .count()
+    }
+}
+
+impl ShareProvider for GraceTestProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Grace Test Provider"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Workspace organization".to_owned()
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: true,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        Box::pin(async { ShareProviderStatus::Ready })
+    }
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let n = self.next_remote.fetch_add(1, Ordering::SeqCst);
+        let remote_id = format!("{}-obj-{n}", self.id);
+        let url = format!("https://shares.example.test/{}/{remote_id}", self.id);
+        let rev = req.revision;
+        self.remote_objects
+            .lock()
+            .insert(req.source_key.clone(), req.bytes.clone());
+        self.publishes.lock().push(req);
+        Box::pin(async move {
+            Ok(ShareRemoteResult {
+                remote_id,
+                url,
+                revision: Some(rev),
+                audience_label: None,
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let fail = self.fail_update.load(Ordering::SeqCst);
+        let remote_id = req
+            .remote_id
+            .clone()
+            .unwrap_or_else(|| format!("{}-upd", self.id));
+        let url = format!("https://shares.example.test/{}/{remote_id}", self.id);
+        let rev = req.revision;
+        if !fail {
+            self.remote_objects
+                .lock()
+                .insert(req.source_key.clone(), req.bytes.clone());
+        }
+        Box::pin(async move {
+            if fail {
+                bail!("simulated upload timeout after server accepted request");
+            }
+            Ok(ShareRemoteResult {
+                remote_id,
+                url,
+                revision: Some(rev),
+                audience_label: None,
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, _core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        self.remote_objects.lock().remove(&req.source_key);
+        self.revokes.lock().push(req);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Yields to the paused current-thread Tokio scheduler until `pred` becomes true
+/// without touching Tokio's virtual timer wheel (`tokio::time::sleep` would
+/// auto-advance paused virtual time).
+async fn poll_paused_until(mut pred: impl FnMut() -> bool) -> bool {
+    for i in 0..500 {
+        if pred() {
+            return true;
+        }
+        tokio::task::yield_now().await;
+        if i >= 20 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    pred()
+}
+
+/// Lets spawned workers park in their grace timer, then advances paused Tokio time by `by`.
+async fn advance_past_grace(by: Duration) {
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(by).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn uncertain_upload_timeout_and_retry_commit_waits_monotonic_grace_while_clean_share_revokes_immediately()
+-> Result<()> {
+    ensure_test_flag_module();
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc_clean = ws.path().join("clean.md");
+    let doc_priv = ws.path().join("priv-timeout.md");
+    let doc_retry = ws.path().join("retry-timeout.md");
+    let doc_forget = ws.path().join("forget-timeout.md");
+    fs_err::write(&doc_clean, "# Clean\n")?;
+    fs_err::write(&doc_priv, "# Priv v1\n")?;
+    fs_err::write(&doc_retry, "# Retry v1\n")?;
+    fs_err::write(&doc_forget, "# Forget v1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("grace-prov");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
+
+    // 1. Clean share (`upload_uncertain == false`) revokes immediately on call 1 (0 ms grace!).
+    let t_clean = create_thread(&core, "Clean Thread", ws.path())?;
+    let clean_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_clean.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "grace-prov",
+                "targetKind": "file",
+                "targetRef": "clean.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !get_share(&core.state.store.lock(), &clean_id)?
+            .unwrap()
+            .upload_uncertain
+    );
+    let rev_clean = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_clean.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": clean_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev_clean["share"]["state"], "revoked");
+    assert_eq!(provider.revoke_count_for(&clean_id), 1);
+
+    // 2. Uncertain update timeout -> mark private NEVER blocks -> share_list shows `pending_revoke`
+    //    -> delayed remote object arriving mid-grace is deleted by post-grace confirmation!
+    let t_priv = create_thread(&core, "Private Timeout Thread", ws.path())?;
+    let priv_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_priv.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "grace-prov",
+                "targetKind": "file",
+                "targetRef": "priv-timeout.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let priv_key = get_share(&core.state.store.lock(), &priv_id)?
+        .unwrap()
+        .source_key;
+
+    fs_err::write(&doc_priv, "# Priv v2 (timed out)\n")?;
+    provider.fail_update.store(true, Ordering::SeqCst);
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: t_priv.clone(),
+                operation: "share_update".into(),
+                input: Some(json!({ "id": priv_id })),
+            },
+        )
+        .await
+        .is_err()
+    );
+    let after_timeout = get_share(&core.state.store.lock(), &priv_id)?.unwrap();
+    assert_eq!(after_timeout.state, ShareState::Active);
+    assert!(after_timeout.upload_uncertain);
+
+    // Marking thread private must NOT block on the 5 s grace window (virtual clock stays at 0)!
+    let mark_started = tokio::time::Instant::now();
+    dispatch(
+        &core,
+        Actor::User,
+        Action::SetFlag {
+            id: t_priv.clone(),
+            flag: TEST_ISOLATED_FLAG.into(),
+            enabled: true,
+        },
+    )
+    .await?;
+    assert!(
+        mark_started.elapsed() < Duration::from_secs(1),
+        "mark-private must return immediately without waiting for revoke grace"
+    );
+
+    // Wait for immediate revoke #1; `share_list` reports `pending_revoke` while virtual grace holds.
+    assert!(
+        poll_paused_until(|| provider.revoke_count_for(&priv_id) >= 1).await,
+        "immediate revoke #1 must run after mark-private"
+    );
+    let listed = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_priv.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "threadId": t_priv, "includeRevoked": true })),
+        },
+    )
+    .await?;
+    assert_eq!(listed["shares"][0]["state"], "pending_revoke");
+    assert_eq!(
+        get_share(&core.state.store.lock(), &priv_id)?
+            .unwrap()
+            .state,
+        ShareState::PendingRevoke
+    );
+
+    // Delayed remote object lands mid-grace and must be removed by post-grace DELETE!
+    provider
+        .remote_objects
+        .lock()
+        .insert(priv_key.clone(), b"# Priv v2 (timed out)\n".to_vec());
+    advance_past_grace(Duration::from_secs(6)).await;
+    let priv_done = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &priv_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.state == ShareState::Revoked
+                    && !row.upload_uncertain
+                    && provider.revoke_count_for(&priv_id) >= 2
+                    && !provider.remote_objects.lock().contains_key(&priv_key)
+            })
+    })
+    .await;
+    assert!(
+        priv_done,
+        "post-grace DELETE must remove delayed remote object"
+    );
+
+    // 3. Retry subcase: U1 times out -> U2 succeeds cleanly (MUST preserve `upload_uncertain = true`)
+    //    -> immediate `share_revoke` stays `pending_revoke` -> late U1 lands mid-grace -> post-grace DELETE removes it!
+    let t_retry = create_thread(&core, "Retry Grace Thread", ws.path())?;
+    provider.fail_update.store(false, Ordering::SeqCst);
+    let retry_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_retry.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "grace-prov",
+                "targetKind": "file",
+                "targetRef": "retry-timeout.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let retry_key = get_share(&core.state.store.lock(), &retry_id)?
+        .unwrap()
+        .source_key;
+
+    fs_err::write(&doc_retry, "# Retry U1 (timed out)\n")?;
+    provider.fail_update.store(true, Ordering::SeqCst);
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: t_retry.clone(),
+                operation: "share_update".into(),
+                input: Some(json!({ "id": retry_id })),
+            },
+        )
+        .await
+        .is_err()
+    );
+    fs_err::write(&doc_retry, "# Retry U2 (succeeded)\n")?;
+    provider.fail_update.store(false, Ordering::SeqCst);
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_retry.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": retry_id })),
+        },
+    )
+    .await?;
+    assert!(
+        get_share(&core.state.store.lock(), &retry_id)?
+            .unwrap()
+            .upload_uncertain,
+        "successful retry commit MUST preserve prior upload_uncertain = true"
+    );
+
+    let rev_retry = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_retry.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": retry_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev_retry["share"]["state"], "pending_revoke");
+    provider
+        .remote_objects
+        .lock()
+        .insert(retry_key.clone(), b"# Retry U1 (timed out)\n".to_vec());
+    advance_past_grace(Duration::from_secs(6)).await;
+    let retry_done = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &retry_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.state == ShareState::Revoked
+                    && !row.upload_uncertain
+                    && provider.revoke_count_for(&retry_id) >= 2
+                    && !provider.remote_objects.lock().contains_key(&retry_key)
+            })
+    })
+    .await;
+    assert!(
+        retry_done,
+        "preserved upload_uncertain across U2 commit must catch late U1"
+    );
+
+    // 4. `share_forget_removed_provider` clears `upload_uncertain = false`!
+    let forget_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_retry.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "grace-prov",
+                "targetKind": "file",
+                "targetRef": "forget-timeout.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs_err::write(&doc_forget, "# Forget v2\n")?;
+    provider.fail_update.store(true, Ordering::SeqCst);
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: t_retry.clone(),
+                operation: "share_update".into(),
+                input: Some(json!({ "id": forget_id })),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        get_share(&core.state.store.lock(), &forget_id)?
+            .unwrap()
+            .upload_uncertain
+    );
+    core.state.shares.set_test_providers(vec![]);
+    let forgotten = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: t_retry.clone(),
+            operation: "share_forget_removed_provider".into(),
+            input: Some(json!({ "provider": "grace-prov" })),
+        },
+    )
+    .await?;
+    assert_eq!(forgotten["forgotten"], 1);
+    let forgotten_row = get_share(&core.state.store.lock(), &forget_id)?.unwrap();
+    assert_eq!(forgotten_row.state, ShareState::Abandoned);
+    assert!(!forgotten_row.upload_uncertain);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_restart_rearms_full_monotonic_grace_for_uncertain_and_crashed_uploads() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let persisted_id = Uuid::new_v4().to_string();
+    let crashed_id = Uuid::new_v4().to_string();
+    let key1 = "restart-uncertain-key";
+    let key2 = "restart-crashed-key";
+
+    {
+        let (core1, _e1) = make_core(root.path())?;
+        let tid = create_thread(&core1, "Restart Grace Thread", ws.path())?;
+        let now_str = crate::store::utc_now();
+        {
+            let store = core1.state.store.lock();
+            store.conn.execute(
+                "INSERT INTO artifact_shares(
+                    id, host, thread_id, provider, source_key, target_kind, target_ref,
+                    canonical_path, title, remote_id, url, audience_kind, audience_label,
+                    audience_json, live_sync, revision, sha256, state, revoked_at_ms,
+                    revoke_generation, upload_in_flight, audience_change_in_flight, updated_at,
+                    upload_uncertain
+                 ) VALUES(?1,?2,?3,'restart-prov',?4,'file','a.md',NULL,'a.md',NULL,'','org','Org','[]',0,0,'','pending_revoke',1000,1,0,0,?5,1)",
+                rusqlite::params![persisted_id, core1.state.host, tid, key1, now_str],
+            )?;
+            store.conn.execute(
+                "INSERT INTO artifact_shares(
+                    id, host, thread_id, provider, source_key, target_kind, target_ref,
+                    canonical_path, title, remote_id, url, audience_kind, audience_label,
+                    audience_json, live_sync, revision, sha256, state, revoked_at_ms,
+                    revoke_generation, upload_in_flight, audience_change_in_flight, updated_at,
+                    upload_uncertain
+                 ) VALUES(?1,?2,?3,'restart-prov',?4,'file','b.md',NULL,'b.md',NULL,'','org','Org','[]',0,0,'','pending_publish',NULL,0,1,0,?5,0)",
+                rusqlite::params![crashed_id, core1.state.host, tid, key2, now_str],
+            )?;
+            crate::store::sync_flag_schema_version_conn(&store.conn)?;
+        }
+        core1.state.agent.shutdown();
+    }
+
+    // Reopen SQLite in a fresh Core and call `start()` -> full monotonic grace must be re-armed!
+    let (core2, _e2) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("restart-prov");
+    core2
+        .state
+        .shares
+        .set_test_providers(vec![provider.clone()]);
+    core2
+        .state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
+    crate::artifact_shares::start(&core2);
+
+    // Wait for immediate startup revokes on both rows while virtual time stays frozen!
+    assert!(
+        poll_paused_until(|| {
+            provider.revoke_count_for(&persisted_id) >= 1
+                && provider.revoke_count_for(&crashed_id) >= 1
+        })
+        .await,
+        "startup recovery must run immediate revokes on both rows"
+    );
+
+    // Both rows must stay `pending_revoke` with `upload_uncertain == true`, and `revoke_all_shares`
+    // must fail closed with retryable error keeping `user_version == 5` while grace holds!
+    let p_mid = get_share(&core2.state.store.lock(), &persisted_id)?.unwrap();
+    let c_mid = get_share(&core2.state.store.lock(), &crashed_id)?.unwrap();
+    assert_eq!(p_mid.state, ShareState::PendingRevoke);
+    assert_eq!(c_mid.state, ShareState::PendingRevoke);
+    assert!(p_mid.upload_uncertain);
+    assert!(c_mid.upload_uncertain);
+
+    let uv = |c: &Core| -> Result<i64> {
+        Ok(c.state
+            .store
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    };
+    assert_eq!(uv(&core2)?, 5);
+    assert!(
+        crate::artifact_shares::revoke_all_shares(&core2)
+            .await
+            .is_err()
+    );
+    assert_eq!(uv(&core2)?, 5);
+
+    // Delayed remote objects arrive post-restart during grace and must be deleted post-grace!
+    provider
+        .remote_objects
+        .lock()
+        .insert(key1.to_owned(), b"late1".to_vec());
+    provider
+        .remote_objects
+        .lock()
+        .insert(key2.to_owned(), b"late2".to_vec());
+
+    advance_past_grace(Duration::from_secs(6)).await;
+    let both_done = poll_paused_until(|| {
+        let p = get_share(&core2.state.store.lock(), &persisted_id)
+            .ok()
+            .flatten();
+        let c = get_share(&core2.state.store.lock(), &crashed_id)
+            .ok()
+            .flatten();
+        matches!((p, c), (Some(p), Some(c))
+            if p.state == ShareState::Revoked
+                && c.state == ShareState::Revoked
+                && !p.upload_uncertain
+                && !c.upload_uncertain
+                && !provider.remote_objects.lock().contains_key(key1)
+                && !provider.remote_objects.lock().contains_key(key2)
+                && uv(&core2).ok() == Some(2))
+    })
+    .await;
+    assert!(
+        both_done,
+        "post-restart grace must delete late remote objects and drop user_version to 2"
+    );
+
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_sync_and_plan_delegation_never_clear_upload_uncertain() -> Result<()> {
+    ensure_test_flag_module();
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("deleg-prov");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
+
+    let thread_a = create_thread(&core, "Plan A", ws.path())?;
+    let thread_priv = create_thread(&core, "Plan Private", ws.path())?;
+    dispatch(
+        &core,
+        Actor::User,
+        Action::SetFlag {
+            id: thread_priv.clone(),
+            flag: TEST_ISOLATED_FLAG.into(),
+            enabled: true,
+        },
+    )
+    .await?;
+
+    let plan = core.state.store.lock().create_plan(
+        &thread_a,
+        json!({ "name": "Grace Plan", "overview": "v1", "plan": "body v1" }),
+    )?;
+    let plan_id = plan["id"].as_str().unwrap().to_owned();
+    let share_id = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_a.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "deleg-prov",
+                "targetKind": "plan",
+                "targetRef": plan_id,
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Timeout on plan update leaves `upload_uncertain == true`.
+    core.state.store.lock().update_plan(
+        &thread_a,
+        json!({ "id": plan_id, "revision": 1, "plan": "body v2" }),
+    )?;
+    provider.fail_update.store(true, Ordering::SeqCst);
+    assert!(
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: thread_a.clone(),
+                operation: "share_update".into(),
+                input: Some(json!({ "id": share_id })),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .upload_uncertain
+    );
+
+    // 1. `sync_flag_schema_version_conn` MUST NOT clear `upload_uncertain`.
+    {
+        let store = core.state.store.lock();
+        crate::store::sync_flag_schema_version_conn(&store.conn)?;
+        assert!(get_share(&store, &share_id)?.unwrap().upload_uncertain);
+    }
+
+    // 2. Delegating to a non-private thread (`delegate_plan_attributed` -> `on_plan_delegated_conn`)
+    //    MUST NOT clear `upload_uncertain`.
+    {
+        let mut store = core.state.store.lock();
+        let delegated = store.delegate_plan(
+            &thread_a,
+            serde_json::from_value(json!({
+                "plan": plan_id,
+                "revision": 2,
+                "prompt": "Continue plan",
+                "relationship": "child",
+            }))?,
+        )?;
+        let thread_b = delegated["thread"]["id"].as_str().unwrap().to_owned();
+        let row = get_share(&store, &share_id)?.unwrap();
+        assert_eq!(row.thread_id.as_deref(), Some(thread_b.as_str()));
+        assert_eq!(row.state, ShareState::Active);
+        assert!(row.upload_uncertain);
+    }
+
+    // 3. Delegating to a private thread (`on_plan_delegated_conn`) marks `pending_revoke`
+    //    and MUST NOT clear `upload_uncertain`!
+    {
+        let store = core.state.store.lock();
+        let priv_thread = store.thread(&thread_priv)?;
+        let marked =
+            crate::artifact_shares::on_plan_delegated_conn(&store.conn, &plan_id, &priv_thread)?;
+        assert_eq!(marked, 1);
+        let row = get_share(&store, &share_id)?.unwrap();
+        assert_eq!(row.state, ShareState::PendingRevoke);
+        assert!(row.upload_uncertain);
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_started_at_ms_precedes_revoked_at_ms_on_pre_wake_private_and_backward_clock_jump()
+-> Result<()> {
+    ensure_test_flag_module();
+    let root1 = tempfile::tempdir()?;
+    let root2 = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("ts-race.md");
+    fs_err::write(&doc, "# Timestamp Race\n")?;
+
+    // Part A: Privacy change fires AFTER `begin_share_create_upload` and BEFORE `provider.publish` wakes!
+    let (core, _e1) = make_core(root1.path())?;
+    let provider = GraceTestProvider::new("ts-prov");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "TS Race Thread", ws.path())?;
+
+    let (hook_entered, hook_release) = core.state.shares.arm_after_begin_publish_hook();
+    let core_c = core.clone();
+    let tid_c = tid.clone();
+    let create_task = tokio::spawn(async move {
+        handle(
+            &core_c,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_c,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "ts-prov",
+                    "targetKind": "file",
+                    "targetRef": "ts-race.md",
+                })),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), hook_entered).await??;
+    assert!(provider.publishes.lock().is_empty());
+
+    // Mark private BEFORE provider wakes!
+    dispatch(
+        &core,
+        Actor::User,
+        Action::SetFlag {
+            id: tid.clone(),
+            flag: TEST_ISOLATED_FLAG.into(),
+            enabled: true,
+        },
+    )
+    .await?;
+
+    let _ = hook_release.send(());
+    assert!(create_task.await?.is_err());
+
+    let upload_ts = provider
+        .publishes
+        .lock()
+        .first()
+        .expect("provider.publish observed upload")
+        .upload_started_at_ms;
+    assert!(
+        poll_paused_until(|| !provider.revokes.lock().is_empty()).await,
+        "revoke must be dispatched after pre-wake private"
+    );
+    let revoke_ts = provider.revokes.lock().first().unwrap().revoked_at_ms;
+    assert!(
+        upload_ts <= revoke_ts,
+        "upload_started_at_ms ({upload_ts}) MUST be <= revoked_at_ms ({revoke_ts}) when private fires pre-wake"
+    );
+    core.state.agent.shutdown();
+
+    // Part B: Backward clock jump across restart (-60 s relative to persisted `updated_at`)!
+    // Simulate a crashed `pending_publish` row admitted at `T_upload = now + 60_000 ms` (before a
+    // -60 s backward wall-clock step across daemon restart), then reopen in a fresh Core!
+    let future_upload_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+    let future_updated_at =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(future_upload_ms)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+    let crash_share_id = Uuid::new_v4().to_string();
+    {
+        let (c_pre, _e) = make_core(root2.path())?;
+        let t_pre = create_thread(&c_pre, "Backward Clock Thread", ws.path())?;
+        c_pre.state.store.lock().conn.execute(
+            "INSERT INTO artifact_shares(
+                id, host, thread_id, provider, source_key, target_kind, target_ref,
+                canonical_path, title, remote_id, url, audience_kind, audience_label,
+                audience_json, live_sync, revision, sha256, state, revoked_at_ms,
+                revoke_generation, upload_in_flight, audience_change_in_flight, updated_at,
+                upload_uncertain
+             ) VALUES(?1,?2,?3,'bwd-prov','bwd-key','file','bwd.md',NULL,'bwd.md',NULL,'','org','Org','[]',0,0,'','pending_publish',NULL,0,1,0,?4,1)",
+            rusqlite::params![crash_share_id, c_pre.state.host, t_pre, future_updated_at],
+        )?;
+        c_pre.state.agent.shutdown();
+    }
+
+    let (core2, _e2) = make_core(root2.path())?;
+    let prov2 = GraceTestProvider::new("bwd-prov");
+    core2.state.shares.set_test_providers(vec![prov2.clone()]);
+    assert_eq!(recover_pending_revokes(&core2).await?, 0);
+    let recovered_row = get_share(&core2.state.store.lock(), &crash_share_id)?.unwrap();
+    let recovered_revoked_ms = recovered_row
+        .revoked_at_ms
+        .expect("revoked_at_ms persisted");
+    assert!(
+        recovered_revoked_ms >= future_upload_ms,
+        "recovered revoked_at_ms ({recovered_revoked_ms}) MUST be >= upload_started_at_ms ({future_upload_ms}) despite backward clock jump across restart"
+    );
+    let delivered_ms = prov2
+        .revokes
+        .lock()
+        .first()
+        .expect("immediate revoke delivered")
+        .revoked_at_ms;
+    assert!(delivered_ms >= future_upload_ms);
+
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+#[test]
+fn upload_uncertain_additive_migration_and_31202_rollback_compat() -> Result<()> {
+    assert_eq!(
+        crate::artifact_shares::PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS,
+        120_000
+    );
+    assert_eq!(
+        crate::artifact_shares::PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS,
+        crate::artifact_shares::UPLOAD_REQUEST_TIMEOUT_MS
+            + crate::artifact_shares::UNCERTAIN_UPLOAD_COMPLETION_MARGIN_MS
+    );
+
+    let root = tempfile::tempdir()?;
+    let share_id = Uuid::new_v4().to_string();
+    let updated_at = crate::store::utc_now();
+    {
+        let _store = Store::open(root.path())?;
+    }
+    // Replace `artifact_shares` with #31202's exact 24-column table at `PRAGMA user_version = 5`.
+    {
+        let conn = rusqlite::Connection::open(root.path().join("threads.sqlite"))?;
+        conn.execute_batch(
+            "DROP TABLE artifact_shares;
+             CREATE TABLE artifact_shares(
+                 id TEXT PRIMARY KEY,
+                 host TEXT NOT NULL,
+                 thread_id TEXT,
+                 provider TEXT NOT NULL,
+                 source_key TEXT NOT NULL,
+                 target_kind TEXT NOT NULL,
+                 target_ref TEXT NOT NULL,
+                 canonical_path TEXT,
+                 resolution_cwd TEXT,
+                 title TEXT NOT NULL,
+                 remote_id TEXT,
+                 url TEXT NOT NULL DEFAULT '',
+                 audience_kind TEXT NOT NULL,
+                 audience_label TEXT NOT NULL DEFAULT '',
+                 audience_json TEXT NOT NULL DEFAULT '[]',
+                 live_sync INTEGER NOT NULL DEFAULT 0,
+                 revision INTEGER NOT NULL DEFAULT 0,
+                 sha256 TEXT NOT NULL DEFAULT '',
+                 state TEXT NOT NULL,
+                 revoked_at_ms INTEGER,
+                 revoke_generation INTEGER NOT NULL DEFAULT 0,
+                 upload_in_flight INTEGER NOT NULL DEFAULT 0,
+                 audience_change_in_flight INTEGER NOT NULL DEFAULT 0,
+                 updated_at TEXT NOT NULL
+             );
+             PRAGMA user_version = 5;",
+        )?;
+        conn.execute(
+            "INSERT INTO artifact_shares(
+                id, host, thread_id, provider, source_key, target_kind, target_ref,
+                canonical_path, resolution_cwd, title, remote_id, url, audience_kind,
+                audience_label, audience_json, live_sync, revision, sha256, state,
+                revoked_at_ms, revoke_generation, upload_in_flight,
+                audience_change_in_flight, updated_at
+             ) VALUES(?1,'host-a','thread-1','prov-a','src-key-1','file','doc.md',
+                      '/ws/doc.md','/ws','Doc','rem-1','https://example.test/1','org',
+                      'Org','[]',1,2,'abc123','active',NULL,0,0,0,?2)",
+            rusqlite::params![share_id, updated_at],
+        )?;
+    }
+
+    // Reopen runs PRAGMA table_info inspection + additive ALTER TABLE; `user_version` stays 5!
+    let store = Store::open(root.path())?;
+    let uv: i64 = store
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(
+        uv, 5,
+        "additive upload_uncertain column must keep PRAGMA user_version = 5"
+    );
+
+    let col_info: Option<(String, i64, Option<String>)> = {
+        let mut stmt = store.conn.prepare("PRAGMA table_info(artifact_shares)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = None;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(1)? == "upload_uncertain" {
+                found = Some((row.get(2)?, row.get(3)?, row.get(4)?));
+                break;
+            }
+        }
+        found
+    };
+    assert_eq!(col_info, Some(("INTEGER".into(), 1, Some("0".into()))));
+    assert!(!get_share(&store, &share_id)?.unwrap().upload_uncertain);
+
+    // #31202's exact explicit 24-column SELECT reads cleanly (rollback-compatible!).
+    let (id_out, state_out): (String, String) = store.conn.query_row(
+        "SELECT id, host, thread_id, provider, source_key, target_kind, target_ref, \
+                canonical_path, resolution_cwd, title, remote_id, url, audience_kind, \
+                audience_label, audience_json, live_sync, revision, sha256, state, \
+                revoked_at_ms, revoke_generation, upload_in_flight, \
+                audience_change_in_flight, updated_at \
+         FROM artifact_shares WHERE id = ?1",
+        [&share_id],
+        |row| Ok((row.get(0)?, row.get(18)?)),
+    )?;
+    assert_eq!(id_out, share_id);
+    assert_eq!(state_out, "active");
+    drop(store);
+
+    // Second reopen must be idempotent (no duplicate-column ALTER TABLE error).
+    let store2 = Store::open(root.path())?;
+    assert!(!get_share(&store2, &share_id)?.unwrap().upload_uncertain);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_grace_deadline_at_generation_g_is_not_reused_at_generation_g_plus_1() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("gen-prov");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
+
+    let tid = create_thread(&core, "Generation Grace Thread", ws.path())?;
+    let share_id = Uuid::new_v4().to_string();
+    let src_key = "gen-race-key";
+    {
+        let store = core.state.store.lock();
+        store.conn.execute(
+            "INSERT INTO artifact_shares(
+                id, host, thread_id, provider, source_key, target_kind, target_ref,
+                canonical_path, title, remote_id, url, audience_kind, audience_label,
+                audience_json, live_sync, revision, sha256, state, revoked_at_ms,
+                revoke_generation, upload_in_flight, audience_change_in_flight, updated_at,
+                upload_uncertain
+             ) VALUES(?1,?2,?3,'gen-prov',?4,'file','gen.md',NULL,'gen.md',NULL,'','org','Org','[]',0,0,'','pending_revoke',1000,1,0,0,?5,1)",
+            rusqlite::params![share_id, core.state.host, tid, src_key, crate::store::utc_now()],
+        )?;
+    }
+
+    // Arm generation 1 deadline (5 s) via `execute_remote_revoke_once`, then advance virtual time
+    // past generation 1's deadline so gen 1 is EXPIRED without confirming gen 1.
+    let first = crate::artifact_shares::execute_remote_revoke_once(&core, &share_id).await?;
+    assert!(matches!(
+        first,
+        crate::artifact_shares::RevokeOutcome::WaitingGrace { .. }
+    ));
+    tokio::time::advance(Duration::from_secs(6)).await;
+
+    // Now simulate a later upload failure bumping the row in SQLite to `revoke_generation = 2`
+    // with `upload_uncertain = 1` (race before any post-commit arm!).
+    core.state.store.lock().conn.execute(
+        "UPDATE artifact_shares
+         SET revoke_generation = 2, upload_uncertain = 1
+         WHERE id = ?1",
+        [&share_id],
+    )?;
+
+    // `execute_remote_revoke_once` at generation 2 MUST arm a fresh deadline and return
+    // `WaitingGrace` rather than reusing generation 1's expired deadline and confirming early!
+    let second = crate::artifact_shares::execute_remote_revoke_once(&core, &share_id).await?;
+    assert!(
+        matches!(
+            second,
+            crate::artifact_shares::RevokeOutcome::WaitingGrace { .. }
+        ),
+        "generation g+1 must arm a fresh monotonic deadline instead of reusing expired generation g deadline"
+    );
+    let mid = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(mid.state, ShareState::PendingRevoke);
+    assert!(mid.upload_uncertain);
+
+    // Late remote object arrives during generation 2's grace window; post-grace confirmation deletes it.
+    provider
+        .remote_objects
+        .lock()
+        .insert(src_key.to_owned(), b"late-gen2".to_vec());
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let final_outcome =
+        crate::artifact_shares::execute_remote_revoke_once(&core, &share_id).await?;
+    assert_eq!(
+        final_outcome,
+        crate::artifact_shares::RevokeOutcome::Confirmed
+    );
+    let final_row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(final_row.state, ShareState::Revoked);
+    assert!(!final_row.upload_uncertain);
+    assert!(!provider.remote_objects.lock().contains_key(src_key));
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_recovery_reupgrades_revoked_row_with_upload_uncertain_after_31202_rollback()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let share_id = Uuid::new_v4().to_string();
+    let src_key = "rollback-reupgrade-key";
+
+    // Simulate a row that was confirmed `state = 'revoked'` by an older #31202 binary during
+    // rollback without clearing `upload_uncertain = 1`!
+    {
+        let (core1, _e1) = make_core(root.path())?;
+        let tid = create_thread(&core1, "Rollback Reupgrade Thread", ws.path())?;
+        core1.state.store.lock().conn.execute(
+            "INSERT INTO artifact_shares(
+                id, host, thread_id, provider, source_key, target_kind, target_ref,
+                canonical_path, title, remote_id, url, audience_kind, audience_label,
+                audience_json, live_sync, revision, sha256, state, revoked_at_ms,
+                revoke_generation, upload_in_flight, audience_change_in_flight, updated_at,
+                upload_uncertain
+             ) VALUES(?1,?2,?3,'reup-prov',?4,'file','reup.md',NULL,'reup.md','rem-old','','org','Org','[]',0,1,'','revoked',424242,1,0,0,?5,1)",
+            rusqlite::params![share_id, core1.state.host, tid, src_key, crate::store::utc_now()],
+        )?;
+        core1.state.agent.shutdown();
+    }
+
+    // Reopen on the upgraded build and call `artifact_shares::start`: MUST transition to
+    // `pending_revoke`, preserve `revoked_at_ms`, bump `revoke_generation`, re-arm full monotonic
+    // grace, delete a late remote object arriving mid-grace, and clear `upload_uncertain = 0`!
+    let (core2, _e2) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("reup-prov");
+    core2
+        .state
+        .shares
+        .set_test_providers(vec![provider.clone()]);
+    core2
+        .state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
+    crate::artifact_shares::start(&core2);
+
+    // Wait for immediate startup revoke #1 while virtual time stays frozen!
+    assert!(
+        poll_paused_until(|| provider.revoke_count_for(&share_id) >= 1).await,
+        "startup recovery must execute immediate revoke #1"
+    );
+    let mid = get_share(&core2.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(
+        mid.state,
+        ShareState::PendingRevoke,
+        "startup recovery must reopen state='revoked' AND upload_uncertain=1 as pending_revoke"
+    );
+    assert_eq!(mid.revoked_at_ms, Some(424_242));
+    assert_eq!(mid.revoke_generation, 2);
+    assert!(mid.upload_uncertain);
+
+    // Late remote object arrives mid-grace and MUST be removed by post-grace confirmation DELETE!
+    provider
+        .remote_objects
+        .lock()
+        .insert(src_key.to_owned(), b"late-after-rollback".to_vec());
+
+    advance_past_grace(Duration::from_secs(6)).await;
+    let done = poll_paused_until(|| {
+        get_share(&core2.state.store.lock(), &share_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.state == ShareState::Revoked
+                    && !row.upload_uncertain
+                    && row.revoked_at_ms == Some(424_242)
+                    && provider.revoke_count_for(&share_id) >= 2
+                    && !provider.remote_objects.lock().contains_key(src_key)
+            })
+    })
+    .await;
+    assert!(
+        done,
+        "re-upgraded revoked+upload_uncertain row must delete late object post-grace and clear upload_uncertain"
+    );
+
+    core2.state.agent.shutdown();
     Ok(())
 }

@@ -223,11 +223,16 @@ private fun PairedShell(model: AppModel) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
             val bottomClearance = if (keyboard) 8.dp else floatingDockClearance
-            screens.SaveableStateProvider(page) {
-                when (tab) {
-                    AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, bottomClearance) { headerScrolled = it }
-                    AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
-                    AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, { cachedSearchIndex = it }) { headerScrolled = it }
+            Column(Modifier.fillMaxSize()) {
+                UpdateBanner(model.updates)
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    screens.SaveableStateProvider(page) {
+                        when (tab) {
+                            AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, bottomClearance) { headerScrolled = it }
+                            AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
+                            AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, { cachedSearchIndex = it }) { headerScrolled = it }
+                        }
+                    }
                 }
             }
             if (!keyboard) FloatingDock(tab, waitingCount, model::select, { composing = true }, Modifier.align(Alignment.BottomCenter))

@@ -120,6 +120,7 @@ const OWNED: &[Owned] = &[
     keyed("watch_sent", "subscriber", "0"),
     keyed("team_conversations", "thread_id", "0"),
     keyed("memory_dream_read", "thread_id", BODY),
+    keyed("brief_links", "thread_id", "length(CAST(card AS BLOB))"),
     Owned::ReportsTo,
     Owned::Opened,
 ];

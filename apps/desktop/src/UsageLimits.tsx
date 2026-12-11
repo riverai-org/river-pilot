@@ -3,13 +3,16 @@ import { createPortal } from 'react-dom';
 import { ContextMenu } from './ContextMenu';
 import { useDismiss } from './hooks';
 import {
+  allLimitWindows,
   clampPercent,
   formatLimitReset,
   limitTone,
   overallLimitTone,
+  primaryLimitWindows,
   refreshProviderLimits,
   selectPrimaryLimits,
   shortWindowLabel,
+  topWindowsMirrorNamedPool,
   useProviderLimits,
   windowHeading,
 } from './providerLimits';
@@ -84,24 +87,87 @@ export function LimitMeterRow({ window, now }: { window: ProviderLimitWindow; no
   );
 }
 
+/** Summarizes alerting (`warn`/`exhausted`) named pools not already represented
+ * by `primaryLimitWindows` so inline and status-bar tooltips stay concise yet
+ * explain any warning/error colour. */
+function otherPoolAlertParts(entry: ProviderLimits): string[] {
+  const pools = entry.pools ?? [];
+  if (pools.length === 0) return [];
+  const shownPoolKey =
+    entry.windows.length === 0
+      ? pools[0]?.poolKey
+      : topWindowsMirrorNamedPool(entry)
+        ? entry.primaryPoolKey
+        : null;
+  return pools
+    .filter((pool) => pool.poolKey !== shownPoolKey && overallLimitTone(pool.windows) !== 'ok')
+    .map((pool) => {
+      const tightest = Math.min(
+        ...pool.windows.map((window) => clampPercent(window.remainingPercent)),
+      );
+      return `${pool.label}: ${tightest}% left`;
+    });
+}
+
+/** Renders top-level plan windows and/or named per-model usage pools without
+ * duplicating a top-level mirror explicitly identified by `primaryPoolKey`. */
+function LimitMetersBody({ limits, now }: { limits: ProviderLimits; now: number }) {
+  const pools = limits.pools ?? [];
+  if (pools.length === 0) {
+    return (
+      <div className="provider-limits-list">
+        {limits.windows.map((window) => (
+          <LimitMeterRow key={window.id} window={window} now={now} />
+        ))}
+      </div>
+    );
+  }
+  const showTopBlock = limits.windows.length > 0 && !topWindowsMirrorNamedPool(limits);
+  return (
+    <div className="provider-limits-pools">
+      {showTopBlock && (
+        <div className="provider-limits-pool" data-pool="plan">
+          <div className="provider-limits-pool-head">Plan limits</div>
+          <div className="provider-limits-list">
+            {limits.windows.map((window) => (
+              <LimitMeterRow key={window.id} window={window} now={now} />
+            ))}
+          </div>
+        </div>
+      )}
+      {pools.map((pool) => (
+        <div key={pool.poolKey} className="provider-limits-pool" data-pool={pool.poolKey}>
+          <div className="provider-limits-pool-head">{pool.label}</div>
+          <div className="provider-limits-list">
+            {pool.windows.map((window) => (
+              <LimitMeterRow key={`${pool.poolKey}:${window.id}`} window={window} now={now} />
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /**
  * Compact inline summary shown inside a collapsed Settings → Providers row
  * when an account has active usage limits (e.g. "5h 72% · 7d 84%").
  */
 export function ProviderLimitsInline({ limits }: { limits: ProviderLimits }) {
-  if (!limits.windows.length) return null;
-  const tone = overallLimitTone(limits.windows);
-  const summary = limits.windows
+  const summaryWindows = primaryLimitWindows(limits);
+  if (!summaryWindows.length) return null;
+  const tone = overallLimitTone(allLimitWindows(limits));
+  const summary = summaryWindows
     .map((window) => `${shortWindowLabel(window)} ${clampPercent(window.remainingPercent)}%`)
     .join(' · ');
+  const tooltip = [
+    ...summaryWindows.map(
+      (window) => `${windowHeading(window)}: ${clampPercent(window.remainingPercent)}% left`,
+    ),
+    ...otherPoolAlertParts(limits),
+  ].join(' · ');
   return (
-    <span
-      className="provider-limits-inline"
-      data-tone={tone}
-      title={limits.windows
-        .map((window) => `${windowHeading(window)}: ${clampPercent(window.remainingPercent)}% left`)
-        .join(' · ')}
-    >
+    <span className="provider-limits-inline" data-tone={tone} title={tooltip}>
       <span className="provider-limits-inline-dot" aria-hidden="true" />
       <span>{summary}</span>
     </span>
@@ -123,8 +189,9 @@ export function ProviderLimitsCard({
   const [liveNow] = useLimitClock(nowOverride === undefined);
   const now = nowOverride ?? liveNow;
   const [refreshing, setRefreshing] = useState(false);
-  if (!limits.windows.length) return null;
-  const tone = overallLimitTone(limits.windows);
+  const allWindows = allLimitWindows(limits);
+  if (!allWindows.length) return null;
+  const tone = overallLimitTone(allWindows);
   return (
     <section
       className="provider-limits-card"
@@ -147,11 +214,7 @@ export function ProviderLimitsCard({
           {refreshing ? 'Refreshing…' : 'Refresh'}
         </button>
       </div>
-      <div className="provider-limits-list">
-        {limits.windows.map((window) => (
-          <LimitMeterRow key={window.id} window={window} now={now} />
-        ))}
-      </div>
+      <LimitMetersBody limits={limits} now={now} />
     </section>
   );
 }
@@ -249,17 +312,20 @@ export function StatusLimitsWidget({
 
   if (!hasAny) return null;
 
-  const tone = chipWallet ? walletTone(chipWallet) : overallLimitTone(primary!.windows);
-  const pillWindows = primary ? primary.windows.slice(0, 2) : [];
+  const primaryWindows = primary ? primaryLimitWindows(primary) : [];
+  const tone = chipWallet ? walletTone(chipWallet) : overallLimitTone(allLimitWindows(primary!));
+  const pillWindows = primaryWindows.slice(0, 2);
+  const poolAlertSummary = !chipWallet && primary ? otherPoolAlertParts(primary) : [];
   const tooltip = chipWallet
     ? `${chipWallet.name} (${chipWallet.walletLabel}) · ${formatMicroUsd(chipWallet.availableMicroUsd)} available. Click for details.`
-    : `${primary!.name} · ${primary!.windows
-        .map((window) => {
+    : `${primary!.name} · ${[
+        ...primaryWindows.map((window) => {
           const remaining = clampPercent(window.remainingPercent);
           const reset = formatLimitReset(window.resetsAt, now);
           return `${windowHeading(window)}: ${remaining}% left${reset ? ` (${reset})` : ''}`;
-        })
-        .join(' · ')}. Click for details.`;
+        }),
+        ...poolAlertSummary,
+      ].join(' · ')}. Click for details.`;
 
   return (
     <span className="usage-limits-anchor" data-widget="usage_limits">
@@ -342,11 +408,7 @@ export function StatusLimitsWidget({
                     <strong>{entry.name}</strong>
                     <span className="usage-limits-section-sub">Usage limits</span>
                   </div>
-                  <div className="provider-limits-list">
-                    {entry.windows.map((window) => (
-                      <LimitMeterRow key={window.id} window={window} now={now} />
-                    ))}
-                  </div>
+                  <LimitMetersBody limits={entry} now={now} />
                 </section>
               ))}
               {walletEntries.map((wallet) => {

@@ -521,8 +521,13 @@ fn persistent_compaction_trigger_caps_large_windows_and_respects_overrides() -> 
     );
     let non_persistent_shape = crate::agent::TurnShape::of(&thread, &config);
 
-    // (b) Persistent 1M thread compacts at 180k (below 200k).
+    // (b) Persistent threads are uncapped by default; a 180k cap applies on 1M.
     thread.persistent = Some(crate::model::Persistence::new(3600));
+    assert_eq!(
+        compaction_budget(&thread, 1_000_000, &config).trigger(),
+        780_000
+    );
+    config.compaction.persistent_compaction_max_tokens = Some(180_000);
     let persistent_1m = compaction_budget(&thread, 1_000_000, &config);
     assert_eq!(persistent_1m.trigger(), 180_000);
     assert!(persistent_1m.trigger() < 200_000);

@@ -107,6 +107,8 @@ internal fun SettingsForm(
             SettingsDivider()
             SettingsValue("Version", BuildConfig.VERSION_NAME)
             SettingsDivider()
+            UpdatesSettingsRows(model.updates)
+            SettingsDivider()
             SettingsRow(Modifier.testTag("third-party-licenses").clickable(role = Role.Button, onClick = onLicenses)) {
                 Text("Third-party licenses", Modifier.weight(1f))
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)

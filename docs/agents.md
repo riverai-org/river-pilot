@@ -42,10 +42,10 @@ tick is the safety net: when the thread goes idle it arms a deadline
 if nothing woke the thread for the whole interval, plus a fixed delay of up to
 10 minutes taken from a hash of the host and thread ids, River Pilot starts a turn
 with a tick prompt. Consecutive zero-tool, silent safety-net ticks
-(`persistent.quietTicks`) double the interval up to 8 hours (or
-`persistent.tickSecs` when configured longer) when `persistent.tickSecs` is at
-least 60 minutes; explicit shorter intervals (`tick_minutes < 60`) stay fixed
-at `persistent.tickSecs`. Any human message, peer event, watch digest, dated
+(`persistent.quietTicks`) double the interval up to the backoff cap
+(`persistent.tickBackoffMaxMinutes`, else `tickBackoffMaxMinutes` in
+`ticks.toml`, 480 minutes by default; 0 turns backoff off), never below
+`persistent.tickSecs`. Any human message, peer event, watch digest, dated
 reminder, or answered question wakes the thread immediately and resets the
 interval; a tick that calls a tool or replies also resets it to
 `persistent.tickSecs`.

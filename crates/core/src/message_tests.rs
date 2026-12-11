@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::{
     delegation::Caller,
-    message::{AnswerVia, Message, Notice, prompt},
+    message::{AnswerVia, Legacy, Message, Notice, prompt},
     model::{Item, Question},
     questions::Answer,
     store::Store,
@@ -131,7 +131,7 @@ fn prompt_frames_each_message_as_earlier_builds_did() -> Result<()> {
     assert_eq!(
         prompt(&store, &owner, "r1", None, &tick)?,
         human(
-            "Tick: no event woke you for 60 minutes. Check what is open in your scratchpad; if nothing changed, leave the scratchpad unchanged and end your turn. Otherwise act, update the scratchpad, and end your turn."
+            "Tick: no event woke you for 60 minutes. Check what you are waiting on; if nothing needs action, end your turn with no text."
         )
     );
     let reminder = Message::Notice {
@@ -605,5 +605,34 @@ fn the_backfill_types_an_answer_whose_question_lost_its_request() -> Result<()> 
             from: None,
         })
     );
+    Ok(())
+}
+
+#[test]
+fn tick_text_with_a_custom_prompt_parses_back_to_its_notice() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let thread = create(&mut store, root.path())?;
+    store.ticks.tick_prompt = "Review open PRs. 15 minutes is fine.".into();
+    let tick = Message::Notice {
+        notice: Notice::Tick { minutes: 240 },
+    };
+    let text = tick.body(&store, "r1", &store.now()?)?;
+    assert_eq!(
+        text,
+        "Tick: no event woke you for 240 minutes. Review open PRs. 15 minutes is fine."
+    );
+    let parsed = Message::legacy(
+        &store,
+        &thread,
+        Legacy {
+            text: &text,
+            from: None,
+            answer_to: None,
+            interrupted_at: None,
+            scheduled: true,
+        },
+    )?;
+    assert_eq!(parsed, tick);
     Ok(())
 }

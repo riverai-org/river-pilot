@@ -556,29 +556,31 @@ export function useHeldAnswers(threadId: string): ReadonlySet<string> {
 }
 
 /**
- * The unrefused answers this Mac holds for questions in `threadId`, keyed by
+ * The unrefused answers this Mac holds for questions in `threadIds`, keyed by
  * question item id. Lets an open Rich HTML brief reflect an answer submitted
  * from Needs you or DecisionDock on the very next frame (<16 ms).
  */
 export function useThreadHeldAnswerValues(
-  threadId: string | undefined,
+  threadIds: readonly string[],
 ): ReadonlyMap<string, Record<string, Answer>> {
   const snapshot = () => {
-    if (!threadId) return '';
-    const questions = new Set<string>();
+    if (!threadIds.length) return '';
+    const questions = new Map<string, string>();
     for (const answer of storedAnswers) {
-      if (answer.threadId === threadId) questions.add(answer.question);
+      if (threadIds.includes(answer.threadId)) questions.set(answer.question, answer.threadId);
     }
     for (const answer of deliveredAnswers.values()) {
-      if (answer.threadId === threadId) questions.add(answer.question);
+      if (threadIds.includes(answer.threadId)) questions.set(answer.question, answer.threadId);
     }
     for (const key of savingAnswers.keys()) {
       const sep = key.indexOf('\u0000');
-      if (sep > 0 && key.slice(0, sep) === threadId) questions.add(key.slice(sep + 1));
+      if (sep > 0 && threadIds.includes(key.slice(0, sep))) {
+        questions.set(key.slice(sep + 1), key.slice(0, sep));
+      }
     }
     if (!questions.size) return '';
     const entries: Array<[string, Record<string, Answer>]> = [];
-    for (const question of [...questions].sort()) {
+    for (const [question, threadId] of [...questions].sort(([a], [b]) => a.localeCompare(b))) {
       const state = answerSnapshot(threadId, question);
       if (state && state.state !== 'refused') entries.push([question, state.answers]);
     }
@@ -596,20 +598,21 @@ export function useThreadHeldAnswerValues(
 }
 
 /**
- * Question item IDs in `threadId` whose local outbox answer was refused by the
- * owning host. Lets a reopened Rich HTML brief invalidate a stale optimistic
- * answer even when the replaced question was overwritten or the owner predates
- * `resolved_decisions`.
+ * Question item IDs in `threadIds`, or among `questionIds` on any thread,
+ * whose local outbox answer was refused by the owning host. Lets a reopened
+ * Rich HTML brief invalidate a stale optimistic answer even when the replaced
+ * question was overwritten or the owner predates `resolved_decisions`.
  */
 export function useThreadRefusedAnswerQuestionIds(
-  threadId: string | undefined,
+  threadIds: readonly string[],
+  questionIds?: ReadonlySet<string>,
 ): ReadonlySet<string> {
   const snapshot = () => {
-    if (!threadId) return '';
+    if (!threadIds.length) return '';
     const ids: string[] = [];
     for (const answer of storedAnswers) {
-      if (answer.threadId !== threadId) continue;
-      if (answerSnapshot(threadId, answer.question)?.state === 'refused') {
+      if (!threadIds.includes(answer.threadId) && !questionIds?.has(answer.question)) continue;
+      if (answerSnapshot(answer.threadId, answer.question)?.state === 'refused') {
         ids.push(answer.question);
       }
     }

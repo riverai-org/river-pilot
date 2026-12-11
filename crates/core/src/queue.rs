@@ -169,19 +169,25 @@ pub fn submit(
 }
 
 /// Fields written atomically into the initial `queued_messages`, `requests`,
-/// and `threads` rows inside `Store::enqueue_request_with` so concurrent
-/// SQLite readers and crash recovery never observe a half-populated row (for
-/// example, a user `Delivery::Steer` send committed with `steer: false`).
+/// `threads`, and `artifacts` rows inside `Store::enqueue_request_with` so
+/// concurrent SQLite readers and crash recovery never observe a half-populated
+/// logical record (for example, a user `Delivery::Steer` send committed with
+/// `steer: false`, a reminder/nudge with `scheduled: false`, or a plan build
+/// queued before `builtRevision` is recorded).
 #[derive(Default)]
-struct EnqueueFields {
-    scheduled: bool,
-    steer: bool,
-    typed: bool,
-    joined: bool,
-    resume: bool,
-    typed_to: bool,
-    interrupted_at: Option<String>,
-    message: Option<crate::message::Message>,
+pub(crate) struct EnqueueFields {
+    pub(crate) scheduled: bool,
+    pub(crate) steer: bool,
+    pub(crate) typed: bool,
+    pub(crate) joined: bool,
+    pub(crate) resume: bool,
+    pub(crate) typed_to: bool,
+    pub(crate) clear_reminder: bool,
+    pub(crate) clear_quota_backoff: bool,
+    pub(crate) nudge: Option<crate::model::Nudge>,
+    pub(crate) build_plan: Option<(String, u64)>,
+    pub(crate) interrupted_at: Option<String>,
+    pub(crate) message: Option<crate::message::Message>,
 }
 
 /// As `submit`, from an action someone took: `by_user` when the user took
@@ -698,18 +704,21 @@ pub fn build_plan(
         if state.agent.stop_epoch(id) != epochs.stops {
             bail!("This thread was just stopped; try Build again");
         }
-        let (message, mut dismissed_alerts) = store.enqueue_request(
+        let (message, mut dismissed_alerts) = store.enqueue_request_with(
             id,
             prompt,
             Vec::new(),
             Vec::new(),
             crate::delegation::Caller::User,
             None,
+            EnqueueFields {
+                build_plan: Some((plan.to_owned(), revision)),
+                ..Default::default()
+            },
         )?;
         for item in &mut dismissed_alerts {
             store.set_item_seq(item)?;
         }
-        store.mark_plan_built(plan, revision, &message.id.to_string())?;
         // Built: the user's Build now releases a stopped queue, in this same
         // hold of the lock. A Stop between the check above and here, which
         // raises the count without this lock, keeps its pause; the build
@@ -778,14 +787,14 @@ pub fn build_plan(
     Ok(())
 }
 
-fn reopen_threads(tx: &rusqlite::Transaction, reopen: &[(String, Placement)]) -> Result<()> {
+fn reopen_threads(conn: &rusqlite::Connection, reopen: &[(String, Placement)]) -> Result<()> {
     for (id, placement) in reopen {
-        tx.execute(
+        conn.execute(
             "UPDATE threads SET body=json_set(body,'$.placement',?2,'$.retireOnIdle',json('false')) WHERE id=?1 AND json_extract(body,'$.deleted') IS NOT 1",
             params![id, serde_json::to_value(placement)?.as_str()],
         )?;
         // A reopened finished ancestor awaits review again: a new delivery.
-        tx.execute("UPDATE threads SET body=json_remove(json_set(body,'$.delegation','result_ready','$.delivery',lower(hex(randomblob(16)))),'$.acknowledged') WHERE id=?1 AND json_extract(body,'$.delegation')='finished' AND json_extract(body,'$.deleted') IS NOT 1", [id])?;
+        conn.execute("UPDATE threads SET body=json_remove(json_set(body,'$.delegation','result_ready','$.delivery',lower(hex(randomblob(16)))),'$.acknowledged') WHERE id=?1 AND json_extract(body,'$.delegation')='finished' AND json_extract(body,'$.deleted') IS NOT 1", [id])?;
     }
     Ok(())
 }
@@ -1374,6 +1383,7 @@ impl Store {
             Some(request),
             EnqueueFields {
                 resume: carried,
+                clear_quota_backoff: quota,
                 interrupted_at: Some(interrupted_at.clone()),
                 message: Some(crate::message::Message::Notice {
                     notice: crate::message::Notice::Interrupted {
@@ -1383,15 +1393,6 @@ impl Store {
                 ..Default::default()
             },
         )?;
-        if quota {
-            let mut updated = self.thread(id)?;
-            if let Some(persistent) = &mut updated.persistent {
-                persistent.retry_after = None;
-                persistent.failures = 0;
-                persistent.quiet_ticks = 0;
-            }
-            self.save_thread(&updated)?;
-        }
         Ok((message, alerts))
     }
 
@@ -1493,6 +1494,7 @@ impl Store {
             request,
             EnqueueFields {
                 typed,
+                typed_to: typed,
                 ..Default::default()
             },
         )
@@ -1532,7 +1534,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn enqueue_request_with(
+    pub(crate) fn enqueue_request_with(
         &mut self,
         id: &str,
         prompt: String,
@@ -1563,6 +1565,17 @@ impl Store {
                 && existing.attachments == attachments
                 && existing.skills == skills;
             if same {
+                // Repeat-send idempotency returns the existing row without
+                // re-applying one-shot side-effect fields; callers that set
+                // those fields either pass `request: None` or return earlier
+                // (`enqueue_resume`).
+                debug_assert!(
+                    !fields.clear_reminder
+                        && !fields.clear_quota_backoff
+                        && fields.nudge.is_none()
+                        && fields.build_plan.is_none(),
+                    "repeat-send idempotency path must not be combined with one-shot enqueue side effects"
+                );
                 return Ok((existing, Vec::new()));
             }
         }
@@ -1655,52 +1668,82 @@ impl Store {
             typed: fields.typed,
             joined: fields.joined,
         };
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO queued_messages VALUES(?1,?2,?3)",
-            params![message.id, id, serde_json::to_string(&message)?],
-        )?;
-        tx.execute(
-            "INSERT INTO requests VALUES(?1,?2,?3)",
-            params![request.id, id, serde_json::to_string(&request)?],
-        )?;
-        tx.execute(
-            "UPDATE threads SET body=json_remove(json_set(body,'$.retireOnIdle',json('false')),'$.sleep') WHERE id=?1",
-            [id],
-        )?;
-        let mut dismissed_alerts = Vec::new();
-        if message.from.is_none() {
-            dismissed_alerts = rows(
-                &tx,
-                "UPDATE items INDEXED BY items_active_alerts SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved' RETURNING body",
+        let clear_reminder = fields.clear_reminder;
+        let clear_quota_backoff = fields.clear_quota_backoff;
+        let typed_to = fields.typed_to;
+        let nudge = fields.nudge.map(|mut nudge| {
+            nudge.request = Some(message.id.clone());
+            nudge
+        });
+        let build_plan = fields.build_plan;
+        let dismissed_alerts = self.atomically("enqueue_request", |store| {
+            store.conn.execute(
+                "INSERT INTO queued_messages VALUES(?1,?2,?3)",
+                params![message.id, id, serde_json::to_string(&message)?],
+            )?;
+            store.conn.execute(
+                "INSERT INTO requests VALUES(?1,?2,?3)",
+                params![request.id, id, serde_json::to_string(&request)?],
+            )?;
+            store.conn.execute(
+                "UPDATE threads SET body=json_remove(json_set(body,'$.retireOnIdle',json('false')),'$.sleep') WHERE id=?1",
                 [id],
             )?;
-            for item in &dismissed_alerts {
-                tx.execute(
-                    "INSERT INTO events(at,thread_id,body) VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),?1,?2)",
-                    params![id, json!({"kind":"item","threadId":id,"item":item}).to_string()],
+            let mut dismissed_alerts = Vec::new();
+            if message.from.is_none() {
+                dismissed_alerts = rows(
+                    &store.conn,
+                    "UPDATE items INDEXED BY items_active_alerts SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved' RETURNING body",
+                    [id],
                 )?;
-                tx.execute(
-                    "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'alert_dismissed','Dismissed system alert',?2)",
-                    params![id, json!({"item":item["id"]}).to_string()],
+                for item in &dismissed_alerts {
+                    store.conn.execute(
+                        "INSERT INTO events(at,thread_id,body) VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),?1,?2)",
+                        params![id, json!({"kind":"item","threadId":id,"item":item}).to_string()],
+                    )?;
+                    store.conn.execute(
+                        "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'alert_dismissed','Dismissed system alert',?2)",
+                        params![id, json!({"item":item["id"]}).to_string()],
+                    )?;
+                }
+                store.conn.execute(
+                    "UPDATE threads SET body=json_set(body,'$.lastUsedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1",
+                    [id],
                 )?;
             }
-            tx.execute(
-                "UPDATE threads SET body=json_set(body,'$.lastUsedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1",
-                [id],
-            )?;
-        }
-        if fields.typed_to {
-            tx.execute(
-                "UPDATE threads SET body=json_set(body,'$.userModelAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1 AND json_type(body,'$.userModelAt')='text'",
-                [id],
-            )?;
-        }
-        // New work supersedes a result awaiting review: the next result
-        // is a new delivery, so the old delivery id goes with the flag.
-        tx.execute("UPDATE threads SET body=json_remove(json_set(body,'$.delegation','working'),'$.delivery','$.acknowledged') WHERE id=?1 AND json_extract(body,'$.parent') IS NOT NULL AND json_extract(body,'$.published') IS NULL",[id])?;
-        reopen_threads(&tx, &reopen)?;
-        tx.commit()?;
+            if typed_to {
+                store.conn.execute(
+                    "UPDATE threads SET body=json_set(body,'$.userModelAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1 AND json_type(body,'$.userModelAt')='text'",
+                    [id],
+                )?;
+            }
+            if clear_reminder {
+                store.conn.execute(
+                    "UPDATE threads SET body=json_remove(body,'$.reminder') WHERE id=?1",
+                    [id],
+                )?;
+            }
+            if clear_quota_backoff {
+                store.conn.execute(
+                    "UPDATE threads SET body=json_remove(body,'$.persistent.failures','$.persistent.quietTicks','$.persistent.retryAfter') WHERE id=?1 AND json_type(body,'$.persistent')='object'",
+                    [id],
+                )?;
+            }
+            if let Some(nudge) = &nudge {
+                store.conn.execute(
+                    "UPDATE threads SET body=json_set(body,'$.nudge',json(?2)) WHERE id=?1",
+                    params![id, serde_json::to_string(nudge)?],
+                )?;
+            }
+            if let Some((plan_id, revision)) = &build_plan {
+                store.mark_plan_built(plan_id, *revision, &message.id)?;
+            }
+            // New work supersedes a result awaiting review: the next result
+            // is a new delivery, so the old delivery id goes with the flag.
+            store.conn.execute("UPDATE threads SET body=json_remove(json_set(body,'$.delegation','working'),'$.delivery','$.acknowledged') WHERE id=?1 AND json_extract(body,'$.parent') IS NOT NULL AND json_extract(body,'$.published') IS NULL",[id])?;
+            reopen_threads(&store.conn, &reopen)?;
+            Ok(dismissed_alerts)
+        })?;
         Ok((message, dismissed_alerts))
     }
 
@@ -1921,39 +1964,41 @@ impl Store {
             .requests(id, crate::delegation::RequestState::Queued)?
             .into_iter()
             .find(|work| work.id == request);
-        if let Some(crate::delegation::WorkRequest {
-            caller: crate::delegation::Caller::Thread { thread },
-            ..
-        }) = work
-        {
-            self.post_peer(
-                &thread,
-                id,
-                Some(request),
-                crate::delegation::PeerKind::Failure,
-                "The user canceled this queued request before it ran.",
+        self.atomically("delete_queued", |store| {
+            if let Some(crate::delegation::WorkRequest {
+                caller: crate::delegation::Caller::Thread { thread },
+                ..
+            }) = work
+            {
+                store.post_peer(
+                    &thread,
+                    id,
+                    Some(request),
+                    crate::delegation::PeerKind::Failure,
+                    "The user canceled this queued request before it ran.",
+                )?;
+            }
+            store.conn.execute(
+                "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                params![id, request],
             )?;
-        }
-        self.conn.execute(
-            "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
-            params![id, request],
-        )?;
-        self.conn.execute("UPDATE requests SET body=json_set(body,'$.state','completed','$.outcome','canceled') WHERE thread_id=?1 AND id=?2", params![id,request])?;
-        let mut thread = self.thread(id)?;
-        if thread.delegated()
-            && !thread.status.busy()
-            && self.queued(Some(id))?.is_empty()
-            && self
-                .requests(id, crate::delegation::RequestState::Active)?
-                .is_empty()
-            && !self.unresolved_children(id)?
-        {
-            // Cancelling the last queued request settles the child again:
-            // a new delivery, since queuing superseded the previous one.
-            thread.await_review();
-            self.save_thread(&thread)?;
-        }
-        Ok(())
+            store.conn.execute("UPDATE requests SET body=json_set(body,'$.state','completed','$.outcome','canceled') WHERE thread_id=?1 AND id=?2", params![id,request])?;
+            let mut thread = store.thread(id)?;
+            if thread.delegated()
+                && !thread.status.busy()
+                && store.queued(Some(id))?.is_empty()
+                && store
+                    .requests(id, crate::delegation::RequestState::Active)?
+                    .is_empty()
+                && !store.unresolved_children(id)?
+            {
+                // Cancelling the last queued request settles the child again:
+                // a new delivery, since queuing superseded the previous one.
+                thread.await_review();
+                store.save_thread(&thread)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn claim_queued(

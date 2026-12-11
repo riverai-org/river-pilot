@@ -4,6 +4,7 @@ import { backend } from './api';
 import { selfHostId } from './hosts';
 import { rowsStore, type Changes } from './rows';
 import type {
+  ProviderLimitPool,
   ProviderLimitWindow,
   ProviderLimits,
   ProviderLimitsList,
@@ -143,8 +144,31 @@ export function selectPrimaryLimits(
   return chosen;
 }
 
+/** Returns every window across top-level windows and named pools for tone and reset checks. */
+export function allLimitWindows(entry: ProviderLimits): ProviderLimitWindow[] {
+  if (!entry.pools?.length) return entry.windows;
+  const out = [...entry.windows];
+  for (const pool of entry.pools) {
+    out.push(...pool.windows);
+  }
+  return out;
+}
+
+/** Returns compact summary windows (top-level windows, or the first named pool when top-level is empty). */
+export function primaryLimitWindows(entry: ProviderLimits): ProviderLimitWindow[] {
+  if (entry.windows.length > 0) return entry.windows;
+  return entry.pools?.[0]?.windows ?? [];
+}
+
+/** Whether top-level `windows` is explicitly identified by the service as a
+ * backwards-compatible mirror of one of the rendered named `pools`. */
+export function topWindowsMirrorNamedPool(entry: ProviderLimits): boolean {
+  if (!entry.primaryPoolKey || !entry.pools?.length) return false;
+  return entry.pools.some((pool) => pool.poolKey === entry.primaryPoolKey);
+}
+
 function minRemaining(entry: ProviderLimits): number {
-  return entry.windows.reduce(
+  return allLimitWindows(entry).reduce(
     (lowest, window) => Math.min(lowest, clampPercent(window.remainingPercent)),
     100,
   );
@@ -173,7 +197,9 @@ let turnTimer: ReturnType<typeof setTimeout> | undefined;
 let resetTimer: ReturnType<typeof setTimeout> | undefined;
 
 function publish() {
-  current = [...byAccount.values()].filter((entry) => entry.windows.length > 0);
+  current = [...byAccount.values()].filter(
+    (entry) => entry.windows.length > 0 || (entry.pools?.length ?? 0) > 0,
+  );
   scheduleResetRefresh(current);
   for (const listener of listeners) listener();
 }
@@ -215,21 +241,69 @@ function sanitizeWindow(raw: unknown): ProviderLimitWindow | null {
   };
 }
 
-function sanitizeEntry(raw: unknown): ProviderLimits | null {
+function sanitizePool(raw: unknown): ProviderLimitPool | null {
   if (!raw || typeof raw !== 'object') return null;
-  const candidate = raw as Partial<ProviderLimits>;
-  if (typeof candidate.account !== 'string' || !candidate.account) return null;
-  if (typeof candidate.name !== 'string' || !candidate.name) return null;
+  const candidate = raw as Partial<ProviderLimitPool>;
+  if (typeof candidate.poolKey !== 'string' || !candidate.poolKey.trim()) return null;
+  if (
+    typeof candidate.label !== 'string' ||
+    !candidate.label.trim() ||
+    candidate.label.includes('$')
+  ) {
+    return null;
+  }
   if (!Array.isArray(candidate.windows)) return null;
   const windows = candidate.windows
     .map(sanitizeWindow)
     .filter((window): window is ProviderLimitWindow => window !== null);
   if (windows.length === 0) return null;
+  const models = Array.isArray(candidate.models)
+    ? candidate.models
+        .filter((item): item is string => typeof item === 'string' && !item.includes('$'))
+        .map((item) => item.trim())
+        .filter(Boolean)
+    : [];
+  return {
+    poolKey: candidate.poolKey.trim(),
+    label: candidate.label.trim(),
+    ...(models.length > 0 ? { models } : {}),
+    windows,
+  };
+}
+
+function sanitizeEntry(raw: unknown): ProviderLimits | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<ProviderLimits>;
+  if (typeof candidate.account !== 'string' || !candidate.account) return null;
+  if (typeof candidate.name !== 'string' || !candidate.name) return null;
+  const windows = Array.isArray(candidate.windows)
+    ? candidate.windows
+        .map(sanitizeWindow)
+        .filter((window): window is ProviderLimitWindow => window !== null)
+    : [];
+  const seenPoolKeys = new Set<string>();
+  const pools = Array.isArray(candidate.pools)
+    ? candidate.pools
+        .map(sanitizePool)
+        .filter((pool): pool is ProviderLimitPool => {
+          if (pool === null || seenPoolKeys.has(pool.poolKey)) return false;
+          seenPoolKeys.add(pool.poolKey);
+          return true;
+        })
+    : [];
+  if (windows.length === 0 && pools.length === 0) return null;
+  const primaryPoolKey =
+    typeof candidate.primaryPoolKey === 'string' &&
+    pools.some((pool) => pool.poolKey === candidate.primaryPoolKey)
+      ? candidate.primaryPoolKey
+      : null;
   return {
     account: candidate.account,
     name: candidate.name,
     signIn: typeof candidate.signIn === 'number' ? candidate.signIn : 0,
     windows,
+    ...(pools.length > 0 ? { pools } : {}),
+    ...(primaryPoolKey ? { primaryPoolKey } : {}),
     checkedAt:
       typeof candidate.checkedAt === 'string' && candidate.checkedAt ? candidate.checkedAt : null,
   };
@@ -298,7 +372,7 @@ function scheduleResetRefresh(entries: readonly ProviderLimits[]) {
   const now = Date.now();
   let earliest = Number.POSITIVE_INFINITY;
   for (const entry of entries) {
-    for (const window of entry.windows) {
+    for (const window of allLimitWindows(entry)) {
       if (!window.resetsAt) continue;
       const at = Date.parse(window.resetsAt);
       if (!Number.isNaN(at) && at > now && at < earliest) earliest = at;

@@ -1,5 +1,6 @@
 package ai.river.pilot
 
+import ai.river.pilot.kit.ApkDownloadClient
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardStore
 import ai.river.pilot.kit.Direct
@@ -15,6 +16,7 @@ import ai.river.pilot.kit.MobileCore
 import ai.river.pilot.kit.MultiRelay
 import ai.river.pilot.kit.NetworkFollower
 import ai.river.pilot.kit.NetworkMonitor
+import ai.river.pilot.kit.OkHttpApkDownloadClient
 import ai.river.pilot.kit.OkHttpWebSocketOpener
 import ai.river.pilot.kit.PairingClaim
 import ai.river.pilot.kit.PairingConnectionStatus
@@ -107,12 +109,35 @@ class AppModel(
     private val timing: RelayTiming = RelayTiming(),
     /** Test hook invoked whenever an endpoint's transport key is scheduled for deletion. */
     private val onForgetTransportKey: ((String) -> Unit)? = null,
+    /** GitHub Releases client factory for in-app updates; built lazily only when updates are enabled. */
+    updateClient: (() -> ApkDownloadClient) = {
+        OkHttpApkDownloadClient(userAgent = "river-pilot-android/${BuildConfig.VERSION_NAME}")
+    },
+    /** Platform APK verifier and PackageInstaller wrapper; tests inject a fake. */
+    apkInstaller: ApkInstaller = AndroidApkInstaller(application),
+    /** Whether in-app release updates are enabled (false on debug / dev-checkout builds). */
+    updatesSupported: Boolean = !BuildConfig.DEBUG && BuildConfig.VERSION_NAME != "dev",
+    /** Current app version code, injectable for update tests. */
+    currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    /** Wall clock for update check throttling, injectable for deterministic tests. */
+    updateNowMillis: () -> Long = System::currentTimeMillis,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val preferences = application.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
 
     val store: ThreadStore
     val dashboard = DashboardStore()
+    val updates =
+        AppUpdateController(
+            preferences = preferences,
+            cacheDir = File(application.cacheDir, AppUpdateController.CACHE_SUBDIR),
+            scope = scope,
+            clientFactory = updateClient,
+            installer = apkInstaller,
+            currentVersionCode = currentVersionCode,
+            updatesSupported = updatesSupported,
+            nowMillis = updateNowMillis,
+        )
     private val pairingsStore = PairingPreferences(application)
 
     /** Every River Pilot computer this phone is directly paired with. */
@@ -806,6 +831,7 @@ class AppModel(
         if (started) return
         started = true
         store.start()
+        updates.start()
         // The app's launch: one try at each River Pilot still being told it was forgotten.
         removals.attempt()
         val observer =
@@ -834,6 +860,7 @@ class AppModel(
      */
     internal fun backgrounded() {
         freshness.backgrounded(SystemClock.elapsedRealtime())
+        updates.onBackgrounded()
         val relay = multiRelay ?: return
         pauseJob?.cancel()
         pauseJob =
@@ -856,6 +883,7 @@ class AppModel(
         pauseJob = null
         networkChanges.foregrounded()
         removals.attempt()
+        updates.onForegrounded()
         val relay = multiRelay
         when (freshness.foregrounded(SystemClock.elapsedRealtime())) {
             SocketCheck.Replace -> {
@@ -963,6 +991,7 @@ class AppModel(
             lifecycleObserver = null
         }
         network.stop()
+        updates.close()
         multiRelay?.close()
         scope.cancel()
     }
@@ -986,6 +1015,10 @@ class RiverPilotApplication : Application() {
     private val lazyModel = lazy { AppModel(this).also { it.start() } }
     internal var modelOverride: AppModel? = null
     val model: AppModel get() = modelOverride ?: lazyModel.value
+
+    /** Returns the live model without instantiating one on a cold BroadcastReceiver wakeup. */
+    internal fun initializedModelOrNull(): AppModel? =
+        modelOverride ?: if (lazyModel.isInitialized()) lazyModel.value else null
 
     /** Why the native library did not load at start, if it did not: Iroh is then unavailable. */
     var nativeProblem: String? = null

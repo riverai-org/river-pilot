@@ -240,8 +240,10 @@ status` without the installer lock, for a moment when no agent turn runs on
 that daemon (`threads.turns`; peers' replicas do not count). At such a moment
 it upgrades, at any hourly check. If turns still run when the 30 minutes end,
 it restarts the daemon under them only if its last restart under running
-turns was six hours ago or more (`upgraded` in the installer's state, which
-an upgrade at an idle moment leaves alone); otherwise it keeps the build
+turns was six hours ago or more, less ten minutes so the hourly check six
+hours later is not held by the seconds between a check and the restart it
+records (`upgraded` in the installer's state, which an upgrade at an idle
+moment leaves alone); otherwise it keeps the build
 staged and tries again at the next hourly check. A restart that finishes an
 interrupted update, or repairs the daemon, counts as one under running turns
 when a turn runs then. Once no turn runs, it drains the daemon (`river-pilot-daemon

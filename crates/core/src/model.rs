@@ -326,12 +326,15 @@ pub struct Persistence {
     /// drives the re-arm backoff.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub failures: u32,
-    /// Consecutive zero-tool, silent safety-net ticks (when `tick_secs >=
-    /// DEFAULT_TICK_SECS`); drives exponential quiet backoff up to
-    /// `MAX_QUIET_TICK_SECS`, resetting on any non-tick turn, tool call, or
-    /// text reply.
+    /// Consecutive zero-tool, silent safety-net ticks; drives exponential
+    /// quiet backoff (`crate::sleep::tick_interval`), resetting on any
+    /// non-tick turn, tool call, or text reply.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quiet_ticks: u32,
+    /// Longest interval, in minutes, this thread's quiet ticks back off to,
+    /// over `ticks.toml`'s `tickBackoffMaxMinutes`; 0 turns backoff off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_backoff_max_minutes: Option<u64>,
     /// Earliest UTC RFC3339 timestamp to attempt the next safety-net tick
     /// after a quota-exhausted failure (from the service's `reset_at` or a
     /// cooldown floor), preventing 1m/2m/4m retry storms.
@@ -349,6 +352,7 @@ impl Persistence {
             tick_secs,
             failures: 0,
             quiet_ticks: 0,
+            tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
         }
@@ -386,6 +390,10 @@ pub struct Nudge {
     /// The request the count belongs to; a different request resets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
+    /// Consecutive failed attempts to wake this due nudge (drives exponential
+    /// retry backoff; omitted when zero).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -494,12 +502,24 @@ pub struct ThreadSleep {
     /// A persistent thread's armed safety-net tick rather than a reminder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tick: bool,
+    /// Consecutive failed attempts to wake this due sleep/tick (drives
+    /// exponential retry backoff; omitted when zero).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
+    /// The interval an armed tick waits (`crate::sleep::tick_interval` when
+    /// armed), which its notice reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ThreadReminder {
     pub until: String,
     pub text: String,
+    /// Consecutive failed attempts to wake this due reminder (drives
+    /// exponential retry backoff; omitted when zero).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]

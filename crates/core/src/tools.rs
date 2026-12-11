@@ -103,6 +103,9 @@ pub struct Persist {
     /// Minutes of silence before the safety-net tick fires, plus a fixed per-thread delay of up to 10 minutes. Default 60.
     #[serde(default)]
     pub tick_minutes: Option<u64>,
+    /// Longest interval, in minutes, consecutive silent ticks back off to; 0 turns backoff off. Defaults to the host's tickBackoffMaxMinutes (480).
+    #[serde(default)]
+    pub tick_backoff_max_minutes: Option<u64>,
 }
 
 #[derive(JsonSchema)]
@@ -307,7 +310,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition {
         name: "persist",
         operation: "persist",
-        description: "Make this thread persistent or stop it being persistent. Load the persist skill first. A persistent thread is never idle: user messages, answers, and peer events wake it, and when nothing woke it for tick_minutes (default 60), plus a fixed per-thread delay of up to 10 minutes, River Pilot starts a turn with a tick prompt. Consecutive silent ticks with no tool calls back off exponentially up to 8 hours when tick_minutes is at least 60 (shorter explicit intervals stay fixed), resetting on any event, tool call, or reply. Transient failed turns re-arm with backoff; quota exhaustion waits until reset; Stop pauses it until the next human message or Resume; retirement clears it. Idle completion never alerts the user. sleep_thread still works and its reminder arrives as a request.",
+        description: "Make this thread persistent or stop it being persistent. Load the persist skill first. A persistent thread is never idle: user messages, answers, and peer events wake it, and when nothing woke it for tick_minutes (default 60), plus a fixed per-thread delay of up to 10 minutes, River Pilot starts a turn with a tick prompt. Consecutive silent ticks with no tool calls double the interval up to tick_backoff_max_minutes (default 480; 0 turns backoff off), resetting on any event, tool call, or reply. Transient failed turns re-arm with backoff; quota exhaustion waits until reset; Stop pauses it until the next human message or Resume; retirement clears it. Idle completion never alerts the user. sleep_thread still works and its reminder arrives as a request.",
         class: Class::Ui,
         schema: schema::<Persist>,
     },

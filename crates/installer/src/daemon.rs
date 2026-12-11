@@ -26,6 +26,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// restart. An upgrade at a moment no turn runs neither waits for it nor
 /// starts it again.
 const COOLDOWN: u64 = 6 * 60 * 60;
+/// How early a heal may end `COOLDOWN`: the hourly heal six hours after a
+/// restart checks the clock seconds before the time that restart recorded.
+const COOLDOWN_SLACK: u64 = 10 * 60;
 /// Interrupted-migration marker written under `Paths::root` while a daemon
 /// migration has not yet committed. While present (or unreadable), or while
 /// `migration-progress.json` records `phase == "needs_recovery"`, automated
@@ -898,7 +901,7 @@ fn upgrade(
     // Past the busy wait with turns running: a restart would interrupt
     // them, which `COOLDOWN` allows only so often.
     let until = state.upgraded.map(|at| at + COOLDOWN);
-    let cooling = until.is_some_and(|until| now < until);
+    let cooling = until.is_some_and(|until| now + COOLDOWN_SLACK < until);
     if busy && cooling {
         return wait(locked, state, id, Waiting::Cooldown, now, until);
     }
@@ -2927,6 +2930,23 @@ mod tests {
             assert_eq!(current(&root), Some(id(NEXT)), "{last:?}");
             assert_eq!(waiting(&fake), Waiting::Cooldown, "{last:?}");
         }
+    }
+
+    /// The hourly heal six hours after a restart under running turns checks
+    /// the clock a few seconds before the time that restart recorded, since
+    /// the restart saved it after its own check: that heal still restarts.
+    #[test]
+    fn turns_through_the_busy_wait_seconds_short_of_the_cooldown_are_restarted_under() {
+        let (_root, fake) = running();
+        let root = fake.paths.daemon_root();
+        let last = crate::state::now() - COOLDOWN + 5;
+        edit(&fake.paths, |saved| saved.upgraded = Some(last));
+        *fake.published.borrow_mut() = build(NEXT);
+        *fake.turns.borrow_mut() = vec![1];
+        heal(&fake.paths, &fake).unwrap();
+        assert_eq!(current(&root), Some(id(NEXT)));
+        assert_eq!(fake.turns_at_restarts.borrow().last(), Some(&1));
+        assert!(state(&fake.paths).upgraded.is_some_and(|at| at > last));
     }
 
     /// A turn that starts between heal's last idle read and its drain, at

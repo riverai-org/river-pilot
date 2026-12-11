@@ -264,8 +264,11 @@ impl Message {
             } => answer_body(store, question, questions, *via, from.as_deref())?,
             Self::Notice { notice } => match notice {
                 Notice::Tick { minutes } => format!(
-                    "Tick: no event woke you for {minutes} minutes. Check what is open in your scratchpad; if nothing changed, leave the scratchpad unchanged and end your turn. Otherwise act, update the scratchpad, and end your turn."
-                ),
+                    "{TICK_PREFIX}{minutes} minutes. {}",
+                    store.ticks.tick_prompt
+                )
+                .trim_end()
+                .to_owned(),
                 Notice::Reminder { text } => format!("Reminder: {text}"),
                 Notice::Interrupted { since } => crate::queue::resume_prompt(since, now)
                     .with_context(|| format!("Building the resume prompt for request {request}"))?,
@@ -332,6 +335,13 @@ pub struct Legacy<'a> {
     pub scheduled: bool,
 }
 
+/// The fixed opening of every tick prompt, which `legacy_notice` parses back
+/// into `Notice::Tick`; `ticks.toml`'s `tickPrompt` follows it.
+pub const TICK_PREFIX: &str = "Tick: no event woke you for ";
+
+pub const DEFAULT_TICK_PROMPT: &str =
+    "Check what you are waiting on; if nothing needs action, end your turn with no text.";
+
 /// River Pilot wrote every scheduled prompt with one of these fixed openings.
 fn legacy_notice(text: &str) -> Notice {
     if let Some(reminder) = text.strip_prefix("Reminder: ") {
@@ -339,7 +349,7 @@ fn legacy_notice(text: &str) -> Notice {
             text: reminder.to_owned(),
         };
     }
-    if let Some(rest) = text.strip_prefix("Tick: no event woke you for ") {
+    if let Some(rest) = text.strip_prefix(TICK_PREFIX) {
         return Notice::Tick {
             minutes: rest
                 .split_whitespace()

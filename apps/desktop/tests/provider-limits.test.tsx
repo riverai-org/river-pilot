@@ -753,4 +753,219 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
       vi.useRealTimers();
     }
   });
+
+  it('renders independent shared and named pools even when unused readings match, suppresses mirrored primary pool only via explicit primaryPoolKey, supports pool-only snapshots, and schedules reset refreshes from named pools', async () => {
+    const now = Date.parse('2026-12-12T00:00:00Z');
+
+    // 1. Explicit `primaryPoolKey`: top-level `windows` mirrors `promo_tier`, so only the two named pools render.
+    const host1 = await mount(
+      <ProviderLimitsCard
+        nowOverride={now}
+        limits={{
+          account: 'hosted',
+          name: 'Hosted',
+          signIn: 1,
+          primaryPoolKey: 'promo_tier',
+          windows: [
+            {
+              id: 'five_hour',
+              label: '5-hour',
+              usedPercent: 40,
+              remainingPercent: 60,
+              resetsAt: '2026-12-12T03:00:00Z',
+            },
+          ],
+          pools: [
+            {
+              poolKey: 'promo_tier',
+              label: 'Promo tier',
+              models: ['vendor/model-a'],
+              windows: [
+                {
+                  id: 'five_hour',
+                  label: '5-hour',
+                  usedPercent: 40,
+                  remainingPercent: 60,
+                  resetsAt: '2026-12-12T03:00:00Z',
+                },
+              ],
+            },
+            {
+              poolKey: 'fast_tier',
+              label: 'Fast models',
+              models: ['vendor/model-b'],
+              windows: [
+                {
+                  id: 'seven_day',
+                  label: '7-day',
+                  usedPercent: 100,
+                  remainingPercent: 0,
+                  resetsAt: '2026-12-18T00:00:00Z',
+                },
+              ],
+            },
+          ],
+        }}
+      />,
+    );
+    expect(host1.querySelectorAll('.provider-limits-pool')).toHaveLength(2);
+    expect(host1.textContent).toContain('Promo tier');
+    expect(host1.textContent).toContain('Fast models');
+    expect(host1.textContent).not.toContain('Plan limits');
+    expect(host1.textContent).not.toContain('$');
+    expect(host1.querySelector('.provider-limits-card')?.getAttribute('data-tone')).toBe(
+      'exhausted',
+    );
+
+    // Inline summary in collapsed Settings row escalates colour and explains the exhausted pool in title.
+    const inlineHost = await mount(
+      <ProviderLimitsInline
+        limits={{
+          account: 'hosted',
+          name: 'Hosted',
+          signIn: 1,
+          primaryPoolKey: 'promo_tier',
+          windows: [
+            { id: 'five_hour', label: '5-hour', usedPercent: 40, remainingPercent: 60 },
+          ],
+          pools: [
+            {
+              poolKey: 'promo_tier',
+              label: 'Promo tier',
+              windows: [{ id: 'five_hour', label: '5-hour', usedPercent: 40, remainingPercent: 60 }],
+            },
+            {
+              poolKey: 'fast_tier',
+              label: 'Fast models',
+              windows: [{ id: 'seven_day', label: '7-day', usedPercent: 100, remainingPercent: 0 }],
+            },
+          ],
+        }}
+      />,
+    );
+    const inlineBadge = inlineHost.querySelector('.provider-limits-inline');
+    expect(inlineBadge?.getAttribute('data-tone')).toBe('exhausted');
+    expect(inlineBadge?.getAttribute('title')).toContain('Fast models: 0% left');
+    expect(inlineBadge?.getAttribute('title')).not.toContain('Promo tier');
+
+    // 2. Independent shared pool + named pool with IDENTICAL unused 100% readings (no `primaryPoolKey`):
+    //    MUST render BOTH `Plan limits` (neutral heading) and `Promo tier` without hiding top-level limits.
+    const host2 = await mount(
+      <ProviderLimitsCard
+        nowOverride={now}
+        limits={{
+          account: 'hosted',
+          name: 'Hosted',
+          signIn: 1,
+          windows: [
+            {
+              id: 'five_hour',
+              label: '5-hour',
+              usedPercent: 0,
+              remainingPercent: 100,
+              resetsAt: null,
+            },
+          ],
+          pools: [
+            {
+              poolKey: 'promo_tier',
+              label: 'Promo tier',
+              windows: [
+                {
+                  id: 'five_hour',
+                  label: '5-hour',
+                  usedPercent: 0,
+                  remainingPercent: 100,
+                  resetsAt: null,
+                },
+              ],
+            },
+          ],
+        }}
+      />,
+    );
+    expect(host2.querySelectorAll('.provider-limits-pool')).toHaveLength(2);
+    expect(host2.textContent).toContain('Plan limits');
+    expect(host2.textContent).toContain('Promo tier');
+
+    // 3. Pool-only snapshot (empty top-level `windows`), deduplicated `poolKey`, currency stripping,
+    //    non-duplicate tooltip for primary pool + alert for secondary pool, and reset-timer refresh.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      resetProviderLimitsForTest();
+      mockLimits({
+        accounts: ['hosted'],
+        limits: [
+          {
+            account: 'hosted',
+            name: 'Hosted',
+            signIn: 2,
+            windows: [],
+            pools: [
+              {
+                poolKey: 'bad',
+                label: '$10 pool',
+                windows: [{ id: 'five_hour', label: '5-hour', usedPercent: 0, remainingPercent: 100 }],
+              },
+              {
+                poolKey: 'good',
+                label: 'Clean pool',
+                windows: [
+                  {
+                    id: 'five_hour',
+                    label: '5-hour',
+                    usedPercent: 100,
+                    remainingPercent: 0,
+                    resetsAt: '2026-12-12T00:01:00Z',
+                  },
+                ],
+              },
+              {
+                poolKey: 'second',
+                label: 'Secondary pool',
+                windows: [
+                  {
+                    id: 'seven_day',
+                    label: '7-day',
+                    usedPercent: 90,
+                    remainingPercent: 10,
+                  },
+                ],
+              },
+              {
+                poolKey: 'good',
+                label: 'Duplicate pool ignored',
+                windows: [{ id: 'five_hour', label: '5-hour', usedPercent: 0, remainingPercent: 100 }],
+              },
+            ],
+          },
+        ],
+      });
+      const host3 = await mount(
+        <StatusLimitsWidget defaultOpen nowOverride={now} openEndpoints={() => {}} />,
+      );
+      await settle();
+      expect(document.body.textContent).toContain('Clean pool');
+      expect(document.body.textContent).not.toContain('$10 pool');
+      expect(document.body.textContent).not.toContain('Duplicate pool ignored');
+      const chip = host3.querySelector('button.usage-limits-chip');
+      expect(chip?.getAttribute('data-tone')).toBe('exhausted');
+      // Primary fallback pool (`Clean pool`) is already shown via `5-hour limit: 0% left`,
+      // while the alerting secondary pool (`Secondary pool`) is appended without duplication.
+      expect(chip?.getAttribute('title')).toContain('5-hour limit: 0% left');
+      expect(chip?.getAttribute('title')).not.toContain('Clean pool: 0% left');
+      expect(chip?.getAttribute('title')).toContain('Secondary pool: 10% left');
+
+      // Advance past the named pool's reset timestamp (+2s buffer) -> triggers automatic refresh.
+      const callsBeforeReset = vi.mocked(backend).mock.calls.length;
+      await act(async () => {
+        vi.advanceTimersByTime(63_000);
+      });
+      await settle();
+      expect(vi.mocked(backend).mock.calls.length).toBeGreaterThan(callsBeforeReset);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

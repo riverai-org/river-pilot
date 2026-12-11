@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -1348,4 +1349,109 @@ it('preserves Briefs tab pin state and bulk-close protection when clicking Move 
   const remaining = [...container.querySelectorAll<HTMLElement>('.editor-tab')];
   expect(remaining.map((el) => el.dataset.tab)).toEqual(['briefs', 'work', `plan:${brief1.id}`]);
   expect(remaining[0].classList.contains('pinned')).toBe(true);
+});
+
+it('soft-wraps long code lines, the summary, and table cells in an opened brief, and copies a wrapped block as its source lines', async () => {
+  const command = `curl -fsSL https://downloads.example.com/${'release/'.repeat(24)}install.sh | sh`;
+  const indented = `    --token=${'x'.repeat(180)}`;
+  const wide: Artifact = {
+    ...brief1,
+    summary: `Logs under ${'/var/log/pilot/'.repeat(16)}`,
+    text: [
+      '# Wide',
+      '',
+      '```sh',
+      command,
+      indented,
+      '```',
+      '',
+      '| Path |',
+      '| --- |',
+      `| ${'/workspace/scratch'.repeat(16)} |`,
+    ].join('\n'),
+  };
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plan' && id === wide.id) return Promise.resolve({ ...wide });
+    if (operation === 'plans') {
+      return Promise.resolve({
+        plans: [
+          {
+            id: wide.id,
+            threadId: wide.threadId,
+            kind: 'brief' as const,
+            title: wide.title,
+            summary: wide.summary,
+            revision: wide.revision,
+            at: wide.at,
+            unread: wide.unread,
+            archived: wide.archived,
+          },
+        ],
+      });
+    }
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({ tabs: [{ id: 'briefs', kind: 'briefs' }], active: 'briefs', document: '' }),
+  );
+  const style = document.createElement('style');
+  style.textContent = readFileSync(`${import.meta.dirname}/../src/style.css`, 'utf8');
+  document.head.append(style);
+  try {
+    await act(async () =>
+      root.render(
+        <RecordPane
+          save={vi.fn()}
+          finish={vi.fn()}
+          actionsTarget={document.body as HTMLDivElement}
+          config={defaultConfig}
+          warps={[warp]}
+          threads={[chief, worker]}
+          reveal={() => {}}
+          thread={chief}
+          openPalette={() => {}}
+          fail={() => {}}
+          select={() => {}}
+          dates={{ from: '', to: '' }}
+          setDates={() => {}}
+        />,
+      ),
+    );
+    await act(async () => container.querySelector<HTMLElement>('.file-list-entry')!.click());
+    await act(async () => vi.dynamicImportSettled());
+
+    const preview = container.querySelector<HTMLElement>('.plan-preview')!;
+    const pre = preview.querySelector('pre')!;
+    const source = `${command}\n${indented}\n`;
+    expect(pre.textContent).toBe(source);
+    // Code keeps its line breaks and indentation and breaks a line too long for the pane.
+    expect(getComputedStyle(pre).whiteSpace).toBe('pre-wrap');
+    expect(getComputedStyle(pre).overflowWrap).toBe('anywhere');
+    // So does an unbroken path in the summary or in a table cell.
+    expect(getComputedStyle(preview.querySelector('.plan-overview')!).overflowWrap).toBe(
+      'anywhere',
+    );
+    expect(getComputedStyle(preview.querySelector('table')!).overflowWrap).toBe('anywhere');
+
+    // Selecting the wrapped block and copying it gives back the source lines, with no break added.
+    const range = document.createRange();
+    range.selectNodeContents(pre);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const copied = new Map<string, string>();
+    const event = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', {
+      value: { setData: (type: string, value: string) => copied.set(type, value) },
+    });
+    pre.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(copied.get('text/plain')).toBe(source);
+    expect(copied.has('text/html')).toBe(false);
+  } finally {
+    style.remove();
+  }
 });

@@ -192,6 +192,29 @@ pub(crate) fn fence(conn: &rusqlite::Connection) -> Result<i64> {
     Ok(if fenced { 5 } else { 2 })
 }
 
+/// Production uncertain-upload revoke grace window: 60 s HTTP request timeout +
+/// 60 s server-side completion margin so late remote commits settle before final DELETE.
+pub(crate) const UPLOAD_REQUEST_TIMEOUT_MS: i64 = 60_000;
+pub(crate) const UNCERTAIN_UPLOAD_COMPLETION_MARGIN_MS: i64 = 60_000;
+pub(crate) const PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS: i64 =
+    UPLOAD_REQUEST_TIMEOUT_MS + UNCERTAIN_UPLOAD_COMPLETION_MARGIN_MS;
+#[cfg(test)]
+const DEFAULT_TEST_GRACE_MS: i64 = 50;
+const GRACE_SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(250);
+
+fn format_utc_ms(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+fn parse_utc_ms(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
 /// Capabilities advertised by a [`ShareProvider`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,6 +372,7 @@ pub struct ShareUpload {
     pub audience_emails: Vec<String>,
     pub live_sync: bool,
     pub revision: u64,
+    pub upload_started_at_ms: i64,
     pub workspace_path: Option<PathBuf>,
 }
 
@@ -465,6 +489,7 @@ pub struct ShareRecord {
     pub upload_in_flight: bool,
     pub audience_change_in_flight: bool,
     pub updated_at: String,
+    pub upload_uncertain: bool,
 }
 
 /// Wire view of one registered provider returned by `share_providers`.
@@ -630,6 +655,12 @@ struct LiveSyncRetryEntry {
     cancel: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+type BeginPublishHook = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 /// Per-`Core` runtime state for live-sync file watchers, per-`source_key` upload
 /// serialization locks, and background revocation workers.
 ///
@@ -652,6 +683,7 @@ pub struct Shares {
     /// interrupts any backoff sleep so the retry runs immediately.
     in_flight_revokes: SharesMutex<HashMap<String, RevokeWorkerState>>,
     parked_revokes: SharesMutex<HashSet<String>>,
+    grace_monotonic_deadlines: SharesMutex<HashMap<String, (i64, tokio::time::Instant)>>,
     clearing_fence: AtomicUsize,
     debounce: SharesMutex<Duration>,
     providers_override: SharesMutex<Option<Vec<Arc<dyn ShareProvider>>>>,
@@ -659,6 +691,10 @@ pub struct Shares {
     protected_override: SharesMutex<Option<ProtectedDirs>>,
     #[cfg(test)]
     fail_file_watcher: AtomicBool,
+    #[cfg(test)]
+    uncertain_upload_grace_ms: AtomicI64,
+    #[cfg(test)]
+    after_begin_publish_hook: SharesMutex<Option<BeginPublishHook>>,
 }
 
 impl Default for Shares {
@@ -670,6 +706,7 @@ impl Default for Shares {
             source_locks: SharesMutex::default(),
             in_flight_revokes: SharesMutex::default(),
             parked_revokes: SharesMutex::default(),
+            grace_monotonic_deadlines: SharesMutex::default(),
             clearing_fence: AtomicUsize::new(0),
             debounce: SharesMutex::new(DEFAULT_LIVE_SYNC_DEBOUNCE),
             providers_override: SharesMutex::default(),
@@ -677,6 +714,10 @@ impl Default for Shares {
             protected_override: SharesMutex::default(),
             #[cfg(test)]
             fail_file_watcher: AtomicBool::new(false),
+            #[cfg(test)]
+            uncertain_upload_grace_ms: AtomicI64::new(-1),
+            #[cfg(test)]
+            after_begin_publish_hook: SharesMutex::default(),
         }
     }
 }
@@ -835,6 +876,62 @@ impl Shares {
         *self.debounce.lock() = duration;
     }
 
+    fn uncertain_upload_grace_ms(&self) -> i64 {
+        #[cfg(test)]
+        {
+            match self.uncertain_upload_grace_ms.load(Ordering::Relaxed) {
+                v if v >= 0 => v,
+                _ => DEFAULT_TEST_GRACE_MS,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_uncertain_upload_grace_ms_for_test(&self, ms: Option<i64>) {
+        self.uncertain_upload_grace_ms
+            .store(ms.map_or(-1, |v| v.max(0)), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_after_begin_publish_hook(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (etx, erx) = tokio::sync::oneshot::channel();
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        *self.after_begin_publish_hook.lock() = Some((etx, rrx));
+        (erx, rtx)
+    }
+
+    fn grace_deadline_for_generation(
+        &self,
+        share_id: &str,
+        generation: i64,
+        grace_ms: i64,
+        extend: bool,
+    ) -> Option<tokio::time::Instant> {
+        let ms = u64::try_from(grace_ms).ok().filter(|&v| v > 0)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        let mut map = self.grace_monotonic_deadlines.lock();
+        Some(
+            map.entry(share_id.to_owned())
+                .and_modify(|(g, d)| {
+                    if generation > *g || (generation == *g && extend && deadline > *d) {
+                        *g = generation;
+                        *d = deadline;
+                    }
+                })
+                .or_insert((generation, deadline))
+                .1,
+        )
+    }
+
     fn debounce(&self) -> Duration {
         *self.debounce.lock()
     }
@@ -850,8 +947,12 @@ impl Shares {
 
 /// Monotonic millisecond Unix timestamp for durable revocation tombstones.
 fn monotonic_now_ms() -> i64 {
+    monotonic_now_ms_at_least(0)
+}
+
+fn monotonic_now_ms_at_least(floor_ms: i64) -> i64 {
     static LAST: AtomicI64 = AtomicI64::new(0);
-    let now = chrono::Utc::now().timestamp_millis().max(1);
+    let now = chrono::Utc::now().timestamp_millis().max(1).max(floor_ms);
     let mut prev = LAST.load(Ordering::Relaxed);
     loop {
         let next = now.max(prev + 1);
@@ -2510,13 +2611,14 @@ fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
         upload_in_flight: upload_in_flight_int != 0,
         audience_change_in_flight: audience_change_in_flight_int != 0,
         updated_at: row.get(23)?,
+        upload_uncertain: row.get::<_, i64>(24)? != 0,
     })
 }
 
 const SELECT_COLUMNS: &str = "id, host, thread_id, provider, source_key, target_kind, target_ref, \
     canonical_path, resolution_cwd, title, remote_id, url, audience_kind, audience_label, \
     audience_json, live_sync, revision, sha256, state, revoked_at_ms, revoke_generation, \
-    upload_in_flight, audience_change_in_flight, updated_at";
+    upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain";
 
 pub(crate) fn get_share(store: &Store, id: &str) -> Result<Option<ShareRecord>> {
     let sql = format!("SELECT {SELECT_COLUMNS} FROM artifact_shares WHERE id=?1");
@@ -2551,8 +2653,8 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             id, host, thread_id, provider, source_key, target_kind, target_ref,
             canonical_path, resolution_cwd, title, remote_id, url, audience_kind,
             audience_label, audience_json, live_sync, revision, sha256, state,
-            revoked_at_ms, revoke_generation, upload_in_flight, audience_change_in_flight, updated_at
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+            revoked_at_ms, revoke_generation, upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
          ON CONFLICT(id) DO UPDATE SET
             host=excluded.host,
             thread_id=excluded.thread_id,
@@ -2576,7 +2678,8 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             revoke_generation=max(artifact_shares.revoke_generation, excluded.revoke_generation),
             upload_in_flight=excluded.upload_in_flight,
             audience_change_in_flight=excluded.audience_change_in_flight,
-            updated_at=excluded.updated_at",
+            updated_at=max(artifact_shares.updated_at, excluded.updated_at),
+            upload_uncertain=max(artifact_shares.upload_uncertain, excluded.upload_uncertain)",
         params![
             record.id,
             record.host,
@@ -2602,6 +2705,7 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             i64::from(record.upload_in_flight),
             i64::from(record.audience_change_in_flight),
             record.updated_at,
+            i64::from(record.upload_uncertain),
         ],
     )?;
     Ok(())
@@ -2846,7 +2950,7 @@ pub(crate) fn mark_thread_shares_pending_revoke_conn(
         "UPDATE artifact_shares
          SET state = 'pending_revoke',
              live_sync = 0,
-             revoked_at_ms = coalesce(revoked_at_ms, ?2),
+             revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
              revoke_generation = revoke_generation + 1,
              updated_at = ?3
          WHERE thread_id = ?1 AND state IN ('active', 'pending_publish')",
@@ -2871,7 +2975,7 @@ pub(crate) fn mark_target_shares_pending_revoke_conn(
         "UPDATE artifact_shares
          SET state = 'pending_revoke',
              live_sync = 0,
-             revoked_at_ms = coalesce(revoked_at_ms, ?3),
+             revoked_at_ms = coalesce(revoked_at_ms, max(?3, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
              revoke_generation = revoke_generation + 1,
              updated_at = ?4
          WHERE target_kind = ?1 AND target_ref = ?2 AND state IN ('active', 'pending_publish')",
@@ -2981,7 +3085,7 @@ pub(crate) fn on_plan_delegated_conn(
              SET thread_id = ?2,
                  state = 'pending_revoke',
                  live_sync = 0,
-                 revoked_at_ms = coalesce(revoked_at_ms, ?3),
+                 revoked_at_ms = coalesce(revoked_at_ms, max(?3, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                  revoke_generation = revoke_generation + 1,
                  updated_at = ?4
              WHERE target_kind = 'plan'
@@ -2997,7 +3101,7 @@ pub(crate) fn on_plan_delegated_conn(
         conn.execute(
             "UPDATE artifact_shares
              SET thread_id = ?2,
-                 updated_at = ?3
+                 updated_at = max(updated_at, ?3)
              WHERE target_kind = 'plan'
                AND target_ref = ?1
                AND state IN ('active', 'pending_publish', 'pending_revoke')",
@@ -3030,7 +3134,7 @@ pub(crate) fn mark_share_pending_revoke(
                     "UPDATE artifact_shares
                      SET state = 'pending_revoke',
                          live_sync = 0,
-                         revoked_at_ms = coalesce(revoked_at_ms, ?2),
+                         revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                          revoke_generation = revoke_generation + 1,
                          updated_at = ?3
                      WHERE id = ?1",
@@ -3071,7 +3175,7 @@ pub fn revoke_thread_shares(core: &Core, thread_id: &str) -> Result<Vec<String>>
                         "UPDATE artifact_shares
                          SET state = 'pending_revoke',
                              live_sync = 0,
-                             revoked_at_ms = coalesce(revoked_at_ms, ?2),
+                             revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                              revoke_generation = revoke_generation + 1,
                              updated_at = ?3
                          WHERE thread_id = ?1 AND state IN ('active', 'pending_publish')",
@@ -3122,7 +3226,7 @@ pub(crate) fn revoke_target_shares(
                     "UPDATE artifact_shares
                      SET state = 'pending_revoke',
                          live_sync = 0,
-                         revoked_at_ms = coalesce(revoked_at_ms, ?3),
+                         revoked_at_ms = coalesce(revoked_at_ms, max(?3, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                          revoke_generation = revoke_generation + 1,
                          updated_at = ?4
                      WHERE target_kind = ?1 AND target_ref = ?2 AND state IN ('active', 'pending_publish')",
@@ -3158,9 +3262,10 @@ pub(crate) fn revoke_target_shares(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum RevokeOutcome {
+pub(crate) enum RevokeOutcome {
     Confirmed,
     NeedsAnotherPass,
+    WaitingGrace { until: tokio::time::Instant },
     RetryableError,
     ProviderMissing(String),
 }
@@ -3168,7 +3273,10 @@ enum RevokeOutcome {
 /// Attempts one remote revocation for a `pending_revoke` share, guarded by
 /// `revoke_generation` so a delayed acknowledgement from an earlier revoke can
 /// never consume a newer cleanup request.
-async fn execute_remote_revoke_once(core: &Core, share_id: &str) -> Result<RevokeOutcome> {
+pub(crate) async fn execute_remote_revoke_once(
+    core: &Core,
+    share_id: &str,
+) -> Result<RevokeOutcome> {
     let Some(row) = ({
         let store = core.state.store.lock();
         get_share(&store, share_id)?
@@ -3189,10 +3297,12 @@ async fn execute_remote_revoke_once(core: &Core, share_id: &str) -> Result<Revok
             let updated_at = crate::store::utc_now();
             let store = core.state.store.lock();
             store.conn.execute(
-                "UPDATE artifact_shares SET revoked_at_ms = coalesce(revoked_at_ms, ?2), updated_at = ?3 WHERE id = ?1",
+                "UPDATE artifact_shares SET revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))), updated_at = ?3 WHERE id = ?1",
                 params![share_id, ts, updated_at],
             )?;
-            ts
+            get_share(&store, share_id)?
+                .and_then(|r| r.revoked_at_ms)
+                .unwrap_or(ts)
         }
     };
 
@@ -3227,17 +3337,39 @@ async fn execute_remote_revoke_once(core: &Core, share_id: &str) -> Result<Revok
         workspace_path,
     };
 
+    let grace_ms = core.state.shares.uncertain_upload_grace_ms();
+    let call_started_instant = tokio::time::Instant::now();
+    let grace_deadline = row
+        .upload_uncertain
+        .then(|| {
+            core.state.shares.grace_deadline_for_generation(
+                share_id,
+                expected_generation,
+                grace_ms,
+                false,
+            )
+        })
+        .flatten();
+
     match provider.revoke(core, req).await {
         Ok(()) => {
+            if let Some(until) = grace_deadline
+                && call_started_instant < until
+            {
+                core.state.shares.stop_watcher(share_id);
+                return Ok(RevokeOutcome::WaitingGrace { until });
+            }
+            let grace_satisfied = grace_deadline.is_some_and(|d| call_started_instant >= d)
+                || (row.upload_uncertain && grace_ms <= 0);
             let updated_at = crate::store::utc_now();
             let (confirmed, needs_another) = {
                 let mut store = core.state.store.lock();
                 store.atomically("confirm_share_revoked", |store| {
                     let count = store.conn.execute(
                         "UPDATE artifact_shares
-                         SET state = 'revoked', live_sync = 0, updated_at = ?2
-                         WHERE id = ?1 AND state = 'pending_revoke' AND revoke_generation = ?3",
-                        params![share_id, updated_at, expected_generation],
+                         SET state = 'revoked', live_sync = 0, upload_uncertain = 0, updated_at = ?2
+                         WHERE id = ?1 AND state = 'pending_revoke' AND revoke_generation = ?3 AND (upload_uncertain = 0 OR ?4 != 0)",
+                        params![share_id, updated_at, expected_generation, i64::from(grace_satisfied)],
                     )?;
                     if count > 0 {
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -3252,6 +3384,11 @@ async fn execute_remote_revoke_once(core: &Core, share_id: &str) -> Result<Revok
             if needs_another {
                 return Ok(RevokeOutcome::NeedsAnotherPass);
             }
+            core.state
+                .shares
+                .grace_monotonic_deadlines
+                .lock()
+                .remove(share_id);
             core.state.shares.parked_revokes.lock().remove(share_id);
             if confirmed {
                 emit_changed(core, row.thread_id.as_deref(), share_id);
@@ -3283,7 +3420,7 @@ async fn execute_remote_revoke_until_settled(core: &Core, share_id: &str) -> Res
 }
 
 fn spawn_pending_revoke_worker(core: &Core, share_id: String) {
-    let _ = enqueue_pending_revoke_worker(core, share_id, false);
+    let _ = enqueue_pending_revoke_worker(core, share_id, false, None);
 }
 
 /// Ensures a detached background revoke worker is running for `share_id`. When
@@ -3295,6 +3432,7 @@ fn enqueue_pending_revoke_worker(
     core: &Core,
     share_id: String,
     with_waiter: bool,
+    initial_grace: Option<tokio::time::Instant>,
 ) -> Option<tokio::sync::oneshot::Receiver<()>> {
     let (tx, rx) = if with_waiter {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3354,22 +3492,49 @@ fn enqueue_pending_revoke_worker(
             id: share_id.clone(),
             armed: true,
         };
+        let mut grace_until = initial_grace;
         let mut attempt = 0usize;
         loop {
-            let terminal = if worker.state.agent.shutting_down() {
-                true
+            if let Some(until) = grace_until.take() {
+                while !worker.state.agent.shutting_down() {
+                    let target = worker
+                        .state
+                        .shares
+                        .grace_monotonic_deadlines
+                        .lock()
+                        .get(&share_id)
+                        .map_or(until, |&(_, d)| d.max(until));
+                    let now = tokio::time::Instant::now();
+                    if now >= target {
+                        break;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep((target - now).min(GRACE_SHUTDOWN_POLL_SLICE)) => {}
+                        () = wake.notified() => {
+                            if worker.state.shares.in_flight_revokes.lock().get_mut(&share_id).is_some_and(|s| std::mem::take(&mut s.dirty)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let (terminal, next_grace) = if worker.state.agent.shutting_down() {
+                (true, None)
             } else {
                 match execute_remote_revoke_once(&worker, &share_id).await {
-                    Ok(RevokeOutcome::Confirmed | RevokeOutcome::ProviderMissing(_)) => true,
+                    Ok(RevokeOutcome::Confirmed | RevokeOutcome::ProviderMissing(_)) => {
+                        (true, None)
+                    }
                     Ok(RevokeOutcome::NeedsAnotherPass) => continue,
-                    Ok(RevokeOutcome::RetryableError) => false,
+                    Ok(RevokeOutcome::WaitingGrace { until }) => (false, Some(until)),
+                    Ok(RevokeOutcome::RetryableError) => (false, None),
                     Err(error) => {
                         warn!(
                             share_id = %share_id,
                             error = %format!("{error:#}"),
                             "error executing remote share revocation"
                         );
-                        false
+                        (false, None)
                     }
                 }
             };
@@ -3422,6 +3587,11 @@ fn enqueue_pending_revoke_worker(
                 attempt = 0;
                 continue;
             }
+            if let Some(until) = next_grace {
+                attempt = 0;
+                grace_until = Some(until);
+                continue;
+            }
             let delay = REVOKE_RETRY_DELAYS[attempt.min(REVOKE_RETRY_DELAYS.len() - 1)];
             attempt = attempt.saturating_add(1);
             tokio::select! {
@@ -3454,24 +3624,32 @@ fn enqueue_pending_revoke_worker(
 ///    previously removed provider is now registered again.
 pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
     core.state.shares.parked_revokes.lock().clear();
-    let pending_ids = {
-        let now_ts = monotonic_now_ms();
+    let grace_ms = core.state.shares.uncertain_upload_grace_ms();
+    let (pending_ids, uncertain_ids) = {
         let updated_at = crate::store::utc_now();
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
             store.atomically("recover_pending_share_revokes", |store| {
+                let floor: i64 = store.conn.query_row(
+                    "SELECT coalesce(max(max(coalesce(revoked_at_ms, 0), coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))), 0) FROM artifact_shares",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let now_ts = monotonic_now_ms_at_least(floor);
                 store.conn.execute(
                     "UPDATE artifact_shares
                      SET state = 'pending_revoke',
                          live_sync = 0,
                          upload_in_flight = 0,
                          audience_change_in_flight = 0,
-                         revoked_at_ms = coalesce(revoked_at_ms, ?1),
+                         upload_uncertain = 1,
+                         revoked_at_ms = coalesce(revoked_at_ms, max(?1, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                          revoke_generation = revoke_generation + 1,
                          updated_at = ?2
                      WHERE state = 'pending_publish'
                         OR (upload_in_flight = 1 AND state IN ('pending_revoke', 'revoked'))
-                        OR (upload_in_flight = 1 AND audience_change_in_flight = 1)",
+                        OR (upload_in_flight = 1 AND audience_change_in_flight = 1)
+                        OR (state = 'revoked' AND upload_uncertain = 1)",
                     params![now_ts, updated_at],
                 )?;
 
@@ -3495,9 +3673,9 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                                  live_sync = 0,
                                  upload_in_flight = 0,
                                  audience_change_in_flight = 0,
-                                 revoked_at_ms = coalesce(revoked_at_ms, ?2),
+                                 revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                                  revoke_generation = revoke_generation + 1,
-                                 updated_at = ?3
+                                 updated_at = max(updated_at, ?3)
                              WHERE id = ?1 AND state = 'active'",
                             params![share_id, now_ts, updated_at],
                         )?;
@@ -3534,9 +3712,9 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                                  live_sync = 0,
                                  upload_in_flight = 0,
                                  audience_change_in_flight = 0,
-                                 revoked_at_ms = coalesce(revoked_at_ms, ?2),
+                                 revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                                  revoke_generation = revoke_generation + 1,
-                                 updated_at = ?3
+                                 updated_at = max(updated_at, ?3)
                              WHERE id = ?1 AND state = 'active'",
                             params![share_id, now_ts, updated_at, current_owner],
                         )?;
@@ -3544,7 +3722,7 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                         && share_tid.as_deref() != Some(owner_tid.as_str())
                     {
                         store.conn.execute(
-                            "UPDATE artifact_shares SET thread_id = ?2, updated_at = ?3 WHERE id = ?1",
+                            "UPDATE artifact_shares SET thread_id = ?2, updated_at = max(updated_at, ?3) WHERE id = ?1",
                             params![share_id, owner_tid, updated_at],
                         )?;
                     }
@@ -3553,23 +3731,36 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                 // Clear `upload_in_flight` on still-clean non-audience-changing active rows.
                 store.conn.execute(
                     "UPDATE artifact_shares
-                     SET upload_in_flight = 0, audience_change_in_flight = 0, updated_at = ?1
+                     SET upload_in_flight = 0, audience_change_in_flight = 0,
+                         upload_uncertain = CASE WHEN upload_in_flight = 1 THEN 1 ELSE upload_uncertain END,
+                         updated_at = max(updated_at, ?1)
                      WHERE state = 'active' AND (upload_in_flight = 1 OR audience_change_in_flight = 1)",
                     params![updated_at],
                 )?;
 
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
 
+                let uncertain_rows: Vec<(String, i64)> = store
+                    .conn
+                    .prepare("SELECT id, revoke_generation FROM artifact_shares WHERE upload_uncertain = 1")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
                 let mut stmt = store.conn.prepare(
                     "SELECT id FROM artifact_shares WHERE state = 'pending_revoke' ORDER BY coalesce(revoked_at_ms, 0) ASC",
                 )?;
                 let ids: Vec<String> = stmt
                     .query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
-                Ok(ids)
+                Ok((ids, uncertain_rows))
             })
         })?
     };
+
+    for (id, g) in &uncertain_ids {
+        core.state
+            .shares
+            .grace_deadline_for_generation(id, *g, grace_ms, true);
+    }
 
     let mut completed = 0usize;
     for id in pending_ids {
@@ -3577,6 +3768,9 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
         match execute_remote_revoke_until_settled(core, &id).await {
             Ok(RevokeOutcome::Confirmed) => completed += 1,
             Ok(RevokeOutcome::ProviderMissing(_)) => {}
+            Ok(RevokeOutcome::WaitingGrace { until }) => {
+                let _ = enqueue_pending_revoke_worker(core, id, false, Some(until));
+            }
             Ok(RevokeOutcome::RetryableError | RevokeOutcome::NeedsAnotherPass) => {
                 spawn_pending_revoke_worker(core, id);
             }
@@ -3624,7 +3818,7 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                 store
                     .atomically("confirm_abandoned_share_revoked", |store| {
                         let count = store.conn.execute(
-                            "UPDATE artifact_shares SET state = 'revoked', updated_at = ?2
+                            "UPDATE artifact_shares SET state = 'revoked', upload_uncertain = 0, updated_at = max(updated_at, ?2)
                              WHERE id = ?1 AND state = 'abandoned'",
                             params![row.id, updated_at],
                         )?;
@@ -3633,6 +3827,11 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
                     .unwrap_or(false)
             };
             if changed {
+                core.state
+                    .shares
+                    .grace_monotonic_deadlines
+                    .lock()
+                    .remove(&row.id);
                 emit_changed(core, row.thread_id.as_deref(), &row.id);
             }
         }
@@ -3722,11 +3921,15 @@ pub(crate) async fn revoke_all_shares(core: &Core) -> Result<()> {
                     "UPDATE artifact_shares
                      SET state = 'pending_revoke',
                          live_sync = 0,
-                         revoked_at_ms = coalesce(revoked_at_ms, ?1),
+                         upload_in_flight = 0,
+                         audience_change_in_flight = 0,
+                         upload_uncertain = CASE WHEN state = 'pending_publish' OR upload_in_flight = 1 THEN 1 ELSE upload_uncertain END,
+                         revoked_at_ms = coalesce(revoked_at_ms, max(?1, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                          revoke_generation = revoke_generation + 1,
                          updated_at = ?2
                      WHERE state IN ('active', 'pending_publish')
-                        OR (state = 'revoked' AND upload_in_flight = 1)",
+                        OR (state IN ('pending_revoke', 'revoked') AND upload_in_flight = 1)
+                        OR (state = 'revoked' AND upload_uncertain = 1)",
                     params![now_ts, updated_at],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -3757,6 +3960,12 @@ pub(crate) async fn revoke_all_shares(core: &Core) -> Result<()> {
                 Ok(Ok(RevokeOutcome::ProviderMissing(provider_id))) => Err(anyhow!(
                     "share provider {provider_id:?} is unavailable to revoke share {id}; enable the provider and retry"
                 )),
+                Ok(Ok(RevokeOutcome::WaitingGrace { until })) => {
+                    let _ = enqueue_pending_revoke_worker(&core, id.clone(), false, Some(until));
+                    Err(anyhow!(
+                        "revocation for share {id} is waiting for an uncertain upload grace window; retry shortly"
+                    ))
+                }
                 Ok(Ok(RevokeOutcome::RetryableError | RevokeOutcome::NeedsAnotherPass)) => {
                     Err(anyhow!("remote revocation failed for share {id}"))
                 }
@@ -4079,6 +4288,13 @@ fn persist_late_upload_revoke_conn(
         .as_ref()
         .map_or(base.revoke_generation, |r| r.revoke_generation)
         .saturating_add(1);
+    let prior_ms = existing
+        .as_ref()
+        .and_then(|r| parse_utc_ms(&r.updated_at))
+        .into_iter()
+        .chain(parse_utc_ms(&base.updated_at))
+        .max()
+        .unwrap_or(0);
     let tombstone = ShareRecord {
         id: base.id.clone(),
         host: base.host.clone(),
@@ -4109,11 +4325,12 @@ fn persist_late_upload_revoke_conn(
         revoked_at_ms: existing
             .and_then(|r| r.revoked_at_ms)
             .or(base.revoked_at_ms)
-            .or_else(|| Some(monotonic_now_ms())),
+            .or_else(|| Some(monotonic_now_ms().max(prior_ms))),
         revoke_generation: next_gen,
         upload_in_flight: false,
         audience_change_in_flight: false,
         updated_at: updated_at.to_owned(),
+        upload_uncertain: true,
     };
     upsert_share_conn(&store.conn, &tombstone)?;
     crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -4138,8 +4355,11 @@ fn settle_uncertain_upload_error(
     is_new_publish: bool,
     audience_changed: bool,
 ) -> Result<bool> {
+    let grace_ms = core.state.shares.uncertain_upload_grace_ms();
     let updated_at = crate::store::utc_now();
-    let needs_revoke = {
+    let s = &core.state.shares;
+    s.grace_deadline_for_generation(&base.id, base.revoke_generation, grace_ms, true);
+    let (needs_revoke, committed_gen) = {
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
             store.atomically("settle_uncertain_upload_error", |store| {
@@ -4174,20 +4394,25 @@ fn settle_uncertain_upload_error(
                     || watermark_moved
                     || is_history_deletion_fenced(core)
                 {
-                    persist_late_upload_revoke_conn(store, base, None, "", &updated_at)?;
-                    return Ok(true);
+                    let tombstone =
+                        persist_late_upload_revoke_conn(store, base, None, "", &updated_at)?;
+                    return Ok((true, tombstone.revoke_generation));
                 }
                 store.conn.execute(
                     "UPDATE artifact_shares
-                     SET upload_in_flight = 0, audience_change_in_flight = 0, updated_at = ?2
+                     SET upload_in_flight = 0, audience_change_in_flight = 0, upload_uncertain = 1, updated_at = max(updated_at, ?2)
                      WHERE id = ?1",
                     params![base.id, updated_at],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
-                Ok(false)
+                Ok((
+                    false,
+                    current.map_or(base.revoke_generation, |r| r.revoke_generation),
+                ))
             })
         })?
     };
+    s.grace_deadline_for_generation(&base.id, committed_gen, grace_ms, true);
     if needs_revoke {
         core.state.shares.stop_watcher(&base.id);
         core.state.shares.parked_revokes.lock().remove(&base.id);
@@ -4523,7 +4748,6 @@ async fn sync_live_share_attempt(
     // Revalidate ALL authorization/privacy invariants AFTER awaiting `provider.status`
     // and durably mark `upload_in_flight = 1` before dispatching `provider.update`.
     let pre_dispatch_revision = {
-        let updated_at = crate::store::utc_now();
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
             store.atomically("begin_live_sync_upload", |store| {
@@ -4556,16 +4780,20 @@ async fn sync_live_share_attempt(
                 if thread_blocked || artifact_gone || watermark_moved {
                     return Ok(None);
                 }
+                let had_prior_uncertain = latest.upload_uncertain;
+                let upload_started_at_ms = monotonic_now_ms_at_least(parse_utc_ms(&latest.updated_at).unwrap_or(0));
+                let updated_at = format_utc_ms(upload_started_at_ms);
                 store.conn.execute(
-                    "UPDATE artifact_shares SET upload_in_flight = 1, updated_at = ?2 WHERE id = ?1",
+                    "UPDATE artifact_shares SET upload_in_flight = 1, upload_uncertain = 1, updated_at = max(updated_at, ?2) WHERE id = ?1",
                     params![share_id, updated_at],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
-                Ok(Some(latest.revision))
+                Ok(Some((latest.revision, upload_started_at_ms, had_prior_uncertain)))
             })
         })?
     };
-    let Some(current_revision) = pre_dispatch_revision else {
+    let Some((current_revision, upload_started_at_ms, had_prior_uncertain)) = pre_dispatch_revision
+    else {
         let still_active = {
             let reader = core.state.reader.lock();
             get_share(&reader, share_id)?
@@ -4592,6 +4820,7 @@ async fn sync_live_share_attempt(
         audience_emails: row.audience_emails.clone(),
         live_sync: row.live_sync,
         revision: next_revision,
+        upload_started_at_ms,
         workspace_path: preflight.workspace_path,
     };
 
@@ -4683,7 +4912,8 @@ async fn sync_live_share_attempt(
                                  sha256 = ?6,
                                  upload_in_flight = 0,
                                  audience_change_in_flight = 0,
-                                 updated_at = ?7
+                                 upload_uncertain = CASE WHEN ?8 != 0 THEN upload_uncertain ELSE 0 END,
+                                 updated_at = max(updated_at, ?7)
                              WHERE id = ?1",
                             params![
                                 task_share_id,
@@ -4693,6 +4923,7 @@ async fn sync_live_share_attempt(
                                 i64::try_from(new_rev).unwrap_or(i64::MAX),
                                 task_sha256,
                                 updated_at,
+                                i64::from(had_prior_uncertain),
                             ],
                         )?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -5232,6 +5463,8 @@ pub(crate) async fn share_create_workflow(
         audience_changed,
         effective_thread_id,
         base_record,
+        upload_started_at_ms,
+        had_prior_uncertain,
     ) = {
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
@@ -5261,7 +5494,6 @@ pub(crate) async fn share_create_workflow(
                 }
 
                 let existing = find_active_by_source(store, provider.id(), &source_key)?;
-                let now_str = crate::store::utc_now();
                 match existing {
                     Some(row) => {
                         let orig_thread = match row.thread_id.as_deref().filter(|s| !s.is_empty()) {
@@ -5288,11 +5520,16 @@ pub(crate) async fn share_create_workflow(
                             .or_else(|| preflight.thread_id.clone());
                         let aud_changed = row.audience_kind != audience_kind
                             || row.audience_emails != audience_emails;
+                        let had_prior_uncertain = row.upload_uncertain;
+                        let upload_started_at_ms =
+                            monotonic_now_ms_at_least(parse_utc_ms(&row.updated_at).unwrap_or(0));
+                        let now_str = format_utc_ms(upload_started_at_ms);
                         store.conn.execute(
                             "UPDATE artifact_shares
                              SET upload_in_flight = 1,
                                  audience_change_in_flight = ?3,
-                                 updated_at = ?2
+                                 upload_uncertain = 1,
+                                 updated_at = max(updated_at, ?2)
                              WHERE id = ?1",
                             params![row.id, now_str, i64::from(aud_changed)],
                         )?;
@@ -5300,6 +5537,8 @@ pub(crate) async fn share_create_workflow(
                         let mut base = row.clone();
                         base.upload_in_flight = true;
                         base.audience_change_in_flight = aud_changed;
+                        base.upload_uncertain = true;
+                        base.updated_at = now_str;
                         Ok((
                             row.id,
                             row.remote_id,
@@ -5308,10 +5547,14 @@ pub(crate) async fn share_create_workflow(
                             aud_changed,
                             preserved_tid,
                             base,
+                            upload_started_at_ms,
+                            had_prior_uncertain,
                         ))
                     }
                     None => {
                         let new_id = Uuid::new_v4().to_string();
+                        let upload_started_at_ms = monotonic_now_ms();
+                        let now_str = format_utc_ms(upload_started_at_ms);
                         let intent = ShareRecord {
                             id: new_id.clone(),
                             host: core.state.host.clone(),
@@ -5337,6 +5580,7 @@ pub(crate) async fn share_create_workflow(
                             upload_in_flight: true,
                             audience_change_in_flight: false,
                             updated_at: now_str,
+                            upload_uncertain: true,
                         };
                         upsert_share_conn(&store.conn, &intent)?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -5348,12 +5592,23 @@ pub(crate) async fn share_create_workflow(
                             false,
                             preflight.thread_id.clone(),
                             intent,
+                            upload_started_at_ms,
+                            false,
                         ))
                     }
                 }
             })
         })?
     };
+
+    #[cfg(test)]
+    {
+        let hook = core.state.shares.after_begin_publish_hook.lock().take();
+        if let Some((entered, release)) = hook {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
 
     let upload = ShareUpload {
         share_id: share_id.clone(),
@@ -5369,6 +5624,7 @@ pub(crate) async fn share_create_workflow(
         audience_emails: audience_emails.clone(),
         live_sync,
         revision: next_revision,
+        upload_started_at_ms,
         workspace_path: preflight.workspace_path,
     };
 
@@ -5439,6 +5695,7 @@ pub(crate) async fn share_create_workflow(
                 upload_in_flight: false,
                 audience_change_in_flight: false,
                 updated_at: updated_at.clone(),
+                upload_uncertain: had_prior_uncertain,
             };
 
             let became_blocked = {
@@ -5494,6 +5751,12 @@ pub(crate) async fn share_create_workflow(
                             return Ok(true);
                         }
                         upsert_share_conn(&store.conn, &record)?;
+                        if !had_prior_uncertain {
+                            store.conn.execute(
+                                "UPDATE artifact_shares SET upload_uncertain = 0 WHERE id = ?1 AND state = 'active'",
+                                [&record.id],
+                            )?;
+                        }
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
                         Ok(false)
                     })
@@ -5624,8 +5887,7 @@ pub(crate) async fn share_update_workflow(
 
     // Revalidate ALL authorization/privacy invariants AFTER awaiting `provider.status`
     // and durably set `upload_in_flight = 1` BEFORE dispatching `provider.update`.
-    let next_revision = {
-        let updated_at = crate::store::utc_now();
+    let (next_revision, upload_started_at_ms, had_prior_uncertain) = {
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
             store.atomically("begin_manual_share_update", |store| {
@@ -5659,12 +5921,19 @@ pub(crate) async fn share_update_workflow(
                 if privacy_watermark_moved_since(core, store, preflight.start_watermark)? {
                     bail!("Thread privacy changed while preparing share update; retry");
                 }
+                let had_prior_uncertain = latest.upload_uncertain;
+                let upload_started_at_ms = monotonic_now_ms_at_least(parse_utc_ms(&latest.updated_at).unwrap_or(0));
+                let updated_at = format_utc_ms(upload_started_at_ms);
                 store.conn.execute(
-                    "UPDATE artifact_shares SET upload_in_flight = 1, updated_at = ?2 WHERE id = ?1",
+                    "UPDATE artifact_shares SET upload_in_flight = 1, upload_uncertain = 1, updated_at = max(updated_at, ?2) WHERE id = ?1",
                     params![id, updated_at],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
-                Ok(latest.revision.saturating_add(1))
+                Ok((
+                    latest.revision.saturating_add(1),
+                    upload_started_at_ms,
+                    had_prior_uncertain,
+                ))
             })
         })?
     };
@@ -5683,6 +5952,7 @@ pub(crate) async fn share_update_workflow(
         audience_emails: row.audience_emails.clone(),
         live_sync: row.live_sync,
         revision: next_revision,
+        upload_started_at_ms,
         workspace_path: preflight.workspace_path,
     };
 
@@ -5767,7 +6037,8 @@ pub(crate) async fn share_update_workflow(
                                  sha256 = ?6,
                                  upload_in_flight = 0,
                                  audience_change_in_flight = 0,
-                                 updated_at = ?7
+                                 upload_uncertain = CASE WHEN ?8 != 0 THEN upload_uncertain ELSE 0 END,
+                                 updated_at = max(updated_at, ?7)
                              WHERE id = ?1",
                             params![
                                 task_id,
@@ -5777,6 +6048,7 @@ pub(crate) async fn share_update_workflow(
                                 i64::try_from(new_rev).unwrap_or(i64::MAX),
                                 task_sha256,
                                 updated_at,
+                                i64::from(had_prior_uncertain),
                             ],
                         )?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -5890,7 +6162,7 @@ pub(crate) async fn share_set_live_sync_workflow(
                 "Only active shares can change live sync"
             );
             store.conn.execute(
-                "UPDATE artifact_shares SET live_sync = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE artifact_shares SET live_sync = ?2, updated_at = max(updated_at, ?3) WHERE id = ?1",
                 params![id, i64::from(live_sync), updated_at],
             )?;
             get_share(store, id)?.context("Share missing")
@@ -5939,7 +6211,7 @@ pub(crate) async fn share_revoke_workflow(
     load_share_for_caller(core, id, caller).await?;
 
     let _ = mark_share_pending_revoke(core, id)?;
-    if let Some(done_rx) = enqueue_pending_revoke_worker(core, id.to_owned(), true) {
+    if let Some(done_rx) = enqueue_pending_revoke_worker(core, id.to_owned(), true, None) {
         let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
     }
     let updated = {
@@ -6265,7 +6537,8 @@ pub(crate) async fn share_forget_removed_provider_workflow(
                              live_sync = 0,
                              upload_in_flight = 0,
                              audience_change_in_flight = 0,
-                             revoked_at_ms = coalesce(revoked_at_ms, ?2),
+                             upload_uncertain = 0,
+                             revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
                              updated_at = ?3
                          WHERE id = ?1",
                         params![row.id, now_ts, updated_at],
@@ -6282,6 +6555,11 @@ pub(crate) async fn share_forget_removed_provider_workflow(
 
     for row in &forgotten_rows {
         core.state.shares.stop_watcher(&row.id);
+        core.state
+            .shares
+            .grace_monotonic_deadlines
+            .lock()
+            .remove(&row.id);
         core.state.shares.parked_revokes.lock().remove(&row.id);
         emit_changed(core, row.thread_id.as_deref(), &row.id);
     }

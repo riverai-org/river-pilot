@@ -65,6 +65,7 @@ const ACTIONS: Record<KeyAction, Entry | { omit: string }> = {
   search_tabs: { group: 'Go' },
   move_thread_up: { group: 'Thread', enabled: live },
   move_thread_down: { group: 'Thread', enabled: live },
+  toggle_unread: { group: 'Thread', enabled: open },
   navigate_back: { group: 'Go' },
   navigate_forward: { group: 'Go' },
   model_palette: { group: 'Model', enabled: open },

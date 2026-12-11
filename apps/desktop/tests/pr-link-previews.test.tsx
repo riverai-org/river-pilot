@@ -378,24 +378,31 @@ it('opens the PR on click and leaves PR links outside the chat or on an older da
   expect(reads()).toEqual([]);
 });
 
-it('names the repository after a link whose text does not, without adding it to the text', async () => {
+it('names the repository of a link whose text does not in its label and card, not after it', async () => {
   answer((url) => record(Number(url.split('/').pop())));
-  const repository = (text: string) =>
-    link(text).querySelector<HTMLElement>('.pr-reference-repo')?.dataset.repository;
+  /** Everything the link draws after its text: only the status dot. */
+  const after = (text: string) =>
+    [...link(text).children].filter((child) => !child.classList.contains('pr-reference-dot'));
+  const label = async (text: string) => {
+    await hover(link(text));
+    return card()?.querySelector('.pr-preview-label')?.textContent;
+  };
   await render('Opened #145.');
-  expect(repository('#145')).toBe('app');
+  expect(after('#145')).toEqual([]);
   expect(link('#145').getAttribute('aria-label')).toBe('#145 (acme/app#145)');
-  // The style sheet draws the name: the link's text, and so a copied selection, is unchanged.
-  expect(link('#145').textContent).toBe('#145');
+  expect(await label('#145')).toBe('acme/app#145');
   await render(
     '[hardware#12](https://github.com/acme/hardware/pull/12) and [#13](https://github.com/acme/hardware/pull/13).',
   );
-  expect(repository('#13')).toBe('hardware');
+  expect(after('#13')).toEqual([]);
+  expect(link('#13').getAttribute('aria-label')).toBe('#13 (acme/hardware#13)');
+  await act(async () => link('#13').click());
+  expect(openUrl).toHaveBeenCalledWith('https://github.com/acme/hardware/pull/13');
+  expect(await label('#13')).toBe('acme/hardware#13');
   // A text that names the repository needs no more; one that only contains its letters does.
-  expect(repository('hardware#12')).toBeUndefined();
   expect(link('hardware#12').getAttribute('aria-label')).toBeNull();
   await render('[apply #146](https://github.com/acme/app/pull/146)');
-  expect(repository('apply #146')).toBe('app');
+  expect(link('apply #146').getAttribute('aria-label')).toBe('apply #146 (acme/app#146)');
 });
 
 it('mounts the PR preview card inside an open modal dialog so its actions stay interactive', async () => {

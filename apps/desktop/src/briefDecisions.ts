@@ -128,12 +128,13 @@ function splitHeadAndBody(cleaned: string): [string, string] | null {
 
 /**
  * Returns `true` when `text` contains a `brief:<ref>` reference matching
- * `briefId` exactly (case-insensitive) or via a unique-length (8+ hex/UUID
- * char) prefix of `briefId`.
+ * `briefId` exactly (case-insensitive) or, unless `fullIdOnly`, via a
+ * unique-length (8+ hex/UUID char) prefix of `briefId`.
  */
 export function briefReferenceMatches(
   text: string | undefined,
   briefId: string | undefined,
+  fullIdOnly = false,
 ): boolean {
   if (!text || !briefId) return false;
   const target = briefId.trim().toLowerCase();
@@ -144,7 +145,7 @@ export function briefReferenceMatches(
   while (match) {
     const token = match[1].toLowerCase();
     if (token === target) return true;
-    if (token.length >= 8 && /^[0-9a-f-]+$/i.test(token)) {
+    if (!fullIdOnly && token.length >= 8 && /^[0-9a-f-]+$/i.test(token)) {
       if (target.startsWith(token)) return true;
       const tokenHex = token.replace(/-/g, '');
       if (tokenHex.length >= 8 && targetHex.startsWith(tokenHex)) return true;
@@ -155,13 +156,27 @@ export function briefReferenceMatches(
 }
 
 /** Whether a Needs-you decision card references `brief:<briefId>` in its URL or context. */
-export function needReferencesBrief(need: NeedsHuman, briefId: string | undefined): boolean {
+export function needReferencesBrief(
+  need: NeedsHuman,
+  briefId: string | undefined,
+  fullIdOnly = false,
+): boolean {
   if (!briefId) return false;
   return (
-    briefReferenceMatches(need.url, briefId) ||
-    briefReferenceMatches(need.context, briefId) ||
-    briefReferenceMatches(need.declaration?.context, briefId)
+    briefReferenceMatches(need.url, briefId, fullIdOnly) ||
+    briefReferenceMatches(need.context, briefId, fullIdOnly) ||
+    briefReferenceMatches(need.declaration?.context, briefId, fullIdOnly)
   );
+}
+
+/**
+ * Whether a decision card links to the brief `briefId` written on `threadId`
+ * by naming it. A card on the brief's own thread may name an 8+ character
+ * prefix; a card on any other thread must name the full ID, which is unique
+ * across threads and hosts where a prefix is not.
+ */
+export function needLinksBrief(need: NeedsHuman, briefId: string, threadId: string): boolean {
+  return needReferencesBrief(need, briefId, need.threadId !== threadId);
 }
 
 /**
@@ -482,8 +497,8 @@ export function extractBriefCardDescriptors(html: string): BriefCardDescriptor[]
  * Builds the `river-pilot.decisions.sync` payload for a brief (`brief:<briefId>`)
  * on `threadId`, combining live `needsHuman`, persisted `resolvedNeeds`, and
  * optimistic in-flight `heldAnswers` from `outbox.ts`. Only decisions that
- * explicitly reference `brief:<briefId>` (or match an explicit ID declared by
- * the brief) are included so unrelated thread decisions never enter the frame.
+ * link the brief (`needLinksBrief`), or on `threadId` match an explicit ID
+ * declared by the brief, are included so unrelated decisions never enter the frame.
  */
 export function buildDecisionSyncEntries(
   briefId: string,
@@ -495,9 +510,9 @@ export function buildDecisionSyncEntries(
 ): BriefDecisionSyncEntry[] {
   const relevant = needs.filter(
     (need) =>
-      need.threadId === threadId &&
       isLinkableDecisionCard(need) &&
-      (needReferencesBrief(need, briefId) || needMatchesExplicitIds(need, explicitIds)),
+      (needLinksBrief(need, briefId, threadId) ||
+        (need.threadId === threadId && needMatchesExplicitIds(need, explicitIds))),
   );
   // Deduplicate by need.id: prefer an open (unresolved) entry over a resolved
   // one, and among resolved entries prefer the newest resolvedAt.
@@ -612,7 +627,7 @@ export function buildDecisionSyncEntries(
         question: needQuestionText(need),
         options: needOptions(need),
         ...(needMultiple(need) ? { multiple: true } : {}),
-        referencesBrief: replacedMatch ? false : needReferencesBrief(need, briefId),
+        referencesBrief: replacedMatch ? false : needLinksBrief(need, briefId, threadId),
         state,
         ...(answer ? { answer } : {}),
         ...(need.resolvedAt ? { resolvedAt: need.resolvedAt } : {}),
@@ -826,7 +841,8 @@ function matchesOptionsOnly(q: BriefSubmissionQuestion, need: NeedsHuman): boole
 
 /**
  * Matches a `<section data-rp-questions>` Send/Ignore submission against open
- * Needs-you decision cards on `threadId` using strict global multi-pass
+ * Needs-you decision cards on `threadId`, or on another thread when they name
+ * the brief by full ID (`needLinksBrief`), using strict global multi-pass
  * priority (explicit IDs -> brief-referencing text -> thread text ->
  * unambiguous brief-referencing options / 1:1 singleton) and constructs
  * validated native `answer_question` / `dismiss_need` payloads.
@@ -854,9 +870,11 @@ export function matchBriefSubmissionToOpenNeeds(
     : parsed.questions;
   const skippedCompletedCount = parsed.questions.length - activeQuestions.length;
 
+  const linkable = (need: NeedsHuman) =>
+    isLinkableDecisionCard(need) &&
+    (need.threadId === threadId || needLinksBrief(need, briefId, threadId));
   const openCandidates = needs.filter((need) => {
-    if (need.threadId !== threadId || need.resolved || need.dismissed) return false;
-    if (!isLinkableDecisionCard(need)) return false;
+    if (need.resolved || need.dismissed || !linkable(need)) return false;
     if (need.question) {
       if (need.question.state !== 'pending') return false;
       if (heldAnswers.has(need.question.id)) return false;
@@ -1017,12 +1035,10 @@ export function matchBriefSubmissionToOpenNeeds(
   };
 
   // Pass 1: Explicit IDs reserved across all brief questions first. Explicit
-  // targets (including a `q.id` that identifies a known decision/question on
-  // this thread, even after it resolves) are binding and never fall through to
+  // targets (including a `q.id` that identifies a known linkable decision,
+  // even after it resolves) are binding and never fall through to
   // heuristically retarget another decision card.
-  const threadAllDecisions = needs.filter(
-    (need) => need.threadId === threadId && isLinkableDecisionCard(need),
-  );
+  const threadAllDecisions = needs.filter(linkable);
   const explicitTargetSlots = new Set<number>();
   for (let i = 0; i < allSlots.length; i += 1) {
     const slot = allSlots[i];
@@ -1237,19 +1253,26 @@ export function matchBriefSubmissionToOpenNeeds(
 
 /**
  * Human-readable summary of one matched decision resolution for the trusted
- * host confirmation stripe.
+ * host confirmation stripe. A card on another thread than the brief's
+ * (`threadId`) names its thread.
  */
-export function describeDecisionResolution(resolution: MatchedDecisionResolution): string {
-  const title = withoutCitationMarkers(resolution.need.title).trim();
+export function describeDecisionResolution(
+  resolution: MatchedDecisionResolution,
+  threadId: string,
+): string {
+  const { need } = resolution;
+  const title = `“${withoutCitationMarkers(need.title).trim()}”${
+    need.threadId === threadId ? '' : ` on ${need.threadTitle}`
+  }`;
   if (resolution.kind === 'dismiss') {
-    return `Ignore “${title}”`;
+    return `Ignore ${title}`;
   }
   const first = Object.values(resolution.answers)[0];
   if (!first || first.skipped) {
-    return `Ignore “${title}”`;
+    return `Ignore ${title}`;
   }
   const value = [...first.selected, first.text.trim()].filter(Boolean).join(' · ');
-  return `Answer “${title}”: ${value}`;
+  return `Answer ${title}: ${value}`;
 }
 
 const utf8Encoder = new TextEncoder();

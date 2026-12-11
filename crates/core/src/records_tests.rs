@@ -2600,10 +2600,13 @@ fn give_live_state(store: &mut Store, id: &str) -> Result<()> {
         reminder: "Later".into(),
         pending: false,
         tick: false,
+        failures: 0,
+        interval_secs: None,
     });
     thread.reminder = Some(crate::model::ThreadReminder {
         until: "2099-01-01T00:00:00Z".into(),
         text: "Remember".into(),
+        failures: 0,
     });
     thread.retry = Some(crate::model::ThreadRetry {
         attempt: 1,

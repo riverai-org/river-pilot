@@ -119,10 +119,17 @@ keep a touch target of at least 48 dp as the text grows.
 ## Install
 
 On the phone, open
-<https://github.com/riverai-org/river-pilot/releases/tag/river-pilot-android/latest>,
-sign in to GitHub, and tap **Download river-pilot-android.apk**. Open the file and allow
-your browser to install apps when Android asks. A later release installs over
-this one the same way; the app does not update by itself.
+<https://github.com/riverai-org/river-pilot/releases/tag/river-pilot-android/latest>
+and tap **Download river-pilot-android.apk**. Open the file and allow
+your browser to install apps when Android asks.
+
+Once installed, signed release builds check `river-pilot-android/latest`
+automatically in the background (and on demand under **Settings → Updates**).
+When a newer release is available, the app shows an update banner, downloads
+the APK into private cache, verifies its SHA-256 against `SHA256SUMS` and its
+signing certificate against the installed build, and hands it to Android's
+`PackageInstaller` for a one-tap update confirmation. Development (`dev`) and
+debug builds do not auto-update.
 
 A phone whose policy blocks apps from outside the Play Store cannot install it.
 

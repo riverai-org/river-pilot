@@ -127,6 +127,8 @@ async fn reads_percentage_windows_normalizes_timestamps_and_refreshes_expired_to
                     window_seconds: Some(604_800),
                 },
             ],
+            pools: Vec::new(),
+            primary_pool_key: None,
             checked_at: Some("2026-12-03T18:30:00Z".into()),
         }]
     );
@@ -489,4 +491,166 @@ async fn refusals_and_shared_backoff_leave_usage_limit_meters_unaffected() {
     let after = read_all_in(&core, &presets).await;
     assert_eq!(after.limits, baseline.limits);
     assert!(after.transient.is_empty());
+}
+
+#[tokio::test]
+async fn named_pools_are_parsed_validated_and_backwards_compatible_when_omitted() {
+    let root = tempfile::tempdir().unwrap();
+    let stand = stand().await;
+    let presets = [stand.preset.clone()];
+    let core = core_with_preset(&stand, root.path(), true).await;
+
+    // 1. Legacy service omitting `pools` still returns empty `pools` and unchanged windows.
+    stand.service.lock().limits = Some(json!({
+        "windows": [{
+            "id": "five_hour",
+            "label": "5-hour",
+            "used_percent": 30,
+            "remaining_percent": 70,
+            "resets_at": "2026-12-12T00:00:00Z",
+            "window_seconds": 18000
+        }],
+        "future_field": "ignored_leniently"
+    }));
+    let legacy = read_all_in(&core, &presets).await;
+    assert_eq!(legacy.limits.len(), 1);
+    assert!(legacy.limits[0].pools.is_empty());
+    assert_eq!(legacy.limits[0].primary_pool_key, None);
+    assert_eq!(legacy.limits[0].windows.len(), 1);
+
+    // 2. Service returning producer-contract bounds (32 pools, 80-char label, 256-char model ID,
+    //    >64 models, and explicit `primary_pool_key`) parses every pool cleanly.
+    let long_label = "a".repeat(80);
+    let long_model = format!("vendor/{}", "m".repeat(249));
+    assert_eq!(long_model.len(), 256);
+    let many_models: Vec<String> = (0..80)
+        .map(|i| {
+            if i == 0 {
+                long_model.clone()
+            } else {
+                format!("vendor/model-{i}")
+            }
+        })
+        .collect();
+    let max_pools: Vec<serde_json::Value> = (0..32)
+        .map(|i| {
+            json!({
+                "pool_key": format!("pool_{i}"),
+                "label": if i == 0 { long_label.clone() } else { format!("Pool {i}") },
+                "models": if i == 0 { many_models.clone() } else { vec![format!("vendor/m-{i}")] },
+                "windows": [{
+                    "id": "five_hour",
+                    "label": "5-hour",
+                    "used_percent": 20,
+                    "remaining_percent": 80,
+                    "resets_at": "2026-12-12T00:00:00Z",
+                    "window_seconds": 18000
+                }]
+            })
+        })
+        .collect();
+    stand.service.lock().limits = Some(json!({
+        "windows": [{
+            "id": "five_hour",
+            "label": "5-hour",
+            "used_percent": 20,
+            "remaining_percent": 80,
+            "resets_at": "2026-12-12T00:00:00Z",
+            "window_seconds": 18000
+        }],
+        "primary_pool_key": "pool_0",
+        "pools": max_pools
+    }));
+    let with_pools = read_all_in(&core, &presets).await;
+    assert_eq!(with_pools.limits.len(), 1);
+    assert_eq!(with_pools.limits[0].pools.len(), 32);
+    assert_eq!(with_pools.limits[0].pools[0].label, long_label);
+    assert_eq!(with_pools.limits[0].pools[0].models.len(), 80);
+    assert_eq!(with_pools.limits[0].pools[0].models[0], long_model);
+    assert_eq!(
+        with_pools.limits[0].primary_pool_key.as_deref(),
+        Some("pool_0")
+    );
+
+    // 3. Pool-only response (empty top-level `windows`, non-empty `pools`) is kept.
+    stand.service.lock().limits = Some(json!({
+        "windows": [],
+        "pools": [{
+            "pool_key": "only_pool",
+            "label": "Dedicated pool",
+            "models": ["vendor/model-a"],
+            "windows": [{
+                "id": "five_hour",
+                "label": "5-hour",
+                "used_percent": 10,
+                "remaining_percent": 90
+            }]
+        }]
+    }));
+    let pool_only = read_all_in(&core, &presets).await;
+    assert_eq!(pool_only.limits.len(), 1);
+    assert!(pool_only.limits[0].windows.is_empty());
+    assert_eq!(pool_only.limits[0].pools.len(), 1);
+
+    // 4. Malformed, duplicate, missing-field, or dollar-bearing pool entries are dropped
+    //    individually WITHOUT discarding valid top-level `windows` or valid sibling pools.
+    stand.service.lock().limits = Some(json!({
+        "windows": [{
+            "id": "five_hour",
+            "label": "5-hour",
+            "used_percent": 25,
+            "remaining_percent": 75
+        }],
+        "primary_pool_key": "nonexistent_pool",
+        "pools": [
+            { "not_a_pool": true },
+            {
+                "pool_key": "bad_dollar",
+                "label": "$20 pool",
+                "windows": [{ "id": "five_hour", "label": "5-hour", "used_percent": 0, "remaining_percent": 100 }]
+            },
+            {
+                "pool_key": "good_pool",
+                "label": "Valid pool",
+                "models": ["vendor/ok", "$bad_model"],
+                "windows": [{ "id": "five_hour", "label": "5-hour", "used_percent": 15, "remaining_percent": 85 }]
+            },
+            {
+                "pool_key": "good_pool",
+                "label": "Duplicate key ignored",
+                "windows": [{ "id": "five_hour", "label": "5-hour", "used_percent": 90, "remaining_percent": 10 }]
+            },
+            {
+                "pool_key": "empty_win",
+                "label": "Empty",
+                "windows": []
+            }
+        ]
+    }));
+    let resilient = read_all_in(&core, &presets).await;
+    assert_eq!(resilient.limits.len(), 1);
+    assert_eq!(resilient.limits[0].windows.len(), 1);
+    assert_eq!(resilient.limits[0].windows[0].remaining_percent, 75);
+    assert_eq!(resilient.limits[0].pools.len(), 1);
+    assert_eq!(resilient.limits[0].pools[0].pool_key, "good_pool");
+    assert_eq!(resilient.limits[0].pools[0].models, vec!["vendor/ok"]);
+    assert_eq!(resilient.limits[0].primary_pool_key, None);
+    assert!(resilient.transient.is_empty());
+
+    // 5. Non-array `pools` or non-string `primary_pool_key` still preserves valid top-level `windows`.
+    stand.service.lock().limits = Some(json!({
+        "windows": [{
+            "id": "five_hour",
+            "label": "5-hour",
+            "used_percent": 10,
+            "remaining_percent": 90
+        }],
+        "pools": "unexpected_string",
+        "primary_pool_key": 123
+    }));
+    let wrong_types = read_all_in(&core, &presets).await;
+    assert_eq!(wrong_types.limits.len(), 1);
+    assert_eq!(wrong_types.limits[0].windows[0].remaining_percent, 90);
+    assert!(wrong_types.limits[0].pools.is_empty());
+    assert_eq!(wrong_types.limits[0].primary_pool_key, None);
 }

@@ -866,3 +866,38 @@ async fn pictures_copied_for_a_thread_purged_meanwhile_leave_no_captures() -> Re
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_purge_removes_the_brief_links_of_the_thread_s_cards() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let id = thread(&core)?;
+    let links = |core: &Core| {
+        count(
+            core,
+            "SELECT count(*) FROM brief_links WHERE thread_id=?1",
+            &id,
+        )
+    };
+    core.state.store.lock().declare_needs(
+        &id,
+        Some("card"),
+        &[serde_json::from_value::<crate::needs_human::DeclaredNeed>(
+            json!({
+                "kind": "decision",
+                "url": format!("thread:{id}"),
+                "title": "Pick one",
+                "question": "Pick one",
+                "blocked_on": "Choose an option",
+                "options": ["Canary", "Cutover"],
+                "context": "Details: [Rollout](brief:a1b2c3d4-5678-4abc-9def-0123456789ab)",
+            }),
+        )?],
+    )?;
+    assert_eq!(links(&core)?, 1, "the card names one brief");
+    core.state.store.lock().mark_deleted(&id)?;
+    assert!(purge(&core, &id, usize::MAX)?);
+    assert_eq!(links(&core)?, 0);
+    core.state.agent.shutdown();
+    Ok(())
+}

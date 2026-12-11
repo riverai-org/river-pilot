@@ -1445,8 +1445,9 @@ async fn execute_inner(
         "persist" => {
             let persist: crate::tools::Persist =
                 serde_json::from_value(input.clone()).context("Invalid persist request")?;
-            let persistent = persist.enabled.then(|| {
-                crate::model::Persistence::new(
+            let persistent = persist.enabled.then(|| crate::model::Persistence {
+                tick_backoff_max_minutes: persist.tick_backoff_max_minutes,
+                ..crate::model::Persistence::new(
                     persist
                         .tick_minutes
                         .map_or(crate::sleep::DEFAULT_TICK_SECS, |minutes| minutes * 60),
@@ -2247,7 +2248,7 @@ async fn execute_inner(
                 }
                 None => None,
             };
-            let mut decisions = reader.resolved_decisions(id)?;
+            let mut decisions = reader.resolved_decisions(id, input["brief"].as_str())?;
             if let Some(ref w) = captured
                 && !w.is_empty()
             {
@@ -3371,7 +3372,6 @@ async fn execute_inner(
                         None,
                         Some(required(first, "request")?.to_owned()),
                     )?;
-                    store.typed_to(id)?;
                 }
                 let moved = if warp.is_some() {
                     store

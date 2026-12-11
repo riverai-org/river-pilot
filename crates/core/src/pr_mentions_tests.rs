@@ -1493,6 +1493,7 @@ fn persistent_and_high_volume_threads_prioritize_open_bound_history_and_skip_wat
         tick_secs: 3600,
         failures: 0,
         quiet_ticks: 0,
+        tick_backoff_max_minutes: None,
         last_failure: None,
         retry_after: None,
     });

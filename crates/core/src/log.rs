@@ -111,6 +111,10 @@ pub const LOCAL: &[&str] = &[
     // A memory proposal card's memory: settled from this host's own memory
     // store, which a replica has not.
     "memory_proposal_cards",
+    // Which question each decision card asked about each brief it named:
+    // read by this host's own `resolved_decisions`, which answers for its
+    // own threads.
+    "brief_links",
     // How far this host's dreams have read its own threads' transcripts,
     // in this database's own event numbers.
     "memory_dream_read",

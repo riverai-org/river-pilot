@@ -156,6 +156,7 @@ impl State {
         // starts.
         crate::remote_control::resolve_names();
         store.set_nudge_after_secs(config.nudge.after_secs())?;
+        store.ticks = config.ticks.clone();
         let agent = Arc::new(Agent::with_delivery_wait(
             config.worktree_timeout.setup_wait(),
         ));

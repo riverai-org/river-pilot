@@ -28,8 +28,16 @@ use crate::{
     sharing::Bound,
 };
 
-/// Maximum number of usage limit windows accepted from a provider response.
+/// Maximum number of usage limit windows accepted per pool or top-level answer.
 const MAX_WINDOWS: usize = 8;
+/// Maximum number of named usage pools retained per answer (aligned with the
+/// service's per-plan named-pool cap of 32).
+const MAX_POOLS: usize = 32;
+/// Maximum length (in Unicode scalar values) of a named pool label (aligned
+/// with the service's 80-char rule label limit).
+const MAX_POOL_LABEL_CHARS: usize = 80;
+/// Maximum length (in Unicode scalar values) of a model ID listed on a pool.
+const MAX_MODEL_ID_CHARS: usize = 256;
 
 /// What `read_all` answers: every configured account whose preset reports
 /// usage limits (signed in or not), the non-empty limit snapshots read from
@@ -51,8 +59,25 @@ pub struct ProviderLimitSnapshot {
     pub name: String,
     pub sign_in: u64,
     pub windows: Vec<UsageLimitWindow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<UsageLimitPool>,
+    /// When the service explicitly reports that top-level `windows` mirrors one
+    /// of `pools`, names that pool's `pool_key` so clients avoid duplicating it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_pool_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
+}
+
+/// One named per-model usage pool (percentage-only, never dollar amounts).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitPool {
+    pub pool_key: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    pub windows: Vec<UsageLimitWindow>,
 }
 
 /// One percentage-only usage limit window (never dollar amounts).
@@ -73,8 +98,26 @@ pub struct UsageLimitWindow {
 struct Answer {
     #[serde(default)]
     windows: Vec<AnswerWindow>,
+    /// Parsed leniently from raw JSON values so a non-array `pools` field or
+    /// malformed pool entry never discards valid top-level `windows`.
+    #[serde(default)]
+    pools: Option<serde_json::Value>,
+    #[serde(default)]
+    primary_pool_key: Option<serde_json::Value>,
     #[serde(default)]
     checked_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnswerPool {
+    #[serde(default)]
+    pool_key: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    windows: Vec<AnswerWindow>,
 }
 
 #[derive(Deserialize)]
@@ -231,7 +274,9 @@ async fn read_one(core: &Core, source: &Source<'_>) -> Outcome {
     }
     match response {
         Ok((status, text)) if status.is_success() => match parse_answer(source, &text) {
-            Some(snapshot) if snapshot.windows.is_empty() => Outcome::Empty,
+            Some(snapshot) if snapshot.windows.is_empty() && snapshot.pools.is_empty() => {
+                Outcome::Empty
+            }
             Some(snapshot) => Outcome::Limits(snapshot),
             None => {
                 debug!(
@@ -270,18 +315,13 @@ async fn read_one(core: &Core, source: &Source<'_>) -> Outcome {
     }
 }
 
-fn parse_answer(source: &Source<'_>, text: &str) -> Option<ProviderLimitSnapshot> {
-    let answer: Answer = serde_json::from_str(text).ok()?;
-    if answer.windows.len() > MAX_WINDOWS {
+fn parse_windows(raw_windows: Vec<AnswerWindow>) -> Option<Vec<UsageLimitWindow>> {
+    if raw_windows.len() > MAX_WINDOWS {
         return None;
     }
-    let checked_at = match answer.checked_at {
-        Some(raw) => Some(canonical_rfc3339(&raw)?),
-        None => None,
-    };
-    let mut windows = Vec::with_capacity(answer.windows.len());
+    let mut windows = Vec::with_capacity(raw_windows.len());
     let mut seen_ids = BTreeSet::new();
-    for raw in answer.windows {
+    for raw in raw_windows {
         let id = raw.id.trim();
         let label = raw.label.trim();
         if id.is_empty()
@@ -322,11 +362,103 @@ fn parse_answer(source: &Source<'_>, text: &str) -> Option<ProviderLimitSnapshot
             window_seconds: raw.window_seconds,
         });
     }
+    Some(windows)
+}
+
+fn is_valid_pool_key(pool_key: &str) -> bool {
+    !pool_key.is_empty()
+        && pool_key.len() <= 64
+        && pool_key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn parse_one_pool(raw_value: serde_json::Value) -> Option<UsageLimitPool> {
+    let raw: AnswerPool = serde_json::from_value(raw_value).ok()?;
+    let pool_key = raw.pool_key.trim();
+    let label = raw.label.trim();
+    if !is_valid_pool_key(pool_key) {
+        return None;
+    }
+    if label.is_empty()
+        || label.chars().count() > MAX_POOL_LABEL_CHARS
+        || label.chars().any(char::is_control)
+        || label.contains('$')
+    {
+        return None;
+    }
+    // Filter out malformed or currency-bearing model strings without discarding
+    // the pool's percentage windows.
+    let models: Vec<String> = raw
+        .models
+        .into_iter()
+        .filter_map(|model| {
+            let trimmed = model.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > MAX_MODEL_ID_CHARS
+                || trimmed.chars().any(char::is_control)
+                || trimmed.contains('$')
+            {
+                return None;
+            }
+            Some(trimmed.to_owned())
+        })
+        .collect();
+    let windows = parse_windows(raw.windows)?;
+    if windows.is_empty() {
+        return None;
+    }
+    Some(UsageLimitPool {
+        pool_key: pool_key.to_owned(),
+        label: label.to_owned(),
+        models,
+        windows,
+    })
+}
+
+fn parse_pools(raw_pools: Option<serde_json::Value>) -> Vec<UsageLimitPool> {
+    let Some(serde_json::Value::Array(raw_pools)) = raw_pools else {
+        return Vec::new();
+    };
+    let mut pools = Vec::with_capacity(raw_pools.len().min(MAX_POOLS));
+    let mut seen_keys = BTreeSet::new();
+    for raw_value in raw_pools {
+        if pools.len() >= MAX_POOLS {
+            break;
+        }
+        let Some(pool) = parse_one_pool(raw_value) else {
+            continue;
+        };
+        if !seen_keys.insert(pool.pool_key.clone()) {
+            continue;
+        }
+        pools.push(pool);
+    }
+    pools
+}
+
+fn parse_answer(source: &Source<'_>, text: &str) -> Option<ProviderLimitSnapshot> {
+    let answer: Answer = serde_json::from_str(text).ok()?;
+    let checked_at = match answer.checked_at {
+        Some(raw) => Some(canonical_rfc3339(&raw)?),
+        None => None,
+    };
+    let windows = parse_windows(answer.windows)?;
+    let pools = parse_pools(answer.pools);
+    let primary_pool_key = answer
+        .primary_pool_key
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|key| is_valid_pool_key(key) && pools.iter().any(|pool| pool.pool_key == *key))
+        .map(str::to_owned);
     Some(ProviderLimitSnapshot {
         account: source.account.to_owned(),
         name: source.name.to_owned(),
         sign_in: source.sign_in,
         windows,
+        pools,
+        primary_pool_key,
         checked_at,
     })
 }

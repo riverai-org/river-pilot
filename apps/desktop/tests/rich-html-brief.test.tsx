@@ -11,8 +11,10 @@ import { setHostsForTest } from '../src/hosts';
 import type { EditorCommands } from '../src/editorCommands';
 import { PlanPane } from '../src/PlanPane';
 import { createNavigation, NavigationContext } from '../src/navigation';
+import { setComposeHosts } from '../src/composerDrafts';
 import { clearPageGrants } from '../src/pageBridge';
 import { deleteThreadNonceAcks, resetNonceAckCacheForTest } from '../src/HtmlPreview';
+import { loadOutbox } from '../src/outbox';
 import { deliverPagePreview } from '../src/pagePreview';
 import { patchBriefSummary, rememberSavedPlan } from '../src/planStore';
 import { RecordPane } from '../src/RecordPane';
@@ -34,7 +36,7 @@ import {
   prepareBriefHtml,
   RICH_HTML_BRIEFS_CAPABILITY,
 } from '../src/briefHtml';
-import { rowsStore } from '../src/rows';
+import { peerThreadsStore, rowsStore } from '../src/rows';
 import { Settings } from '../src/Settings';
 import {
   defaultConfig,
@@ -671,6 +673,38 @@ describe('prepareBriefHtml sanitization, CSP, and theme injection', () => {
     });
     expect(boundedMd.length).toBeLessThan(256 * 1024);
     expect(boundedMd).toContain('- v');
+  });
+
+  it('wraps a long preformatted line unless the author styles preformatted text', () => {
+    const line = `kubectl logs ${'deployment/api-server-'.repeat(14)}--tail=200`;
+    // The prepared page's own stylesheets, in its order, applied to its <pre>.
+    const shown = (authorCss: string) => {
+      const page = new DOMParser().parseFromString(
+        prepareBriefHtml(
+          `<!DOCTYPE html><html><head><style>${authorCss}</style></head><body><pre id="cmd">${line}</pre></body></html>`,
+          'light',
+        ),
+        'text/html',
+      );
+      const sheets = [...page.head.querySelectorAll('style')].map((sheet) => sheet.cloneNode(true));
+      const pre = page.getElementById('cmd')!.cloneNode(true) as HTMLElement;
+      document.head.append(...sheets);
+      document.body.append(pre);
+      try {
+        const { whiteSpace, overflowWrap } = getComputedStyle(pre);
+        return { whiteSpace, overflowWrap, text: pre.textContent };
+      } finally {
+        for (const sheet of sheets) sheet.parentNode?.removeChild(sheet);
+        pre.remove();
+      }
+    };
+
+    expect(shown('h1 { font-size: 28px; }')).toEqual({
+      whiteSpace: 'pre-wrap',
+      overflowWrap: 'anywhere',
+      text: line,
+    });
+    expect(shown('pre { white-space: pre; overflow-x: auto; }').whiteSpace).toBe('pre');
   });
 });
 
@@ -8777,5 +8811,364 @@ describe('Two-way linking between Needs-you decision cards and interactive HTML 
     } finally {
       nowSpy3.mockRestore();
     }
+  });
+
+  it('links a decision card on another thread only when it names the brief by full ID, both ways', async () => {
+    const STAFF = 'staff-thread';
+    const briefHtml = `<!DOCTYPE html><html><body>
+  <section data-rp-questions><script type="application/json">
+    {"id": "rollout-decision", "questions": [{"id": "mode", "question": "Which rollout mode should we use?", "options": ["Option A: Canary rollout", "Option B: Full cutover now"]}]}
+  </script></section>
+</body></html>`;
+    const base = makeDecisionNeed();
+    const staffCard = (id: string, overrides: Partial<NeedsHuman> = {}): NeedsHuman => ({
+      ...base,
+      id: `decision:${STAFF}:${id}`,
+      threadId: STAFF,
+      threadTitle: 'Chief of Staff',
+      version: id,
+      itemId: id,
+      questionId: id,
+      context: `Trade-offs reviewed.\n\nDetails: [Rollout brief](brief:${BRIEF_UUID})`,
+      question: {
+        ...base.question!,
+        id,
+        threadId: STAFF,
+        request: { ...base.question!.request!, id },
+      },
+      ...overrides,
+    });
+    const named = staffCard('staff-q-1');
+    const prefixOnly = staffCard('staff-q-prefix', {
+      context: `Details: brief:${BRIEF_UUID.slice(0, 8)}`,
+    });
+    const textOnly = staffCard('staff-q-text', { context: 'Same question, no brief named' });
+    const multi = staffCard('staff-q-multi', {
+      question: {
+        ...named.question!,
+        id: 'staff-q-multi',
+        request: {
+          id: 'staff-q-multi',
+          question: true,
+          blocking: false,
+          questions: [
+            { id: 'mq-1', question: 'Which rollout mode should we use?', options: ['A', 'B'] },
+            { id: 'mq-2', question: 'Notify stakeholders?', options: ['Yes', 'No'] },
+          ],
+        },
+      },
+    });
+    const sendMode = {
+      action: 'send',
+      cardId: 'rollout-decision',
+      briefQuestionCount: 1,
+      answers: [
+        {
+          id: 'mode',
+          question: 'Which rollout mode should we use?',
+          options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+          selected: ['Option A: Canary rollout'],
+        },
+      ],
+    };
+
+    // Only the card naming the full ID links; a prefix, matching question text,
+    // an explicit ID declared by the brief, or a multi-question item on another
+    // thread does not.
+    expect(buildDecisionSyncEntries(BRIEF_UUID, owner.id, [named])).toEqual([
+      expect.objectContaining({ needId: named.id, state: 'open', referencesBrief: true }),
+    ]);
+    for (const unlinked of [prefixOnly, textOnly, multi]) {
+      expect(buildDecisionSyncEntries(BRIEF_UUID, owner.id, [unlinked])).toEqual([]);
+      expect(
+        matchBriefSubmissionToOpenNeeds(BRIEF_UUID, owner.id, 'send', sendMode, [unlinked])
+          ?.matchedCount,
+      ).toBe(0);
+    }
+    expect(
+      buildDecisionSyncEntries(BRIEF_UUID, owner.id, [textOnly], new Map(), new Set([textOnly.id])),
+    ).toEqual([]);
+    expect(
+      matchBriefSubmissionToOpenNeeds(BRIEF_UUID, owner.id, 'send', sendMode, [textOnly, named])
+        ?.resolutions,
+    ).toEqual([expect.objectContaining({ kind: 'answer', questionItemId: 'staff-q-1' })]);
+
+    const answered: NeedsHuman = {
+      ...named,
+      question: undefined,
+      resolved: true,
+      resolvedAt: '2026-12-09T22:10:00Z',
+      resolution: 'answered',
+      answer: { selected: ['A (Recommended — lowest risk): Canary rollout'], text: 'Start at 5%' },
+    };
+    let resolved: NeedsHuman[] = [];
+    vi.mocked(workflow).mockImplementation((_tid, op) =>
+      op === 'resolved_decisions' ? Promise.resolve(resolved) : new Promise(() => {}),
+    );
+    const answerSpy = vi.fn(async () => 'ans-staff-1');
+    const render = (needsHuman: NeedsHuman[], key = 'live') =>
+      act(async () => {
+        root.render(
+          <Actions.Provider value={{ ...localActions, answer: answerSpy }}>
+            <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+              <RichHtmlBrief
+                key={key}
+                briefId={BRIEF_UUID}
+                html={briefHtml}
+                title="Rollout Decision"
+                pageReplies={true}
+                replyTarget={{ threadId: owner.id, locked: false }}
+                needsHuman={needsHuman}
+              />
+            </DaemonCapabilities.Provider>
+          </Actions.Provider>,
+        );
+      });
+    const posted: unknown[] = [];
+    const watchFrame = () => {
+      const frame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+      vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+        posted.push(msg);
+      });
+      return frame;
+    };
+    const requestSync = (frame: HTMLIFrameElement) =>
+      act(async () => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: frame.contentWindow,
+            origin: 'null',
+            data: { type: 'river-pilot.ack.sync.request' },
+          }),
+        );
+      });
+    const lastSync = () =>
+      posted
+        .filter(
+          (m): m is { type: string; decisions: Array<Record<string, unknown>> } =>
+            (m as { type?: string })?.type === 'river-pilot.decisions.sync',
+        )
+        .at(-1)?.decisions;
+
+    // Card open on the staff thread: the brief shows it open, and asks the
+    // daemon for resolved cards naming this brief.
+    await render([named, textOnly, prefixOnly]);
+    await requestSync(watchFrame());
+    expect(lastSync()).toEqual([
+      expect.objectContaining({ needId: named.id, state: 'open', referencesBrief: true }),
+    ]);
+    expect(workflow).toHaveBeenCalledWith(owner.id, 'resolved_decisions', { brief: BRIEF_UUID });
+
+    // Answered on Needs you: the card leaves `needsHuman`, and the refresh
+    // brings it back answered from the staff thread.
+    resolved = [answered];
+    await render([textOnly, prefixOnly]);
+    expect(lastSync()).toEqual([
+      expect.objectContaining({
+        needId: named.id,
+        state: 'answered',
+        answer: {
+          selected: ['A (Recommended — lowest risk): Canary rollout'],
+          text: 'Start at 5%',
+        },
+      }),
+    ]);
+
+    // Cold open after a restart: only the daemon's resolved cards are left;
+    // a resolved card naming just the prefix stays out.
+    resetNonceAckCacheForTest();
+    resolved = [
+      answered,
+      { ...prefixOnly, question: undefined, resolved: true, resolution: 'answered' },
+    ];
+    posted.length = 0;
+    await render([], 'cold');
+    await requestSync(watchFrame());
+    expect(lastSync()).toEqual([expect.objectContaining({ needId: named.id, state: 'answered' })]);
+
+    // A card on a thread another host owns is in that host's store. When a
+    // linked host comes up while the brief is open, the brief asks it for its
+    // cards on other threads (this window's daemon already answered as the
+    // brief thread's owner), and drops its copy of the brief thread's own card.
+    const onVm: NeedsHuman = {
+      ...answered,
+      id: 'decision:vm-thread:vm-q-1',
+      threadId: 'vm-thread',
+      itemId: 'vm-q-1',
+      questionId: 'vm-q-1',
+      version: 'vm-q-1',
+    };
+    vi.mocked(workflow).mockImplementation((_tid, op, input) => {
+      if (op !== 'resolved_decisions') return new Promise(() => {});
+      return Promise.resolve(
+        (input as { host?: string }).host === 'vm-host'
+          ? [onVm, { ...answered, id: 'decision:copy', threadId: owner.id }]
+          : [],
+      );
+    });
+    posted.length = 0;
+    await render([], 'cross-host');
+    await requestSync(watchFrame());
+    expect(lastSync()).toBeUndefined();
+    vi.mocked(workflow).mockClear();
+    await act(async () => {
+      setHostsForTest({
+        self: { id: 'local-host', name: 'local' },
+        hosts: [
+          {
+            id: 'vm-host',
+            name: 'vm',
+            state: 'connected',
+            daemon: { capabilities: ['resolved_decisions'] },
+          },
+        ],
+      });
+    });
+    expect(workflow).toHaveBeenCalledWith(owner.id, 'resolved_decisions', {
+      brief: BRIEF_UUID,
+      host: 'vm-host',
+    });
+    expect(workflow).not.toHaveBeenCalledWith(owner.id, 'resolved_decisions', {
+      brief: BRIEF_UUID,
+      host: 'local-host',
+    });
+    expect(lastSync()).toEqual([expect.objectContaining({ needId: onVm.id, state: 'answered' })]);
+    // A brief on a linked host's thread: the plain call goes to that host, so
+    // this window's daemon is asked for its own cards on other threads.
+    peerThreadsStore.set([{ ...owner, host: 'vm-host' }]);
+    vi.mocked(workflow).mockImplementation((_tid, op, input) => {
+      if (op !== 'resolved_decisions') return new Promise(() => {});
+      return Promise.resolve((input as { host?: string }).host === 'local-host' ? [answered] : []);
+    });
+    vi.mocked(workflow).mockClear();
+    posted.length = 0;
+    await render([], 'remote-brief');
+    await requestSync(watchFrame());
+    expect(workflow).toHaveBeenCalledWith(owner.id, 'resolved_decisions', {
+      brief: BRIEF_UUID,
+      host: 'local-host',
+    });
+    expect(workflow).not.toHaveBeenCalledWith(owner.id, 'resolved_decisions', {
+      brief: BRIEF_UUID,
+      host: 'vm-host',
+    });
+    expect(lastSync()).toEqual([expect.objectContaining({ needId: named.id, state: 'answered' })]);
+    peerThreadsStore.set([]);
+    setHostsForTest({ self: { id: 'local-host', name: 'local' }, hosts: [] });
+    vi.mocked(workflow).mockImplementation((_tid, op) =>
+      op === 'resolved_decisions' ? Promise.resolve(resolved) : new Promise(() => {}),
+    );
+
+    // After a reload the card is gone from Needs you and no daemon returns it.
+    // The brief registers the question its saved answer holds, so the host's
+    // refusal of an answer given on the card still withdraws it in the brief.
+    setComposeHosts(['local']);
+    loadOutbox(
+      [],
+      [
+        {
+          id: 'refused-staff-answer',
+          host: 'local',
+          threadId: STAFF,
+          question: 'staff-q-1',
+          answers: { 'q-field-1': { selected: ['B: Full cutover now'], text: '' } },
+          createdAt: '2026-12-09T22:00:00Z',
+          failed: 'Question not found in this thread',
+        },
+      ],
+    );
+    resolved = [];
+    posted.length = 0;
+    await render([], 'refused');
+    const refusedFrame = watchFrame();
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: refusedFrame.contentWindow,
+          origin: 'null',
+          data: { type: 'river-pilot.decisions.register', bindings: ['staff-q-1'] },
+        }),
+      );
+    });
+    await requestSync(refusedFrame);
+    expect(lastSync()).toEqual([
+      expect.objectContaining({ questionId: 'staff-q-1', state: 'withdrawn' }),
+    ]);
+    loadOutbox([], []);
+
+    // A live item event on the staff thread resolves the open card in the
+    // brief, even when the daemon's `resolved_decisions` predates `brief`.
+    resolved = [];
+    posted.length = 0;
+    await render([named], 'peer');
+    const peerFrame = watchFrame();
+    await requestSync(peerFrame);
+    await act(async () => {
+      rowsStore.peer({
+        threadId: STAFF,
+        changed: false,
+        event: {
+          kind: 'item',
+          threadId: STAFF,
+          item: {
+            ...named.question!,
+            state: 'resolved',
+            request: {
+              ...named.question!.request!,
+              questions: [
+                {
+                  ...named.question!.request!.questions![0],
+                  answer: { selected: ['B: Full cutover now'], text: 'Answered on the card' },
+                },
+              ],
+            },
+          },
+        },
+      });
+    });
+    expect(lastSync()).toEqual([expect.objectContaining({ needId: named.id, state: 'answered' })]);
+
+    // Send in the brief answers the card on the staff thread after the trusted
+    // confirmation, without a chat message.
+    posted.length = 0;
+    await render([named], 'send');
+    const sendFrame = watchFrame();
+    const session = openedSessions[openedSessions.length - 1].session;
+    sendFrame.focus();
+    submitOutbox.mockClear();
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session, at: Date.now() });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: sendFrame.contentWindow,
+          origin: 'null',
+          data: {
+            type: 'river-pilot.reply',
+            action: 'send',
+            nonce: 'rpb:staff-send:1',
+            text: 'Option A: Canary rollout',
+            data: sendMode,
+          },
+        }),
+      );
+    });
+    expect(answerSpy).not.toHaveBeenCalled();
+    const confirm = container.querySelector('.html-preview-decision-confirm');
+    expect(confirm?.textContent).toContain('A (Recommended — lowest risk): Canary rollout');
+    expect(confirm?.textContent).toContain('on Chief of Staff');
+    await act(async () => {
+      confirm!.querySelector<HTMLButtonElement>('button.primary')!.click();
+    });
+    expect(answerSpy).toHaveBeenCalledWith(STAFF, 'staff-q-1', {
+      'q-field-1': { selected: ['A (Recommended — lowest risk): Canary rollout'], text: '' },
+    });
+    expect(submitOutbox).not.toHaveBeenCalled();
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: 'river-pilot.ack',
+        status: 'sent',
+        nonce: 'rpb:staff-send:1',
+      }),
+    );
   });
 });

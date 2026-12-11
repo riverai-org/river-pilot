@@ -1058,6 +1058,14 @@ export interface ProviderLimitWindow {
   windowSeconds?: number | null;
 }
 
+/** One named per-model usage pool (`provider_limits`, percentage-only). */
+export interface ProviderLimitPool {
+  poolKey: string;
+  label: string;
+  models?: string[];
+  windows: ProviderLimitWindow[];
+}
+
 /** One signed-in provider account's usage limits (`provider_limits`). */
 export interface ProviderLimits {
   /** The sign-in account these limits belong to. */
@@ -1068,6 +1076,10 @@ export interface ProviderLimits {
   signIn: number;
   /** Active usage limit windows, ordered shortest to longest. */
   windows: ProviderLimitWindow[];
+  /** Optional named per-model usage pools reported by the service. */
+  pools?: ProviderLimitPool[];
+  /** When top-level `windows` mirrors one of `pools`, names that pool's `poolKey`. */
+  primaryPoolKey?: string | null;
   /** When the provider evaluated these windows (RFC 3339 UTC). */
   checkedAt?: string | null;
 }

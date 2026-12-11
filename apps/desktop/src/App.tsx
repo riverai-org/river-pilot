@@ -1626,6 +1626,16 @@ export function App() {
   const [marked, setMarked] = useState<{ viewing?: string; id?: string }>({});
   if (marked.viewing !== viewedId) setMarked({ viewing: viewedId });
   const markedUnread = marked.viewing === viewedId ? marked.id : undefined;
+  const toggleUnread = useCallback(
+    (target: Thread) => {
+      const unread = !shownUnread(target, viewedId, markedUnread);
+      if (unread) reading.current.delete(target.id);
+      if (target.id === viewedId)
+        setMarked({ viewing: viewedId, id: unread ? target.id : undefined });
+      commit({ action: 'set_unread', id: target.id, unread });
+    },
+    [viewedId, markedUnread, commit],
+  );
   const holdViewed = useEffectEvent(() => {
     if (!viewed?.unread) return;
     reading.current.add(viewed.id);
@@ -4071,6 +4081,12 @@ export function App() {
             void move(local.id, to, local.warp).catch(fail);
           }
           break;
+        case 'toggle_unread':
+          if (!local || activity || settings || palette) break;
+          e.preventDefault();
+          if (e.repeat) break;
+          toggleUnread(local);
+          break;
         case 'cycle_favorite_model':
         case 'cycle_effort':
         case 'cycle_context': {
@@ -4342,6 +4358,7 @@ export function App() {
     palette,
     setWarpCollapsed,
     commit,
+    toggleUnread,
     activity,
     split,
     splitStore,
@@ -6107,13 +6124,7 @@ export function App() {
           commit,
           fail,
           discardCreated,
-          toggleUnread: (target) => {
-            const unread = !shownUnread(target, viewedId, markedUnread);
-            if (unread) reading.current.delete(target.id);
-            if (target.id === viewedId)
-              setMarked({ viewing: viewedId, id: unread ? target.id : undefined });
-            commit({ action: 'set_unread', id: target.id, unread });
-          },
+          toggleUnread,
           closeSplitPane,
           openSideBySide,
           // From a row's own menu, in that row; from the menu bar, whose thread's row may be

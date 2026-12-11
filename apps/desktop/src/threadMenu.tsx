@@ -174,6 +174,7 @@ export const THREAD_MENU: ThreadMenuItem[] = [
     group: 'thread',
     label: ({ thread, viewedId, markedUnread }) =>
       shownUnread(thread, viewedId, markedUnread) ? 'Mark as read' : 'Mark as unread',
+    shortcut: 'toggle_unread',
     run: ({ thread, toggleUnread }) => toggleUnread(thread),
   },
   {

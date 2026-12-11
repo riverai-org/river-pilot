@@ -150,6 +150,7 @@ ${Array.from(
 const REOPEN = '.workspace-panel:not([hidden]) .document-outline-reopen';
 const TOGGLE = '.workspace-panel:not([hidden]) .document-outline-toggle';
 const SLOT = '.workspace-panel:not([hidden]) .document-outline-slot';
+const DIVIDER = '.workspace-panel:not([hidden]) .document-outline-divider';
 const POPOVER = '.document-outline-popover';
 const BRIDGE = '.document-outline-bridge';
 const OUTSIDE = '.title-bar';
@@ -540,5 +541,218 @@ describe('Plan outline hover preview popover', () => {
       hasDockedOutline: false,
       hasPopover: false,
     });
+  });
+
+  it('resizes the expanded outline by dragging the divider, clamps bounds, persists across reload, and resets on double-click', async () => {
+    const threadId = randomUUID();
+    await invoke('workflow', {
+      threadId,
+      operation: 'create',
+      input: {
+        title: 'Outline divider resize',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+      },
+    });
+    await invoke('workflow', {
+      threadId,
+      operation: 'create_plan',
+      input: {
+        name: 'Outline Divider Resize',
+        overview: 'Drag the divider between the expanded outline and plan body to resize it.',
+        plan: PLAN_MARKDOWN,
+      },
+    });
+    await browser.execute(() => {
+      window.localStorage.setItem('river-pilot-pane-left', 'hidden');
+      window.localStorage.setItem('river-pilot-pane-right', 'shown');
+      window.localStorage.setItem('river-pilot-palette', 'clearwater');
+      window.localStorage.setItem('river-pilot-theme', 'light');
+      window.localStorage.setItem('river-pilot-document-outline', 'shown');
+      window.localStorage.removeItem('river-pilot-document-outline-width');
+    });
+    await seedThreadOnReload(threadId);
+    await browser.refresh();
+    await browser.setWindowSize(1600, 900);
+    await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed({
+      timeout: 15_000,
+    });
+    await setPaneWidth(1160);
+    await setClearwater('light');
+    await $(DIVIDER).waitForDisplayed();
+
+    const dragDivider = (deltaX) =>
+      browser.executeAsync(
+        (dividerSel, slotSel, dx, done) => {
+          const handle = document.querySelector(dividerSel);
+          const slot = document.querySelector(slotSel);
+          const start = handle.getBoundingClientRect().left;
+          const end = start + dx;
+          const event = (type, clientX) =>
+            new PointerEvent(type, {
+              pointerId: 1,
+              isPrimary: true,
+              button: 0,
+              clientX,
+              bubbles: true,
+            });
+          handle.dispatchEvent(event('pointerdown', start));
+          window.dispatchEvent(event('pointermove', end));
+          // Flush a layout/paint frame while `data-outline-resizing` keeps transitions disabled,
+          // verifying immediate drag responsiveness before releasing the pointer.
+          window.requestAnimationFrame(() => {
+            const liveWidth = Math.round(slot.getBoundingClientRect().width);
+            const dragging = handle.hasAttribute('data-dragging');
+            const hasShield = !!document.querySelector('.resize-shield');
+            window.dispatchEvent(event('pointerup', end));
+            done({ liveWidth, dragging, hasShield });
+          });
+        },
+        DIVIDER,
+        SLOT,
+        deltaX,
+      );
+
+    const measureOutline = () =>
+      browser.execute(
+        (slotSel, dividerSel) => {
+          const slot = document.querySelector(slotSel);
+          const nav = slot?.querySelector('.document-outline');
+          const body = document.querySelector('.workspace-panel:not([hidden]) .plan-preview');
+          const divider = document.querySelector(dividerSel);
+          return {
+            slotWidth: Math.round(slot?.getBoundingClientRect().width ?? 0),
+            navWidth: Math.round(nav?.getBoundingClientRect().width ?? 0),
+            bodyWidth: Math.round(body?.getBoundingClientRect().width ?? 0),
+            cursor: divider ? window.getComputedStyle(divider).cursor : '',
+            saved: window.localStorage.getItem('river-pilot-document-outline-width'),
+          };
+        },
+        SLOT,
+        DIVIDER,
+      );
+
+    const initial = await measureOutline();
+    assert.equal(initial.slotWidth, 200);
+    assert.equal(initial.navWidth, 200);
+    assert.equal(initial.cursor, 'col-resize');
+
+    // Dragging wider updates immediately (before pointerup, with transitions suppressed) and persists.
+    const liveDrag = await dragDivider(120);
+    assert.equal(liveDrag.dragging, true, JSON.stringify(liveDrag));
+    assert.equal(liveDrag.hasShield, true, JSON.stringify(liveDrag));
+    assert.ok(
+      Math.abs(liveDrag.liveWidth - 320) <= 2,
+      `Expected ~320 px immediately during drag: ${JSON.stringify(liveDrag)}`,
+    );
+    const widened = await measureOutline();
+    assert.ok(
+      Math.abs(widened.slotWidth - 320) <= 2,
+      `Expected ~320 px after +120 drag: ${JSON.stringify(widened)}`,
+    );
+    assert.equal(widened.navWidth, widened.slotWidth);
+    assert.equal(widened.saved, String(widened.slotWidth));
+
+    // Verify Clearwater hover/dragging highlight matches --control in light and dark modes.
+    for (const mode of ['light', 'dark']) {
+      await setClearwater(mode);
+      const matchesControl = await browser.execute((dividerSel) => {
+        const divider = document.querySelector(dividerSel);
+        const start = divider.getBoundingClientRect().left;
+        divider.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            pointerId: 1,
+            isPrimary: true,
+            button: 0,
+            clientX: start,
+            bubbles: true,
+          }),
+        );
+        const probe = document.createElement('div');
+        probe.style.backgroundColor = 'var(--control)';
+        document.body.append(probe);
+        const expected = window.getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        // Cancel transitions so we read the exact target drag color immediately.
+        divider.style.transition = 'none';
+        const actual = window.getComputedStyle(divider).backgroundColor;
+        const dragging = divider.hasAttribute('data-dragging');
+        divider.style.transition = '';
+        window.dispatchEvent(
+          new PointerEvent('pointerup', {
+            pointerId: 1,
+            isPrimary: true,
+            button: 0,
+            clientX: start,
+            bubbles: true,
+          }),
+        );
+        return { dragging, actual, expected };
+      }, DIVIDER);
+      assert.equal(matchesControl.dragging, true, `${mode}: ${JSON.stringify(matchesControl)}`);
+      assert.equal(
+        matchesControl.actual,
+        matchesControl.expected,
+        `${mode}: ${JSON.stringify(matchesControl)}`,
+      );
+    }
+
+    // Clamp to minimum (140 px) and maximum (480 px), plus dynamic content-min clamping at 1040 px.
+    await dragDivider(-300);
+    const narrowed = await measureOutline();
+    assert.equal(narrowed.slotWidth, 140);
+    assert.equal(narrowed.saved, '140');
+
+    await dragDivider(600);
+    const maxed = await measureOutline();
+    assert.equal(maxed.slotWidth, 480);
+    assert.equal(maxed.saved, '480');
+
+    await setPaneWidth(1040);
+    await settleAnimations();
+    const clampedNarrow = await measureOutline();
+    assert.ok(
+      clampedNarrow.slotWidth <= 400 && clampedNarrow.bodyWidth >= 638,
+      `Expected dynamic content-min clamping at 1040 px pane: ${JSON.stringify(clampedNarrow)}`,
+    );
+    assert.equal(clampedNarrow.saved, '480');
+
+    await setPaneWidth(1160);
+    await settleAnimations();
+    const restoredWide = await measureOutline();
+    assert.equal(restoredWide.slotWidth, 480);
+
+    // Custom width persists across reload and collapse/reopen.
+    await dragDivider(-160);
+    const custom = await measureOutline();
+    assert.ok(Math.abs(custom.slotWidth - 320) <= 2, JSON.stringify(custom));
+
+    await browser.refresh();
+    await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed({
+      timeout: 15_000,
+    });
+    await setPaneWidth(1160);
+    await $(DIVIDER).waitForDisplayed();
+    await settleAnimations();
+    const afterReload = await measureOutline();
+    assert.equal(afterReload.slotWidth, custom.slotWidth);
+
+    await $(TOGGLE).click();
+    await settleAnimations();
+    assert.equal(await $(DIVIDER).isExisting(), false);
+    await $(REOPEN).click();
+    await settleAnimations();
+    const afterReopen = await measureOutline();
+    assert.equal(afterReopen.slotWidth, custom.slotWidth);
+
+    // Double-click resets width to the 200 px default.
+    await browser.execute((dividerSel) => {
+      document
+        .querySelector(dividerSel)
+        .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    }, DIVIDER);
+    await settleAnimations();
+    const afterReset = await measureOutline();
+    assert.equal(afterReset.slotWidth, 200);
+    assert.equal(afterReset.saved, '200');
   });
 });

@@ -388,7 +388,7 @@
 :root[data-palette='clearwater'] :is(.thread-header, .document-path) {
   border-bottom-color: transparent;
 }
-:root[data-palette='clearwater'] :is(.splitter, .split-divider) {
+:root[data-palette='clearwater'] :is(.splitter, .split-divider, .document-outline-divider) {
   transition: background-color 120ms ease;
 }
 :root[data-palette='clearwater'] .splitter[aria-label='Resize sidebar'] {
@@ -400,7 +400,12 @@
   background: var(--border);
 }
 :root[data-palette='clearwater']
-  :is(.splitter, .split-divider):is(:hover, :active, :focus-visible, [data-dragging]) {
+  :is(.splitter, .split-divider, .document-outline-divider):is(
+    :hover,
+    :active,
+    :focus-visible,
+    [data-dragging]
+  ) {
   background: var(--control);
 }
 :root[data-palette='clearwater'] .new-thread-options {

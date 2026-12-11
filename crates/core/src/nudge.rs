@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::params;
+use tracing::warn;
 
 use crate::{
     app::Core,
@@ -232,6 +233,7 @@ impl Store {
                 Some(nudge) if nudge.count > 0 && thread.status.busy() => {
                     nudge.task.clear();
                     nudge.due = None;
+                    nudge.failures = 0;
                 }
                 _ => thread.nudge = None,
             }
@@ -243,6 +245,7 @@ impl Store {
             nudge.request = thread.request_id.clone();
         }
         nudge.task = task;
+        nudge.failures = 0;
         nudge.due = (self.nudge_after_secs > 0 && nudge.count < MAX_NUDGES).then(|| {
             (Utc::now() + chrono::Duration::seconds(self.nudge_after_secs as i64))
                 .to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -288,42 +291,70 @@ impl Store {
         if self.nudge_after_secs == 0 {
             return Ok(Vec::new());
         }
-        let now = DateTime::parse_from_rfc3339(now)
+        let now_utc = DateTime::parse_from_rfc3339(now)
             .context("Invalid nudge check timestamp")?
-            .with_timezone(&Utc)
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
+            .with_timezone(&Utc);
+        let now = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
         let candidates = rows(&self.conn, DUE_NUDGES, [&now, &self.host])?;
         let mut woke = Vec::new();
         for value in candidates {
-            let thread: Thread = serde_json::from_value(value)?;
-            if !self.nudge_applies(&thread) || self.pending_question(&thread.id)?.is_some() {
-                continue;
+            let thread_id = value["id"].as_str().unwrap_or_default().to_owned();
+            let step = (|| -> Result<Option<(Thread, QueuedMessage)>> {
+                let thread: Thread = serde_json::from_value(value)?;
+                if !self.nudge_applies(&thread) || self.pending_question(&thread.id)?.is_some() {
+                    return Ok(None);
+                }
+                let task = thread
+                    .nudge
+                    .as_ref()
+                    .map(|nudge| nudge.task.clone())
+                    .context("Due nudge has no task")?;
+                let count = self.nudge_count(&thread) + 1;
+                let nudge = Nudge {
+                    task: task.clone(),
+                    due: None,
+                    count,
+                    request: None,
+                    failures: 0,
+                };
+                let (message, _) = self.enqueue_request_with(
+                    &thread.id,
+                    nudge_prompt(&task),
+                    Vec::new(),
+                    Vec::new(),
+                    Caller::User,
+                    None,
+                    crate::queue::EnqueueFields {
+                        scheduled: true,
+                        nudge: Some(nudge),
+                        ..Default::default()
+                    },
+                )?;
+                let thread = self.thread(&thread.id)?;
+                Ok(Some((thread, message)))
+            })();
+            match step {
+                Ok(Some(entry)) => woke.push(entry),
+                Ok(None) => {}
+                Err(error) => {
+                    let backed_off = self.backoff_due_deadline(&thread_id, "nudge", "due", now_utc);
+                    match backed_off {
+                        Ok((failures, retry_at)) => warn!(
+                            thread = %thread_id,
+                            failures,
+                            retry_at = %retry_at,
+                            error = %format!("{error:#}"),
+                            "waking due nudge failed; backing off and continuing"
+                        ),
+                        Err(backoff_error) => warn!(
+                            thread = %thread_id,
+                            error = %format!("{error:#}"),
+                            backoff_error = %format!("{backoff_error:#}"),
+                            "waking due nudge failed and backoff update also failed; skipping thread"
+                        ),
+                    }
+                }
             }
-            let task = thread
-                .nudge
-                .as_ref()
-                .map(|nudge| nudge.task.clone())
-                .context("Due nudge has no task")?;
-            let (mut message, _) = self.enqueue_request(
-                &thread.id,
-                nudge_prompt(&task),
-                Vec::new(),
-                Vec::new(),
-                Caller::User,
-                None,
-            )?;
-            message.scheduled = true;
-            self.save_queued(&message)?;
-            let mut thread = self.thread(&thread.id)?;
-            let count = self.nudge_count(&thread) + 1;
-            thread.nudge = Some(Nudge {
-                task,
-                due: None,
-                count,
-                request: Some(message.id.clone()),
-            });
-            self.save_thread(&thread)?;
-            woke.push((thread, message));
         }
         Ok(woke)
     }

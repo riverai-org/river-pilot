@@ -84,6 +84,7 @@ host leaves out a Control chord whose Command form another action uses.
 | `search_tabs`          | app     | `cmd+shift+a`                   | Search tabs                                          |
 | `move_thread_up`       | app     | `cmd+shift+arrowup`             | Move thread up                                       |
 | `move_thread_down`     | app     | `cmd+shift+arrowdown`           | Move thread down                                     |
+| `toggle_unread`        | app     | `cmd+u`                         | Mark thread as unread or read                        |
 | `navigate_back`        | app     | `cmd+[`                         | Go back                                              |
 | `navigate_forward`     | app     | `cmd+]`                         | Go forward                                           |
 | `model_palette`        | app     | `cmd+/`                         | Model picker                                         |

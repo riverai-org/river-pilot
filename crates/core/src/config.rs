@@ -198,6 +198,10 @@ pub struct Config {
     /// rollback-compatible `config.toml` schema.
     #[serde(skip)]
     pub compaction: Compaction,
+    /// Safety-net tick settings from `ticks.toml`, never in the strict,
+    /// rollback-compatible `config.toml` schema.
+    #[serde(skip)]
+    pub ticks: Ticks,
     /// Where the per-thread JSONL archive is written; empty means
     /// `<data dir>/archive`. Point it at a synced folder to back up every
     /// thread as it happens.
@@ -283,29 +287,15 @@ impl Steering {
     }
 }
 
-/// Default ceiling on automatic compaction's trigger token count for
-/// persistent threads (`Compaction::persistent_compaction_max_tokens`).
-pub const DEFAULT_PERSISTENT_COMPACTION_MAX_TOKENS: u64 = 180_000;
-
 /// Compaction overrides from `compaction.toml`. Keeping the setting outside
 /// `config.toml` lets older builds ignore it on rollback instead of rejecting
 /// the user's entire configuration.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Compaction {
-    /// Caps automatic compaction's trigger token count on persistent threads
-    /// so large context windows compact before long-context cliffs while
-    /// durable state lives in the scratchpad. `None` or `Some(0)` disables the
-    /// cap.
+    /// Caps automatic compaction's trigger token count on persistent threads.
+    /// Off by default; `None` or `Some(0)` disables the cap.
     pub persistent_compaction_max_tokens: Option<u64>,
-}
-
-impl Default for Compaction {
-    fn default() -> Self {
-        Self {
-            persistent_compaction_max_tokens: Some(DEFAULT_PERSISTENT_COMPACTION_MAX_TOKENS),
-        }
-    }
 }
 
 impl Compaction {
@@ -321,6 +311,40 @@ impl Compaction {
     /// disabled (`None` or `Some(0)`).
     pub fn persistent_max_tokens(self) -> Option<u64> {
         self.persistent_compaction_max_tokens.filter(|&max| max > 0)
+    }
+}
+
+/// Safety-net tick settings from `ticks.toml`. Keeping them outside
+/// `config.toml` lets older builds ignore them on rollback instead of
+/// rejecting the user's entire configuration.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Ticks {
+    /// Longest interval, in minutes, consecutive quiet ticks back off to; 0
+    /// turns backoff off. A thread's `Persistence::tick_backoff_max_minutes`
+    /// overrides it.
+    pub tick_backoff_max_minutes: u64,
+    /// What the tick prompt asks after its fixed opening
+    /// (`crate::message::TICK_PREFIX`).
+    pub tick_prompt: String,
+}
+
+impl Default for Ticks {
+    fn default() -> Self {
+        Self {
+            tick_backoff_max_minutes: 8 * 60,
+            tick_prompt: crate::message::DEFAULT_TICK_PROMPT.to_owned(),
+        }
+    }
+}
+
+impl Ticks {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("ticks.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
     }
 }
 
@@ -1771,6 +1795,7 @@ impl Default for Config {
             worktree_timeout: WorktreeTimeout::default(),
             steering: Steering::default(),
             compaction: Compaction::default(),
+            ticks: Ticks::default(),
             archive_directory: String::new(),
             update_channel: None,
             providers: crate::provider::defaults(),
@@ -2276,6 +2301,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.compaction = Compaction::load(path)?;
+    config.ticks = Ticks::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
     config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.review_effort = ReviewEffort::load(path)?;
@@ -4374,6 +4400,7 @@ impl WatchedSettings {
                 crate::iroh_hosts::links_path_beside(path),
                 Steering::path(path),
                 Compaction::path(path),
+                Ticks::path(path),
             ] {
                 if let Some(name) = file.file_name() {
                     let end = settings.follow(&folder.join(name), Some(WatchFor::Contents));
@@ -4951,6 +4978,7 @@ fn apply_published_with_secrets(
         }
     }
     crate::nudge::configure(core, config.nudge.after_secs())?;
+    state.store.lock().ticks = config.ticks.clone();
     state.sign_ins.configure(&config.sign_ins);
     for (account, rev) in state.sign_ins.source_revisions() {
         state
@@ -5351,6 +5379,7 @@ fn patch_locked(
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.compaction = Compaction::load(path)?;
+    config.ticks = Ticks::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
     config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.review_effort = ReviewEffort::load(path)?;

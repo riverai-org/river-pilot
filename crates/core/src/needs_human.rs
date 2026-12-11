@@ -665,6 +665,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS memory_dream_read(thread_id TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS memory_proposal_cards(memory TEXT PRIMARY KEY, need_id TEXT NOT NULL, thread_id TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS memory_proposal_cards_need ON memory_proposal_cards(need_id);
+            CREATE TABLE IF NOT EXISTS brief_links(brief_id TEXT NOT NULL, question_id TEXT NOT NULL, thread_id TEXT NOT NULL, card TEXT NOT NULL, PRIMARY KEY(brief_id,question_id));
+            CREATE INDEX IF NOT EXISTS brief_links_thread ON brief_links(thread_id);
             CREATE INDEX IF NOT EXISTS human_decisions_proposal_of ON human_decisions(json_extract(body,'$.proposalOf')) WHERE json_extract(body,'$.proposalOf') IS NOT NULL;
             CREATE INDEX IF NOT EXISTS human_decisions_memory7 ON human_decisions(COALESCE(json_extract(body,'$.declaration.memory'), CASE WHEN json_extract(body,'$.declaration.kind')='action' AND json_extract(body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END));
             CREATE INDEX IF NOT EXISTS human_decisions_memory_open7 ON human_decisions(COALESCE(json_extract(body,'$.declaration.memory'), CASE WHEN json_extract(body,'$.declaration.kind')='action' AND json_extract(body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END)) WHERE COALESCE(json_extract(body,'$.declaration.memory'), CASE WHEN json_extract(body,'$.declaration.kind')='action' AND json_extract(body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END) IS NOT NULL AND json_extract(body,'$.resolved') IS NOT 1;
@@ -1054,10 +1056,21 @@ impl Store {
                 )?;
             }
             if kind == DeclaredKind::Decision {
+                // Each brief a card names keeps its question, so the brief
+                // still finds the answer once a re-declaration overwrites the
+                // row, whichever brief the new card names. The row about to be
+                // overwritten is linked too: a card from before `brief_links`
+                // has no link yet.
+                if let Some(previous) =
+                    rows(&tx, "SELECT body FROM human_decisions WHERE id=?1", [&id])?.pop()
+                {
+                    link_briefs(&tx, &previous, thread)?;
+                }
                 tx.execute(
                     "INSERT INTO human_decisions VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                     params![id, thread, entry.to_string()],
                 )?;
+                link_briefs(&tx, &entry, thread)?;
             } else {
                 // The same declaration again — a standing thread posting
                 // its card every tick — is not news: it neither undoes the
@@ -1384,18 +1397,55 @@ impl Store {
     /// each enriched with the recorded user `answer` (`selected`, `text`,
     /// `skipped`) when available, plus synthetic entries for replaced question
     /// items whose `human_decisions` row was overwritten by re-declaration.
-    /// Safe on a read-only connection.
-    pub(crate) fn resolved_decisions(&self, thread: &str) -> Result<Vec<Value>> {
+    /// With `brief`, also the resolved decision cards on other threads this
+    /// host owns (newest 100) whose url or context names `brief:<brief>` by
+    /// full ID, so a brief shows an answer given on a card another thread
+    /// posted about it, and the replaced question items of cards that named
+    /// it when declared (`brief_links`). Safe on a read-only connection.
+    pub(crate) fn resolved_decisions(
+        &self,
+        thread: &str,
+        brief: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        const RESOLVED_DECISION: &str = "json_extract(body,'$.resolved')=1 \
+               AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' \
+               AND json_extract(body,'$.declaredAction') IS NOT 1";
         let mut items = rows(
             &self.conn,
-            "SELECT body FROM human_decisions \
-             WHERE thread_id=?1 \
-               AND json_extract(body,'$.resolved')=1 \
-               AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' \
-               AND json_extract(body,'$.declaredAction') IS NOT 1 \
-             ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100",
+            &format!(
+                "SELECT body FROM human_decisions WHERE thread_id=?1 AND {RESOLVED_DECISION} \
+                 ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100"
+            ),
             [thread],
         )?;
+        let brief = brief
+            .filter(|brief| !brief.is_empty())
+            .map(str::to_ascii_lowercase);
+        if let Some(brief) = &brief {
+            // The `LIKE` (ASCII case-insensitive) over the raw body comes first:
+            // it skips the JSON parsing of every card that cannot name the brief.
+            // Each host answers for its own threads only; a linked host's are
+            // that host's to answer for.
+            items.extend(
+                rows(
+                    &self.conn,
+                    &format!(
+                        "SELECT body FROM human_decisions \
+                         WHERE thread_id<>?1 AND body LIKE '%' || ?2 || '%' AND {RESOLVED_DECISION} \
+                           AND thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?3) \
+                         ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100"
+                    ),
+                    params![thread, format!("brief:{brief}"), self.host],
+                )?
+                .into_iter()
+                .filter(|need| {
+                    ["/url", "/context", "/declaration/context"]
+                        .iter()
+                        .filter_map(|field| need.pointer(field).and_then(Value::as_str))
+                        .any(|text| names_brief(text, brief))
+                }),
+            );
+        }
         let mut seen_questions = std::collections::HashSet::new();
         for item in &mut items {
             self.attach_resolution_answer(item)?;
@@ -1420,51 +1470,52 @@ impl Store {
             if seen_questions.contains(qid) {
                 continue;
             }
-            let skip_reason = q_item["request"]["skipReason"].as_str();
-            let (resolution, answer) = if let Some(reason) = skip_reason {
-                if reason != "Needs you: replaced" && reason != "Needs you: resolved_by_thread" {
+            if let Some(entry) = replaced_question(&q_item, thread) {
+                seen_questions.insert(qid.to_owned());
+                items.push(entry);
+            }
+        }
+        if let Some(brief) = &brief {
+            let links = rows(
+                &self.conn,
+                "SELECT json_object('thread', thread_id, 'question', question_id, 'card', json(card)) \
+                 FROM brief_links WHERE brief_id=?1 AND thread_id<>?2 \
+                   AND thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?3) \
+                 ORDER BY rowid DESC LIMIT 100",
+                params![brief, thread, self.host],
+            )?;
+            for link in links {
+                let (Some(link_thread), Some(qid)) =
+                    (link["thread"].as_str(), link["question"].as_str())
+                else {
+                    continue;
+                };
+                if seen_questions.contains(qid) {
                     continue;
                 }
-                ("resolved_by_thread", None)
-            } else if q_item["request"]["dismissed"] == true {
-                (
-                    "not answered",
-                    Some(json!({"selected": [], "text": "", "skipped": true})),
-                )
-            } else if let Some(ans) = q_item
-                .pointer("/request/questions/0/answer")
-                .filter(|v| v.is_object())
-                .cloned()
-            {
-                let res = if ans["skipped"] == true {
-                    "not answered"
-                } else {
-                    "answered"
+                let Some(q_item) = rows(
+                    &self.conn,
+                    "SELECT body FROM items WHERE thread_id=?1 AND id=?2 \
+                       AND json_extract(body,'$.state')='resolved' \
+                       AND coalesce(json_extract(body,'$.request.blocking'), 0)=0",
+                    params![link_thread, qid],
+                )?
+                .pop() else {
+                    continue;
                 };
-                (res, Some(ans))
-            } else {
-                continue;
-            };
-            seen_questions.insert(qid.to_owned());
-            let mut synthetic = json!({
-                "id": format!("decision:{thread}:replaced:{qid}"),
-                "kind": "decision",
-                "declaredKind": "decision",
-                "dismissed": false,
-                "version": qid,
-                "title": q_item["text"].as_str().unwrap_or_default(),
-                "threadId": thread,
-                "questionId": qid,
-                "itemId": qid,
-                "resolved": true,
-                "resolvedAt": q_item["doneAt"],
-                "resolution": resolution,
-                "question": q_item,
-            });
-            if let Some(ans) = answer {
-                synthetic["answer"] = ans;
+                if let Some(mut entry) = replaced_question(&q_item, link_thread) {
+                    // Named as the card that asked it was, so the brief links it.
+                    for field in ["url", "context"] {
+                        if let Some(value) =
+                            link["card"].get(field).filter(|value| !value.is_null())
+                        {
+                            entry[field] = value.clone();
+                        }
+                    }
+                    seen_questions.insert(qid.to_owned());
+                    items.push(entry);
+                }
             }
-            items.push(synthetic);
         }
         Ok(items)
     }
@@ -1709,6 +1760,104 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// The brief IDs `text` names as `brief:<id>`, lowercase: the tokens the
+/// desktop's `briefReferenceMatches` reads.
+fn brief_refs(text: &str) -> Vec<String> {
+    let text = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    text.match_indices("brief:")
+        .filter(|&(at, _)| at == 0 || !word(bytes[at - 1]))
+        .map(|(at, prefix)| {
+            let start = at + prefix.len();
+            let end = bytes[start..]
+                .iter()
+                .position(|&c| !word(c) && c != b'-')
+                .map_or(bytes.len(), |len| start + len);
+            text[start..end].to_owned()
+        })
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// Records in `brief_links` each brief decision card `card` on `thread`
+/// names, with the question it asks: the newest link per brief and question.
+fn link_briefs(conn: &Connection, card: &Value, thread: &str) -> Result<()> {
+    let Some(question_id) = card["questionId"].as_str() else {
+        return Ok(());
+    };
+    let named = json!({"url": card["url"], "context": card["context"]}).to_string();
+    let mut briefs: Vec<String> = [&card["url"], &card["context"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .flat_map(brief_refs)
+        .collect();
+    briefs.sort();
+    briefs.dedup();
+    for brief in briefs {
+        conn.execute(
+            "INSERT INTO brief_links VALUES(?1,?2,?3,?4) ON CONFLICT(brief_id,question_id) DO UPDATE SET thread_id=excluded.thread_id, card=excluded.card",
+            params![brief, question_id, thread, named],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `text` names `brief:<id>` by its full ID, ASCII case-insensitive.
+fn names_brief(text: &str, id: &str) -> bool {
+    brief_refs(text)
+        .iter()
+        .any(|named| named.eq_ignore_ascii_case(id))
+}
+
+/// The `decision:<thread>:replaced:<question>` entry for resolved question
+/// item `q_item`, whose `human_decisions` row a re-declaration overwrote:
+/// `None` unless an answer, a dismissal, or a Needs-you withdrawal resolved it.
+fn replaced_question(q_item: &Value, thread: &str) -> Option<Value> {
+    let qid = q_item["id"].as_str()?;
+    let (resolution, answer) = if let Some(reason) = q_item["request"]["skipReason"].as_str() {
+        if reason != "Needs you: replaced" && reason != "Needs you: resolved_by_thread" {
+            return None;
+        }
+        ("resolved_by_thread", None)
+    } else if q_item["request"]["dismissed"] == true {
+        (
+            "not answered",
+            Some(json!({"selected": [], "text": "", "skipped": true})),
+        )
+    } else {
+        let answer = q_item
+            .pointer("/request/questions/0/answer")
+            .filter(|v| v.is_object())?
+            .clone();
+        let resolution = if answer["skipped"] == true {
+            "not answered"
+        } else {
+            "answered"
+        };
+        (resolution, Some(answer))
+    };
+    let mut synthetic = json!({
+        "id": format!("decision:{thread}:replaced:{qid}"),
+        "kind": "decision",
+        "declaredKind": "decision",
+        "dismissed": false,
+        "version": qid,
+        "title": q_item["text"].as_str().unwrap_or_default(),
+        "threadId": thread,
+        "questionId": qid,
+        "itemId": qid,
+        "resolved": true,
+        "resolvedAt": q_item["doneAt"],
+        "resolution": resolution,
+        "question": q_item,
+    });
+    if let Some(answer) = answer {
+        synthetic["answer"] = answer;
+    }
+    Some(synthetic)
 }
 
 fn extract_question_answer(item: &Value) -> Option<Value> {

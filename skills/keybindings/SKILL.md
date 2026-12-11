@@ -42,6 +42,7 @@ what changed, and point them to Settings → Keyboard for anything rejected.
 - `go_to_tab` (app): Go to tab 1–9. Default unbound.
 - `move_thread_up` (app): Move thread up. Default `mod+shift+arrowup`.
 - `move_thread_down` (app): Move thread down. Default `mod+shift+arrowdown`.
+- `toggle_unread` (app): Mark thread as unread or read. Default `mod+u`.
 - `navigate_back` (app): Go back. Default `mod+[`.
 - `navigate_forward` (app): Go forward. Default `mod+]`.
 - `model_palette` (app): Model picker. Default `mod+/`.

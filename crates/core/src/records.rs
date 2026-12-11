@@ -3148,6 +3148,34 @@ impl Store {
                 params![id, declaration.to_string()],
             )?;
         }
+        // A link names a question of this thread, which `resolved_decisions`
+        // reads from the thread the link is restored under: an archive whose
+        // link names a question its transcript lacks is refused whole, so it
+        // cannot take a link another thread's question holds or will hold.
+        let questions: HashSet<&str> = items
+            .iter()
+            .filter(|item| item["kind"] == "question")
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        for value in details
+            .get("briefLinks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(brief), Some(question)) =
+                (value["briefId"].as_str(), value["questionId"].as_str())
+            else {
+                continue;
+            };
+            if !questions.contains(question) {
+                bail!("Archived brief link names question {question}, which is not this thread's");
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO brief_links VALUES(?1,?2,?3,?4)",
+                params![brief, question, thread.id, value["card"].to_string()],
+            )?;
+        }
         for value in details
             .get("queued")
             .and_then(Value::as_array)
@@ -3518,6 +3546,13 @@ impl Store {
     /// takes from the database an item at a time (`stage_transcript`).
     pub(crate) fn manifest_around(&self, id: &str) -> Result<Value> {
         let mut details = self.details(id)?;
+        // Which brief each of the thread's cards asked about travels with
+        // them, so a brief still finds an answer after a restore or a move.
+        details["briefLinks"] = json!(rows(
+            &self.conn,
+            "SELECT json_object('briefId',brief_id,'questionId',question_id,'card',json(card)) FROM brief_links WHERE thread_id=?1 ORDER BY rowid",
+            [id]
+        )?);
         details["journal"] = json!(rows(
             &self.conn,
             "SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data),'source',source) FROM journal WHERE thread_id=?1 ORDER BY id",
@@ -4681,6 +4716,15 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
             )?;
             if has_dream_read {
                 conn.execute("DELETE FROM memory_dream_read WHERE thread_id=?1", [id])?;
+            }
+            // And which brief each of its cards asked about.
+            let has_brief_links: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='brief_links')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_brief_links {
+                conn.execute("DELETE FROM brief_links WHERE thread_id=?1", [id])?;
             }
             let flags = crate::store::row_flags_for_delete(conn, id)?;
             let was_flagged = !flags.is_empty();

@@ -8,6 +8,7 @@ import {
   useState,
   type FocusEvent,
   type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from 'react';
@@ -27,6 +28,27 @@ export interface OutlineHeading {
 
 /** Minimum headings required before the auto-outline rail appears. */
 export const MIN_OUTLINE_HEADINGS = 3;
+
+/** Minimum shell width required before the auto-outline rail is shown. */
+export const OUTLINE_WIDE_MIN_WIDTH = 1020;
+
+/** Default expanded outline rail width in pixels. */
+export const OUTLINE_DEFAULT_WIDTH = 200;
+
+/** Minimum expanded outline rail width in pixels. */
+export const OUTLINE_MIN_WIDTH = 140;
+
+/** Maximum expanded outline rail width in pixels. */
+export const OUTLINE_MAX_WIDTH = 480;
+
+/** Minimum width reserved for document content beside the expanded outline. */
+export const OUTLINE_CONTENT_MIN_WIDTH = 640;
+
+/** Width of the vertical resize divider between the outline and content. */
+export const OUTLINE_DIVIDER_WIDTH = 1;
+
+/** Keyboard step in pixels when adjusting the outline divider with arrow keys. */
+const OUTLINE_KEYBOARD_STEP = 16;
 
 /** Pointer-bridge grace delay before closing the hover outline popover. */
 export const OUTLINE_PREVIEW_HIDE_DELAY_MS = 100;
@@ -198,11 +220,42 @@ function sameHeadings(a: readonly OutlineHeading[], b: readonly OutlineHeading[]
 }
 
 /**
+ * Upper bound for the expanded outline width inside a shell of `shellWidth` px,
+ * keeping at least `OUTLINE_CONTENT_MIN_WIDTH` available for the document body.
+ */
+export function maxOutlineWidth(shellWidth?: number): number {
+  if (!shellWidth || !Number.isFinite(shellWidth) || shellWidth <= 0) {
+    return OUTLINE_MAX_WIDTH;
+  }
+  const available = Math.floor(shellWidth - OUTLINE_CONTENT_MIN_WIDTH - OUTLINE_DIVIDER_WIDTH);
+  return Math.max(OUTLINE_MIN_WIDTH, Math.min(OUTLINE_MAX_WIDTH, available));
+}
+
+/** Clamps a requested expanded outline width to the allowed min/max bounds. */
+export function clampOutlineWidth(width: number, shellWidth?: number): number {
+  const value = Number.isFinite(width) ? width : OUTLINE_DEFAULT_WIDTH;
+  return Math.round(Math.max(OUTLINE_MIN_WIDTH, Math.min(maxOutlineWidth(shellWidth), value)));
+}
+
+/**
  * Whether the outline rail shows, for every document on this device: hiding it
  * in one document hides it in all of them, across thread switches and restarts.
  */
 export const outlineShown = storedPreference('river-pilot-document-outline', (saved) =>
   saved === 'hidden' ? 'hidden' : 'shown',
+);
+
+/**
+ * Preferred width of the expanded outline rail in pixels, shared across every
+ * document on this device. Persisted through the same `storedPreference` store
+ * as `outlineShown`.
+ */
+export const outlineWidth = storedPreference<string>(
+  'river-pilot-document-outline-width',
+  (saved) => {
+    if (saved === null || saved.trim() === '') return String(OUTLINE_DEFAULT_WIDTH);
+    return String(clampOutlineWidth(Number(saved)));
+  },
 );
 
 /**
@@ -222,10 +275,12 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
   const [headings, setHeadings] = useState<OutlineHeading[]>([]);
   const [activeId, setActiveId] = useState<string>('');
   const [wide, setWide] = useState(false);
+  const [maxWidth, setMaxWidth] = useState(OUTLINE_MAX_WIDTH);
   const [previewPhase, setPreviewPhase] = useState<PreviewPhase>('closed');
   const [popoverLayout, setPopoverLayout] = useState<PopoverLayout | null>(null);
   const popoverId = useId();
   const shellRef = useRef<HTMLDivElement>(null);
+  const slotRef = useRef<HTMLDivElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const reopenRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLElement>(null);
@@ -238,10 +293,17 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
   const pointerDownOnReopenRef = useRef(false);
   const pointerDownInPopoverRef = useRef(false);
   const pendingFocusRef = useRef(false);
+  const resizeSessionRef = useRef<{ cancel(): void; clamp(shellWidth: number): void } | undefined>(
+    undefined,
+  );
   const raf = useRef<number>(0);
 
   const isOpen = outlineShown.use() === 'shown';
+  const savedWidth = Number(outlineWidth.use());
+  const effectiveWidth = Math.min(Math.max(OUTLINE_MIN_WIDTH, savedWidth), maxWidth);
+  const effectiveWidthRef = useRef(effectiveWidth);
   const hasOutline = headings.length >= MIN_OUTLINE_HEADINGS;
+  const showDivider = hasOutline && isOpen && wide;
   const canPreview = hasOutline && wide && !isOpen;
 
   const [prevCanPreview, setPrevCanPreview] = useState(canPreview);
@@ -260,6 +322,21 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
   useLayoutEffect(() => {
     previewMountedRef.current = previewMounted;
   }, [previewMounted]);
+
+  useLayoutEffect(() => {
+    effectiveWidthRef.current = effectiveWidth;
+    const shell = shellRef.current;
+    if (!shell || resizeSessionRef.current) return;
+    shell.style.setProperty('--outline-width', `${effectiveWidth}px`);
+  }, [effectiveWidth]);
+
+  useEffect(() => {
+    if (!showDivider) {
+      resizeSessionRef.current?.cancel();
+    }
+  }, [showDivider]);
+
+  useEffect(() => () => resizeSessionRef.current?.cancel(), []);
 
   const clearHideTimer = useCallback(() => {
     if (hideTimerRef.current !== undefined) {
@@ -471,10 +548,17 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
       // Skip hidden tabs (`display: none`) so background tabs neither rerender nor flash on switch,
       // while closing any portaled preview popover that belonged to the hidden tab.
       if (shell.clientWidth === 0 || root.clientWidth === 0) {
+        resizeSessionRef.current?.cancel();
         closePreviewImmediate();
         return;
       }
-      setWide(shell.clientWidth >= 1020);
+      const nextWide = shell.clientWidth >= OUTLINE_WIDE_MIN_WIDTH;
+      setWide(nextWide);
+      if (nextWide) {
+        const nextMax = maxOutlineWidth(shell.clientWidth);
+        setMaxWidth((previous) => (previous === nextMax ? previous : nextMax));
+        resizeSessionRef.current?.clamp(shell.clientWidth);
+      }
       const style = getComputedStyle(root);
       const pad = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
       const available = Math.max(0, root.clientWidth - pad);
@@ -675,6 +759,119 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
     </ol>
   );
 
+  const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    const shell = shellRef.current;
+    const slot = slotRef.current;
+    if (!shell || !slot) return;
+    event.preventDefault();
+    resizeSessionRef.current?.cancel();
+    const handle = event.currentTarget;
+    const pointer = event.pointerId;
+    const startX = event.clientX;
+    const measuredSlot = slot.getBoundingClientRect().width;
+    const startWidth = measuredSlot > 0 ? measuredSlot : effectiveWidth;
+    try {
+      handle.setPointerCapture?.(pointer);
+    } catch {
+      // Synthetic PointerEvents in tests have no active pointer to capture.
+    }
+    const shield = document.createElement('div');
+    shield.className = 'resize-shield';
+    document.body.append(shield);
+    handle.dataset.dragging = '';
+    shell.dataset.outlineResizing = '';
+    let next = clampOutlineWidth(startWidth, shell.clientWidth);
+    let moved = false;
+    let done = false;
+    const clampToShell = (shellWidth: number) => {
+      if (done) return;
+      const clamped = clampOutlineWidth(next, shellWidth);
+      if (clamped === next) return;
+      next = clamped;
+      shell.style.setProperty('--outline-width', `${next}px`);
+      handle.setAttribute('aria-valuenow', String(next));
+    };
+    const drag = (e: PointerEvent) => {
+      if (e.pointerId !== pointer) return;
+      if (!moved && e.clientX === startX) return;
+      const clamped = clampOutlineWidth(startWidth + (e.clientX - startX), shell.clientWidth);
+      if (clamped === next) return;
+      moved = true;
+      next = clamped;
+      shell.style.setProperty('--outline-width', `${next}px`);
+      handle.setAttribute('aria-valuenow', String(next));
+    };
+    const cleanup = (committed: boolean) => {
+      if (done) return;
+      done = true;
+      window.removeEventListener('pointermove', drag);
+      window.removeEventListener('pointerup', endPointer);
+      window.removeEventListener('pointercancel', endPointer);
+      window.removeEventListener('blur', finish);
+      handle.removeEventListener('lostpointercapture', endPointer);
+      delete handle.dataset.dragging;
+      delete shell.dataset.outlineResizing;
+      shield.remove();
+      resizeSessionRef.current = undefined;
+      try {
+        if (handle.hasPointerCapture?.(pointer)) handle.releasePointerCapture?.(pointer);
+      } catch {
+        // Ignore if capture was already released.
+      }
+      if (!committed) {
+        const restored = effectiveWidthRef.current;
+        shell.style.setProperty('--outline-width', `${restored}px`);
+        handle.setAttribute('aria-valuenow', String(restored));
+      }
+    };
+    const finish = () => {
+      if (done) return;
+      const committedWidth = clampOutlineWidth(next, shell.clientWidth);
+      cleanup(true);
+      if (moved) {
+        shell.style.setProperty('--outline-width', `${committedWidth}px`);
+        handle.setAttribute('aria-valuenow', String(committedWidth));
+        outlineWidth.set(String(committedWidth));
+      } else {
+        const reconciled = clampOutlineWidth(effectiveWidthRef.current, shell.clientWidth);
+        shell.style.setProperty('--outline-width', `${reconciled}px`);
+        handle.setAttribute('aria-valuenow', String(reconciled));
+      }
+    };
+    const endPointer = (e: PointerEvent) => {
+      if (e.pointerId === pointer) finish();
+    };
+    resizeSessionRef.current = { cancel: () => cleanup(false), clamp: clampToShell };
+    window.addEventListener('pointermove', drag);
+    window.addEventListener('pointerup', endPointer);
+    window.addEventListener('pointercancel', endPointer);
+    window.addEventListener('blur', finish);
+    handle.addEventListener('lostpointercapture', endPointer);
+  };
+
+  const resetOutlineWidth = () => {
+    resizeSessionRef.current?.cancel();
+    const clamped = clampOutlineWidth(OUTLINE_DEFAULT_WIDTH, shellRef.current?.clientWidth);
+    shellRef.current?.style.setProperty('--outline-width', `${clamped}px`);
+    outlineWidth.set(String(OUTLINE_DEFAULT_WIDTH));
+  };
+
+  const handleDividerKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const shellWidth = shellRef.current?.clientWidth;
+    let target: number;
+    if (event.key === 'ArrowLeft') target = effectiveWidth - OUTLINE_KEYBOARD_STEP;
+    else if (event.key === 'ArrowRight') target = effectiveWidth + OUTLINE_KEYBOARD_STEP;
+    else if (event.key === 'Home') target = OUTLINE_MIN_WIDTH;
+    else if (event.key === 'End') target = maxOutlineWidth(shellWidth);
+    else return;
+    event.preventDefault();
+    const next = clampOutlineWidth(target, shellWidth);
+    if (next === effectiveWidth) return;
+    shellRef.current?.style.setProperty('--outline-width', `${next}px`);
+    outlineWidth.set(String(next));
+  };
+
   const reopenLabel = previewActive ? 'Pin outline open' : 'Show outline';
 
   return (
@@ -685,6 +882,7 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
     >
       {hasOutline && (
         <div
+          ref={slotRef}
           className="document-outline-slot"
           data-open={isOpen ? 'true' : 'false'}
           data-find-skip=""
@@ -787,6 +985,23 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
             </div>
           )}
         </div>
+      )}
+      {showDivider && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize outline"
+          aria-valuemin={OUTLINE_MIN_WIDTH}
+          aria-valuemax={maxWidth}
+          aria-valuenow={effectiveWidth}
+          title="Drag to resize · double-click to reset"
+          tabIndex={0}
+          className="document-outline-divider"
+          data-find-skip=""
+          onPointerDown={startResize}
+          onDoubleClick={resetOutlineWidth}
+          onKeyDown={handleDividerKeyDown}
+        />
       )}
       {previewMounted &&
         popoverLayout &&

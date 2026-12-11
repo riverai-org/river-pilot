@@ -7,17 +7,18 @@ description: Make this River Pilot thread persistent so it never idles, or stop 
 
 Call `persist` with `{ "enabled": true }` to make this thread persistent, or
 `{ "enabled": false }` to stop. Add `tick_minutes` to change the safety-net
-interval from its default of 60 minutes. The tool acts only on this thread.
+interval from its default of 60 minutes, and `tick_backoff_max_minutes` to
+change how far quiet ticks back off. The tool acts only on this thread.
 
 A persistent thread is never idle. Events are the hot path: a user message,
 an answer, or a peer event wakes it at once and clears the armed tick. The
 tick is the safety net: when nothing woke the thread for the whole interval,
 plus a fixed per-thread delay of up to 10 minutes that keeps threads from
 ticking together, River Pilot starts a turn with a tick prompt. Each idle re-arms
-the tick. Consecutive silent ticks with no tool calls back off exponentially
-(doubling up to 8 hours when `tick_minutes` is at least 60; shorter explicit
-intervals stay fixed), resetting immediately to `tick_minutes` on any event,
-human message, tool call, or reply.
+the tick. Consecutive silent ticks with no tool calls double the interval up
+to `tick_backoff_max_minutes` (default 480; 0 turns backoff off), resetting
+immediately to `tick_minutes` on any event, human message, tool call, or
+reply.
 
 The contract for every turn, tick or event:
 
