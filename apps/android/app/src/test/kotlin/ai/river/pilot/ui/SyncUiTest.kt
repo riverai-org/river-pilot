@@ -1,0 +1,599 @@
+package ai.river.pilot.ui
+
+import ai.river.pilot.AppModel
+import ai.river.pilot.PairingPreferences
+import ai.river.pilot.kit.Capabilities
+import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.DirectPairing
+import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.PairingConnectionStatus
+import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.RelayClient
+import ai.river.pilot.kit.RiverPilotAddress
+import ai.river.pilot.kit.RiverPilotJson
+import ai.river.pilot.kit.RiverPilotThread
+import ai.river.pilot.kit.SidebarThread
+import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.WebSocketConnection
+import android.app.Application
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
+class SyncUiTest {
+    @get:Rule val compose = createComposeRule()
+    private val models = mutableListOf<AppModel>()
+    private val app
+        get() = RuntimeEnvironment.getApplication() as Application
+
+    private val vmId = "b38929d5-fe84-478d-b119-971680a759c5"
+    private val epVm =
+        RiverPilotAddress.Iroh(
+            "b".repeat(64),
+            listOf("https://relay.example/"),
+            Lookup.Public,
+            listOf("192.0.2.2:7842"),
+        )
+    private val vmPairing = DirectPairing(null, epVm, vmId, "Build VM", "dev-vm")
+
+    @After
+    fun tearDown() {
+        runBlocking { for (model in models) model.close() }
+        models.clear()
+    }
+
+    private fun track(model: AppModel): AppModel = model.also { models.add(it) }
+
+    private fun settled(check: () -> Boolean) =
+        compose.waitUntil(10_000) {
+            ShadowLooper.idleMainLooper()
+            check()
+        }
+
+    private fun scriptedSocket(
+        hostId: String,
+        hostName: String,
+        announceHost: Boolean = true,
+        snapshotGate: CompletableDeferred<Snapshot?>? = null,
+        snapshot: Snapshot? = null,
+        snapshotError: String? = null,
+    ): WebSocketConnection =
+        object : WebSocketConnection {
+            val incoming = Channel<String>(Channel.UNLIMITED)
+
+            init {
+                if (announceHost) {
+                    val hostsFrame = buildJsonObject {
+                        put("type", "hosts")
+                        putJsonArray("hosts") {
+                            add(
+                                buildJsonObject {
+                                    put("id", hostId)
+                                    put("name", hostName)
+                                    put("protocol", 1)
+                                    put("version", "1.0")
+                                }
+                            )
+                        }
+                    }
+                    incoming.trySend(hostsFrame.toString())
+                }
+            }
+
+            override suspend fun send(text: String) {
+                val frame = RiverPilotJson.parseToJsonElement(text).jsonObject
+                if (frame["type"]?.jsonPrimitive?.content != "call") return
+                val id = frame["id"]?.jsonPrimitive?.long ?: return
+                val call = frame["call"]?.jsonPrimitive?.content ?: return
+                if (call == "snapshot") {
+                    if (snapshotError != null) {
+                        val err = buildJsonObject {
+                            put("type", "error")
+                            put("host", hostId)
+                            put("id", id)
+                            put("error", snapshotError)
+                        }
+                        incoming.trySend(err.toString())
+                        return
+                    }
+                    val resolved =
+                        if (snapshotGate != null) {
+                            snapshotGate.await() ?: return
+                        } else {
+                            snapshot ?: return
+                        }
+                    val reply = buildJsonObject {
+                        put("type", "result")
+                        put("host", hostId)
+                        put("id", id)
+                        put(
+                            "result",
+                            RiverPilotJson.parseToJsonElement(
+                                RiverPilotJson.encodeToString(resolved)
+                            ),
+                        )
+                    }
+                    incoming.trySend(reply.toString())
+                } else {
+                    val reply = buildJsonObject {
+                        put("type", "result")
+                        put("host", hostId)
+                        put("id", id)
+                        put("result", buildJsonObject {})
+                    }
+                    incoming.trySend(reply.toString())
+                }
+            }
+
+            override suspend fun receive(): String = incoming.receive()
+
+            override suspend fun ping() = Unit
+
+            override fun close() {
+                incoming.close()
+            }
+
+            override val keepsItselfAlive: Boolean
+                get() = true
+        }
+
+    private fun relayWithSocket(socket: WebSocketConnection): RelayClient =
+        RelayClient(
+            url = "wss://fixture.invalid/client",
+            opener = { socket },
+            dispatcher = Dispatchers.Default,
+        )
+
+    private fun snapshotWithThread(id: String, title: String): Snapshot =
+        Snapshot(
+            threads =
+                listOf(
+                    RiverPilotThread(
+                        id = id,
+                        title = title,
+                        cwd = "/work",
+                        model = "m",
+                        placement = Placement.Active,
+                        position = 0,
+                        status = ThreadStatus.Idle,
+                        unread = false,
+                    )
+                ),
+            items = emptyList(),
+            queued = emptyList(),
+            alerts = emptyMap(),
+            capabilities = Capabilities(sidebarOrder = true),
+            sidebarThreads =
+                listOf(
+                    SidebarThread(
+                        id = id,
+                        host = vmId,
+                        title = title,
+                        placement = Placement.Active,
+                        position = 0,
+                        status = ThreadStatus.Idle,
+                        unread = false,
+                    )
+                ),
+        )
+
+    @Test
+    fun connectionStatusStaysSyncingPastEightSecondsWhileOpenAndActivelySyncing() {
+        PairingPreferences(app).saveAll(listOf(vmPairing))
+        val neverFinishes = CompletableDeferred<Snapshot?>()
+        val model =
+            track(
+                AppModel(
+                    app,
+                    relayClient =
+                        relayWithSocket(
+                            scriptedSocket(vmId, "Build VM", snapshotGate = neverFinishes)
+                        ),
+                )
+            )
+        val clock = AtomicLong(100_000L)
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent {
+            RiverPilotTheme {
+                ConnectionStatus(
+                    model = model,
+                    hostId = vmId,
+                    onSettings = {},
+                    showHost = true,
+                    nowMillis = clock::get,
+                )
+            }
+        }
+
+        settled {
+            model.store.host(vmId)?.let { it.online && it.syncing && it.snapshot == null } == true
+        }
+        clock.set(120_000L)
+        compose.mainClock.advanceTimeBy(15_000L)
+        compose.waitForIdle()
+
+        val node = compose.onNodeWithTag("settings").fetchSemanticsNode()
+        assertEquals("Syncing", node.config[SemanticsProperties.StateDescription])
+        compose.onNodeWithText("Offline", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun connectionStatusShowsOfflinePastEightSecondsWhenUnreachableNonOpenOrErrored() {
+        // Pure reachability contract checks across all unreachable conditions.
+        val syncingHost =
+            HostState(
+                vmId,
+                "Build VM",
+                online = true,
+                lastSeen = 0L,
+                snapshot = null,
+                syncing = true,
+            )
+        assertTrue(isHostReachable(syncingHost, ConnectionState.Open))
+        assertFalse(isHostConnected(syncingHost, ConnectionState.Open))
+        assertFalse(isHostReachable(syncingHost, ConnectionState.Connecting))
+        assertFalse(isHostReachable(syncingHost, ConnectionState.Offline("dropped")))
+        assertFalse(
+            isHostReachable(
+                syncingHost,
+                ConnectionState.Open,
+                pairingStatuses = mapOf(vmId to PairingConnectionStatus(ConnectionState.Offline("down"))),
+            )
+        )
+        assertFalse(isHostReachable(syncingHost.copy(online = false), ConnectionState.Open))
+        assertFalse(isHostReachable(syncingHost.copy(error = "failed"), ConnectionState.Open))
+        assertFalse(isHostReachable(syncingHost.copy(syncing = false), ConnectionState.Open))
+
+        // Errored snapshot on an open connection flips to Offline after 8s.
+        PairingPreferences(app).saveAll(listOf(vmPairing))
+        val errored =
+            track(
+                AppModel(
+                    app,
+                    relayClient =
+                        relayWithSocket(
+                            scriptedSocket(vmId, "Build VM", snapshotError = "daemon database busy")
+                        ),
+                )
+            )
+        val clock = AtomicLong(100_000L)
+        compose.runOnUiThread { errored.store.start() }
+        compose.setContent {
+            RiverPilotTheme {
+                ConnectionStatus(
+                    model = errored,
+                    hostId = vmId,
+                    onSettings = {},
+                    showHost = true,
+                    nowMillis = clock::get,
+                )
+            }
+        }
+
+        settled { errored.store.host(vmId)?.error != null }
+        clock.set(120_000L)
+        compose.mainClock.advanceTimeBy(2_000L)
+        compose.waitForIdle()
+
+        val node = compose.onNodeWithTag("settings").fetchSemanticsNode()
+        assertEquals("Offline", node.config[SemanticsProperties.StateDescription])
+    }
+
+    @Test
+    fun connectionStatusShowsOfflinePastEightSecondsWhenHostIsNotOnline() {
+        PairingPreferences(app).saveAll(listOf(vmPairing))
+        val model =
+            track(
+                AppModel(
+                    app,
+                    relayClient =
+                        relayWithSocket(scriptedSocket(vmId, "Build VM", announceHost = false)),
+                )
+            )
+        val clock = AtomicLong(100_000L)
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent {
+            RiverPilotTheme {
+                ConnectionStatus(
+                    model = model,
+                    hostId = vmId,
+                    onSettings = {},
+                    showHost = true,
+                    nowMillis = clock::get,
+                )
+            }
+        }
+
+        settled { model.store.connection.value == ConnectionState.Open }
+        clock.set(120_000L)
+        compose.mainClock.advanceTimeBy(2_000L)
+        compose.waitForIdle()
+
+        val node = compose.onNodeWithTag("settings").fetchSemanticsNode()
+        assertEquals("Offline", node.config[SemanticsProperties.StateDescription])
+    }
+
+    @Test
+    fun emptyStateNeverShowsNoThreadsWithoutSyncedSnapshotAndSuppressesDuplicateSyncBanner() {
+        // Pure resolver checks across connecting, offline, syncing, errored, and synced empty.
+        assertEquals(
+            ThreadListEmptyState.Connecting,
+            resolveThreadListEmptyState(
+                host = null,
+                connection = ConnectionState.Connecting,
+                hasPairings = true,
+                fallbackHostId = vmId,
+            ),
+        )
+        assertEquals(
+            ThreadListEmptyState.Offline(retryHostId = vmId),
+            resolveThreadListEmptyState(
+                host = null,
+                connection = ConnectionState.Offline("unreachable"),
+                hasPairings = true,
+                fallbackHostId = vmId,
+            ),
+        )
+        val connectingHost =
+            HostState(vmId, "Build VM", online = false, lastSeen = 0L, snapshot = null)
+        assertEquals(
+            ThreadListEmptyState.Connecting,
+            resolveThreadListEmptyState(
+                connectingHost,
+                ConnectionState.Connecting,
+                hasPairings = true,
+            ),
+        )
+        assertEquals(
+            ThreadListEmptyState.Offline(retryHostId = vmId),
+            resolveThreadListEmptyState(
+                connectingHost,
+                ConnectionState.Offline("lost"),
+                hasPairings = true,
+            ),
+        )
+        val syncingHost =
+            HostState(
+                vmId,
+                "Build VM",
+                online = true,
+                lastSeen = 0L,
+                snapshot = null,
+                syncing = true,
+            )
+        assertEquals(
+            ThreadListEmptyState.Syncing,
+            resolveThreadListEmptyState(syncingHost, ConnectionState.Open, hasPairings = true),
+        )
+        val erroredHost =
+            HostState(
+                vmId,
+                "Build VM",
+                online = true,
+                lastSeen = 0L,
+                snapshot = null,
+                error = "boom",
+            )
+        assertEquals(
+            ThreadListEmptyState.Unavailable(retryHostId = vmId),
+            resolveThreadListEmptyState(erroredHost, ConnectionState.Open, hasPairings = true),
+        )
+        val syncedEmptyHost =
+            HostState(
+                vmId,
+                "Build VM",
+                online = true,
+                lastSeen = 0L,
+                snapshot = Snapshot(emptyList(), emptyList(), emptyList(), emptyMap()),
+                syncGeneration = 1,
+                syncing = false,
+            )
+        assertEquals(
+            ThreadListEmptyState.Empty,
+            resolveThreadListEmptyState(syncedEmptyHost, ConnectionState.Open, hasPairings = true),
+        )
+
+        // Banner is suppressed while empty state is already Syncing or Connecting, and shown over
+        // cached rows.
+        assertNull(
+            resolveSyncBannerState(
+                syncingHost,
+                ConnectionState.Open,
+                emptyMap(),
+                hasRows = false,
+                emptyState = ThreadListEmptyState.Syncing,
+            )
+        )
+        assertNull(
+            resolveSyncBannerState(
+                connectingHost,
+                ConnectionState.Connecting,
+                emptyMap(),
+                hasRows = false,
+                emptyState = ThreadListEmptyState.Connecting,
+            )
+        )
+        assertEquals(
+            SyncBannerState.Syncing,
+            resolveSyncBannerState(
+                syncingHost,
+                ConnectionState.Open,
+                emptyMap(),
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Syncing,
+            ),
+        )
+        assertEquals(
+            SyncBannerState.Connecting,
+            resolveSyncBannerState(
+                connectingHost,
+                ConnectionState.Connecting,
+                emptyMap(),
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Connecting,
+            ),
+        )
+        assertEquals(
+            SyncBannerState.SyncError(vmId),
+            resolveSyncBannerState(
+                erroredHost,
+                ConnectionState.Open,
+                emptyMap(),
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Unavailable(vmId),
+            ),
+        )
+
+        // End-to-end UI check: while open & syncing with snapshot == null, shows only the empty
+        // state "Syncing threads…" (NO duplicate sync-banner and NO "No threads"); once synced with
+        // 0 threads, shows "No threads".
+        PairingPreferences(app).saveAll(listOf(vmPairing))
+        val gate = CompletableDeferred<Snapshot?>()
+        val model =
+            track(
+                AppModel(
+                    app,
+                    relayClient =
+                        relayWithSocket(scriptedSocket(vmId, "Build VM", snapshotGate = gate)),
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+
+        settled { model.store.host(vmId)?.syncing == true }
+        compose.waitForIdle()
+        compose.onNodeWithTag("threads-loading").assertIsDisplayed()
+        compose.onNodeWithText("Syncing threads…").assertIsDisplayed()
+        compose.onNodeWithTag("sync-banner").assertDoesNotExist()
+        compose.onNodeWithText("No threads").assertDoesNotExist()
+        compose.onNodeWithTag("threads-empty").assertDoesNotExist()
+
+        gate.complete(Snapshot(emptyList(), emptyList(), emptyList(), emptyMap()))
+        settled { model.store.host(vmId)?.hasCurrentSnapshot == true }
+        compose.waitForIdle()
+        compose.onNodeWithTag("threads-empty").assertIsDisplayed()
+        compose.onNodeWithText("No threads").assertIsDisplayed()
+        compose.onNodeWithTag("sync-banner").assertDoesNotExist()
+    }
+
+    @Test
+    fun cachedThreadsRenderImmediatelyWithSyncBannerWhileSyncingAndClearWhenSynced() {
+        PairingPreferences(app).saveAll(listOf(vmPairing))
+        val cachedSnapshot = snapshotWithThread("t-cached", "Cached VM task")
+        val first =
+            track(
+                AppModel(
+                    app,
+                    relayClient =
+                        relayWithSocket(scriptedSocket(vmId, "Build VM", snapshot = cachedSnapshot)),
+                )
+            )
+        compose.runOnUiThread { first.store.start() }
+        settled { first.store.host(vmId)?.hasCurrentSnapshot == true }
+        val storageRoot = File(app.noBackupFilesDir, "river-pilot-mobile")
+        settled {
+            ShadowLooper.idleMainLooper(600, TimeUnit.MILLISECONDS)
+            storageRoot.walkTopDown().any {
+                it.isFile && it.parentFile?.name == "sidebar" && it.length() > 0L
+            }
+        }
+
+        // Session 2 holds the live snapshot in flight: cached thread AND Syncing banner show
+        // together immediately.
+        val gate = CompletableDeferred<Snapshot?>()
+        val second =
+            track(
+                AppModel(
+                    app,
+                    relayClient =
+                        relayWithSocket(scriptedSocket(vmId, "Build VM", snapshotGate = gate)),
+                )
+            )
+        compose.runOnUiThread { second.store.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(second) } }
+
+        settled {
+            second.store.host(vmId)?.let { it.online && it.syncing && it.snapshot != null } == true
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Cached VM task").assertIsDisplayed()
+        compose.onNodeWithTag("sync-banner").assertIsDisplayed()
+        compose.onNodeWithText("Syncing…").assertIsDisplayed()
+        compose.onNodeWithTag("threads-empty").assertDoesNotExist()
+
+        gate.complete(snapshotWithThread("t-live", "Live VM task"))
+        settled { second.store.host(vmId)?.hasCurrentSnapshot == true }
+        compose.waitForIdle()
+        compose.onNodeWithText("Live VM task").assertIsDisplayed()
+        compose.onNodeWithTag("sync-banner").assertDoesNotExist()
+    }
+
+    @Test
+    fun offlineDirectPairingWithOpenProxyRouteStaysSyncingNotOffline() {
+        val syncingHost =
+            HostState(id = vmId, name = "Build VM", online = true, lastSeen = 0L, syncing = true)
+        val offlineDirect =
+            mapOf(vmId to PairingConnectionStatus(ConnectionState.Offline("Direct unreachable")))
+        val openProxy = mapOf(vmId to ConnectionState.Open)
+
+        assertTrue(
+            "open proxy route must keep host reachable when direct pairing is offline",
+            isHostReachable(syncingHost, ConnectionState.Open, openProxy, offlineDirect),
+        )
+        assertFalse(isHostConnected(syncingHost, ConnectionState.Open, openProxy, offlineDirect))
+        assertEquals(
+            ThreadListEmptyState.Syncing,
+            resolveThreadListEmptyState(
+                host = syncingHost,
+                connection = ConnectionState.Open,
+                hostConnections = openProxy,
+                pairingStatuses = offlineDirect,
+                hasPairings = true,
+                fallbackHostId = vmId,
+            ),
+        )
+        assertEquals(
+            SyncBannerState.Syncing,
+            resolveSyncBannerState(
+                host = syncingHost,
+                connection = ConnectionState.Open,
+                hostConnections = openProxy,
+                pairingStatuses = offlineDirect,
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Empty,
+            ),
+        )
+    }
+}

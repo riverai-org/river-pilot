@@ -10,6 +10,11 @@
 //! fails to boot, or is not booted in time, has its whole group killed; one that boots is left
 //! running past the call and reaped when it exits.
 
+pub(crate) mod a11y;
+#[cfg(test)]
+mod a11y_tests;
+pub(crate) mod a11y_tree;
+pub(crate) mod adb_client;
 pub(crate) mod grpc;
 mod jwk;
 pub(crate) mod session;
@@ -638,6 +643,20 @@ fn drain_until_told(mut pipe: std::io::PipeReader, sink: &OutputTail, mut told: 
 pub(crate) fn boot_instance(udid: &str) -> std::result::Result<String, String> {
     let running = resolve_running(udid, &Cancel::default()).map_err(|error| error.to_string())?;
     Ok(format!("android-pid:{}", running.pid))
+}
+
+/// Resolves the live `HelperTarget` (`adb` + `emulator-<digits>` serial) for `udid` when booted,
+/// allowing `release_a11y` and consent revocation to release helpers started by sibling processes.
+pub(crate) fn try_resolve_helper_target(udid: &str, cancel: &Cancel) -> Option<a11y::HelperTarget> {
+    let host = Host::from_env().ok()?;
+    let running = resolve_running_on(&host, udid, cancel).ok()?;
+    a11y::HelperTarget::with_sdk_and_serial(
+        udid,
+        &running.serial,
+        Some(running.pid),
+        Some(host.sdk),
+    )
+    .ok()
 }
 
 /// Cleanly shuts down the running Android emulator for `udid`.

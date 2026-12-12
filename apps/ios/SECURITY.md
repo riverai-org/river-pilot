@@ -231,9 +231,11 @@ a real device before release.
 
 ## The cache on disk
 
-The app keeps one cache file per host, `Library/Caches/river-pilot-sync/<host id>.sqlite`
-(`TurnCache`, the `river-pilot-sync` crate), so a thread opened before shows at
-once and with no connection. Whole transcripts stay in memory only.
+The app keeps per-host cache files under `Library/Application Support/river-pilot-sync/`:
+`<host id>.sidebar.json` for the thread list and `<host id>.sqlite` (`TurnCache`,
+the `river-pilot-sync` crate) for cached turns, so a launch lists threads and
+shows previously opened threads at once with no connection. Whole transcripts
+stay in memory only.
 
 - **What it holds:** the host's thread list rows (title, placement, status,
   and the first 160 bytes of the newest message), and the newest 3 turns of
@@ -241,22 +243,34 @@ once and with no connection. Whole transcripts stay in memory only.
   and a one-line summary of each run of tool calls, with no tool output.
   Every string is cut to 1 KiB.
 - **The list as last shown:** `<host id>.sidebar.json` beside it holds the
-  host's name and, for each thread the host's sidebar showed, its title,
-  placement, position, warp, parent, status and unread flag, with the warps'
-  names and colours, so a launch lists threads before it connects.
+  host's name and, for each thread the host's sidebar showed (or each
+  non-retired thread on older daemons), its title, placement, position, warp,
+  parent, status and unread flag, with the warps' names and colours, so a
+  launch lists threads before it connects.
 - **Size:** the open hosts' files share 1 GiB of rows. Settings → Cache shows
-  the folder's size on disk; **Clear cache** deletes every file in it and
-  empties the open hosts' files through their connections, which then read
-  the hosts' rows again. Nothing on the hosts changes.
-- **Backups:** none. `Library/Caches` is in no iCloud or device backup, and
-  iOS may delete it when storage runs low.
-- **Protection:** `completeUntilFirstUserAuthentication`, set on the folder
-  in `AppModel.protect` and inherited by every file made in it: unreadable
-  from a restart until the first unlock, readable after it, locked or not.
+  the folder's size on disk; **Clear cache** deletes every file in it (and any
+  leftover legacy `Library/Caches/river-pilot-sync` folder) and empties the
+  open hosts' files through their connections, which then read the hosts' rows
+  again. Nothing on the hosts changes.
+- **Backups and durability:** none. The folder is marked
+  `isExcludedFromBackup = true` so it stays out of iCloud and device backups,
+  while `Application Support` is not purged by iOS under storage pressure and
+  persists until **Clear cache** or forgetting the computer.
+- **Protection:** `FileProtectionType.completeUntilFirstUserAuthentication`,
+  set on the folder in `SavedSidebar.prepareDirectory` and inherited by every
+  file made in it: unreadable from a restart until the first unlock, readable
+  after it, locked or not.
+- **Legacy migration:** on launch, if `Library/Caches/river-pilot-sync` exists
+  and `Library/Application Support/river-pilot-sync` does not, the folder is
+  moved in one atomic rename; if the rename fails or both folders exist (such as
+  after a rollback and re-upgrade), both cache folders are deleted best-effort
+  so the cache refills cleanly on the next snapshot without mixing histories.
 - **What that changes:** a stolen unlocked phone already reads every thread
   through the app. A locked phone that has been unlocked since its last
   restart now also holds these rows at rest.
-- **A host without the `sync` and `turns` capabilities** gets no file.
+- **Capabilities:** `<host id>.sidebar.json` is saved for every host regardless
+  of capabilities; a host without the `sync` and `turns` capabilities gets no
+  `<host id>.sqlite` file.
 
 ## The outbox on disk
 

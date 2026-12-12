@@ -1,5 +1,6 @@
 import { Effect, EffectState, getCurrentWindow } from '@tauri-apps/api/window';
 import { wearSortie } from './sortie/wear';
+import { planBuildColors } from './themeContrast';
 import { THEME_VARIABLES } from './userTheme';
 import { forgetUserTheme, keepUserTheme, onUserThemes, userTheme } from './userThemes';
 
@@ -69,17 +70,31 @@ const mode = () => (document.documentElement.dataset.theme === 'dark' ? 'dark' :
 let worn: ThemeChoice | undefined;
 let watching = false;
 
+const PLAN_BUILD_VARIABLES = ['plan-build-bg', 'plan-build-hover', 'plan-build-ink'] as const;
+
 /**
  * A user's theme has no block in the stylesheet: its colours for the mode
  * showing are set on the root, each a variable from `THEME_VARIABLES` and a
- * hex `readUserTheme` wrote. What it leaves out stays River Pilot's.
+ * hex `readUserTheme` wrote. What it leaves out stays River Pilot's. When a
+ * user theme overrides `warning`, `.plan-build` gets contrast-safe ink and
+ * hover colours derived from that warning colour so bright light warnings and
+ * dark warnings stay readable.
  */
 function wearColors(choice: ThemeChoice) {
   const { style } = document.documentElement;
-  const colors = chosenUserTheme(choice)?.[mode()] ?? {};
+  const activeMode = mode();
+  const colors = chosenUserTheme(choice)?.[activeMode] ?? {};
   for (const variable of THEME_VARIABLES)
     if (variable in colors) style.setProperty(`--${variable}`, colors[variable]);
     else style.removeProperty(`--${variable}`);
+  if ('warning' in colors) {
+    const build = planBuildColors(colors.warning, activeMode);
+    style.setProperty('--plan-build-bg', build.bg);
+    style.setProperty('--plan-build-hover', build.hover);
+    style.setProperty('--plan-build-ink', build.ink);
+  } else {
+    for (const variable of PLAN_BUILD_VARIABLES) style.removeProperty(`--${variable}`);
+  }
 }
 
 /**

@@ -585,7 +585,47 @@ fn the_simulator_is_offered_only_where_simulators_run() {
     // Its actions are one object, tagged by `action`.
     let tap: crate::simulator::tool::Operation =
         serde_json::from_value(json!({"action": "tap", "udid": "U", "x": 10.5, "y": 20})).unwrap();
-    assert!(matches!(tap, crate::simulator::tool::Operation::Tap { x, .. } if x == 10.5));
+    assert!(matches!(tap, crate::simulator::tool::Operation::Tap { x: Some(x), .. } if x == 10.5));
+    let inspect: crate::simulator::tool::Operation = serde_json::from_value(json!({
+        "action": "inspect",
+        "udid": "android:Pixel_10",
+        "interactive_only": true,
+        "diff": true
+    }))
+    .unwrap();
+    assert!(matches!(
+        inspect,
+        crate::simulator::tool::Operation::Inspect {
+            interactive_only: Some(true),
+            diff: Some(true),
+            ..
+        }
+    ));
+    let release_a11y: crate::simulator::tool::Operation = serde_json::from_value(json!({
+        "action": "release_a11y",
+        "udid": "android:Pixel_10"
+    }))
+    .unwrap();
+    assert!(matches!(
+        release_a11y,
+        crate::simulator::tool::Operation::ReleaseA11y { .. }
+    ));
+    let selector_tap: crate::simulator::tool::Operation = serde_json::from_value(json!({
+        "action": "tap",
+        "udid": "android:Pixel_10",
+        "ref_id": "@e4",
+        "if_interaction": "v1:0123456789abcdef"
+    }))
+    .unwrap();
+    assert!(matches!(
+        selector_tap,
+        crate::simulator::tool::Operation::Tap {
+            x: None,
+            y: None,
+            ref_id: Some(ref r),
+            ..
+        } if r == "@e4"
+    ));
     assert!(
         serde_json::from_value::<crate::simulator::tool::Operation>(
             json!({"action": "key", "udid": "U", "key": "return"})

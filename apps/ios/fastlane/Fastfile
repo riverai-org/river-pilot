@@ -54,7 +54,7 @@ platform :ios do
   desc "Build River Pilot, sign it with the match App Store profile, upload it to TestFlight, and add it to the groups IOS_TESTFLIGHT_GROUPS names"
   lane :testflight do
     api_key = app_store_api_key
-    app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+    app = find_app!
     report_testflight(app)
 
     version = get_version_number(xcodeproj: "RiverPilot.xcodeproj", target: "RiverPilot")
@@ -142,7 +142,7 @@ platform :ios do
   desc "Bring a build already on TestFlight to the groups IOS_TESTFLIGHT_GROUPS names, as testflight does after its upload"
   lane :distribute do |options|
     app_store_api_key
-    app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+    app = find_app!
     number = options[:build].to_s.strip
     UI.user_error!("Name the build by its number: fastlane ios distribute build:<number>") unless number.match?(/\A\d+\z/)
     found = app.get_builds(filter: { version: number }, includes: "buildBetaDetail,preReleaseVersion", limit: 200)
@@ -351,6 +351,17 @@ def match_options(api_key, readonly:, force:)
     options[:keychain_password] = ENV["IOS_SIGNING_KEYCHAIN_PASSWORD"].to_s
   end
   options
+end
+
+def find_app!
+  app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+  return app unless app.nil?
+
+  UI.user_error!(
+    "App Store Connect has no app record for #{APP_IDENTIFIER} on the API key's team. " \
+    "The API cannot create apps: a maintainer must create it in App Store Connect " \
+    "(Apps -> New App -> iOS, bundle ID #{APP_IDENTIFIER}, SKU river-pilot-ios) before TestFlight can run."
+  )
 end
 
 def required_env(name)

@@ -1,8 +1,11 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.R
 import ai.river.pilot.kit.Action
 import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadRow
@@ -14,6 +17,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -46,6 +50,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -84,12 +89,15 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -112,11 +120,120 @@ fun Refreshable(onRefresh: () -> Unit, content: @Composable () -> Unit) {
     PullToRefreshBox(isRefreshing = false, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) { content() }
 }
 
+internal sealed interface SyncBannerState {
+    val isBusy: Boolean get() = this !is SyncError
+    data object Syncing : SyncBannerState
+    data object Connecting : SyncBannerState
+    data class SyncError(val hostId: String) : SyncBannerState
+}
+
+internal sealed interface ThreadListEmptyState {
+    data object Syncing : ThreadListEmptyState
+    data object Connecting : ThreadListEmptyState
+    data class Unavailable(val retryHostId: String?) : ThreadListEmptyState
+    data class Offline(val retryHostId: String?) : ThreadListEmptyState
+    data object Empty : ThreadListEmptyState
+}
+
+/** Never claims "No threads" while the host has no snapshot and is connecting, syncing, or offline. */
+internal fun resolveThreadListEmptyState(
+    host: HostState?,
+    connection: ConnectionState,
+    hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
+    hasPairings: Boolean = false,
+    fallbackHostId: String? = null,
+): ThreadListEmptyState {
+    if (host == null) {
+        val state =
+            fallbackHostId?.let { effectiveHostConnection(it, connection, hostConnections, pairingStatuses) }
+                ?: connection
+        return when {
+            state == ConnectionState.Connecting -> ThreadListEmptyState.Connecting
+            hasPairings || state is ConnectionState.Offline -> ThreadListEmptyState.Offline(fallbackHostId)
+            else -> ThreadListEmptyState.Empty
+        }
+    }
+    val state = effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses)
+    return when {
+        state == ConnectionState.Open && host.online && host.error == null && (host.syncing || host.snapshot == null) ->
+            ThreadListEmptyState.Syncing
+        host.snapshot == null && host.error == null && state == ConnectionState.Connecting ->
+            ThreadListEmptyState.Connecting
+        host.error != null -> ThreadListEmptyState.Unavailable(host.id)
+        host.snapshot == null -> ThreadListEmptyState.Offline(host.id)
+        else -> ThreadListEmptyState.Empty
+    }
+}
+
+/** Resolves the top sync banner, suppressing it when the empty state already shows sync/connect status. */
+internal fun resolveSyncBannerState(
+    host: HostState?,
+    connection: ConnectionState,
+    hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
+    hasRows: Boolean,
+    emptyState: ThreadListEmptyState,
+): SyncBannerState? {
+    if (host == null || (!hasRows && emptyState != ThreadListEmptyState.Empty)) return null
+    val state = effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses)
+    return when {
+        state == ConnectionState.Open && host.online && host.error == null && (host.syncing || host.snapshot == null) ->
+            SyncBannerState.Syncing
+        !host.online && host.error == null && state == ConnectionState.Connecting -> SyncBannerState.Connecting
+        host.error != null -> SyncBannerState.SyncError(host.id)
+        else -> null
+    }
+}
+
+@Composable
+internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String) -> Unit)? = null) {
+    val text = stringResource(when (state) {
+        SyncBannerState.Syncing -> R.string.sync_banner_syncing
+        SyncBannerState.Connecting -> R.string.sync_banner_connecting
+        is SyncBannerState.SyncError -> R.string.sync_banner_error
+    })
+    val isError = state is SyncBannerState.SyncError
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).testTag("sync-banner")
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        color = RiverPilotPalette.card,
+        contentColor = if (isError) MaterialTheme.colorScheme.error else RiverPilotPalette.primaryText,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.5.dp, RiverPilotPalette.border),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (state.isBusy) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = RiverPilotPalette.ink)
+            }
+            Text(
+                text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = if (isError) MaterialTheme.colorScheme.error else RiverPilotPalette.muted,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (state is SyncBannerState.SyncError && onRetry != null) {
+                TextButton(onClick = { onRetry(state.hostId) }, modifier = Modifier.testTag("sync-banner-retry")) {
+                    Text("Retry")
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRow>, waitingCount: Int, bottomClearance: Dp, onHeaderScrolled: (Boolean) -> Unit) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val selected = model.orderingHost
     val host = if (selected.isEmpty()) hosts.minByOrNull { it.id } else hosts.firstOrNull { it.id == selected }
+    val fallbackHostId =
+        selected.takeIf { it.isNotEmpty() && model.pairingFor(it) != null }
+            ?: model.pairings.firstOrNull()?.hostId
     val sections = remember(hosts, host?.id, placement) { host?.let { ThreadTriage.sections(hosts, it.id, placement) }.orEmpty() }
     val chief = remember(fleet, host?.id) { ThreadTriage.chief(fleet, host?.id) }
     val needsOnly = model.sidebarNeedsYou
@@ -128,17 +245,27 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
         sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, needsOnly) }
     }
     val connection by model.store.connection.collectAsStateWithLifecycle()
+    val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val owners = remember(hosts) { hosts.associateBy { it.id } }
     val scope = rememberCoroutineScope()
     val editable = host?.snapshot?.capabilities?.warpEdits == true
     val counts = remember(sections) { sections.flatMap { it.rows }.groupingBy { it.overviewState }.eachCount() }
     val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
     val needsCount = counts.getOrDefault(OverviewState.NeedsYou, 0) + counts.getOrDefault(OverviewState.Stopped, 0)
+    val emptyState = remember(host, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId) {
+        resolveThreadListEmptyState(host, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId)
+    }
+    val syncBanner = remember(host, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState) {
+        resolveSyncBannerState(host, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
+    }
     Refreshable(onRefresh = { model.store.resync(host?.id) }) {
         LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), state = rememberRootListState(onHeaderScrolled), contentPadding = PaddingValues(bottom = bottomClearance)) {
             item(key = "overview") {
                 ThreadOverview(placement, counts)
                 Column(Modifier.padding(horizontal = listInset)) {
+                    if (syncBanner != null) {
+                        ThreadListSyncBanner(syncBanner) { retryId -> model.store.resync(retryId) }
+                    }
                     if (placement == Placement.Active && chief != null) {
                         ChiefCard(chief, waitingCount, onClick = { model.open(chief.key) })
                         Spacer(Modifier.height(10.dp))
@@ -148,13 +275,21 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
             }
             if (sections.isEmpty()) {
                 item {
-                    when {
-                        host?.snapshot == null && host?.error != null ->
+                    when (val state = emptyState) {
+                        ThreadListEmptyState.Syncing ->
+                            Unavailable(stringResource(R.string.threads_syncing), Modifier.testTag("threads-loading"))
+                        ThreadListEmptyState.Connecting ->
+                            Unavailable(stringResource(R.string.threads_connecting), Modifier.testTag("threads-loading"))
+                        is ThreadListEmptyState.Unavailable ->
                             Unavailable("Threads unavailable", Modifier.testTag("threads-unavailable"), "Try loading this sidebar again.") {
-                                Button(onClick = { model.store.resync(host.id) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
+                                Button(onClick = { model.store.resync(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
                             }
-                        host?.online == true && host.snapshot == null -> Unavailable("Loading threads…", Modifier.testTag("threads-loading"))
-                        else -> Unavailable("No threads", Modifier.testTag("threads-empty"), "Threads in this placement appear here.")
+                        is ThreadListEmptyState.Offline ->
+                            Unavailable(stringResource(R.string.threads_offline), Modifier.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail)) {
+                                Button(onClick = { model.reconnect(state.retryHostId); model.store.resync(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
+                            }
+                        ThreadListEmptyState.Empty ->
+                            Unavailable("No threads", Modifier.testTag("threads-empty"), "Threads in this placement appear here.")
                     }
                 }
             } else if (needsOnly && needsCount == 0) {

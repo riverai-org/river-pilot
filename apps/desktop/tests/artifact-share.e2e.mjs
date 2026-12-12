@@ -142,14 +142,50 @@ describe('Artifact sharing UI', () => {
       'Escape must restore keyboard focus to the Share trigger button',
     );
 
-    // Reopen and follow "Settings → Active Shares" from the deterministic unconfigured setup state.
+    // Reopen and verify the default OSS provider (`github-gist`, labeled "Anyone with
+    // the link" — never "Private" — and NOT `github-branch`), then open Settings → Sharing
+    // to verify Active Shares.
+    const listedProviders = await invoke('workflow', {
+      threadId,
+      operation: 'share_providers',
+      input: {},
+    });
+    const providers = listedProviders?.providers ?? [];
+    const providerIds = providers.map((p) => p.id);
+    assert.ok(
+      providerIds.includes('github-gist'),
+      `expected default github-gist provider in share_providers: ${providerIds.join(', ')}`,
+    );
+    assert.ok(
+      !providerIds.includes('github-branch'),
+      `github-branch must not be registered: ${providerIds.join(', ')}`,
+    );
+    const gistProvider = providers.find((p) => p.id === 'github-gist');
+    assert.equal(gistProvider?.audienceKind, 'anyone_with_link');
+    assert.equal(gistProvider?.audienceLabel, 'Anyone with the link');
+
     await shareButton.click();
     await popover().waitForDisplayed();
-    const setupText = await popover().getText();
-    assert.match(setupText, /No sharing providers are configured yet/i);
+    const providerSelect = popover().$('select[aria-label="Share provider"]');
+    if (await providerSelect.isExisting()) {
+      await providerSelect.selectByAttribute('value', 'github-gist');
+    }
+    const gistText = await popover().getText();
+    assert.match(gistText, /GitHub\s*·\s*Gist/i);
+    assert.doesNotMatch(gistText, /\bPrivate\b/);
     const settingsBtn = popover().$('button=Settings → Active Shares');
-    await settingsBtn.waitForDisplayed();
-    await settingsBtn.click();
+    if (await settingsBtn.isExisting()) {
+      await settingsBtn.click();
+    } else {
+      assert.match(gistText, /Anyone with the link/i);
+      await browser.keys('Escape');
+      await popover().waitForExist({ reverse: true });
+      await browser.executeAsync((done) => {
+        window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done);
+      });
+      await $('.settings-window').waitForDisplayed();
+      await $('.settings-nav').$('button=Sharing').click();
+    }
 
     await $('.settings-window').waitForDisplayed();
     const activeShares = $('.active-shares-section');

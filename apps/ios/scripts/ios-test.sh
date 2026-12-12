@@ -300,7 +300,8 @@ perf() {
         -only-testing:RiverPilotUITests/PerfScenario/testPairsWithTheFakeHost -resultBundlePath "$out/pairing.xcresult"
     # Pairing connected and filled the caches; the launch measured starts without them.
     container="$(xcrun simctl get_app_container "$udid" ai.river.pilot data)"
-    rm -rf "$container/Library/Caches/river-pilot-sync"
+    rm -rf "$container/Library/Caches/river-pilot-sync" \
+        "$container/Library/Application Support/river-pilot-sync"
     # Pairing's own calls go, so a snapshot call the host records is the measured launch's.
     curl -fsS -X POST "$control/reset" >/dev/null
 

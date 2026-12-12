@@ -862,6 +862,15 @@ impl Session {
             InnerSession::Android(session) => session.fold(angle, cancel),
         }
     }
+
+    pub(crate) fn android_session(&self) -> Result<&android::Session> {
+        match &self.inner {
+            InnerSession::Android(session) => Ok(session),
+            InnerSession::Ios(_) => Err(Error::Input(
+                "Android accessibility inspection and element selectors are only supported on Android emulators (`android:<AVD>`); on iOS use screenshot and point coordinates".into(),
+            )),
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

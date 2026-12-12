@@ -8,6 +8,7 @@ import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardSearch
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.StopAllReport
 import ai.river.pilot.kit.ThreadMark
@@ -397,6 +398,40 @@ internal fun resolveRootHostId(
         ?: hosts.firstOrNull()?.id
         ?: pairings.firstOrNull()?.hostId
 
+/**
+ * Resolves `hostId`'s active-route connection state: `MultiRelay`'s per-host
+ * route (`hostConnections[hostId]`, which stays open when reachable via a hub
+ * proxy even if its direct pairing is offline) takes precedence over the direct
+ * pairing slot status, falling back to aggregate `connection` for single-relay
+ * transports.
+ */
+internal fun effectiveHostConnection(
+    hostId: String,
+    connection: ConnectionState,
+    hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
+): ConnectionState = hostConnections[hostId] ?: pairingStatuses[hostId]?.state ?: connection
+
+/** Whether `host` has an open connection and is either synced or actively syncing its snapshot. */
+internal fun isHostReachable(
+    host: HostState,
+    connection: ConnectionState,
+    hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
+): Boolean =
+    effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open &&
+        host.online && host.error == null && (host.snapshot != null || host.syncing)
+
+/** Whether `host` is open, online, error-free, and has finished syncing its snapshot. */
+internal fun isHostConnected(
+    host: HostState,
+    connection: ConnectionState,
+    hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
+): Boolean =
+    effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open &&
+        host.online && host.error == null && host.snapshot != null && !host.syncing
+
 /** The settings button; after a sustained outage it says so instead. */
 @Composable
 fun ConnectionStatus(
@@ -408,24 +443,35 @@ fun ConnectionStatus(
     nowMillis: () -> Long = System::currentTimeMillis,
 ) {
     val connection by model.store.connection.collectAsStateWithLifecycle()
+    val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val pairedHostIds = remember(model.pairings) { model.pairings.mapTo(HashSet()) { it.hostId } }
     val unpaired = hostId != null && isUnpairedHost(hostId, hosts, pairedHostIds, connection)
-    val available =
+    val reachable =
         !unpaired &&
-            connection == ConnectionState.Open &&
-            hosts.any { (hostId == null || it.id == hostId) && it.online && it.snapshot != null && it.error == null }
+            hosts.any {
+                (hostId == null || it.id == hostId) &&
+                    isHostReachable(it, connection, hostConnections, pairingStatuses)
+            }
+    val connected =
+        !unpaired &&
+            hosts.any {
+                (hostId == null || it.id == hostId) &&
+                    isHostConnected(it, connection, hostConnections, pairingStatuses)
+            }
+    val syncing = !unpaired && !connected && reachable
     var notice by remember(hostId) { mutableStateOf(ConnectionNotice()) }
     var now by remember(hostId) { mutableLongStateOf(nowMillis()) }
-    LaunchedEffect(hostId, available, unpaired) {
+    LaunchedEffect(hostId, reachable, unpaired) {
         now = nowMillis()
-        notice = notice.update(available || unpaired, now)
-        while (!available && !unpaired) {
+        notice = notice.update(reachable || unpaired, now)
+        while (!reachable && !unpaired) {
             now = nowMillis()
             delay(1_000)
         }
     }
-    val offline = !unpaired && !available && notice.isVisible(now)
+    val offline = !unpaired && !reachable && notice.isVisible(now)
     val host = hosts.firstOrNull { it.id == hostId } ?: hosts.firstOrNull().takeIf { hostId == null }
     val pairedName = hostId?.let { model.pairingFor(it)?.hostName }
     var showingOffline by rememberSaveable(hostId) { mutableStateOf(false) }
@@ -436,13 +482,14 @@ fun ConnectionStatus(
     if (showHost) {
         val state = stringResource(when {
             offline -> R.string.connection_offline
-            available -> R.string.connection_connected
+            connected -> R.string.connection_connected
+            syncing -> R.string.connection_syncing
             else -> R.string.connection_connecting
         })
         val settingsLabel = stringResource(if (offline) R.string.connection_settings else R.string.nav_settings)
         val dot = when {
             offline -> RiverPilotPalette.error
-            available -> RiverPilotPalette.success
+            connected -> RiverPilotPalette.success
             else -> RiverPilotPalette.subtle
         }
         val touchTarget = if (compact) Modifier.size(RiverPilotMetrics.touchTarget) else Modifier.heightIn(min = RiverPilotMetrics.touchTarget)

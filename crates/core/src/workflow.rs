@@ -5107,20 +5107,42 @@ pub async fn gh_at(
     cwd: &str,
     args: &[&str],
 ) -> Result<String> {
-    let envs: Vec<(&str, &str)> = host.map(|h| ("GH_HOST", h)).into_iter().collect();
-    #[cfg(feature = "desktop-test")]
-    if let Ok(program) = std::env::var("RIVER_PILOT_TEST_GH") {
-        return run_within_env(
-            operation,
-            Duration::from_secs(30),
-            &program,
-            cwd,
-            args,
-            &envs,
-        )
-        .await;
-    }
-    run_within_env(operation, Duration::from_secs(30), "gh", cwd, args, &envs).await
+    gh_at_env(
+        operation,
+        Duration::from_secs(30),
+        host,
+        cwd,
+        args,
+        &[],
+        None,
+    )
+    .await
+}
+
+/// `gh_at` with an explicit timeout, extra environment variables (such as a
+/// pinned `GH_TOKEN`), and optional stdin bytes streamed over a pipe.
+pub(crate) fn gh_at_env<'a>(
+    operation: &'a Operation,
+    limit: Duration,
+    host: Option<&'a str>,
+    cwd: &'a str,
+    args: &'a [&'a str],
+    extra_envs: &'a [(&'a str, &'a str)],
+    stdin: Option<&'a [u8]>,
+) -> river_pilot_harness::tools::BoxFuture<'a, Result<String>> {
+    Box::pin(async move {
+        let mut envs: Vec<(&str, &str)> = host.map(|h| ("GH_HOST", h)).into_iter().collect();
+        envs.extend_from_slice(extra_envs);
+        #[cfg(feature = "desktop-test")]
+        if let Ok(program) = std::env::var("RIVER_PILOT_TEST_GH") {
+            return run_raw_with_stdin(operation, limit, &program, cwd, args, &envs, stdin)
+                .await
+                .map(|s| s.trim().into());
+        }
+        run_raw_with_stdin(operation, limit, "gh", cwd, args, &envs, stdin)
+            .await
+            .map(|s| s.trim().into())
+    })
 }
 
 /// `gh_at` without trimming the output: file contents as they are.
@@ -5786,13 +5808,27 @@ pub(crate) async fn run_within_env(
 }
 
 /// `run_within_env` with the output exactly as the program wrote it.
-async fn run_raw(
+fn run_raw<'a>(
+    operation: &'a Operation,
+    limit: Duration,
+    program: &'a str,
+    cwd: &'a str,
+    args: &'a [&'a str],
+    envs: &'a [(&'a str, &'a str)],
+) -> river_pilot_harness::tools::BoxFuture<'a, Result<String>> {
+    Box::pin(run_raw_with_stdin(
+        operation, limit, program, cwd, args, envs, None,
+    ))
+}
+
+async fn run_raw_with_stdin(
     operation: &Operation,
     limit: Duration,
     program: &str,
     cwd: &str,
     args: &[&str],
     envs: &[(&str, &str)],
+    stdin: Option<&[u8]>,
 ) -> Result<String> {
     #[cfg(test)]
     STARTED.with(|started| {
@@ -5810,7 +5846,11 @@ async fn run_raw(
         .args(args)
         .envs(envs.iter().copied())
         .current_dir(&cwd_dir)
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // A command given up on, by its timeout or by the daemon stopping under
@@ -5820,7 +5860,7 @@ async fn run_raw(
         river_pilot_harness::ops::mark_tool(command.as_std_mut(), &owner.thread, &owner.dir)?;
     }
     let mut spawn = || command.spawn(river_pilot_harness::environment::Leftovers::Keep);
-    let child = match &owner {
+    let mut child = match &owner {
         Some(owner) => owner.spawns.spawn(spawn),
         None => spawn(),
     }
@@ -5838,8 +5878,30 @@ async fn run_raw(
             anyhow::Error::new(error).context(format!("starting {program} in {cwd}"))
         }
     })?;
-    let mut output = match timeout(limit, child.output()).await {
-        Ok(output) => output.with_context(|| format!("running {program} in {cwd}"))?,
+    let stdin_pipe = child.take_stdin();
+    let mut output = match timeout(limit, async {
+        let write_stdin = async move {
+            if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin) {
+                use tokio::io::AsyncWriteExt as _;
+                if let Err(err) = pipe.write_all(bytes).await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(err);
+                }
+                let _ = pipe.shutdown().await;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let (write_res, out_res) = tokio::join!(write_stdin, child.output());
+        let output = out_res.with_context(|| format!("running {program} in {cwd}"))?;
+        if output.status.success() {
+            write_res.with_context(|| format!("writing stdin to {program} in {cwd}"))?;
+        }
+        Ok::<std::process::Output, anyhow::Error>(output)
+    })
+    .await
+    {
+        Ok(res) => res?,
         Err(_) => {
             return Err(
                 anyhow::Error::new(CommandFailure::timeout()).context(format!(

@@ -9502,3 +9502,307 @@ async fn startup_recovery_reupgrades_revoked_row_with_upload_uncertain_after_312
     core2.state.agent.shutdown();
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// P2-b Regression: Live-sync grace fence reschedules past grace WITHOUT
+// consuming the 5-attempt retry budget or pausing live sync.
+// ---------------------------------------------------------------------------
+
+struct GraceFencedFlakyProvider {
+    id: String,
+    fail_real_updates_remaining: AtomicUsize,
+    real_update_calls: AtomicUsize,
+    grace_fenced_calls: AtomicUsize,
+    last_uploaded: Mutex<Option<Vec<u8>>>,
+}
+
+impl GraceFencedFlakyProvider {
+    fn new(id: &str, fail_real_updates: usize) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            fail_real_updates_remaining: AtomicUsize::new(fail_real_updates),
+            real_update_calls: AtomicUsize::new(0),
+            grace_fenced_calls: AtomicUsize::new(0),
+            last_uploaded: Mutex::new(None),
+        })
+    }
+}
+
+impl ShareProvider for GraceFencedFlakyProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn label(&self) -> &str {
+        "Grace-Fenced Flaky Provider"
+    }
+
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::AnyoneWithLink
+    }
+
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Anyone with the link".to_owned()
+    }
+
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: false,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: false,
+        }
+    }
+
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        Box::pin(async { ShareProviderStatus::Ready })
+    }
+
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        Box::pin(async move {
+            *self.last_uploaded.lock() = Some(req.bytes);
+            Ok(ShareRemoteResult {
+                remote_id: "rem-1".into(),
+                url: "https://share.example.test/rem-1".into(),
+                revision: Some(req.revision),
+                audience_label: Some("Anyone with the link".into()),
+            })
+        })
+    }
+
+    fn update<'a>(
+        &'a self,
+        core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        Box::pin(async move {
+            if let Some(remaining) = core
+                .state
+                .shares
+                .uncertain_upload_grace_remaining(&req.share_id)
+            {
+                self.grace_fenced_calls.fetch_add(1, Ordering::SeqCst);
+                return Err(crate::artifact_shares::UploadGraceActiveError { remaining }.into());
+            }
+            self.real_update_calls.fetch_add(1, Ordering::SeqCst);
+            let prev = self.fail_real_updates_remaining.fetch_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |v| (v > 0).then(|| v - 1),
+            );
+            if prev.is_ok() {
+                bail!("simulated transient network timeout");
+            }
+            *self.last_uploaded.lock() = Some(req.bytes);
+            Ok(ShareRemoteResult {
+                remote_id: req.remote_id.unwrap_or_else(|| "rem-1".into()),
+                url: "https://share.example.test/rem-1".into(),
+                revision: Some(req.revision),
+                audience_label: Some("Anyone with the link".into()),
+            })
+        })
+    }
+
+    fn revoke<'a>(&'a self, _core: &'a Core, _req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_sync_grace_fence_reschedules_without_burning_retry_budget_or_pausing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, _events) = make_core(root.path())?;
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(
+            crate::artifact_shares::PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS,
+        ));
+    let provider = GraceFencedFlakyProvider::new("grace-flaky", 1);
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Live-Sync Grace Thread", ws.path())?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({
+            "title": "Live Grace Brief",
+            "summary": "Initial",
+            "text": "# Version 1\n",
+        }),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+
+    // 1. Publish live-synced brief.
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "grace-flaky",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    let v1_sha = created["share"]["sha256"].as_str().unwrap().to_owned();
+
+    // 2. Edit brief once -> initial live-sync update fails transiently, arming
+    //    the 120s monotonic grace window and scheduling retry #1 at +2s.
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 1,
+                "text": "# Version 2\n",
+            })),
+        },
+    )
+    .await?;
+    assert!(
+        poll_paused_until(|| provider.real_update_calls.load(Ordering::SeqCst) >= 1).await,
+        "initial live-sync attempt must fire and arm 120s grace"
+    );
+    assert_eq!(provider.real_update_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Advance +3s (past the 2s retry timer): hits UploadGraceActiveError once
+    //    and reschedules past the 120s grace deadline WITHOUT advancing retry_attempt.
+    advance_past_grace(Duration::from_secs(3)).await;
+    assert!(
+        poll_paused_until(|| provider.grace_fenced_calls.load(Ordering::SeqCst) >= 1).await,
+        "2s retry must hit UploadGraceActiveError during active grace"
+    );
+    assert_eq!(provider.grace_fenced_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.real_update_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Advance +110s (total 113s > 112s sum of LIVE_SYNC_RETRY_DELAYS):
+    //    MUST NOT burn the 5-attempt budget, MUST NOT spam fenced attempts, and
+    //    MUST NOT pause live sync (`liveSyncError` stays null / absent)!
+    advance_past_grace(Duration::from_secs(110)).await;
+    assert_eq!(
+        provider.grace_fenced_calls.load(Ordering::SeqCst),
+        1,
+        "grace-fenced live sync must wait until remaining + 1s instead of spinning retries"
+    );
+    assert_eq!(provider.real_update_calls.load(Ordering::SeqCst), 1);
+    let mid_list = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "threadId": tid })),
+        },
+    )
+    .await?;
+    assert!(
+        mid_list["shares"][0].get("liveSyncError").is_none()
+            || mid_list["shares"][0]["liveSyncError"].is_null(),
+        "live sync must NOT pause during grace wait: {}",
+        mid_list["shares"][0]
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .sha256,
+        v1_sha
+    );
+
+    // 5. Advance +10s (total 123s > 120s grace + 1s slack) with NO further edits:
+    //    post-grace retry runs automatically and SUCCEEDS!
+    advance_past_grace(Duration::from_secs(10)).await;
+    let recovered = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &share_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.revision == 2 && row.sha256 != v1_sha)
+    })
+    .await;
+    assert!(
+        recovered,
+        "live-sync retry after 120s grace must succeed automatically without further edits"
+    );
+    assert_eq!(provider.real_update_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        provider.last_uploaded.lock().as_deref(),
+        Some(b"# Version 2\n".as_slice())
+    );
+    let final_list = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "threadId": tid })),
+        },
+    )
+    .await?;
+    assert!(
+        final_list["shares"][0].get("liveSyncError").is_none()
+            || final_list["shares"][0]["liveSyncError"].is_null(),
+        "live sync must remain unpaused after post-grace recovery: {}",
+        final_list["shares"][0]
+    );
+
+    // 6. Prove the retry budget itself was preserved across multiple grace cycles:
+    //    2 consecutive real failures separated by 120s grace windows still recover
+    //    automatically on real attempt #3 without pausing!
+    let v2_sha = get_share(&core.state.store.lock(), &share_id)?
+        .unwrap()
+        .sha256;
+    provider
+        .fail_real_updates_remaining
+        .store(2, Ordering::SeqCst);
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 2,
+                "text": "# Version 3\n",
+            })),
+        },
+    )
+    .await?;
+    assert!(poll_paused_until(|| provider.real_update_calls.load(Ordering::SeqCst) >= 3).await);
+    // Cycle 1: 2s timer hits grace -> reschedules +119s -> real attempt #4 fails -> arms 2nd grace.
+    advance_past_grace(Duration::from_secs(3)).await;
+    assert!(poll_paused_until(|| provider.grace_fenced_calls.load(Ordering::SeqCst) >= 2).await);
+    advance_past_grace(Duration::from_secs(120)).await;
+    assert!(poll_paused_until(|| provider.real_update_calls.load(Ordering::SeqCst) >= 4).await);
+    // Cycle 2: 5s timer (LIVE_SYNC_RETRY_DELAYS[1]) hits grace -> reschedules +116s -> real attempt #5 succeeds!
+    advance_past_grace(Duration::from_secs(6)).await;
+    assert!(poll_paused_until(|| provider.grace_fenced_calls.load(Ordering::SeqCst) >= 3).await);
+    advance_past_grace(Duration::from_secs(120)).await;
+    let v3_done = poll_paused_until(|| {
+        get_share(&core.state.store.lock(), &share_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.revision == 3 && row.sha256 != v2_sha)
+    })
+    .await;
+    assert!(
+        v3_done,
+        "live sync must preserve its retry budget across repeated grace windows and auto-recover"
+    );
+    assert_eq!(provider.real_update_calls.load(Ordering::SeqCst), 5);
+
+    core.state.agent.shutdown();
+    Ok(())
+}

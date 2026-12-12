@@ -45,14 +45,18 @@ paragraphs say.
 Agents on a host with Xcode or the Android SDK get the `simulator` tool, which
 drives the same devices: list, boot, shut down, install a built `.app` (iOS)
 or `.apk` (Android), launch an app (an iOS bundle ID, or an Android package
-name or `package/.Activity` component), open a URL, take a screenshot (saved
-as a JPEG for `view_image`), rotate it a quarter turn (`left` or `right`; not
-iPhone Duo, which turns with its fold), fold a foldable (`pose`: `closed`,
-`half_open` or `open`, or `angle`, from 0 to 180 degrees), tap, swipe, type,
-press a key, and press Home, Lock, VolumeUp, VolumeDown or, on Android, Back.
-Coordinates are points (dp on Android) from the top-left of the screen. A
-device is named as `list` names it, an iOS UDID or `android:<AVD>`; a `simctl`
-selector such as `booted` or `all` is refused.
+name or `package/.Activity` component), open a URL, inspect an Android
+emulator's UI accessibility tree and diffs (`inspect`, with `@eN` refs and
+`interactionHash`), release Android's `UiAutomation` slot (`release_a11y`),
+take a screenshot (saved as a JPEG for `view_image`), rotate it a quarter turn
+(`left` or `right`; not iPhone Duo, which turns with its fold), fold a foldable
+(`pose`: `closed`, `half_open` or `open`, or `angle`, from 0 to 180 degrees),
+tap, swipe, type, press a key, and press Home, Lock, VolumeUp, VolumeDown or,
+on Android, Back. On Android, `tap`, `swipe` and `type` also accept `@eN`
+`ref_id`, `resource_id` or `target_text` selectors with an optional
+`if_interaction` guard. Coordinates are points (dp on Android) from the
+top-left of the screen. A device is named as `list` names it, an iOS UDID or
+`android:<AVD>`; a `simctl` selector such as `booted` or `all` is refused.
 
 River Pilot drives iOS simulators itself, with nothing else to install: it loads
 Xcode's CoreSimulator and SimulatorKit at run time, reads the device's screen,
@@ -114,10 +118,22 @@ listed or controlled.
 An AVD with keyboard input off (`hw.keyboard=no` in its `config.ini`, which
 `avdmanager create avd` writes; Android Studio turns it on) takes no keys over
 gRPC: the emulator drops them. On such an AVD, Back, Home, Lock and the volume
-buttons are pressed with `adb shell input keyevent` instead, and typing or pressing a key fails at
-once, saying so. To type on it, set `hw.keyboard=yes` in its `config.ini` (in
-Android Studio: Device Manager, Edit, Enable keyboard input) and restart the
-emulator.
+buttons are pressed with `adb shell input keyevent` instead, pressing a special
+navigation key (`key`) still requires `hw.keyboard=yes`, and typing (`type` or
+typing in the Simulator view) or entering non-ASCII Unicode text pastes through
+River Pilot's authenticated on-device accessibility helper (`river-pilot-a11y.dex`),
+suppressing Android 13+'s clipboard preview overlay and restoring the prior
+clipboard.
+
+When `inspect`, selector targeting or clipboard paste runs on an Android
+emulator, River Pilot pushes `river-pilot-a11y.dex` to `/data/local/tmp/` over the
+local ADB server (`127.0.0.1:5037`) and starts `app_process` with a random
+32-byte secret on `stdin`, speaking over an authenticated `localabstract:`
+socket with no host port forward. Because Android allows only one
+`UiAutomation` client at a time, River Pilot disconnects the helper automatically
+after 30 seconds of inactivity (and immediately on `shutdown`, consent
+revocation, or `release_a11y`), so Espresso and `connectedDebugAndroidTest`
+suites can run alongside the Simulator view.
 
 An emulator that checks signed tokens (`grpc.jwks`) gets a key of River Pilot's
 own: its private half stays in River Pilot's memory, and its public half goes into

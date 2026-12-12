@@ -238,6 +238,7 @@ final class AppModel {
         defaults: UserDefaults = .standard,
         backgroundPauseDelay: Duration = .seconds(5),
         cacheDirectory: URL? = nil,
+        legacyCacheDirectory: URL? = nil,
         onForgetTransportKey: (@Sendable (String) -> Void)? = nil
     ) {
         self.keys = keys
@@ -254,30 +255,42 @@ final class AppModel {
         self.onForgetTransportKey = onForgetTransportKey
         self.orderingHost = defaults.string(forKey: Self.orderingHostKey) ?? ""
 
-        let folder =
-            cacheDirectory
-            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("river-pilot-sync", isDirectory: true)
+        let defaultFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("river-pilot-sync", isDirectory: true)
+        let defaultLegacyFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("river-pilot-sync", isDirectory: true)
+        let folder = cacheDirectory ?? defaultFolder
+        let legacyFolder = legacyCacheDirectory ?? (cacheDirectory == nil ? defaultLegacyFolder : nil)
         var caches: URL? = folder
         var problems: [String] = []
         do {
-            try Self.protect(folder)
+            if let legacyFolder {
+                SavedSidebar.migrate(from: legacyFolder, to: folder)
+            }
+            try SavedSidebar.prepareDirectory(folder)
         } catch {
             caches = nil
             problems.append(error.localizedDescription)
+        }
+        var saved: [DirectPairing] = []
+        var pairingsLoaded = false
+        do {
+            saved = try pairings.loadAll()
+            pairingsLoaded = true
+        } catch {
+            problems.append("Could not read this phone’s pairings: \(error.localizedDescription)")
+        }
+        self.pairings = saved
+        if pairingsLoaded, saved.isEmpty, let dir = caches {
+            try? FileManager.default.removeItem(at: dir)
+            if (try? SavedSidebar.prepareDirectory(dir)) == nil {
+                caches = nil
+            }
         }
         self.caches = caches
         outbox = Outbox(
             file: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("river-pilot-outbox.json"))
-
-        var saved: [DirectPairing] = []
-        do {
-            saved = try pairings.loadAll()
-        } catch {
-            problems.append("Could not read this phone’s pairings: \(error.localizedDescription)")
-        }
-        self.pairings = saved
 
         // One-time upgrade migration: if an existing single-pairing user has a legacy transport key
         // and no per-endpoint key yet, copy it to that pairing's endpoint slot so it is never
@@ -322,7 +335,8 @@ final class AppModel {
         self.multiRelay = relay
         self.sessions = initialSessions
         self.failedSessionHostIds = failedHosts
-        self.store = ThreadStore(relay: relay, cacheDirectory: caches, outbox: outbox)
+        self.store = ThreadStore(
+            relay: relay, cacheDirectory: caches, legacyCacheDirectory: legacyFolder, outbox: outbox)
         self.startupError = problems.isEmpty ? nil : problems.joined(separator: "\n")
         box.model = self
         self.store.onHostSynced = { [weak self] hostId in
@@ -351,15 +365,6 @@ final class AppModel {
         switch trust {
         case .certificate(let pin): NetworkWebSocketOpener(pin: pin)
         }
-    }
-
-    /// Creates the folder of the hosts' cache files, in no backup, with
-    /// the protection every file made in it gets: readable once the phone
-    /// has been unlocked since it started.
-    private static func protect(_ caches: URL) throws {
-        let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true, attributes: protection)
-        try FileManager.default.setAttributes(protection, ofItemAtPath: caches.path)
     }
 
     // MARK: - Per-pairing sessions & connectors

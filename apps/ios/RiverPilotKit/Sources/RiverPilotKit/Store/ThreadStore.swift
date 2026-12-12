@@ -168,6 +168,8 @@ public final class ThreadStore {
     public private(set) var connection: ConnectionState = .connecting
     public private(set) var hostConnections: [String: ConnectionState] = [:]
     public private(set) var hosts: [HostState] = []
+    /// Hosts whose initial or refreshed snapshot call is currently in flight.
+    public private(set) var syncingHosts: Set<String> = []
     public private(set) var transcripts: [ThreadKey: TranscriptState] = [:]
     public private(set) var pending: [ThreadKey: [PendingSend]] = [:]
     public var error: String?
@@ -180,6 +182,8 @@ public final class ThreadStore {
     private let now: @Sendable () -> Date
     /// Where each host's `TurnCache` file lives; `nil` keeps nothing on disk.
     private let cacheDirectory: URL?
+    /// Legacy purgeable `Caches` folder cleaned on `clearCache()` and `forgetHosts(_:)`.
+    private let legacyCacheDirectory: URL?
     private var turnCaches: [String: TurnCache] = [:]
     private var cacheLag: [String: Int] = [:]
     private let outbox: Outbox?
@@ -252,12 +256,23 @@ public final class ThreadStore {
     /// the outbox file: the new store never waits on the old one's writes,
     /// which still land before any it makes.
     public init(
-        relay: any RelayTransport, cacheDirectory: URL? = nil, outbox: Outbox? = nil, handover: OutboxHandover? = nil,
+        relay: any RelayTransport, cacheDirectory: URL? = nil, legacyCacheDirectory: URL? = nil,
+        outbox: Outbox? = nil, handover: OutboxHandover? = nil,
         commandRetry: Duration = .seconds(5), now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.commandRetry = commandRetry
         self.relay = relay
         self.cacheDirectory = cacheDirectory
+        if let legacy = legacyCacheDirectory,
+            cacheDirectory.map({
+                legacy.resolvingSymlinksInPath().standardizedFileURL
+                    != $0.resolvingSymlinksInPath().standardizedFileURL
+            }) ?? true
+        {
+            self.legacyCacheDirectory = legacy
+        } else {
+            self.legacyCacheDirectory = nil
+        }
         var outbox = outbox
         var loaded: [Outbox.Entry] = []
         var failure: String?
@@ -386,6 +401,7 @@ public final class ThreadStore {
         var targetGenerations: [String: Int] = [:]
         for id in ids {
             syncs.removeValue(forKey: id)
+            syncingHosts.remove(id)
             hostConnections.removeValue(forKey: id)
             let nextGen = cacheGenerations[id, default: 0] + 1
             cacheGenerations[id] = nextGen
@@ -415,6 +431,13 @@ public final class ThreadStore {
             let share = Self.cacheBudget / Int64(turnCaches.count)
             for each in turnCaches.values {
                 Task { [budgetGeneration] in await each.setBudget(share, generation: budgetGeneration) }
+            }
+        }
+        if let legacyCacheDirectory {
+            SavedSidebar.writer.async {
+                for id in ids {
+                    SavedSidebar.removeLegacyHost(id, in: legacyCacheDirectory)
+                }
             }
         }
         guard let cacheDirectory else { return }
@@ -507,6 +530,7 @@ public final class ThreadStore {
                     hosts[index].lastSeen = at
                 }
                 syncs.removeAll()
+                syncingHosts.removeAll()
                 for key in Array(loads.keys) { cancelTranscriptLoad(key) }
             }
             connection = state
@@ -523,6 +547,7 @@ public final class ThreadStore {
                     hosts[index].online = false
                     hosts[index].lastSeen = at
                     syncs[hosts[index].id] = nil
+                    syncingHosts.remove(hosts[index].id)
                     for key in Array(loads.keys) where key.host == hosts[index].id { cancelTranscriptLoad(key) }
                 }
             }
@@ -598,7 +623,9 @@ public final class ThreadStore {
             for index in hosts.indices {
                 guard let snapshot = hosts[index].snapshot else { continue }
                 let next = SnapshotReducer.apply(snapshot, metadataEvent: deletion)
-                if next.sidebarThreads != snapshot.sidebarThreads { changed.insert(hosts[index].id) }
+                if next.sidebarThreads != snapshot.sidebarThreads || next.threads != snapshot.threads {
+                    changed.insert(hosts[index].id)
+                }
                 hosts[index].snapshot = next
             }
             let keys = Set(transcripts.keys).union(loads.keys).union(pending.keys)
@@ -630,6 +657,7 @@ public final class ThreadStore {
     private func sync(_ id: String) {
         let entry = Sync()
         syncs[id] = entry
+        syncingHosts.insert(id)
         update(host: id) { $0.error = nil }
         Task {
             do {
@@ -642,6 +670,7 @@ public final class ThreadStore {
                 }
                 entry.ready = true
                 entry.buffered = []
+                syncingHosts.remove(id)
                 update(host: id) { host in
                     host.snapshot = snapshot
                     host.questionBatches = snapshot.capabilities?.questionBatches == true
@@ -670,6 +699,7 @@ public final class ThreadStore {
             } catch {
                 guard syncs[id] === entry else { return }
                 syncs[id] = nil
+                syncingHosts.remove(id)
                 update(host: id) { $0.error = "Could not load threads: \(error.localizedDescription)" }
             }
         }
@@ -689,6 +719,11 @@ public final class ThreadStore {
     /// Whether the host's snapshot has loaded and all buffered events are applied.
     public func isSynced(host id: String) -> Bool {
         syncs[id]?.ready == true
+    }
+
+    /// Whether a snapshot request is actively in flight for `id`.
+    public func isSyncing(host id: String) -> Bool {
+        syncingHosts.contains(id)
     }
 
     /// Events the host's sync cache is behind the announced head, or 0.
@@ -1204,8 +1239,20 @@ public final class ThreadStore {
     /// under it, then reads its host's rows again. Nothing on the hosts
     /// changes.
     public func clearCache() async throws {
-        guard let cacheDirectory else { return }
         await SavedSidebar.drain()
+        if let legacyCacheDirectory {
+            try await withCheckedThrowingContinuation { done in
+                SavedSidebar.writer.async {
+                    do {
+                        try SavedSidebar.removeLegacyDirectoryThrowing(legacyCacheDirectory)
+                        done.resume()
+                    } catch {
+                        done.resume(throwing: error)
+                    }
+                }
+            }
+        }
+        guard let cacheDirectory else { return }
         for index in hosts.indices where hosts[index].syncGeneration == 0 {
             hosts[index].snapshot = nil
         }

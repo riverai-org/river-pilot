@@ -311,6 +311,7 @@ class ThreadStore(
     private val revisionFlow = MutableStateFlow(0)
 
     val connection: StateFlow<ConnectionState> = connectionFlow
+    val hostConnections: StateFlow<Map<String, ConnectionState>> get() = relay.hostConnections
     val hosts: StateFlow<List<HostState>> = hostsFlow
     val cacheRestored: StateFlow<Boolean> = cacheRestoredFlow
     val transcripts: StateFlow<Map<ThreadKey, TranscriptState>> = transcriptsFlow

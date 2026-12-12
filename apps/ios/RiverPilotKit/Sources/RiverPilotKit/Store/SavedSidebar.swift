@@ -2,13 +2,136 @@ import Foundation
 
 /// A host's thread list as last seen: its name and a `Snapshot` that holds
 /// only `sidebarThreads`, `warps` and `capabilities`. Kept beside the host's
-/// `TurnCache` file, so a launch lists threads before any connection.
-struct SavedSidebar: Codable, Sendable {
+/// `TurnCache` file in non-purgeable Application Support storage (excluded from
+/// backups), so a launch lists threads before any connection.
+public struct SavedSidebar: Codable, Sendable {
     var name: String
     var seen: Date
     var snapshot: Snapshot
 
     private static let suffix = ".sidebar.json"
+    private static let sqliteSuffix = ".sqlite"
+    private static let sqliteCompanions = ["", "-wal", "-shm"]
+    private static var protection: [FileAttributeKey: Any] {
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+    }
+
+    init(name: String, seen: Date, snapshot: Snapshot) {
+        self.name = name
+        self.seen = seen
+        self.snapshot = snapshot
+    }
+
+    private static func defaultExcludeFromBackup(_ folder: URL) throws {
+        var target = folder
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try target.setResourceValues(values)
+        target.removeAllCachedResourceValues()
+        guard try target.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    private static func protectAndExclude(
+        _ folder: URL,
+        fileManager: FileManager,
+        excludeFromBackup: (URL) throws -> Void
+    ) throws {
+        try fileManager.setAttributes(protection, ofItemAtPath: folder.path)
+        try excludeFromBackup(folder)
+    }
+
+    /// Creates `folder` with first-unlock file protection and excludes it from backups.
+    public static func prepareDirectory(_ folder: URL, fileManager: FileManager = .default) throws {
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: protection)
+        try protectAndExclude(folder, fileManager: fileManager, excludeFromBackup: defaultExcludeFromBackup)
+    }
+
+    /// Moves the legacy `Caches/river-pilot-sync` folder to `folder` in one atomic
+    /// same-volume directory rename when `folder` does not yet exist. First-unlock
+    /// protection and backup exclusion are applied and verified on `legacyFolder`
+    /// *before* the rename so unexcluded cache files never enter Application Support.
+    /// If `folder` already exists (for example after a rollback and re-upgrade) or
+    /// exclusion/rename fails, deletes both cache folders best-effort so the app
+    /// starts with an empty cache and never mixes files across histories.
+    public static func migrate(from legacyFolder: URL, to folder: URL, fileManager: FileManager = .default) {
+        migrate(
+            from: legacyFolder,
+            to: folder,
+            fileManager: fileManager,
+            excludeFromBackup: defaultExcludeFromBackup)
+    }
+
+    static func migrate(
+        from legacyFolder: URL,
+        to folder: URL,
+        fileManager: FileManager = .default,
+        excludeFromBackup: (URL) throws -> Void
+    ) {
+        guard legacyFolder.resolvingSymlinksInPath().standardizedFileURL
+            != folder.resolvingSymlinksInPath().standardizedFileURL
+        else { return }
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: legacyFolder.path, isDirectory: &isDir), isDir.boolValue else {
+            return
+        }
+        if !fileManager.fileExists(atPath: folder.path) {
+            do {
+                try protectAndExclude(legacyFolder, fileManager: fileManager, excludeFromBackup: excludeFromBackup)
+                try fileManager.createDirectory(
+                    at: folder.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                try fileManager.moveItem(at: legacyFolder, to: folder)
+                return
+            } catch {
+                TurnCache.log.error(
+                    "migrating legacy cache folder \(legacyFolder.path, privacy: .public): \(String(describing: error), privacy: .public)"
+                )
+            }
+        }
+        try? fileManager.removeItem(at: folder)
+        removeLegacyDirectory(legacyFolder, fileManager: fileManager)
+    }
+
+    /// Removes one forgotten host's leftover cache files from `legacyFolder`, and removes
+    /// `legacyFolder` itself if nothing remains.
+    static func removeLegacyHost(_ hostId: String, in legacyFolder: URL) {
+        guard UUID(uuidString: hostId) != nil else { return }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: legacyFolder.path, isDirectory: &isDir), isDir.boolValue else { return }
+        let files = [hostId + suffix] + sqliteCompanions.map { "\(hostId)\(sqliteSuffix)\($0)" }
+        for name in files {
+            try? fm.removeItem(at: legacyFolder.appendingPathComponent(name))
+        }
+        if let remaining = try? fm.contentsOfDirectory(atPath: legacyFolder.path), remaining.isEmpty {
+            try? fm.removeItem(at: legacyFolder)
+        }
+    }
+
+    /// Removes the entire legacy cache directory if it exists as a directory,
+    /// propagating errors other than `fileNoSuchFile` so `clearCache()` never
+    /// reports false success when legacy data remains on disk.
+    static func removeLegacyDirectoryThrowing(_ legacyFolder: URL, fileManager: FileManager = .default) throws {
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: legacyFolder.path, isDirectory: &isDir), isDir.boolValue else {
+            return
+        }
+        do {
+            try fileManager.removeItem(at: legacyFolder)
+        } catch CocoaError.fileNoSuchFile {
+        }
+    }
+
+    /// Best-effort removal of the legacy cache directory.
+    static func removeLegacyDirectory(_ legacyFolder: URL, fileManager: FileManager = .default) {
+        do {
+            try removeLegacyDirectoryThrowing(legacyFolder, fileManager: fileManager)
+        } catch {
+            TurnCache.log.error("removing legacy cache folder \(legacyFolder.path, privacy: .public): \(String(describing: error), privacy: .public)")
+        }
+    }
 
     /// Every host saved in `folder`, offline and with no live snapshot yet.
     static func hosts(in folder: URL) -> [HostState] {
@@ -43,14 +166,20 @@ struct SavedSidebar: Codable, Sendable {
         await withCheckedContinuation { done in writer.async { done.resume() } }
     }
 
-    /// Writes `host`'s list to `folder` when the host serves one and the
-    /// `sync` and `turns` a `TurnCache` needs, and removes it otherwise, so
-    /// a host that stopped serving them lists nothing it no longer shows.
+    /// Writes `host`'s list to `folder` whenever its snapshot holds `sidebarThreads` or
+    /// non-retired `threads`, regardless of whether the host advertises `TurnCache`
+    /// capabilities (`sync`/`turns`), and removes any stale saved list otherwise.
     static func save(_ host: HostState, in folder: URL, at: Date) {
         guard UUID(uuidString: host.id) != nil, let snapshot = host.snapshot else { return }
         let file = folder.appendingPathComponent(host.id + suffix)
-        guard let rows = snapshot.sidebarThreads, snapshot.capabilities?.sync == true, snapshot.capabilities?.turns == true
-        else {
+        let rows: [SidebarThread]?
+        if let sidebar = snapshot.sidebarThreads {
+            rows = sidebar
+        } else {
+            let nonRetired = snapshot.threads.filter { $0.placement != .retired }
+            rows = nonRetired.isEmpty ? nil : nonRetired.map { SidebarThread(thread: $0, host: host.id) }
+        }
+        guard let rows else {
             writer.async {
                 do {
                     try FileManager.default.removeItem(at: file)

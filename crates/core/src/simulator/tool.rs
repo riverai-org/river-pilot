@@ -15,9 +15,24 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::android::a11y_tree::SelectorQuery;
 use super::{
     Button, Cancel, FoldPose, Key, RotationDirection, Session, StreamOptions, resolve_hinge_angle,
 };
+
+/// Finger movement direction when swiping over a matched Android element or the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SwipeDirection {
+    /// Finger moves upward (scrolls list content downward).
+    Up,
+    /// Finger moves downward (scrolls list content upward).
+    Down,
+    /// Finger moves left.
+    Left,
+    /// Finger moves right.
+    Right,
+}
 
 /// One simulator action. Coordinates are in points, from the top-left of the screen; a
 /// screenshot's pixels divided by its `scale` are points.
@@ -57,30 +72,109 @@ pub enum Operation {
         /// The device's ID, from list (an iOS UDID or `android:<AVD>`).
         udid: String,
     },
+    /// Reads the current Android UI accessibility tree in dp with `@eN` refs, `interactionHash`,
+    /// keyboard/alert metadata, and optional compact diffs.
+    Inspect {
+        /// The device's ID, from list (an iOS UDID or `android:<AVD>`).
+        udid: String,
+        /// Return only interactive controls (buttons, inputs, switches, scrollable lists).
+        #[serde(default)]
+        interactive_only: Option<bool>,
+        /// Return compact added/removed/changed diffs against the previous inspect when <60% changed.
+        #[serde(default)]
+        diff: Option<bool>,
+        /// Filter elements whose label, value, hint, or resource_id matches this text.
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// Immediately releases Android's single `UiAutomation` slot on this emulator (auto-released
+    /// after 30s idle) so Espresso or `uiautomator` instrumentation tests can run at once.
+    ReleaseA11y {
+        /// The device's ID, from list (an iOS UDID or `android:<AVD>`).
+        udid: String,
+    },
     Tap {
         /// The device's ID, from list (an iOS UDID or `android:<AVD>`).
         udid: String,
-        /// Points from the left edge.
-        x: f64,
-        /// Points from the top edge.
-        y: f64,
+        /// Points from the left edge (omit on Android when targeting by ref_id, resource_id, or target_text).
+        #[serde(default)]
+        x: Option<f64>,
+        /// Points from the top edge (omit on Android when targeting by ref_id, resource_id, or target_text).
+        #[serde(default)]
+        y: Option<f64>,
+        /// Android element reference from inspect (such as `@e12`), used by tap, swipe, or type.
+        #[serde(default)]
+        ref_id: Option<String>,
+        /// Android view resource-id or Compose testTag (full `pkg:id/name` or short `name`), used by tap, swipe, or type.
+        #[serde(default)]
+        resource_id: Option<String>,
+        /// Android visible label, text, or hint to target on tap, swipe, or type.
+        #[serde(default)]
+        target_text: Option<String>,
+        /// Require an exact normalized match for target_text rather than a substring match.
+        #[serde(default)]
+        exact: Option<bool>,
+        /// Android interactionHash from inspect; fails closed without acting if the actionable screen changed.
+        #[serde(default)]
+        if_interaction: Option<String>,
     },
-    /// A straight drag, for scrolling and swiping.
+    /// A straight drag, for scrolling and swiping (by coordinates, or on Android by swipe_direction over an element or screen).
     Swipe {
         /// The device's ID, from list (an iOS UDID or `android:<AVD>`).
         udid: String,
-        x1: f64,
-        y1: f64,
-        x2: f64,
-        y2: f64,
+        #[serde(default)]
+        x1: Option<f64>,
+        #[serde(default)]
+        y1: Option<f64>,
+        #[serde(default)]
+        x2: Option<f64>,
+        #[serde(default)]
+        y2: Option<f64>,
         /// Seconds the drag takes; 0.3 when omitted.
+        #[serde(default)]
         duration: Option<f64>,
+        /// Finger movement direction (`up`, `down`, `left`, `right`) on Android when coordinates are omitted.
+        #[serde(default)]
+        swipe_direction: Option<SwipeDirection>,
+        /// Android element reference from inspect (such as `@e12`), used by tap, swipe, or type.
+        #[serde(default)]
+        ref_id: Option<String>,
+        /// Android view resource-id or Compose testTag (full `pkg:id/name` or short `name`), used by tap, swipe, or type.
+        #[serde(default)]
+        resource_id: Option<String>,
+        /// Android visible label, text, or hint to target on tap, swipe, or type.
+        #[serde(default)]
+        target_text: Option<String>,
+        /// Require an exact normalized match for target_text rather than a substring match.
+        #[serde(default)]
+        exact: Option<bool>,
+        /// Android interactionHash from inspect; fails closed without acting if the actionable screen changed.
+        #[serde(default)]
+        if_interaction: Option<String>,
     },
-    /// Types text into the focused field (US keyboard, printable ASCII).
+    /// Types text into the focused field (printable ASCII on iOS; full UTF-8 and optional field targeting on Android).
     Type {
         /// The device's ID, from list (an iOS UDID or `android:<AVD>`).
         udid: String,
         text: String,
+        /// On Android, clear existing text in the target field before typing/pasting.
+        #[serde(default)]
+        clear: Option<bool>,
+        /// Android element reference from inspect (such as `@e12`), used by tap, swipe, or type.
+        #[serde(default)]
+        ref_id: Option<String>,
+        /// Android view resource-id or Compose testTag (full `pkg:id/name` or short `name`), used by tap, swipe, or type.
+        #[serde(default)]
+        resource_id: Option<String>,
+        /// Android visible label, text, or hint to target on tap, swipe, or type.
+        #[serde(default)]
+        target_text: Option<String>,
+        /// Require an exact normalized match for target_text rather than a substring match.
+        #[serde(default)]
+        exact: Option<bool>,
+        /// Android interactionHash from inspect; fails closed without acting if the actionable screen changed.
+        #[serde(default)]
+        if_interaction: Option<String>,
     },
     Key {
         /// The device's ID, from list (an iOS UDID or `android:<AVD>`).
@@ -125,6 +219,8 @@ impl Operation {
             | Self::Launch { udid, .. }
             | Self::OpenUrl { udid, .. }
             | Self::Screenshot { udid }
+            | Self::Inspect { udid, .. }
+            | Self::ReleaseA11y { udid }
             | Self::Tap { udid, .. }
             | Self::Swipe { udid, .. }
             | Self::Type { udid, .. }
@@ -146,6 +242,8 @@ impl Operation {
             | Self::Launch { udid, .. }
             | Self::OpenUrl { udid, .. }
             | Self::Screenshot { udid }
+            | Self::Inspect { udid, .. }
+            | Self::ReleaseA11y { udid }
             | Self::Tap { udid, .. }
             | Self::Swipe { udid, .. }
             | Self::Type { udid, .. }
@@ -239,6 +337,9 @@ pub(super) fn once_on_live<S, T>(
 
 fn forget(udid: &str) {
     sessions().lock().expect("simulator sessions").remove(udid);
+    if super::is_android(udid) {
+        super::android::a11y::forget_device(udid);
+    }
 }
 
 /// Per-device execution gate serializing concurrent tool operations on the same simulator while
@@ -451,6 +552,7 @@ pub(super) fn execute_authorized_with_access(
     let watcher = ConsentWatcher::start(cancel.clone(), Arc::clone(&validate_consent));
     let lifecycle = super::lifecycle::at(root);
     let captures = root.join("simulator");
+    let target_udid = operation.udid().map(str::to_owned);
     let outcome: Result<Value> = match operation {
         Operation::List => validate_consent()
             .map_err(anyhow::Error::from)
@@ -518,6 +620,7 @@ pub(super) fn execute_authorized_with_access(
                     .map_err(anyhow::Error::from)?;
                 match execute_with_consent(
                     other,
+                    access.owner,
                     &captures,
                     cancel,
                     lifecycle.machine(),
@@ -538,6 +641,7 @@ pub(super) fn execute_authorized_with_access(
                     .and_then(|()| {
                         execute_with_consent(
                             other,
+                            access.owner,
                             &captures,
                             cancel,
                             lifecycle.machine(),
@@ -547,7 +651,18 @@ pub(super) fn execute_authorized_with_access(
             }
         }
     };
+    if outcome.is_ok()
+        && let Some(ref udid) = target_udid
+        && super::is_android(udid)
+    {
+        super::android::a11y::attach_idle_consent_guard(udid, Arc::clone(&validate_consent));
+    }
     if watcher.was_revoked() || validate_consent().is_err() {
+        if let Some(ref udid) = target_udid
+            && super::is_android(udid)
+        {
+            super::android::a11y::forget_device(udid);
+        }
         validate_consent()?;
     }
     outcome
@@ -644,6 +759,7 @@ impl Drop for Settle {
 pub(super) fn execute(operation: Operation, captures: &Path, cancel: &Cancel) -> Result<Value> {
     execute_with_consent(
         operation,
+        "",
         captures,
         cancel,
         &super::lifecycle::Local,
@@ -653,6 +769,7 @@ pub(super) fn execute(operation: Operation, captures: &Path, cancel: &Cancel) ->
 
 fn execute_with_consent(
     operation: Operation,
+    caller: &str,
     captures: &Path,
     cancel: &Cancel,
     machine: &dyn super::lifecycle::Machine,
@@ -711,11 +828,141 @@ fn execute_with_consent(
                 "heightPt": screen.height_pt,
             })
         }
-        Operation::Tap { udid, x, y } => {
-            with_session_checked(&udid, cancel, check_consent, |session| {
-                session.tap(x, y, cancel)
-            })?;
-            json!({"tapped": [x, y]})
+        Operation::Inspect {
+            udid,
+            interactive_only,
+            diff,
+            query,
+        } => {
+            let udid = super::validate_device_id(&udid)?;
+            if !super::is_android(&udid) {
+                return Err(super::Error::Input(
+                    "inspect is only supported on Android emulators (`android:<AVD>`); on iOS use screenshot and view_image".into(),
+                )
+                .into());
+            }
+            let (snapshot, screen) =
+                with_session_checked(&udid, cancel, check_consent, |session| {
+                    let android = session.android_session()?;
+                    let snap = android.inspect_tree_for_caller(
+                        caller,
+                        interactive_only.unwrap_or(false),
+                        diff.unwrap_or(false),
+                        query.as_deref(),
+                        cancel,
+                    )?;
+                    Ok((snap, session.screen()))
+                })?;
+            let mut out = serde_json::to_value(&snapshot)?;
+            if let Some(obj) = out.as_object_mut() {
+                if snapshot.format == "diff" {
+                    obj.remove("elements");
+                }
+                obj.insert("udid".into(), json!(udid));
+                obj.insert(
+                    "screen".into(),
+                    json!({
+                        "widthPt": screen.width_pt,
+                        "heightPt": screen.height_pt,
+                        "scale": screen.scale,
+                    }),
+                );
+            }
+            out
+        }
+        Operation::ReleaseA11y { udid } => {
+            let udid = super::validate_device_id(&udid)?;
+            check_consent()?;
+            if !super::is_android(&udid) {
+                return Err(super::Error::Input(
+                    "release_a11y is only supported on Android emulators (`android:<AVD>`)".into(),
+                )
+                .into());
+            }
+            let was_connected = super::android::a11y::release_device(&udid, cancel)?;
+            json!({
+                "released": udid,
+                "wasConnected": was_connected,
+            })
+        }
+        Operation::Tap {
+            udid,
+            x,
+            y,
+            ref_id,
+            resource_id,
+            target_text,
+            exact,
+            if_interaction,
+        } => {
+            let selector = SelectorQuery {
+                ref_id: ref_id.as_deref(),
+                resource_id: resource_id.as_deref(),
+                text: target_text.as_deref(),
+                exact: exact.unwrap_or(false),
+                if_interaction: if_interaction.as_deref(),
+                require_enabled: true,
+                allow_under_keyboard: false,
+            };
+            match (x, y, selector.is_present()) {
+                (Some(px), Some(py), false) => {
+                    if !super::is_android(&udid) && if_interaction.is_some() {
+                        return Err(super::Error::Input(
+                            "if_interaction is only supported on Android emulators (`android:<AVD>`)"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    with_session_checked(&udid, cancel, check_consent, |session| {
+                        if let Some(expected_hash) = if_interaction.as_deref() {
+                            session
+                                .android_session()?
+                                .verify_interaction_hash(expected_hash, cancel)?;
+                        }
+                        session.tap(px, py, cancel)
+                    })?;
+                    json!({"tapped": [px, py]})
+                }
+                (None, None, true) => {
+                    let (matched, via) =
+                        with_session_checked(&udid, cancel, check_consent, |session| {
+                            let android = session.android_session()?;
+                            let (matched, clicked) =
+                                android.resolve_selector_element(&selector, true, cancel)?;
+                            if clicked {
+                                Ok((matched, "accessibility_click"))
+                            } else {
+                                let (cx, cy) = matched.bounds.center();
+                                session.tap(cx, cy, cancel)?;
+                                Ok((matched, "touch"))
+                            }
+                        })?;
+                    let (cx, cy) = matched.bounds.center();
+                    json!({
+                        "tapped": [cx, cy],
+                        "via": via,
+                        "matchedElement": matched,
+                    })
+                }
+                (Some(_), None, _) | (None, Some(_), _) => {
+                    return Err(super::Error::Input(
+                        "tap requires both x and y when tapping by coordinates".into(),
+                    )
+                    .into());
+                }
+                (Some(_), Some(_), true) => {
+                    return Err(super::Error::Input(
+                        "pass either (x, y) coordinates or one Android selector (ref_id, resource_id, or target_text), not both".into(),
+                    )
+                    .into());
+                }
+                (None, None, false) => {
+                    return Err(super::Error::Input(
+                        "tap requires (x, y) coordinates or, on Android, ref_id, resource_id, or target_text".into(),
+                    )
+                    .into());
+                }
+            }
         }
         Operation::Swipe {
             udid,
@@ -724,17 +971,166 @@ fn execute_with_consent(
             x2,
             y2,
             duration,
+            swipe_direction,
+            ref_id,
+            resource_id,
+            target_text,
+            exact,
+            if_interaction,
         } => {
-            with_session_checked(&udid, cancel, check_consent, |session| {
-                session.swipe((x1, y1), (x2, y2), duration.unwrap_or(0.3), cancel)
-            })?;
-            json!({"swiped": [[x1, y1], [x2, y2]]})
+            let selector = SelectorQuery {
+                ref_id: ref_id.as_deref(),
+                resource_id: resource_id.as_deref(),
+                text: target_text.as_deref(),
+                exact: exact.unwrap_or(false),
+                if_interaction: if_interaction.as_deref(),
+                require_enabled: false,
+                allow_under_keyboard: false,
+            };
+            let dur = duration.unwrap_or(0.3);
+            match (x1, y1, x2, y2, swipe_direction) {
+                (Some(sx1), Some(sy1), Some(sx2), Some(sy2), None) if !selector.is_present() => {
+                    if !super::is_android(&udid) && if_interaction.is_some() {
+                        return Err(super::Error::Input(
+                            "if_interaction is only supported on Android emulators (`android:<AVD>`)"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    with_session_checked(&udid, cancel, check_consent, |session| {
+                        if let Some(expected_hash) = if_interaction.as_deref() {
+                            session
+                                .android_session()?
+                                .verify_interaction_hash(expected_hash, cancel)?;
+                        }
+                        session.swipe((sx1, sy1), (sx2, sy2), dur, cancel)
+                    })?;
+                    json!({"swiped": [[sx1, sy1], [sx2, sy2]]})
+                }
+                (None, None, None, None, Some(dir)) => {
+                    let (from, to, matched) =
+                        with_session_checked(&udid, cancel, check_consent, |session| {
+                            let android = session.android_session()?;
+                            let screen = android.refresh_screen(cancel)?;
+                            let (area, matched_el) = if selector.is_present() {
+                                let (el, _) = android.resolve_selector_element_with_screen(
+                                    &screen, &selector, false, cancel,
+                                )?;
+                                (el.bounds, Some(el))
+                            } else {
+                                if let Some(expected_hash) = if_interaction.as_deref() {
+                                    android.verify_interaction_hash_with_screen(
+                                        &screen,
+                                        expected_hash,
+                                        cancel,
+                                    )?;
+                                }
+                                (
+                                    super::android::a11y_tree::RectPt {
+                                        x: 0.0,
+                                        y: 0.0,
+                                        width: screen.width_pt,
+                                        height: screen.height_pt,
+                                    },
+                                    None,
+                                )
+                            };
+                            let (from, to) = compute_swipe_endpoints(
+                                area,
+                                screen.width_pt,
+                                screen.height_pt,
+                                dir,
+                            );
+                            session.swipe(from, to, dur, cancel)?;
+                            Ok((from, to, matched_el))
+                        })?;
+                    let mut reply = json!({"swiped": [[from.0, from.1], [to.0, to.1]]});
+                    if let Some(el) = matched {
+                        reply["matchedElement"] = json!(el);
+                    }
+                    reply
+                }
+                _ => {
+                    return Err(super::Error::Input(
+                        "swipe requires either (x1, y1, x2, y2) coordinates or, on Android, swipe_direction (with optional ref_id, resource_id, or target_text)".into(),
+                    )
+                    .into());
+                }
+            }
         }
-        Operation::Type { udid, text } => {
-            with_session_checked(&udid, cancel, check_consent, |session| {
-                session.text(&text, cancel)
-            })?;
-            json!({"typed": text.chars().count()})
+        Operation::Type {
+            udid,
+            text,
+            clear,
+            ref_id,
+            resource_id,
+            target_text,
+            exact,
+            if_interaction,
+        } => {
+            let selector = SelectorQuery {
+                ref_id: ref_id.as_deref(),
+                resource_id: resource_id.as_deref(),
+                text: target_text.as_deref(),
+                exact: exact.unwrap_or(false),
+                if_interaction: if_interaction.as_deref(),
+                require_enabled: true,
+                allow_under_keyboard: true,
+            };
+            let has_android_opts =
+                selector.is_present() || clear == Some(true) || if_interaction.is_some();
+            if !super::is_android(&udid) && has_android_opts {
+                return Err(super::Error::Input(
+                    "field selectors, clear, and if_interaction on type are only supported on Android emulators (`android:<AVD>`)".into(),
+                )
+                .into());
+            }
+            if has_android_opts {
+                let (matched, outcome) =
+                    with_session_checked(&udid, cancel, check_consent, |session| {
+                        let android = session.android_session()?;
+                        if !selector.is_present()
+                            && let Some(expected_hash) = if_interaction.as_deref()
+                        {
+                            android.verify_interaction_hash(expected_hash, cancel)?;
+                        }
+                        android.paste_with_selector(
+                            &text,
+                            clear.unwrap_or(false),
+                            selector.is_present().then_some(&selector),
+                            cancel,
+                        )
+                    })?;
+                let mut reply = json!({
+                    "typed": text.chars().count(),
+                    "method": outcome.method,
+                    "verified": outcome.verified,
+                    "observedLength": outcome.observed_length,
+                });
+                if let Some(el) = matched {
+                    reply["matchedElement"] = json!(el);
+                }
+                reply
+            } else {
+                let paste_outcome =
+                    with_session_checked(&udid, cancel, check_consent, |session| {
+                        if let Ok(android) = session.android_session() {
+                            return android.text_with_outcome(&text, cancel);
+                        }
+                        session.text(&text, cancel)?;
+                        Ok(None)
+                    })?;
+                if let Some(outcome) = paste_outcome {
+                    json!({
+                        "typed": text.chars().count(),
+                        "method": outcome.method,
+                        "verified": outcome.verified,
+                        "observedLength": outcome.observed_length,
+                    })
+                } else {
+                    json!({"typed": text.chars().count()})
+                }
+            }
         }
         Operation::Key { udid, key } => {
             with_session_checked(&udid, cancel, check_consent, |session| {
@@ -763,6 +1159,63 @@ fn execute_with_consent(
             json!({"folded": degrees})
         }
     })
+}
+
+/// Computes start and end points inside `area` (keeping away from Android's 24 dp side/bottom
+/// system gesture zones) for a directional swipe.
+fn compute_swipe_endpoints(
+    area: super::android::a11y_tree::RectPt,
+    screen_w: f64,
+    screen_h: f64,
+    dir: SwipeDirection,
+) -> ((f64, f64), (f64, f64)) {
+    let area_right = (area.x + area.width).min(screen_w.max(1.0));
+    let area_bottom = (area.y + area.height).min(screen_h.max(1.0));
+    let area_left = area.x.clamp(0.0, area_right);
+    let area_top = area.y.clamp(0.0, area_bottom);
+    let span_w = (area_right - area_left).max(1.0);
+    let span_h = (area_bottom - area_top).max(1.0);
+
+    // Stay clear of 24 dp system edge-gesture bands when the element spans beyond them, while
+    // keeping `safe_left < safe_right` and `safe_top < safe_bottom` for small edge elements.
+    let safe_left = if area_left < 28.0 && area_right > 64.0 {
+        28.0_f64.min(area_left + span_w * 0.35)
+    } else {
+        area_left
+    };
+    let safe_right = if area_right > screen_w - 28.0 && area_left < screen_w - 64.0 {
+        (screen_w - 28.0).max(area_right - span_w * 0.35)
+    } else {
+        area_right
+    };
+    let safe_top = if area_top < 48.0 && area_bottom > 104.0 {
+        48.0_f64.min(area_top + span_h * 0.35)
+    } else {
+        area_top
+    };
+    let safe_bottom = if area_bottom > screen_h - 48.0 && area_top < screen_h - 104.0 {
+        (screen_h - 48.0).max(area_bottom - span_h * 0.35)
+    } else {
+        area_bottom
+    };
+
+    let usable_w = (safe_right - safe_left).max(1.0);
+    let usable_h = (safe_bottom - safe_top).max(1.0);
+    let inset_x = usable_w * 0.2;
+    let inset_y = usable_h * 0.2;
+    let left = safe_left + inset_x;
+    let right = safe_right - inset_x;
+    let top = safe_top + inset_y;
+    let bottom = safe_bottom - inset_y;
+    let cx = (safe_left + safe_right) * 0.5;
+    let cy = (safe_top + safe_bottom) * 0.5;
+
+    match dir {
+        SwipeDirection::Up => ((cx, bottom), (cx, top)),
+        SwipeDirection::Down => ((cx, top), (cx, bottom)),
+        SwipeDirection::Left => ((right, cy), (left, cy)),
+        SwipeDirection::Right => ((left, cy), (right, cy)),
+    }
 }
 
 /// A device ID as a file-name prefix: anything but ASCII letters, digits, `-`, `_` and `.`

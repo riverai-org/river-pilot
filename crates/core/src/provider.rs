@@ -575,6 +575,10 @@ pub struct Preset {
     /// `limits` so percentage-only usage meters never carry dollar amounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet: Option<Wallet>,
+    /// Account plan, subscription, and self-serve billing endpoints exposed by
+    /// a sign-in preset's service (`crate::provider_billing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
     /// Its providers send `prompt_cache_key` on Chat Completions
     /// (`Dialect::chat_cache_key`), for a service that keeps a conversation
     /// on the replica holding its prompt cache by that field. Here rather
@@ -656,6 +660,28 @@ pub struct Wallet {
     pub checkout_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub saved_card_url: String,
+}
+
+/// Where a sign-in preset's service exposes account plan, subscription, credit
+/// balance, and self-serve checkout/portal endpoints (`crate::provider_billing`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Billing {
+    pub account_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plans_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkout_subscription_url: String,
+    /// Self-serve credit top-up checkout URL for presets whose billing service
+    /// and account are separate from `[wallet]`. Ignored when `[wallet]` also
+    /// configures top-ups so a preset never exposes two top-up paths.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkout_topup_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub portal_url: String,
+    /// Optional product key within `effective_plans` (e.g. `"river_pilot"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub product: String,
 }
 
 /// Checks that `icon` is the `d` of one SVG path on the 24×24 grid an icon
@@ -809,6 +835,21 @@ fn path_data(icon: &str) -> Result<()> {
 /// Every preset file in `presets/`, by file stem (`build.rs`).
 const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/presets.rs"));
 
+fn validate_https_urls(file: &str, fields: &[(&str, &str, bool)]) -> Result<()> {
+    for &(field, raw, required) in fields {
+        if !required && raw.is_empty() {
+            continue;
+        }
+        let url = reqwest::Url::parse(raw)
+            .with_context(|| format!("presets/{file}.toml: {field} is not a URL"))?;
+        ensure!(
+            url.scheme() == "https",
+            "presets/{file}.toml: {field} must be https"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
     let mut preset: Preset =
         toml::from_str(text).with_context(|| format!("presets/{file}.toml"))?;
@@ -884,19 +925,45 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
             preset.connect == Connect::SignIn && preset.oauth.is_some(),
             "presets/{file}.toml: only a preset that signs in through [oauth] exposes a wallet"
         );
-        for (field, raw) in [
-            ("wallet.url", wallet.url.as_str()),
-            ("wallet.checkoutUrl", wallet.checkout_url.as_str()),
-            ("wallet.savedCardUrl", wallet.saved_card_url.as_str()),
-        ] {
-            if field != "wallet.url" && raw.is_empty() {
-                continue;
-            }
-            let url = reqwest::Url::parse(raw)
-                .with_context(|| format!("presets/{file}.toml: {field} is not a URL"))?;
+        validate_https_urls(
+            file,
+            &[
+                ("wallet.url", wallet.url.as_str(), true),
+                ("wallet.checkoutUrl", wallet.checkout_url.as_str(), false),
+                ("wallet.savedCardUrl", wallet.saved_card_url.as_str(), false),
+            ],
+        )?;
+    }
+    if let Some(billing) = &preset.billing {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only a preset that signs in through [oauth] exposes billing"
+        );
+        validate_https_urls(
+            file,
+            &[
+                ("billing.accountUrl", billing.account_url.as_str(), true),
+                ("billing.plansUrl", billing.plans_url.as_str(), false),
+                (
+                    "billing.checkoutSubscriptionUrl",
+                    billing.checkout_subscription_url.as_str(),
+                    false,
+                ),
+                (
+                    "billing.checkoutTopupUrl",
+                    billing.checkout_topup_url.as_str(),
+                    false,
+                ),
+                ("billing.portalUrl", billing.portal_url.as_str(), false),
+            ],
+        )?;
+        if !billing.product.is_empty() {
             ensure!(
-                url.scheme() == "https",
-                "presets/{file}.toml: {field} must be https"
+                billing.product.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'_'
+                    || b == b'-'),
+                "presets/{file}.toml: billing.product must be lowercase ASCII letters, digits, '_' or '-'"
             );
         }
     }

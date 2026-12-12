@@ -156,6 +156,8 @@ pub struct Session {
     /// Where Back, Home and Lock are pressed when keyboard input is off; none for a session
     /// opened on an endpoint alone.
     keys: Option<KeyTarget>,
+    #[cfg(all(test, unix))]
+    helper_override: Option<super::a11y::HelperTarget>,
     /// Whether the emulator takes keys over gRPC: its AVD's keyboard input is on
     /// (`hw.keyboard`), as it is unless its settings turn it off.
     keyboard: bool,
@@ -269,6 +271,8 @@ impl Session {
             client,
             identity,
             keys,
+            #[cfg(all(test, unix))]
+            helper_override: None,
             keyboard,
             options,
             screen: Arc::new(Mutex::new(screen)),
@@ -280,6 +284,43 @@ impl Session {
 
     pub fn screen(&self) -> Screen {
         self.screen.lock().clone()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_helper_target_for_test(&mut self, target: super::a11y::HelperTarget) {
+        self.helper_override = Some(target);
+    }
+
+    /// Queries the emulator's current framebuffer geometry without JPEG encoding so accessibility
+    /// tree normalization, selector bounds, and directional swipes stay accurate immediately after
+    /// portrait/landscape rotation or foldable display switches even when no screenshot stream is
+    /// active and no `snapshot()` was requested in between.
+    pub(crate) fn refresh_screen(&self, cancel: &Cancel) -> Result<Screen> {
+        cancel.check()?;
+        if let Ok(image) = self.runtime.block_on(self.client.get_screenshot(
+            ImageFormat {
+                format: IMG_FORMAT_RGB888,
+                rotation: None,
+                width: 0,
+                height: 0,
+                display: 0,
+            },
+            cancel,
+        )) {
+            let (width, height) = image.dimensions();
+            if width > 0 && height > 0 && !image.image.is_empty() {
+                let mut guard = self.screen.lock();
+                if width.min(height) >= NATIVE_MIN_SIDE {
+                    take_native_size(&mut guard, width, height);
+                } else {
+                    apply_frame_orientation(&mut guard, &image);
+                }
+                return Ok(guard.clone());
+            }
+        } else {
+            cancel.check()?;
+        }
+        Ok(self.screen())
     }
 
     pub fn subscribe(&self, callback: Box<dyn Fn(Frame) + Send + Sync>) {
@@ -476,27 +517,163 @@ impl Session {
     }
 
     pub fn text(&self, text: &str, cancel: &Cancel) -> Result<()> {
+        self.text_with_outcome(text, cancel).map(|_| ())
+    }
+
+    pub(crate) fn text_with_outcome(
+        &self,
+        text: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<super::a11y::PasteOutcome>> {
         self.ensure_live(cancel)?;
+        if self.keyboard && validate_android_text(text).is_ok() {
+            for chunk in text_chunks(text) {
+                self.ensure_live(cancel)?;
+                let (key, text) = match chunk {
+                    TextChunk::Key(key) => (key.to_owned(), String::new()),
+                    TextChunk::Text(slice) => (String::new(), slice.to_owned()),
+                };
+                self.runtime.block_on(self.client.send_key(
+                    KeyboardEvent {
+                        code_type: 0,
+                        event_type: KEY_EVENT_KEYPRESS,
+                        key_code: 0,
+                        key,
+                        text,
+                    },
+                    cancel,
+                ))?;
+            }
+            return Ok(None);
+        }
+        if let Some(target) = self.helper_target()? {
+            let outcome = super::a11y::paste_text_ephemeral(&target, text, cancel)?;
+            return Ok(Some(outcome));
+        }
         self.check_keyboard()?;
         validate_android_text(text)?;
-        for chunk in text_chunks(text) {
-            self.ensure_live(cancel)?;
-            let (key, text) = match chunk {
-                TextChunk::Key(key) => (key.to_owned(), String::new()),
-                TextChunk::Text(slice) => (String::new(), slice.to_owned()),
-            };
-            self.runtime.block_on(self.client.send_key(
-                KeyboardEvent {
-                    code_type: 0,
-                    event_type: KEY_EVENT_KEYPRESS,
-                    key_code: 0,
-                    key,
-                    text,
-                },
-                cancel,
-            ))?;
+        Ok(None)
+    }
+
+    pub(crate) fn helper_target(&self) -> Result<Option<super::a11y::HelperTarget>> {
+        #[cfg(all(test, unix))]
+        if let Some(ref target) = self.helper_override {
+            return Ok(Some(target.clone()));
         }
-        Ok(())
+        let (Some(id), Some(keys)) = (&self.identity, &self.keys) else {
+            return Ok(None);
+        };
+        Ok(Some(super::a11y::HelperTarget::with_sdk_and_serial(
+            &id.udid,
+            &keys.serial,
+            id.pid,
+            Some(keys.sdk.clone()),
+        )?))
+    }
+
+    pub(crate) fn verify_interaction_hash(
+        &self,
+        expected_hash: &str,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        self.ensure_live(cancel)?;
+        let screen = self.refresh_screen(cancel)?;
+        self.verify_interaction_hash_with_screen(&screen, expected_hash, cancel)
+    }
+
+    pub(crate) fn verify_interaction_hash_with_screen(
+        &self,
+        screen: &Screen,
+        expected_hash: &str,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        self.ensure_live(cancel)?;
+        let target = self.helper_target()?.ok_or_else(|| {
+            Error::Device(
+                "this Android session has no ADB target for interactionHash verification".into(),
+            )
+        })?;
+        super::a11y::verify_interaction_hash_with_target(&target, screen, expected_hash, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inspect_tree(
+        &self,
+        interactive_only: bool,
+        diff: bool,
+        query: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<super::a11y_tree::NormalizedSnapshot> {
+        self.inspect_tree_for_caller("", interactive_only, diff, query, cancel)
+    }
+
+    pub(crate) fn inspect_tree_for_caller(
+        &self,
+        caller: &str,
+        interactive_only: bool,
+        diff: bool,
+        query: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<super::a11y_tree::NormalizedSnapshot> {
+        self.ensure_live(cancel)?;
+        let screen = self.refresh_screen(cancel)?;
+        let target = self.helper_target()?.ok_or_else(|| {
+            Error::Device("this Android session has no ADB target for accessibility inspect".into())
+        })?;
+        super::a11y::inspect_with_target_for_caller(
+            &target,
+            &screen,
+            caller,
+            interactive_only,
+            diff,
+            query,
+            cancel,
+        )
+    }
+
+    pub(crate) fn resolve_selector_element(
+        &self,
+        selector: &super::a11y_tree::SelectorQuery<'_>,
+        perform_click: bool,
+        cancel: &Cancel,
+    ) -> Result<(super::a11y_tree::ElementSummary, bool)> {
+        self.ensure_live(cancel)?;
+        let screen = self.refresh_screen(cancel)?;
+        self.resolve_selector_element_with_screen(&screen, selector, perform_click, cancel)
+    }
+
+    pub(crate) fn resolve_selector_element_with_screen(
+        &self,
+        screen: &Screen,
+        selector: &super::a11y_tree::SelectorQuery<'_>,
+        perform_click: bool,
+        cancel: &Cancel,
+    ) -> Result<(super::a11y_tree::ElementSummary, bool)> {
+        self.ensure_live(cancel)?;
+        let target = self.helper_target()?.ok_or_else(|| {
+            Error::Device(
+                "this Android session has no ADB target for accessibility selectors".into(),
+            )
+        })?;
+        super::a11y::resolve_and_optionally_click(&target, screen, selector, perform_click, cancel)
+    }
+
+    pub(crate) fn paste_with_selector(
+        &self,
+        text: &str,
+        clear: bool,
+        selector: Option<&super::a11y_tree::SelectorQuery<'_>>,
+        cancel: &Cancel,
+    ) -> Result<(
+        Option<super::a11y_tree::ElementSummary>,
+        super::a11y::PasteOutcome,
+    )> {
+        self.ensure_live(cancel)?;
+        let screen = self.refresh_screen(cancel)?;
+        let target = self.helper_target()?.ok_or_else(|| {
+            Error::Device("this Android session has no ADB target for clipboard paste".into())
+        })?;
+        super::a11y::paste_text_with_target(&target, &screen, text, clear, selector, cancel)
     }
 
     pub fn key(&self, key: Key, cancel: &Cancel) -> Result<()> {
@@ -569,7 +746,9 @@ impl Session {
             PHYSICAL_MODEL_ROTATION,
             vec![0.0, 0.0, next_android_rotation_z(current_z, direction)],
             cancel,
-        ))
+        ))?;
+        let _ = self.refresh_screen(cancel)?;
+        Ok(())
     }
 
     /// Opens a foldable's hinge to `angle` degrees, then reads the display's size again: a

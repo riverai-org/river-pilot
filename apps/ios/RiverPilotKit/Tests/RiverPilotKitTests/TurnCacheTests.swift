@@ -224,7 +224,7 @@ struct TurnCacheTests {
         #expect(third.host(Fixtures.mac)?.thread(Fixtures.ship) == nil, "the offline desktop's saved list dropped the deleted thread")
     }
 
-    @Test func aDesktopThatStopsServingTheCacheIsNotListedAtTheNextOfflineLaunch() async throws {
+    @Test func aDesktopWithoutTurnCacheCapabilitiesStillPersistsItsSavedSidebar() async throws {
         let caches = try folder()
         defer { try? FileManager.default.removeItem(at: caches) }
         let (first, _) = try await connectedStore(caches: caches, responder: FakeHost.responder())
@@ -241,9 +241,12 @@ struct TurnCacheTests {
         }
         second.stop()
 
-        SavedSidebar.writer.sync {}
+        await SavedSidebar.drain()
         let offline = RelayClient(connector: ScriptedOpener(), timing: storeTiming)
-        #expect(ThreadStore(relay: offline, cacheDirectory: caches).host(Fixtures.mac) == nil)
+        let restored = try #require(ThreadStore(relay: offline, cacheDirectory: caches).host(Fixtures.mac))
+        #expect(restored.thread(Fixtures.ship) != nil)
+        #expect(restored.snapshot?.capabilities?.sync != true)
+        #expect(restored.snapshot?.capabilities?.turns != true)
     }
 
     @Test func aClearedCacheListsNothingAtTheNextOfflineLaunch() async throws {
@@ -284,7 +287,10 @@ struct TurnCacheTests {
         #expect(prompt(store) == nil)
         let asked = Set(socket.sentFrames.compactMap { $0["call"]?.stringValue })
         #expect(asked.isDisjoint(with: ["directory", "sync", "turns"]))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: caches.path).isEmpty)
+        await SavedSidebar.drain()
+        let files = try FileManager.default.contentsOfDirectory(atPath: caches.path)
+        #expect(files.allSatisfy { !$0.hasSuffix(".sqlite") }, "no TurnCache database is created without sync/turns")
+        #expect(files.contains("\(Fixtures.mac).sidebar.json"), "saved sidebar still persists without sync/turns")
     }
 
     /// A fixture host whose newest turn of the fixture thread holds one pending question.

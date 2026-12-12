@@ -26,6 +26,7 @@ export const DAEMON_TEST_VARIABLES = Object.freeze({
 
 /** The inherited `RIVER_PILOT_*` variables a scenario keeps. */
 export const HARNESS_INPUTS = new Set([
+  'RIVER_PILOT_FIXTURE_PKG',
   'RIVER_PILOT_LIVE_MODELS',
   'RIVER_PILOT_SIDEBAR_PROOF',
   'RIVER_PILOT_STARTUP_FAILURE',

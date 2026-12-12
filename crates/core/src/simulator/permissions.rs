@@ -347,10 +347,14 @@ pub fn agent_tools_enabled(root: &Path) -> bool {
 
 /// Enables or disables agent access to the `simulator` tool while keeping the pane interactive.
 pub fn set_agent_tools_enabled(root: &Path, enabled: bool) -> Result<ConsentState> {
-    with_locked_write(root, |state| {
+    let res = with_locked_write(root, |state| {
         state.agent_tools_enabled = enabled;
         state.state_for(None)
-    })
+    })?;
+    if !enabled {
+        super::android::a11y::forget_all_devices();
+    }
+    Ok(res)
 }
 
 /// Whether the user has consented to agent control and screenshots on `udid`.
@@ -371,14 +375,18 @@ pub fn consent_state(root: &Path, udid: &str) -> ConsentState {
 /// Grants or revokes agent access for `udid`. Rejects non-concrete selectors (such as `"booted"`).
 pub fn set_device_allowed(root: &Path, udid: &str, allowed: bool) -> Result<ConsentState> {
     let key = super::validate_device_id(udid).map_err(anyhow::Error::from)?;
-    with_locked_write(root, |state| {
+    let res = with_locked_write(root, |state| {
         if allowed {
             state.allowed_devices.insert(key.clone());
         } else {
             state.allowed_devices.remove(&key);
         }
         state.state_for(Some(&key))
-    })
+    })?;
+    if !allowed && super::is_android(&key) {
+        super::android::a11y::forget_device(&key);
+    }
+    Ok(res)
 }
 
 /// Current host-wide default simulator thread-isolation mode.

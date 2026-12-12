@@ -278,6 +278,9 @@ mod projector_tests;
 #[cfg(test)]
 mod prompt_cache_tests;
 pub mod provider;
+pub mod provider_billing;
+#[cfg(test)]
+mod provider_billing_tests;
 pub mod provider_limits;
 #[cfg(test)]
 mod provider_limits_tests;
@@ -328,6 +331,9 @@ mod search_tests;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+pub mod share_github;
+#[cfg(test)]
+mod share_github_tests;
 pub mod sharing;
 #[cfg(all(test, unix))]
 mod sharing_tests;

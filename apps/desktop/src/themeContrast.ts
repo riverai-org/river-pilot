@@ -102,3 +102,49 @@ export function faintControls(values: ThemeValues): FaintPair[] {
     CONTROL_CONTRAST,
   );
 }
+
+const PLAN_BUILD_LIGHT_INK = '#ffffff';
+const PLAN_BUILD_DARK_INK = '#181818';
+
+/**
+ * Rest fill, hover fill, and foreground ink for `.plan-build` given a custom theme's
+ * opaque `--warning` hex colour. Guarantees >= 4.5:1 contrast at rest and hover (with
+ * hover contrast >= rest) whether the theme supplies a dark amber, bright yellow, or
+ * mid-luminance warning colour.
+ */
+export function planBuildColors(
+  warning: string,
+  mode: ThemeModeName,
+): { bg: string; hover: string; ink: string } {
+  const fill = rgb(warning);
+  const whiteRatio = contrast(rgb(PLAN_BUILD_LIGHT_INK), fill);
+  const darkRatio = contrast(rgb(PLAN_BUILD_DARK_INK), fill);
+  if (whiteRatio >= TEXT_CONTRAST) {
+    return {
+      bg: warning,
+      hover: `color-mix(in srgb, ${warning} 85%, black)`,
+      ink: PLAN_BUILD_LIGHT_INK,
+    };
+  }
+  if (darkRatio >= TEXT_CONTRAST) {
+    return {
+      bg: warning,
+      hover: `color-mix(in srgb, ${warning} 85%, white)`,
+      ink: PLAN_BUILD_DARK_INK,
+    };
+  }
+  // Mid-luminance band where neither ink reaches 4.5:1 on the raw warning colour:
+  // darken locally in light mode for white ink, or lighten in dark mode for dark ink.
+  if (mode === 'light') {
+    return {
+      bg: `color-mix(in srgb, ${warning} 85%, black)`,
+      hover: `color-mix(in srgb, ${warning} 72%, black)`,
+      ink: PLAN_BUILD_LIGHT_INK,
+    };
+  }
+  return {
+    bg: `color-mix(in srgb, ${warning} 78%, white)`,
+    hover: `color-mix(in srgb, ${warning} 65%, white)`,
+    ink: PLAN_BUILD_DARK_INK,
+  };
+}

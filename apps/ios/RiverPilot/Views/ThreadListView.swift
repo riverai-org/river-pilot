@@ -15,6 +15,11 @@ struct ThreadListView: View {
 
     private var host: HostState? { model.selectedHost }
 
+    private var fallbackHostId: String? {
+        (!model.orderingHost.isEmpty && model.isDirectlyPaired(model.orderingHost) ? model.orderingHost : nil)
+            ?? model.pairings.first?.hostId
+    }
+
     private var orderingBinding: Binding<String> {
         Binding(
             get: { host?.id ?? model.orderingHost },
@@ -35,7 +40,10 @@ struct ThreadListView: View {
         })
         let parts = BarPart.threads(count)
         let needs = rows.filter { Urgency($0) <= .failed }.count
-        let loading = host.map { $0.online && $0.snapshot == nil && $0.error == nil } ?? false
+        let empty = ThreadListEmptyState.resolve(
+            host: host, store: store, pairingStatuses: model.pairingStatuses,
+            fallbackHostId: fallbackHostId, hasPairings: !model.pairings.isEmpty)
+        let showSyncBanner = SyncBanner.shouldShow(hasRows: !sections.isEmpty, emptyState: empty)
         let settled = Date().addingTimeInterval(-SidebarFocus.foldIdle)
         List {
             Group {
@@ -43,7 +51,9 @@ struct ThreadListView: View {
                     label: placement == .backlog ? "Backlog" : "Threads",
                     headline: rows.count == 1 ? "1 thread" : "\(rows.count) threads",
                     bar: parts, key: parts)
-                SyncBanner(store: store, host: host)
+                if showSyncBanner {
+                    SyncBanner(store: store, host: host, pairingStatuses: model.pairingStatuses)
+                }
                 if let chief, let thread = Fleet.threads(hosts: store.hosts).first(where: { $0.key == chief }) {
                     ChiefCard(chief: thread, waiting: NeedsYou.count(model: model)) { model.push(.thread(chief)) }
                         .padding(.horizontal, -4)
@@ -57,7 +67,7 @@ struct ThreadListView: View {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             if sections.isEmpty {
-                emptyState(loading: loading)
+                emptyState(empty)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
@@ -167,23 +177,42 @@ struct ThreadListView: View {
     }
 
     @ViewBuilder
-    private func emptyState(loading: Bool) -> some View {
-        if let host, host.snapshot == nil, host.error != nil {
+    private func emptyState(_ state: ThreadListEmptyState) -> some View {
+        switch state {
+        case .syncing:
+            ContentUnavailableView("Syncing threads…", systemImage: "arrow.triangle.2.circlepath")
+                .accessibilityIdentifier("threads-loading")
+        case .connecting:
+            ContentUnavailableView("Connecting…", systemImage: "network")
+                .accessibilityIdentifier("threads-loading")
+        case .unavailable(let retryHostId):
             ContentUnavailableView {
                 Label("Threads unavailable", systemImage: "tray")
             } description: {
                 Text("Try loading this list again.")
             } actions: {
-                Button("Retry") { model.store.resync(host: host.id) }
-                    .accessibilityIdentifier("threads-retry")
+                Button("Retry") { model.store.resync(host: retryHostId) }.accessibilityIdentifier("threads-retry")
             }
             .accessibilityIdentifier("threads-unavailable")
-        } else {
+        case .offline(let retryHostId):
+            ContentUnavailableView {
+                Label("Computer offline", systemImage: "wifi.slash")
+            } description: {
+                Text("Your threads will appear once the connection returns.")
+            } actions: {
+                Button("Retry") {
+                    model.reconnect(hostId: retryHostId)
+                    model.store.resync(host: retryHostId)
+                }
+                .accessibilityIdentifier("threads-retry")
+            }
+            .accessibilityIdentifier("threads-unavailable")
+        case .empty:
             ContentUnavailableView(
-                loading ? "Loading threads…" : "No threads", systemImage: "tray",
-                description: Text(loading ? "" : placement == .backlog ? "Threads moved to the backlog appear here." : "Threads you start on your computer appear here.")
+                "No threads", systemImage: "tray",
+                description: Text(placement == .backlog ? "Threads moved to the backlog appear here." : "Threads you start on your computer appear here.")
             )
-            .accessibilityIdentifier(loading ? "threads-loading" : "threads-empty")
+            .accessibilityIdentifier("threads-empty")
         }
     }
 }
@@ -434,41 +463,116 @@ private struct ChiefCard: View {
     }
 }
 
-/// A concise sync state indicator from real connection + snapshot state.
+/// Never returns `.empty` ("No threads") while the host has no snapshot and is connecting, syncing, or offline.
+enum ThreadListEmptyState: Equatable {
+    case syncing, connecting, empty
+    case unavailable(retryHostId: String?)
+    case offline(retryHostId: String?)
+
+    @MainActor
+    private static func effectiveConnection(
+        for hostId: String,
+        store: ThreadStore,
+        pairingStatuses: [String: PairingConnectionStatus]
+    ) -> ConnectionState {
+        store.hostConnections[hostId] ?? pairingStatuses[hostId]?.state ?? store.connection
+    }
+
+    @MainActor
+    static func resolve(
+        host: HostState?,
+        store: ThreadStore,
+        pairingStatuses: [String: PairingConnectionStatus] = [:],
+        fallbackHostId: String? = nil,
+        hasPairings: Bool = false
+    ) -> ThreadListEmptyState {
+        guard let host else {
+            let state = fallbackHostId.map {
+                effectiveConnection(for: $0, store: store, pairingStatuses: pairingStatuses)
+            } ?? store.connection
+            if state == .connecting { return .connecting }
+            if hasPairings { return .offline(retryHostId: fallbackHostId) }
+            if case .offline = state { return .offline(retryHostId: fallbackHostId) }
+            return .empty
+        }
+        let state = effectiveConnection(for: host.id, store: store, pairingStatuses: pairingStatuses)
+        if state == .open, host.online, host.error == nil, store.isSyncing(host: host.id) || host.snapshot == nil {
+            return .syncing
+        }
+        if host.snapshot == nil, host.error == nil, state == .connecting { return .connecting }
+        if host.error != nil { return .unavailable(retryHostId: host.id) }
+        if host.snapshot == nil { return .offline(retryHostId: host.id) }
+        return .empty
+    }
+}
+
+/// A concise, prominent sync state indicator from real connection + snapshot state.
 struct SyncBanner: View {
     let store: ThreadStore
     let host: HostState?
+    var pairingStatuses: [String: PairingConnectionStatus] = [:]
+
+    /// Suppresses the banner when the empty state already displays sync/connect/offline status.
+    static func shouldShow(hasRows: Bool, emptyState: ThreadListEmptyState) -> Bool {
+        hasRows || emptyState == .empty
+    }
 
     var body: some View {
         let label = syncLabel
         if !label.isEmpty {
-            HStack(spacing: 6) {
-                if syncing {
-                    ProgressView().controlSize(.mini)
+            if isBusy {
+                let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(label).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Theme.Palette.card, in: shape)
+                .overlay(shape.stroke(Theme.Palette.border, lineWidth: 0.5))
+                .padding(.bottom, 10)
+                .accessibilityIdentifier("sync-banner")
+            } else {
                 Text(label)
                     .font(.caption)
-                    .foregroundStyle(Theme.Palette.muted)
+                    .foregroundStyle(isError ? Theme.Palette.error : Theme.Palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 2)
+                    .accessibilityIdentifier("sync-banner")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 2)
-            .accessibilityIdentifier("sync-banner")
         }
     }
 
-    private var syncing: Bool {
-        guard let host else { return false }
-        return host.online && (host.snapshot == nil || !store.isSynced(host: host.id))
+    var isBusy: Bool { isSyncing || isConnecting }
+    private var isError: Bool { !isBusy && host?.error != nil }
+
+    private var activeConnection: ConnectionState {
+        guard let host else { return store.connection }
+        return store.hostConnections[host.id] ?? pairingStatuses[host.id]?.state ?? store.connection
     }
 
-    private var syncLabel: String {
+    private var isSyncing: Bool {
+        guard let host, activeConnection == .open, host.online, host.error == nil else { return false }
+        return host.snapshot == nil || store.isSyncing(host: host.id) || !store.isSynced(host: host.id) || store.syncLag(host: host.id) > 0
+    }
+
+    private var isConnecting: Bool {
+        guard let host, !host.online, host.error == nil else { return false }
+        return activeConnection == .connecting
+    }
+
+    var syncLabel: String {
         guard let host else { return "" }
+        if isSyncing {
+            let lag = store.syncLag(host: host.id)
+            if host.snapshot != nil, !store.isSyncing(host: host.id), store.isSynced(host: host.id), lag > 0 {
+                return "Syncing · \(lag) behind"
+            }
+            return "Syncing…"
+        }
+        if isConnecting { return "Connecting…" }
         if host.error != nil { return "Sync error" }
         if !host.online { return "Offline" }
-        if host.snapshot == nil { return "Resyncing…" }
-        if !store.isSynced(host: host.id) { return "Resyncing…" }
-        let lag = store.syncLag(host: host.id)
-        if lag > 0 { return "Syncing · \(lag) behind" }
         return "Up to date"
     }
 }

@@ -87,6 +87,16 @@ url = "https://services.river.ai/river-pilot/v1/account/sharing"
 [limits]
 url = "https://services.river.ai/river-pilot/v1/account/limits"
 
+# Current subscription plan, credit balance, and self-serve plan/billing actions
+# for signed-in accounts.
+[billing]
+accountUrl = "https://services.river.ai/billing/v1/account"
+plansUrl = "https://services.river.ai/billing/v1/plans"
+checkoutSubscriptionUrl = "https://services.river.ai/billing/v1/checkout/subscription"
+checkoutTopupUrl = "https://services.river.ai/billing/v1/checkout/topup"
+portalUrl = "https://services.river.ai/billing/v1/portal"
+product = "river_pilot"
+
 # The Gemini models that think at `xhigh` as well, in place of the efforts
 # the Interactions provider below takes: Google's thinking guide lists
 # `xhigh` for Neon and Hydrogen only

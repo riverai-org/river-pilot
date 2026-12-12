@@ -83,8 +83,12 @@ describe('Android emulator in the Simulator pane', function () {
       'Run bash tests/build-android-simulator-apk.sh first',
     );
     const apk = await realpath(process.env.RIVER_PILOT_TEST_ANDROID_APK);
-    const pkg = basename(apk, '.apk');
-    assert.match(basename(apk), /^ai\.river\.pilot\.proof\.p[a-f0-9]{32}\.apk$/);
+    const pkg = process.env.RIVER_PILOT_FIXTURE_PKG?.trim() || basename(apk, '.apk');
+    if (process.env.RIVER_PILOT_FIXTURE_PKG?.trim()) {
+      assert.equal(basename(apk), `${pkg}.apk`);
+    } else {
+      assert.match(basename(apk), /^ai\.river\.pilot\.proof\.p[a-f0-9]{32}\.apk$/);
+    }
 
     const devices = await invoke('simulator_devices');
     assert.ok(
@@ -150,9 +154,62 @@ describe('Android emulator in the Simulator pane', function () {
     await $('.simulator button[aria-label="Back"]').click();
     await expectSurface('Landing after Back', [0, 121, 107], 'android-after-back.png');
 
-    // Also verify the agent tool's Back/Home and screenshot actions.
+    // Also verify the agent tool's Back/Home, screenshot, inspect, selector tap, UTF-8 type, and release_a11y.
     const shot = await simulator('screenshot');
     assert.ok(shot.path && shot.width > 0 && shot.height > 0);
+
+    await simulator('open_url', { url: 'riverbench://t4' });
+    let tree = await simulator('inspect', { interactive_only: true });
+    for (
+      let attempt = 0;
+      attempt < 15 &&
+      !(
+        Array.isArray(tree.elements) &&
+        tree.elements.some((el) => el.resourceId === `${pkg}:id/save_unicode_btn`)
+      );
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      tree = await simulator('inspect', { interactive_only: true });
+    }
+    assert.equal(tree.foregroundApp, pkg);
+    assert.ok(tree.interactionHash && tree.interactionHash.startsWith('v1:'));
+    assert.ok(
+      Array.isArray(tree.elements) &&
+        tree.elements.some((el) => el.resourceId === `${pkg}:id/save_unicode_btn`),
+      `expected save_unicode_btn in inspect: ${JSON.stringify(tree)}`,
+    );
+
+    const typed = await simulator('type', {
+      resource_id: 'unicode_input',
+      text: 'River Pilot 🚀 café 日本語',
+      clear: true,
+    });
+    assert.equal(typed.verified, true);
+
+    await simulator('tap', { resource_id: 'save_unicode_btn' });
+    const diff = await simulator('inspect', { interactive_only: true, diff: true });
+    assert.equal(diff.format, 'diff');
+    const verifiedSnap = await simulator('inspect', { query: 'Unicode Verified' });
+    assert.equal(
+      verifiedSnap.elements.length,
+      1,
+      `expected Unicode Verified label after exact UTF-8 round-trip: ${JSON.stringify(verifiedSnap)}`,
+    );
+
+    // Stale interactionHash must fail closed without acting.
+    await assert.rejects(() =>
+      simulator('tap', {
+        resource_id: 'save_unicode_btn',
+        if_interaction: 'v1:0000000000000000',
+      }),
+    );
+
+    const released = await simulator('release_a11y');
+    assert.equal(released.wasConnected, true);
+    const releasedAgain = await simulator('release_a11y');
+    assert.equal(releasedAgain.wasConnected, false);
+
     await simulator('button', { button: 'home' });
   });
 });

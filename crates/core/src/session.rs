@@ -561,6 +561,10 @@ impl Request {
                         | "welcome_connectivity"
                         // These ask the sign-in server.
                         | "provider_limits"
+                        | "provider_billing"
+                        | "provider_billing_checkout_subscription"
+                        | "provider_billing_checkout_topup"
+                        | "provider_billing_portal"
                         | "provider_wallets"
                         | "refresh_provider_wallets"
                         | "top_up_provider_wallet_saved_card"
@@ -2820,6 +2824,10 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "web_search_set_key"
                     | "web_search_remove_key"
                     | "provider_sharing_set"
+                    | "provider_billing"
+                    | "provider_billing_checkout_subscription"
+                    | "provider_billing_checkout_topup"
+                    | "provider_billing_portal"
                     | "provider_wallets"
                     | "refresh_provider_wallets"
                     | "top_up_provider_wallet_saved_card"
@@ -5160,6 +5168,10 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("sign_in_cancel", Replay::Unsafe),
     ("sign_in_sign_out", Replay::Unsafe),
     ("provider_limits", Replay::Unsafe),
+    ("provider_billing", Replay::Unsafe),
+    ("provider_billing_checkout_subscription", Replay::Unsafe),
+    ("provider_billing_checkout_topup", Replay::Unsafe),
+    ("provider_billing_portal", Replay::Unsafe),
     ("provider_wallets", Replay::Unsafe),
     ("refresh_provider_wallets", Replay::Unsafe),
     ("top_up_provider_wallet_saved_card", Replay::Unsafe),
@@ -5290,6 +5302,16 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("sign_in_cancel", &["account"]),
     ("sign_in_sign_out", &["account"]),
     ("provider_limits", &[]),
+    ("provider_billing", &[]),
+    (
+        "provider_billing_checkout_subscription",
+        &["account", "signIn", "planId"],
+    ),
+    (
+        "provider_billing_checkout_topup",
+        &["account", "signIn", "amountCents"],
+    ),
+    ("provider_billing_portal", &["account", "signIn"]),
     ("provider_wallets", &[]),
     ("refresh_provider_wallets", &[]),
     (
@@ -5464,6 +5486,17 @@ fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
             }
             if method == "provider_limits" {
                 bail!("Only this computer's user may see its providers' usage limits");
+            }
+            if matches!(
+                method,
+                "provider_billing"
+                    | "provider_billing_checkout_subscription"
+                    | "provider_billing_checkout_topup"
+                    | "provider_billing_portal"
+            ) {
+                bail!(
+                    "Only this computer's user may view or manage its providers' plans and billing"
+                );
             }
             if matches!(
                 method,
@@ -5890,6 +5923,35 @@ async fn backend_method(
             Ok(json!({}))
         }
         "provider_limits" => Ok(json!(crate::provider_limits::read_all(core).await)),
+        "provider_billing" => Ok(json!(crate::provider_billing::read_all(core).await)),
+        "provider_billing_checkout_subscription" => Ok(json!(
+            crate::provider_billing::checkout_subscription(
+                core,
+                account(&params)?,
+                params["signIn"].as_u64().context("takes signIn")?,
+                params["planId"].as_str().context("takes planId")?,
+            )
+            .await?
+        )),
+        "provider_billing_checkout_topup" => Ok(json!(
+            crate::provider_billing::checkout_topup(
+                core,
+                account(&params)?,
+                params["signIn"].as_u64().context("takes signIn")?,
+                params["amountCents"]
+                    .as_u64()
+                    .context("takes amountCents")?,
+            )
+            .await?
+        )),
+        "provider_billing_portal" => Ok(json!(
+            crate::provider_billing::create_portal(
+                core,
+                account(&params)?,
+                params["signIn"].as_u64().context("takes signIn")?,
+            )
+            .await?
+        )),
         "provider_wallets" => Ok(json!(crate::provider_wallet::read_all(core).await)),
         "refresh_provider_wallets" => Ok(json!(crate::provider_wallet::refresh_all(core).await)),
         "top_up_provider_wallet_saved_card" => {

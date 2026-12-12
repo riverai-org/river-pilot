@@ -54,26 +54,30 @@ struct UnpairedThreadHostTests {
     private let macId = "83ab6e39-a99e-4611-b8a1-aa01cabb3f9e"
     private let vmId = "b38929d5-fe84-478d-b119-971680a759c5"
 
-    private func makeDisconnectedModel() throws -> AppModel {
+    private func makeDisconnectedModel() throws -> (AppModel, URL) {
         let pairings = InMemoryDirectPairingStore()
         try pairings.saveAll([
             DirectPairing(
                 iroh: unpairedDaemonMac, wss: nil, hostId: macId, hostName: "Studio Mac", device: "dev-mac"),
         ])
         let ud = UserDefaults(suiteName: "ai.river.pilot.unpaired.disconnected.\(UUID().uuidString)")!
-        return AppModel(
+        let cache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-unpaired-\(UUID().uuidString)", isDirectory: true)
+        let model = AppModel(
             keys: InMemoryDeviceKeyStore(key: SoftwareDeviceKey()),
             pairings: pairings,
             transportKeys: InMemoryTransportKeyStore(),
             removals: InMemoryPendingRemovalStore(),
             device: unpairedDeviceInfo,
-            defaults: ud)
+            defaults: ud,
+            cacheDirectory: cache)
+        return (model, cache)
     }
 
     private func makeConnectedModel(
         pairVmToo: Bool = false,
         vmHostName: String? = nil
-    ) async throws -> (AppModel, FakeSession) {
+    ) async throws -> (AppModel, FakeSession, URL) {
         let endpoints = UnpairedEndpointBox()
         let pairings = InMemoryDirectPairingStore()
         var saved = [
@@ -87,6 +91,8 @@ struct UnpairedThreadHostTests {
         }
         try pairings.saveAll(saved)
         let ud = UserDefaults(suiteName: "ai.river.pilot.unpaired.\(UUID().uuidString)")!
+        let cache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-unpaired-\(UUID().uuidString)", isDirectory: true)
         let core = PhoneCore(
             parseLink: { try .v1(PairingLink(parsing: $0)) },
             newTransportSecret: { endpoints.nextSecret() },
@@ -98,7 +104,8 @@ struct UnpairedThreadHostTests {
             removals: InMemoryPendingRemovalStore(),
             core: core,
             device: unpairedDeviceInfo,
-            defaults: ud)
+            defaults: ud,
+            cacheDirectory: cache)
         model.start()
 
         #expect(await waitForCondition { endpoints.count >= 1 })
@@ -159,13 +166,16 @@ struct UnpairedThreadHostTests {
         let hostsText = String(decoding: try JSONCoding.encoder.encode(hostsFrame), as: UTF8.self)
         macSession.deliver(.frame(hostsText))
 
-        #expect(await waitForCondition { model.store.host(self.macId)?.snapshot != nil })
-        return (model, macSession)
+        #expect(await waitForCondition { (model.store.host(self.macId)?.syncGeneration ?? 0) > 0 })
+        return (model, macSession, cache)
     }
 
     @Test func pairHostEntryPointRecordsHostIdAndNameAndOpensAddComputerFlow() async throws {
-        let (model, session) = try await makeConnectedModel()
-        defer { session.shutdown() }
+        let (model, session, cache) = try await makeConnectedModel()
+        defer {
+            session.shutdown()
+            try? FileManager.default.removeItem(at: cache)
+        }
         model.showingSettings = true
         #expect(!model.showingAddComputer)
         #expect(model.pairingTarget == nil)
@@ -181,7 +191,8 @@ struct UnpairedThreadHostTests {
     }
 
     @Test func hostButtonUsesPairedComputerNotStaleUnpairedOrderingHostWhenDisconnected() throws {
-        let model = try makeDisconnectedModel()
+        let (model, cache) = try makeDisconnectedModel()
+        defer { try? FileManager.default.removeItem(at: cache) }
         #expect(model.store.hosts.isEmpty)
         model.chooseOrderingHost(vmId)
         let button = HostButton(model: model)
@@ -190,8 +201,11 @@ struct UnpairedThreadHostTests {
     }
 
     @Test func unpairedOwnerShowsNotPairedStateWhileOnlinePairedHostStaysSelected() async throws {
-        let (model, session) = try await makeConnectedModel(vmHostName: "Build VM")
-        defer { session.shutdown() }
+        let (model, session, cache) = try await makeConnectedModel(vmHostName: "Build VM")
+        defer {
+            session.shutdown()
+            try? FileManager.default.removeItem(at: cache)
+        }
         let key = ThreadKey(host: vmId, thread: "t-vm-1")
 
         #expect(
@@ -213,8 +227,11 @@ struct UnpairedThreadHostTests {
     }
 
     @Test func pairedButTemporarilyUnreachableHostIsNotMarkedUnpaired() async throws {
-        let (model, session) = try await makeConnectedModel(pairVmToo: true)
-        defer { session.shutdown() }
+        let (model, session, cache) = try await makeConnectedModel(pairVmToo: true)
+        defer {
+            session.shutdown()
+            try? FileManager.default.removeItem(at: cache)
+        }
         #expect(
             !ThreadHostAvailability.isUnpairedHost(
                 hostId: vmId,
@@ -224,8 +241,11 @@ struct UnpairedThreadHostTests {
     }
 
     @Test func unpairedThreadViewRendersNotPairedCopyInsteadOfWaiting() async throws {
-        let (named, namedSession) = try await makeConnectedModel(vmHostName: "Build VM")
-        defer { namedSession.shutdown() }
+        let (named, namedSession, namedCache) = try await makeConnectedModel(vmHostName: "Build VM")
+        defer {
+            namedSession.shutdown()
+            try? FileManager.default.removeItem(at: namedCache)
+        }
         let key = ThreadKey(host: vmId, thread: "t-vm-1")
         var captured: (String, String?)?
         let namedView = ThreadView(model: named, key: key) { hostId, hostName in
@@ -243,8 +263,11 @@ struct UnpairedThreadHostTests {
         #expect(captured?.0 == vmId)
         #expect(captured?.1 == "Build VM")
 
-        let (generic, genericSession) = try await makeConnectedModel(vmHostName: nil)
-        defer { genericSession.shutdown() }
+        let (generic, genericSession, genericCache) = try await makeConnectedModel(vmHostName: nil)
+        defer {
+            genericSession.shutdown()
+            try? FileManager.default.removeItem(at: genericCache)
+        }
         let genericView = ThreadView(model: generic, key: key)
         let genericState = genericView.unavailableState
         #expect(genericState == .hostNotPaired(hostId: vmId, hostName: nil))
@@ -260,8 +283,11 @@ struct UnpairedThreadHostTests {
     }
 
     @Test func pairedUnreachableThreadViewStillShowsWaiting() async throws {
-        let (model, session) = try await makeConnectedModel(pairVmToo: true)
-        defer { session.shutdown() }
+        let (model, session, cache) = try await makeConnectedModel(pairVmToo: true)
+        defer {
+            session.shutdown()
+            try? FileManager.default.removeItem(at: cache)
+        }
         let key = ThreadKey(host: vmId, thread: "t-vm-1")
         let view = ThreadView(model: model, key: key)
         let state = view.unavailableState
@@ -271,16 +297,22 @@ struct UnpairedThreadHostTests {
     }
 
     @Test func rendersUnpairedThreadInLightAndDark() async throws {
-        let (generic, genericSession) = try await makeConnectedModel(vmHostName: nil)
-        defer { genericSession.shutdown() }
+        let (generic, genericSession, genericCache) = try await makeConnectedModel(vmHostName: nil)
+        defer {
+            genericSession.shutdown()
+            try? FileManager.default.removeItem(at: genericCache)
+        }
         try RenderPreview.write("unpaired-thread-generic") {
             NavigationStack {
                 ThreadView(model: generic, key: ThreadKey(host: vmId, thread: "t-vm-1"))
             }
             .frame(height: 640)
         }
-        let (named, namedSession) = try await makeConnectedModel(vmHostName: "Build VM")
-        defer { namedSession.shutdown() }
+        let (named, namedSession, namedCache) = try await makeConnectedModel(vmHostName: "Build VM")
+        defer {
+            namedSession.shutdown()
+            try? FileManager.default.removeItem(at: namedCache)
+        }
         try RenderPreview.write("unpaired-thread-named") {
             NavigationStack {
                 ThreadView(model: named, key: ThreadKey(host: vmId, thread: "t-vm-1"))

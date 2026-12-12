@@ -305,6 +305,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
             checkout_url: format!("{origin}/api/oauth/river-pilot/topup/checkout"),
             saved_card_url: format!("{origin}/api/oauth/river-pilot/topup/saved-card"),
         }),
+        billing: None,
         chat_cache_key: false,
         model_efforts: BTreeMap::new(),
         progress_keepalive_owners: vec!["hosted".into()],

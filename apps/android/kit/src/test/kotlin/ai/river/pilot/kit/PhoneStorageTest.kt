@@ -537,4 +537,343 @@ class PhoneStorageTest {
         }
         assertTrue(PhoneStorage(directory, "relay-b").readCache().transcripts.isEmpty())
     }
+
+    @Test
+    fun legacyCachedSidebarRemainsReadableAfterUpgrade() {
+        val directory = temporary.newFolder()
+        val relay = "wss://relay.example/client"
+        val hostId = "83ab6e39-a99e-4611-b8a1-aa01cabb3f9e"
+        val relayDir = java.util.UUID.nameUUIDFromBytes(relay.toByteArray()).toString()
+        val hostFile = java.util.UUID.nameUUIDFromBytes(hostId.toByteArray()).toString()
+        val sidebarDir = java.io.File(java.io.File(directory, relayDir), "sidebar")
+        assertTrue(sidebarDir.mkdirs())
+        val legacyJson =
+            """
+            {
+              "id": "$hostId",
+              "name": "Studio Mac",
+              "lastSeen": 1700000000000,
+              "snapshot": {
+                "threads": [
+                  {
+                    "id": "t-legacy",
+                    "title": "Legacy thread",
+                    "cwd": "/workspace",
+                    "model": "test-model",
+                    "placement": "active",
+                    "position": 0,
+                    "status": "idle",
+                    "unread": false,
+                    "warp": "w-1"
+                  }
+                ],
+                "items": [],
+                "queued": [],
+                "alerts": {},
+                "warps": [{"id": "w-1", "name": "Shipping", "color": 2}],
+                "capabilities": {"sidebarOrder": true},
+                "sidebarThreads": [
+                  {
+                    "id": "t-legacy",
+                    "host": "$hostId",
+                    "title": "Legacy thread",
+                    "placement": "active",
+                    "position": 0,
+                    "warp": "w-1",
+                    "status": "idle",
+                    "unread": false
+                  }
+                ]
+              }
+            }
+            """
+                .trimIndent()
+        java.io.File(sidebarDir, hostFile).writeText(legacyJson)
+
+        val restored = PhoneStorage(directory, relay).readCache().hosts.single()
+        assertEquals(hostId, restored.id)
+        assertEquals("Studio Mac", restored.name)
+        assertFalse(restored.online)
+        assertEquals(listOf("Shipping"), restored.warps.map { it.name })
+        assertEquals(listOf("t-legacy"), restored.snapshot?.sidebarThreads?.map { it.id })
+        assertEquals("Legacy thread", restored.thread("t-legacy")?.title)
+    }
+
+    @Test
+    fun oversizedSnapshotUsesProgressiveFallbackInsteadOfDeletingCachedSidebar() {
+        val directory = temporary.newFolder()
+        val storage = PhoneStorage(directory, "wss://relay.example/client")
+        val hostId = "b38929d5-fe84-478d-b119-971680a759c5"
+        val warps = listOf(Warp("w-build", "Build", 1))
+        val caps = Capabilities(sidebarOrder = true, commands = true)
+        val sidebarRow =
+            SidebarThread(
+                id = "t-vm-1",
+                host = hostId,
+                title = "Keep cached sidebar",
+                placement = Placement.Active,
+                position = 0,
+                warp = "w-build",
+                status = ThreadStatus.Waiting,
+                unread = true,
+            )
+        val pendingQuestion =
+            item(
+                "q-pending",
+                kind = ItemKind.Question,
+                state = ItemState.Pending,
+                thread = "t-vm-1",
+                text = "Ship it?",
+            )
+        val hugePayload = "x".repeat(9 * 1024 * 1024)
+        // Seed a small cached sidebar so a regression to `Files.deleteIfExists` would wipe it.
+        storage.saveSidebar(
+            HostState(
+                id = hostId,
+                name = "Build VM",
+                online = true,
+                lastSeen = 100L,
+                snapshot =
+                    Snapshot(
+                        threads = emptyList(),
+                        items = emptyList(),
+                        queued = emptyList(),
+                        alerts = emptyMap(),
+                        warps = warps,
+                        capabilities = caps,
+                        sidebarThreads = listOf(sidebarRow),
+                    ),
+                warps = warps,
+            )
+        )
+
+        // Tier 3: >8 MiB full snapshot (threads + queued + non-pending tool) keeps lightweight
+        // sidebarThreads, warps, capabilities, retiredTitles, alerts, and pending requests.
+        val hugeSnapshot =
+            Snapshot(
+                threads =
+                    listOf(
+                        thread("t-vm-1", warp = "w-build", status = ThreadStatus.Waiting)
+                            .copy(cwd = hugePayload)
+                    ),
+                items =
+                    listOf(
+                        pendingQuestion,
+                        item(
+                            "tool-1",
+                            kind = ItemKind.Tool,
+                            state = ItemState.Running,
+                            thread = "t-vm-1",
+                            text = hugePayload,
+                        ),
+                    ),
+                queued = listOf(QueuedMessage("qm-1", "t-vm-1", hugePayload, "queued")),
+                alerts = mapOf("t-vm-1" to 1, "t-other" to 2),
+                warps = warps,
+                capabilities = caps,
+                sidebarThreads = listOf(sidebarRow),
+                retiredTitles = mapOf("t-old" to "Shipped earlier"),
+            )
+        storage.saveSidebar(
+            HostState(
+                id = hostId,
+                name = "Build VM",
+                online = true,
+                lastSeen = 200L,
+                snapshot = hugeSnapshot,
+                warps = warps,
+            )
+        )
+
+        val restored = storage.readCache().hosts.single()
+        assertEquals(hostId, restored.id)
+        assertEquals(200L, restored.lastSeen)
+        assertEquals(warps, restored.warps)
+        assertEquals(caps, restored.snapshot?.capabilities)
+        assertEquals(listOf(sidebarRow), restored.snapshot?.sidebarThreads)
+        assertEquals(mapOf("t-old" to "Shipped earlier"), restored.snapshot?.retiredTitles)
+        assertEquals(mapOf("t-vm-1" to 1, "t-other" to 2), restored.snapshot?.alerts)
+        assertEquals(listOf("q-pending"), restored.snapshot?.items?.map { it.id })
+        assertTrue(restored.snapshot?.threads.orEmpty().isEmpty())
+        assertTrue(storage.cacheBytes() in 1L..(8L * 1024L * 1024L))
+
+        // Tier 4: oversized pending request dropped while keeping sidebarThreads and retiredTitles.
+        storage.saveSidebar(
+            HostState(
+                id = hostId,
+                name = "Build VM",
+                online = true,
+                lastSeen = 300L,
+                snapshot =
+                    hugeSnapshot.copy(items = listOf(pendingQuestion.copy(text = hugePayload))),
+                warps = warps,
+            )
+        )
+        val restoredWithoutPending = storage.readCache().hosts.single()
+        assertEquals(300L, restoredWithoutPending.lastSeen)
+        assertEquals(listOf(sidebarRow), restoredWithoutPending.snapshot?.sidebarThreads)
+        assertEquals(
+            mapOf("t-old" to "Shipped earlier"),
+            restoredWithoutPending.snapshot?.retiredTitles,
+        )
+        assertTrue(restoredWithoutPending.snapshot?.items.orEmpty().isEmpty())
+        assertTrue(storage.cacheBytes() in 1L..(8L * 1024L * 1024L))
+
+        // Tier 5: oversized retiredTitles dropped while scoping alerts to visible sidebar rows.
+        storage.saveSidebar(
+            HostState(
+                id = hostId,
+                name = "Build VM",
+                online = true,
+                lastSeen = 350L,
+                snapshot =
+                    hugeSnapshot.copy(
+                        items = emptyList(),
+                        retiredTitles = mapOf("t-huge-retired" to hugePayload),
+                    ),
+                warps = warps,
+            )
+        )
+        val restoredWithoutRetired = storage.readCache().hosts.single()
+        assertEquals(350L, restoredWithoutRetired.lastSeen)
+        assertEquals(listOf(sidebarRow), restoredWithoutRetired.snapshot?.sidebarThreads)
+        assertEquals(null, restoredWithoutRetired.snapshot?.retiredTitles)
+        assertEquals(mapOf("t-vm-1" to 1), restoredWithoutRetired.snapshot?.alerts)
+        assertTrue(storage.cacheBytes() in 1L..(8L * 1024L * 1024L))
+
+        // Tier 7: oversized titles capped safely at UTF-16 surrogate boundaries and active first.
+        val backlogOversized =
+            sidebarRow.copy(
+                id = "t-backlog",
+                title = hugePayload,
+                placement = Placement.Backlog,
+                position = 0,
+            )
+        val activeSurrogateSplit =
+            sidebarRow.copy(
+                id = "t-active-split",
+                title = "A".repeat(511) + "\uD83D\uDE80" + "B".repeat(500),
+                placement = Placement.Active,
+                position = 0,
+            )
+        val activeSurrogateIntact =
+            sidebarRow.copy(
+                id = "t-active-intact",
+                title = "A".repeat(510) + "\uD83D\uDE80" + "B".repeat(500),
+                placement = Placement.Active,
+                position = 1,
+            )
+        storage.saveSidebar(
+            HostState(
+                id = hostId,
+                name = "Build VM",
+                online = true,
+                lastSeen = 375L,
+                snapshot =
+                    hugeSnapshot.copy(
+                        items = emptyList(),
+                        retiredTitles = null,
+                        sidebarThreads =
+                            listOf(backlogOversized, activeSurrogateIntact, activeSurrogateSplit),
+                    ),
+                warps = warps,
+            )
+        )
+        val restoredCapped = storage.readCache().hosts.single()
+        assertEquals(375L, restoredCapped.lastSeen)
+        val cappedRows = restoredCapped.snapshot?.sidebarThreads.orEmpty()
+        assertEquals(
+            listOf("t-active-split", "t-active-intact", "t-backlog"),
+            cappedRows.map { it.id },
+        )
+        assertTrue(cappedRows.all { it.title.length <= 512 })
+        assertEquals("A".repeat(511), cappedRows[0].title)
+        assertFalse(Character.isHighSurrogate(cappedRows[0].title.last()))
+        assertEquals("A".repeat(510) + "\uD83D\uDE80", cappedRows[1].title)
+        assertTrue(storage.cacheBytes() in 1L..(8L * 1024L * 1024L))
+
+        // Legacy daemon without `sidebarThreads` also survives >8 MiB via synthesized rows.
+        storage.saveSidebar(
+            HostState(
+                id = hostId,
+                name = "Build VM",
+                online = true,
+                lastSeen = 400L,
+                snapshot =
+                    hugeSnapshot.copy(
+                        sidebarThreads = null,
+                        items = emptyList(),
+                        threads =
+                            listOf(
+                                thread(
+                                        "t-old-daemon",
+                                        warp = "w-build",
+                                        status = ThreadStatus.Running,
+                                    )
+                                    .copy(title = "Legacy VM thread", cwd = hugePayload),
+                                thread("t-retired", placement = Placement.Retired),
+                            ),
+                    ),
+                warps = warps,
+            )
+        )
+        val restoredLegacy = storage.readCache().hosts.single()
+        assertEquals(400L, restoredLegacy.lastSeen)
+        assertEquals(listOf("t-old-daemon"), restoredLegacy.snapshot?.sidebarThreads?.map { it.id })
+        assertEquals("Legacy VM thread", restoredLegacy.thread("t-old-daemon")?.title)
+        assertTrue(storage.cacheBytes() in 1L..(8L * 1024L * 1024L))
+
+        // Active-first prefix truncation when even title-capped rows exceed 8 MiB.
+        val title512 = "T".repeat(512)
+        val manyRows =
+            (0 until 14_000).map { index ->
+                SidebarThread(
+                    id = "t-backlog-%05d".format(index),
+                    host = hostId,
+                    title = title512,
+                    placement = Placement.Backlog,
+                    position = index,
+                    warp = "w-build",
+                    status = ThreadStatus.Idle,
+                    unread = false,
+                )
+            } +
+                listOf(
+                    SidebarThread(
+                        id = "t-active-priority",
+                        host = hostId,
+                        title = title512,
+                        placement = Placement.Active,
+                        position = 0,
+                        warp = "w-build",
+                        status = ThreadStatus.Running,
+                        unread = true,
+                    )
+                )
+        storage.saveSidebar(
+            HostState(
+                id = hostId,
+                name = "Build VM",
+                online = true,
+                lastSeen = 500L,
+                snapshot =
+                    Snapshot(
+                        threads = emptyList(),
+                        items = emptyList(),
+                        queued = emptyList(),
+                        alerts = emptyMap(),
+                        warps = warps,
+                        capabilities = caps,
+                        sidebarThreads = manyRows,
+                    ),
+                warps = warps,
+            )
+        )
+        val restoredPrefix = storage.readCache().hosts.single()
+        val prefixRows = restoredPrefix.snapshot?.sidebarThreads.orEmpty()
+        assertEquals(500L, restoredPrefix.lastSeen)
+        assertTrue(prefixRows.isNotEmpty() && prefixRows.size < manyRows.size)
+        assertEquals("t-active-priority", prefixRows.first().id)
+        assertTrue(storage.cacheBytes() in 1L..(8L * 1024L * 1024L))
+    }
 }

@@ -8090,11 +8090,20 @@ body,
   margin-left: auto;
 }
 .plan-build {
-  --accent: var(--warning);
-  --accent-hover: color-mix(in srgb, var(--warning) 85%, white);
-  --accent-ink: #181818;
+  --accent: var(--plan-build-bg, var(--warning));
+  --accent-hover: var(--plan-build-hover, color-mix(in srgb, var(--warning) 85%, white));
+  --accent-ink: var(--plan-build-ink, #181818);
   padding: 3px 8px;
   font-size: 11px;
+}
+/* In light mode built-in `--warning` is a dark amber (and River Pilot's legacy `#a37a31`
+   needs slight local darkening to hold 4.5:1 against white), so pair white ink with a
+   locally darkened rest/hover fill without tying Build to an unrelated `--accent-ink`.
+   Custom themes that override `--warning` supply `--plan-build-*` from `colorTheme.ts`. */
+:root:not([data-theme='dark']) .plan-build {
+  --accent: var(--plan-build-bg, color-mix(in srgb, var(--warning) 88%, black));
+  --accent-hover: var(--plan-build-hover, color-mix(in srgb, var(--warning) 75%, black));
+  --accent-ink: var(--plan-build-ink, #ffffff);
 }
 .document-view-actions:not([data-view-actions='shown']):empty {
   display: none;

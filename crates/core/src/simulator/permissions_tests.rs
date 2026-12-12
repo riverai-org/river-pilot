@@ -1974,3 +1974,79 @@ async fn workflow_isolation_preflights_before_approval_cards_and_supports_rpc_to
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_and_release_a11y_enforce_consent_and_thread_isolation() -> Result<()> {
+    let (_root, core, _events, thread_a) = core_with_thread()?;
+    let thread_b = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        let ws = Workspace {
+            cwd: core.state.root.to_string_lossy().into_owned(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        };
+        store.create(&thread_b, "Competing Android thread", ws)?;
+    }
+    let fake = FakeMachine::new();
+    let _lifecycle = lifecycle::install(&core.state.root, fake.clone());
+    let udid = "android:Pixel_10";
+    set_device_allowed(&core.state.root, udid, true)?;
+
+    core.state.store.lock().event(&json!({
+        "threadId": thread_a,
+        "kind": "status",
+        "status": "running",
+        "turn": true
+    }))?;
+    workflow::execute_simulator(
+        &core,
+        &thread_a,
+        &json!({"action": "boot", "udid": udid}),
+        true,
+    )
+    .await?;
+
+    // Owner thread_a can call `release_a11y`.
+    let rel = workflow::execute_simulator(
+        &core,
+        &thread_a,
+        &json!({"action": "release_a11y", "udid": udid}),
+        true,
+    )
+    .await?;
+    assert_eq!(rel, json!({"released": udid, "wasConnected": false}));
+
+    // Competing thread_b is rejected by isolation on both `inspect` and `release_a11y`.
+    for action in ["inspect", "release_a11y"] {
+        let err = workflow::execute_simulator(
+            &core,
+            &thread_b,
+            &json!({"action": action, "udid": udid}),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(&thread_a), "{action}: {err:#}");
+    }
+
+    // Revoking device consent blocks owner thread_a on `release_a11y` when agent tools are disabled.
+    set_agent_tools_enabled(&core.state.root, false)?;
+    let disabled_err = workflow::execute_simulator(
+        &core,
+        &thread_a,
+        &json!({"action": "release_a11y", "udid": udid}),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        disabled_err.to_string().contains("disabled"),
+        "{disabled_err:#}"
+    );
+    Ok(())
+}

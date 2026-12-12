@@ -358,18 +358,19 @@ fn encodes_rgb_rgba_and_png_frames_to_jpeg() {
 // --- A loopback EmulatorController ---
 
 #[derive(Default)]
-struct MockState {
-    expected_auth: Option<String>,
-    seen_auth: Vec<String>,
-    touches: Vec<TouchEvent>,
-    keys: Vec<KeyboardEvent>,
-    vm_states: Vec<i32>,
-    avd_id: Option<String>,
-    stream_calls: usize,
-    stream_landscape: bool,
-    stream_end_immediately: bool,
-    landscape_snapshot: bool,
-    booted: bool,
+pub(super) struct MockState {
+    pub(super) expected_auth: Option<String>,
+    pub(super) seen_auth: Vec<String>,
+    pub(super) touches: Vec<TouchEvent>,
+    pub(super) keys: Vec<KeyboardEvent>,
+    pub(super) vm_states: Vec<i32>,
+    pub(super) avd_id: Option<String>,
+    pub(super) stream_calls: usize,
+    pub(super) stream_landscape: bool,
+    pub(super) stream_end_immediately: bool,
+    pub(super) landscape_snapshot: bool,
+    pub(super) rotates_landscape: bool,
+    pub(super) booted: bool,
     /// A file a shutdown (`setVmState`) creates, which a fake emulator exits on.
     on_shutdown: Option<PathBuf>,
     /// Told each touch's pressure as it arrives.
@@ -377,7 +378,7 @@ struct MockState {
     /// The `hw.keyboard` its status lists, if any.
     keyboard: Option<&'static str>,
     /// What `getPhysicalModel` says of the rotation; none answers it as unimplemented.
-    rotation: Option<Vec<f32>>,
+    pub(super) rotation: Option<Vec<f32>>,
     /// Holds the next `getPhysicalModel` once it says so on the first channel, until the second
     /// says go or is dropped, for at most `EVENT_WAIT`.
     physical_model_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
@@ -558,6 +559,9 @@ impl MockController {
         let model = request.into_inner();
         let data = model.value.map(|value| value.data).unwrap_or_default();
         let mut state = self.state.lock();
+        if state.rotates_landscape && model.target == PHYSICAL_MODEL_ROTATION {
+            state.landscape_snapshot = data.get(2).is_some_and(|z| z.abs() % 180.0 > 45.0);
+        }
         if model.target == PHYSICAL_MODEL_HINGE_ANGLE0
             && data.first().is_some_and(|angle| *angle > 15.0)
             && let Some((full, streamed)) = state.unfolds_to
@@ -730,8 +734,8 @@ impl tonic::codegen::Service<http::Request<tonic::body::Body>> for MockControlle
 }
 
 /// A running mock: its port, and what stops it when dropped.
-struct MockServer {
-    port: u16,
+pub(super) struct MockServer {
+    pub(super) port: u16,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -747,7 +751,7 @@ impl Drop for MockServer {
     }
 }
 
-fn start_mock_server(state: Arc<Mutex<MockState>>) -> MockServer {
+pub(super) fn start_mock_server(state: Arc<Mutex<MockState>>) -> MockServer {
     let (port_tx, port_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let thread = std::thread::spawn(move || {
@@ -776,7 +780,7 @@ fn start_mock_server(state: Arc<Mutex<MockState>>) -> MockServer {
     }
 }
 
-fn plain_endpoint(port: u16) -> EndpointInfo {
+pub(super) fn plain_endpoint(port: u16) -> EndpointInfo {
     EndpointInfo {
         port,
         token: None,

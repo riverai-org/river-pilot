@@ -619,8 +619,13 @@ fn simulator_session_drives_a_scratch_device() {
     let captures = std::env::temp_dir();
     let tap = |x: f64, y: f64| super::tool::Operation::Tap {
         udid: scratch.0.clone(),
-        x,
-        y,
+        x: Some(x),
+        y: Some(y),
+        ref_id: None,
+        resource_id: None,
+        target_text: None,
+        exact: None,
+        if_interaction: None,
     };
     super::tool::execute(tap(10.0, 10.0), &captures, &Cancel::default()).unwrap();
     super::shutdown(&scratch.0, &Cancel::default()).unwrap();

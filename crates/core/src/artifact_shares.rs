@@ -403,6 +403,9 @@ pub trait ShareProvider: Send + Sync + 'static {
     fn id(&self) -> &str;
     fn label(&self) -> &str;
     fn default_audience_kind(&self) -> ShareAudienceKind;
+    fn supports_audience(&self, _kind: ShareAudienceKind) -> bool {
+        true
+    }
     fn audience_label(&self, kind: ShareAudienceKind, emails: &[String]) -> String;
     fn capabilities(&self) -> ShareCapabilities;
     fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus>;
@@ -418,6 +421,40 @@ pub trait ShareProvider: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<ShareRemoteResult>>;
     fn revoke<'a>(&'a self, core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>>;
 }
+
+/// Returned by [`ShareProvider::update`] when an earlier uncertain upload is
+/// still within its monotonic grace window; clears `upload_in_flight` without
+/// extending the grace deadline.
+#[derive(Debug)]
+pub(crate) struct UploadGraceActiveError {
+    pub remaining: Duration,
+}
+
+impl std::fmt::Display for UploadGraceActiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "A previous update to this share may still be completing remotely; retry in {}s.",
+            self.remaining.as_secs().max(1)
+        )
+    }
+}
+
+impl std::error::Error for UploadGraceActiveError {}
+
+/// Returned by [`ShareProvider::update`] when a failure occurred strictly
+/// before any remote write was started (e.g. local validation, auth lookup, or
+/// read-only pre-inspection), so settlement does not arm uncertain-upload grace.
+#[derive(Debug)]
+pub(crate) struct PreUploadError(pub anyhow::Error);
+
+impl std::fmt::Display for PreUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for PreUploadError {}
 
 /// Tool operation for the built-in `share_artifact` agent tool.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -909,6 +946,57 @@ impl Shares {
         (erx, rtx)
     }
 
+    /// Remaining monotonic grace duration while an earlier uncertain upload
+    /// for `share_id` may still be completing remotely.
+    pub fn uncertain_upload_grace_remaining(&self, share_id: &str) -> Option<Duration> {
+        let now = tokio::time::Instant::now();
+        self.grace_monotonic_deadlines
+            .lock()
+            .get(share_id)
+            .and_then(|&(_, deadline)| {
+                (deadline > now).then(|| deadline.saturating_duration_since(now))
+            })
+    }
+
+    /// Durably writes a pre-allocated `remote_id` onto a `pending_publish` row
+    /// before remote upload so crash recovery knows what to revoke. Returns
+    /// `Ok(false)` if the row left `pending_publish`.
+    pub(crate) fn record_pending_remote_id(
+        core: &Core,
+        share_id: &str,
+        remote_id: &str,
+    ) -> Result<bool> {
+        let mut store = core.state.store.lock();
+        let updated = store.with_durable_commit(|store| {
+            Ok(store.conn.execute(
+                "UPDATE artifact_shares
+                 SET remote_id = ?2
+                 WHERE id = ?1 AND state = 'pending_publish' AND remote_id IS NULL",
+                params![share_id, remote_id],
+            )?)
+        })?;
+        Ok(updated > 0)
+    }
+
+    /// Replaces a `pending:` crash-recovery marker on a `pending_revoke` row
+    /// with concrete remote metadata so post-grace passes target it directly.
+    pub(crate) fn record_discovered_remote_id(
+        core: &Core,
+        share_id: &str,
+        remote_id: &str,
+    ) -> Result<()> {
+        let mut store = core.state.store.lock();
+        store.with_durable_commit(|store| {
+            store.conn.execute(
+                "UPDATE artifact_shares
+                 SET remote_id = ?2
+                 WHERE id = ?1 AND state = 'pending_revoke' AND remote_id LIKE 'pending:%'",
+                params![share_id, remote_id],
+            )?;
+            Ok(())
+        })
+    }
+
     fn grace_deadline_for_generation(
         &self,
         share_id: &str,
@@ -994,12 +1082,15 @@ pub(crate) fn has_providers_for(core: &Core) -> bool {
     !providers(core).is_empty()
 }
 
-/// Returns all share providers available to `core`.
+/// Returns all share providers available to `core` (extension modules first,
+/// then the built-in GitHub Gist provider).
 pub fn providers(core: &Core) -> Vec<Arc<dyn ShareProvider>> {
     if let Some(local) = core.state.shares.providers_override.lock().clone() {
         return local;
     }
-    crate::modules::share_providers()
+    let mut out = crate::modules::share_providers();
+    out.push(Arc::new(crate::share_github::GitHubGistShareProvider::new()));
+    out
 }
 
 fn find_provider(core: &Core, id: Option<&str>) -> Result<Arc<dyn ShareProvider>> {
@@ -4354,11 +4445,15 @@ fn settle_uncertain_upload_error(
     start_watermark: PrivacyWatermark,
     is_new_publish: bool,
     audience_changed: bool,
+    new_uncertain_upload: bool,
+    had_prior_uncertain: bool,
 ) -> Result<bool> {
     let grace_ms = core.state.shares.uncertain_upload_grace_ms();
     let updated_at = crate::store::utc_now();
     let s = &core.state.shares;
-    s.grace_deadline_for_generation(&base.id, base.revoke_generation, grace_ms, true);
+    if new_uncertain_upload {
+        s.grace_deadline_for_generation(&base.id, base.revoke_generation, grace_ms, true);
+    }
     let (needs_revoke, committed_gen) = {
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
@@ -4400,9 +4495,17 @@ fn settle_uncertain_upload_error(
                 }
                 store.conn.execute(
                     "UPDATE artifact_shares
-                     SET upload_in_flight = 0, audience_change_in_flight = 0, upload_uncertain = 1, updated_at = max(updated_at, ?2)
+                     SET upload_in_flight = 0,
+                         audience_change_in_flight = 0,
+                         upload_uncertain = CASE WHEN ?3 != 0 THEN 1 ELSE ?4 END,
+                         updated_at = max(updated_at, ?2)
                      WHERE id = ?1",
-                    params![base.id, updated_at],
+                    params![
+                        base.id,
+                        updated_at,
+                        i64::from(new_uncertain_upload),
+                        i64::from(had_prior_uncertain),
+                    ],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
                 Ok((
@@ -4412,7 +4515,9 @@ fn settle_uncertain_upload_error(
             })
         })?
     };
-    s.grace_deadline_for_generation(&base.id, committed_gen, grace_ms, true);
+    if new_uncertain_upload || needs_revoke {
+        s.grace_deadline_for_generation(&base.id, committed_gen, grace_ms, true);
+    }
     if needs_revoke {
         core.state.shares.stop_watcher(&base.id);
         core.state.shares.parked_revokes.lock().remove(&base.id);
@@ -4441,25 +4546,38 @@ fn sanitize_live_sync_error(raw: &str) -> String {
     format!("{truncated}…")
 }
 
-/// Schedules a strictly bounded per-share retry timer (`2s, 5s, 15s, 30s, 60s`
-/// — 5 retries max) after a transient provider unavailability (`!Ready`) or
-/// transient live-sync upload error. Once all 5 retries are exhausted, records
-/// a sanitized short reason in `live_sync_paused`, emits
-/// `river-pilot-shares-changed`, and stops scheduling further timers until a
-/// new edit, manual `share_update`, live-sync toggle, or provider recovery.
-fn schedule_live_sync_retry(core: &Core, row: &ShareRecord, retry_attempt: usize, reason: &str) {
+/// Schedules a bounded per-share retry timer (`2s, 5s, 15s, 30s, 60s`) after a
+/// transient provider error, or after `remaining + 1s` at the same
+/// `retry_attempt` when fenced by uncertain-upload grace. Pauses live sync once
+/// all 5 transient retries are exhausted.
+fn schedule_live_sync_retry(
+    core: &Core,
+    row: &ShareRecord,
+    retry_attempt: usize,
+    reason: &str,
+    grace_remaining: Option<Duration>,
+) {
     if core.state.agent.shutting_down() || is_history_deletion_fenced(core) {
         return;
     }
-    let Some(&delay) = LIVE_SYNC_RETRY_DELAYS.get(retry_attempt) else {
-        let sanitized = sanitize_live_sync_error(reason);
-        core.state
-            .shares
-            .live_sync_paused
-            .lock()
-            .insert(row.id.clone(), sanitized);
-        emit_changed(core, row.thread_id.as_deref(), &row.id);
-        return;
+    let (delay, next_attempt) = match grace_remaining {
+        Some(remaining) => (
+            remaining.saturating_add(Duration::from_secs(1)),
+            retry_attempt,
+        ),
+        None => {
+            let Some(&delay) = LIVE_SYNC_RETRY_DELAYS.get(retry_attempt) else {
+                let sanitized = sanitize_live_sync_error(reason);
+                core.state
+                    .shares
+                    .live_sync_paused
+                    .lock()
+                    .insert(row.id.clone(), sanitized);
+                emit_changed(core, row.thread_id.as_deref(), &row.id);
+                return;
+            };
+            (delay, retry_attempt + 1)
+        }
     };
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -4495,12 +4613,10 @@ fn schedule_live_sync_retry(core: &Core, row: &ShareRecord, retry_attempt: usize
                 retries.remove(&share_id);
             }
         }
-        if let Err(error) =
-            sync_live_share_attempt(&worker, &share_id, None, retry_attempt + 1).await
-        {
+        if let Err(error) = sync_live_share_attempt(&worker, &share_id, None, next_attempt).await {
             debug!(
                 share_id = %share_id,
-                retry_attempt = retry_attempt + 1,
+                retry_attempt = next_attempt,
                 error = %format!("{error:#}"),
                 "bounded live-sync retry did not complete"
             );
@@ -4731,7 +4847,13 @@ async fn sync_live_share_attempt(
     match provider.status(core).await {
         ShareProviderStatus::Ready => {}
         ShareProviderStatus::SignInRequired { label, .. } => {
-            schedule_live_sync_retry(core, &row, retry_attempt, &format!("Sign in to {label}"));
+            schedule_live_sync_retry(
+                core,
+                &row,
+                retry_attempt,
+                &format!("Sign in to {label}"),
+                None,
+            );
             return Ok(false);
         }
         ShareProviderStatus::Unconfigured { hint } => {
@@ -4740,7 +4862,7 @@ async fn sync_live_share_attempt(
             } else {
                 hint.as_str()
             };
-            schedule_live_sync_retry(core, &row, retry_attempt, reason);
+            schedule_live_sync_retry(core, &row, retry_attempt, reason, None);
             return Ok(false);
         }
     }
@@ -4837,17 +4959,30 @@ async fn sync_live_share_attempt(
             let remote = match provider.update(&task_core, upload).await {
                 Ok(remote) => remote,
                 Err(err) => {
+                    let grace_remaining = err
+                        .downcast_ref::<UploadGraceActiveError>()
+                        .map(|e| e.remaining);
+                    let new_uncertain =
+                        grace_remaining.is_none() && err.downcast_ref::<PreUploadError>().is_none();
                     let revoked = settle_uncertain_upload_error(
                         &task_core,
                         &row,
                         start_watermark,
                         false,
                         false,
+                        new_uncertain,
+                        had_prior_uncertain,
                     )
                     .unwrap_or(true);
                     if !revoked {
                         let reason = format!("{err:#}");
-                        schedule_live_sync_retry(&task_core, &row, retry_attempt, &reason);
+                        schedule_live_sync_retry(
+                            &task_core,
+                            &row,
+                            retry_attempt,
+                            &reason,
+                            grace_remaining,
+                        );
                     }
                     return Err(err);
                 }
@@ -5067,11 +5202,11 @@ async fn load_share_for_caller(
 
 pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
     let registered = providers(core);
+    let statuses = join_all(registered.iter().map(|provider| provider.status(core))).await;
     let mut out = Vec::with_capacity(registered.len());
-    for provider in registered {
+    for (provider, status) in registered.into_iter().zip(statuses) {
         let audience_kind = provider.default_audience_kind();
         let audience_label = provider.audience_label(audience_kind, &[]);
-        let status = provider.status(core).await;
         out.push(ShareProviderInfo {
             id: provider.id().to_owned(),
             label: provider.label().to_owned(),
@@ -5379,6 +5514,12 @@ pub(crate) async fn share_create_workflow(
         Some(raw) if !raw.is_empty() => ShareAudienceKind::parse(raw)?,
         _ => provider.default_audience_kind(),
     };
+    ensure!(
+        provider.supports_audience(audience_kind),
+        "Share provider {} does not support audience {}",
+        provider.label(),
+        audience_kind.as_str()
+    );
     let audience_emails: Option<Vec<String>> = input
         .get("audienceEmails")
         .filter(|v| !v.is_null())
@@ -5652,12 +5793,16 @@ pub(crate) async fn share_create_workflow(
             let remote = match remote_result {
                 Ok(remote) => remote,
                 Err(err) => {
+                    let new_uncertain = err.downcast_ref::<UploadGraceActiveError>().is_none()
+                        && err.downcast_ref::<PreUploadError>().is_none();
                     let _ = settle_uncertain_upload_error(
                         &task_core,
                         &base_record,
                         start_watermark,
                         is_new_publish,
                         audience_changed,
+                        new_uncertain,
+                        had_prior_uncertain,
                     );
                     return Err(err);
                 }
@@ -5967,12 +6112,16 @@ pub(crate) async fn share_update_workflow(
             let remote = match provider.update(&task_core, upload).await {
                 Ok(remote) => remote,
                 Err(err) => {
+                    let new_uncertain = err.downcast_ref::<UploadGraceActiveError>().is_none()
+                        && err.downcast_ref::<PreUploadError>().is_none();
                     let _ = settle_uncertain_upload_error(
                         &task_core,
                         &row,
                         start_watermark,
                         false,
                         false,
+                        new_uncertain,
+                        had_prior_uncertain,
                     );
                     return Err(err);
                 }
@@ -6358,7 +6507,10 @@ pub(crate) async fn enrich_approval_arguments(
                 } else {
                     "Updates an existing share".to_owned()
                 };
-                if widens {
+                if !provider.supports_audience(new_kind) {
+                    out.insert("unsupportedAudience".into(), json!(true));
+                    note.push_str(&format!("; unsupported audience {}", new_kind.as_str()));
+                } else if widens {
                     note.push_str(&format!(
                         "; widens audience from {} to {new_label}",
                         existing.audience_label
@@ -6573,37 +6725,43 @@ pub(crate) async fn share_forget_removed_provider_workflow(
 }
 
 /// Unified workflow dispatcher invoked from [`crate::workflow`].
+/// Returns a boxed future so `workflow::execute_inner`'s stack frame does not
+/// inline all share workflow state machines.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_workflow(
-    core: &Core,
-    thread_id: &str,
-    operation: &str,
+pub(crate) fn execute_workflow<'a>(
+    core: &'a Core,
+    thread_id: &'a str,
+    operation: &'a str,
     input: Value,
     agent: bool,
     shared_client: bool,
-    peer_policy: Option<(&Actor, &CallPolicy)>,
-) -> Result<Value> {
-    if peer_policy.is_some() || shared_client {
-        bail!("Not available on this host");
-    }
-    let caller = if agent {
-        ShareCaller::Agent {
-            caller_thread_id: thread_id,
+    peer_policy: Option<(&'a Actor, &'a CallPolicy)>,
+) -> BoxFuture<'a, Result<Value>> {
+    Box::pin(async move {
+        if peer_policy.is_some() || shared_client {
+            bail!("Not available on this host");
         }
-    } else {
-        ShareCaller::LocalUser
-    };
-    match operation {
-        "share_providers" => share_providers_workflow(core).await,
-        "share_list" => share_list_workflow(core, thread_id, &input, caller).await,
-        "share_create" => share_create_workflow(core, thread_id, &input, caller).await,
-        "share_update" => share_update_workflow(core, &input, caller).await,
-        "share_set_live_sync" => share_set_live_sync_workflow(core, &input, caller).await,
-        "share_revoke" => share_revoke_workflow(core, &input, caller).await,
-        "share_forget_removed_provider" => {
-            share_forget_removed_provider_workflow(core, &input, caller).await
+        let caller = if agent {
+            ShareCaller::Agent {
+                caller_thread_id: thread_id,
+            }
+        } else {
+            ShareCaller::LocalUser
+        };
+        match operation {
+            "share_providers" => share_providers_workflow(core).await,
+            "share_list" => share_list_workflow(core, thread_id, &input, caller).await,
+            "share_create" => share_create_workflow(core, thread_id, &input, caller).await,
+            "share_update" => share_update_workflow(core, &input, caller).await,
+            "share_set_live_sync" => share_set_live_sync_workflow(core, &input, caller).await,
+            "share_revoke" => share_revoke_workflow(core, &input, caller).await,
+            "share_forget_removed_provider" => {
+                share_forget_removed_provider_workflow(core, &input, caller).await
+            }
+            crate::tools::SHARE_ARTIFACT => {
+                share_artifact_tool(core, thread_id, input, caller).await
+            }
+            other => bail!("Unknown share workflow operation: {other}"),
         }
-        crate::tools::SHARE_ARTIFACT => share_artifact_tool(core, thread_id, input, caller).await,
-        other => bail!("Unknown share workflow operation: {other}"),
-    }
+    })
 }

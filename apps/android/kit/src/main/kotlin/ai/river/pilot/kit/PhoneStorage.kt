@@ -127,16 +127,120 @@ internal class PhoneStorage(root: File, relay: String) {
         val snapshot = host.snapshot?.copy(warps = host.warps, repoUrls = host.repoUrls) ?: return
         val row = Sidebar(host.id, host.name, host.lastSeen, snapshot)
         val file = File(File(directory, "sidebar"), fileId(host.id))
-        val bytes = boundedRecord(row, SIDEBAR_BYTES)
+        val bytes = encodeSidebar(row, host)
         if (bytes != null) {
             replace(file) { it.write(bytes) }
-        } else {
-            // Keep the sidebar useful even when a single pending tool has an enormous payload.
-            val compact = snapshot.copy(items = snapshot.items.filter { it.isPendingRequest }, repoUrls = null)
-            val compactBytes = boundedRecord(row.copy(snapshot = compact), SIDEBAR_BYTES)
-            if (compactBytes != null) replace(file) { it.write(compactBytes) } else Files.deleteIfExists(file.toPath())
+            trim(file.parentFile!!)
         }
-        trim(file.parentFile!!)
+        // If even the smallest tier (host metadata + capabilities + warps with zero rows) still
+        // exceeds SIDEBAR_BYTES, keep any previous cached sidebar intact rather than deleting it.
+    }
+
+    private fun encodeSidebar(row: Sidebar, host: HostState): ByteArray? {
+        fun fit(snapshot: Snapshot): ByteArray? =
+            boundedRecord(row.copy(snapshot = snapshot), SIDEBAR_BYTES)
+
+        val full = boundedRecord(row, SIDEBAR_BYTES)
+        if (full != null) return full
+
+        // Keep the full sidebar when stripping non-pending items and repo URLs is enough.
+        val snapshot = row.snapshot
+        val pendingItems = snapshot.items.filter { it.isPendingRequest }
+        val compact = fit(snapshot.copy(items = pendingItems, repoUrls = null))
+        if (compact != null) return compact
+
+        // Fallback for large hosts whose full Snapshot exceeds SIDEBAR_BYTES: keep sidebarThreads
+        // (synthesized from non-retired threads for older daemons), warps, capabilities,
+        // retiredTitles, alerts, and pending requests if they fit, stripping heavy payloads so a
+        // cached thread list is never silently deleted.
+        val sidebarRows =
+            snapshot.sidebarThreads
+                ?: snapshot.threads
+                    .filter { it.placement != Placement.Retired }
+                    .map { thread ->
+                        SidebarThread(
+                            id = thread.id,
+                            host = host.id,
+                            title = thread.title,
+                            placement = thread.placement,
+                            position = thread.position,
+                            warp = thread.warp,
+                            parent = thread.parent,
+                            status = thread.status,
+                            unread = thread.unread,
+                            compacting = thread.compacting,
+                        )
+                    }
+
+        val lightweight =
+            Snapshot(
+                threads = emptyList(),
+                items = pendingItems,
+                queued = emptyList(),
+                alerts = snapshot.alerts,
+                warps = host.warps,
+                capabilities = snapshot.capabilities,
+                sidebarThreads = sidebarRows,
+                retiredTitles = snapshot.retiredTitles,
+            )
+        val lightBytes = fit(lightweight)
+        if (lightBytes != null) return lightBytes
+
+        val withoutPending = lightweight.copy(items = emptyList())
+        val withoutPendingBytes = fit(withoutPending)
+        if (withoutPendingBytes != null) return withoutPendingBytes
+
+        val sidebarIds = sidebarRows.mapTo(HashSet()) { it.id }
+        val scopedAlerts = snapshot.alerts.filterKeys { it in sidebarIds }
+        val withoutRetired = withoutPending.copy(retiredTitles = null, alerts = scopedAlerts)
+        val withoutRetiredBytes = fit(withoutRetired)
+        if (withoutRetiredBytes != null) return withoutRetiredBytes
+
+        val minimal = withoutRetired.copy(alerts = emptyMap())
+        val minimalBytes = fit(minimal)
+        if (minimalBytes != null) return minimalBytes
+
+        val cappedRows =
+            sidebarRows
+                .sortedWith(
+                    compareBy<SidebarThread>(
+                        { if (it.placement == Placement.Active) 0 else 1 },
+                        { it.position },
+                        { it.id },
+                    )
+                )
+                .map { entry ->
+                    val cappedTitle = truncateTitle(entry.title)
+                    if (cappedTitle.length < entry.title.length) {
+                        entry.copy(title = cappedTitle)
+                    } else {
+                        entry
+                    }
+                }
+        val cappedBytes = fit(minimal.copy(sidebarThreads = cappedRows))
+        if (cappedBytes != null) return cappedBytes
+
+        var low = 0
+        var high = cappedRows.size - 1
+        var best: ByteArray? = null
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val attempt = fit(minimal.copy(sidebarThreads = cappedRows.take(mid)))
+            if (attempt != null) {
+                best = attempt
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return best
+    }
+
+    private fun truncateTitle(title: String): String {
+        if (title.length <= MAX_FALLBACK_TITLE_CHARS) return title
+        var end = MAX_FALLBACK_TITLE_CHARS
+        if (end > 0 && Character.isHighSurrogate(title[end - 1])) end--
+        return title.substring(0, end)
     }
 
     fun saveConversation(key: ThreadKey, state: TranscriptState?) {
@@ -251,6 +355,7 @@ internal class PhoneStorage(root: File, relay: String) {
         private const val COUNT = 8
         private const val THREAD_BYTES = 512 * 1024
         private const val SIDEBAR_BYTES = 8 * 1024 * 1024
+        private const val MAX_FALLBACK_TITLE_CHARS = 512
         const val CACHE_BUDGET_BYTES: Long = COUNT.toLong() * (SIDEBAR_BYTES + THREAD_BYTES)
         private fun fileId(value: String) = UUID.nameUUIDFromBytes(value.toByteArray()).toString()
     }

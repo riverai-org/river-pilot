@@ -26,7 +26,7 @@ use tracing::debug;
 
 use crate::{
     app::Core,
-    provider::{Preset, Provider},
+    provider::{Preset, Provider, Wallet},
     sharing::Bound,
 };
 
@@ -197,24 +197,36 @@ struct SavedCardAnswer {
     message: Option<String>,
 }
 
-struct Configured<'a> {
-    account: &'a str,
-    name: &'a str,
-    url: &'a str,
-    checkout_url: &'a str,
-    saved_card_url: &'a str,
-    provider: &'a Provider,
+/// One signed-in account bound to its current sign-in epoch (`Bound`).
+pub(crate) struct BoundAccount<'a, T> {
+    pub account: &'a str,
+    pub name: &'a str,
+    pub preset: &'a Preset,
+    pub config: &'a T,
+    pub provider: &'a Provider,
+    pub session: Arc<Bound>,
+    pub sign_in: u64,
 }
 
-struct Source<'a> {
-    account: &'a str,
-    name: &'a str,
-    url: &'a str,
-    checkout_url: &'a str,
-    saved_card_url: &'a str,
-    provider: &'a Provider,
-    session: Arc<Bound>,
-    sign_in: u64,
+impl<T> BoundAccount<'_, T> {
+    pub(crate) async fn request(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(StatusCode, String)> {
+        river_pilot_harness::auth::json_at(
+            Endpoint {
+                auth: AuthScheme::Bearer,
+                ..self.provider.endpoint()
+            },
+            Some(self.session.clone() as Arc<dyn SessionAuth>),
+            method,
+            url,
+            body,
+        )
+        .await
+    }
 }
 
 enum Outcome {
@@ -263,12 +275,7 @@ pub(crate) async fn read_all_in(
     respect_backoff: bool,
 ) -> ProviderWallets {
     let providers = core.state.config.lock().providers.clone();
-    let configured = configured(&providers, presets);
-    let accounts: Vec<String> = configured
-        .iter()
-        .map(|entry| entry.account.to_owned())
-        .collect();
-    let sources = sources(core, configured);
+    let (accounts, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
     let results = futures_util::future::join_all(
         sources
             .iter()
@@ -300,10 +307,8 @@ pub(crate) async fn read_account_in(
     account: &str,
 ) -> Option<ProviderWalletSnapshot> {
     let providers = core.state.config.lock().providers.clone();
-    let configured = configured(&providers, presets);
-    let source = sources(core, configured)
-        .into_iter()
-        .find(|entry| entry.account == account)?;
+    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
+    let source = sources.into_iter().find(|entry| entry.account == account)?;
     match read_one(core, &source, false).await {
         Outcome::Wallet(snapshot) => Some(snapshot),
         Outcome::Empty | Outcome::Transient { .. } | Outcome::Stale => None,
@@ -328,18 +333,20 @@ pub(crate) async fn create_top_up_checkout_in(
 ) -> Result<CheckoutTopupView> {
     validate_amount_cents(amount_cents)?;
     let providers = core.state.config.lock().providers.clone();
-    let sources = sources(core, configured(&providers, presets));
+    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
     let source = sources
         .iter()
         .find(|source| source.account == account)
         .with_context(|| format!("{account} is not signed in, or does not expose a wallet"))?;
     ensure!(
-        !source.checkout_url.is_empty(),
+        !source.config.checkout_url.is_empty(),
         "{} does not support checkout top-ups",
         source.name
     );
     let body = json!({ "amount_cents": amount_cents });
-    let (status, text) = request(source, Method::POST, source.checkout_url, Some(&body)).await?;
+    let (status, text) = source
+        .request(Method::POST, &source.config.checkout_url, Some(&body))
+        .await?;
     ensure!(
         session_still_current(core, source.account, source.sign_in),
         "{} was signed out or switched while starting checkout; try again",
@@ -383,13 +390,13 @@ pub(crate) async fn top_up_saved_card_in(
     validate_amount_cents(amount_cents)?;
     let request_id = validate_token_id(request_id, "requestId")?;
     let providers = core.state.config.lock().providers.clone();
-    let sources = sources(core, configured(&providers, presets));
+    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
     let source = sources
         .iter()
         .find(|source| source.account == account)
         .with_context(|| format!("{account} is not signed in, or does not expose a wallet"))?;
     ensure!(
-        !source.saved_card_url.is_empty(),
+        !source.config.saved_card_url.is_empty(),
         "{} does not support saved-card top-ups",
         source.name
     );
@@ -397,7 +404,9 @@ pub(crate) async fn top_up_saved_card_in(
         "amount_cents": amount_cents,
         "request_id": request_id,
     });
-    let (status, text) = request(source, Method::POST, source.saved_card_url, Some(&body)).await?;
+    let (status, text) = source
+        .request(Method::POST, &source.config.saved_card_url, Some(&body))
+        .await?;
     ensure!(
         session_still_current(core, source.account, source.sign_in),
         "{} was signed out or switched while charging the saved card; check your balance before retrying",
@@ -430,22 +439,22 @@ pub(crate) async fn poll_saved_card_topup_in(
 ) -> Result<SavedCardTopupView> {
     let payment_id = validate_token_id(payment_id, "paymentId")?;
     let providers = core.state.config.lock().providers.clone();
-    let sources = sources(core, configured(&providers, presets));
+    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
     let source = sources
         .iter()
         .find(|source| source.account == account)
         .with_context(|| format!("{account} is not signed in, or does not expose a wallet"))?;
     ensure!(
-        !source.saved_card_url.is_empty(),
+        !source.config.saved_card_url.is_empty(),
         "{} does not support saved-card top-ups",
         source.name
     );
     let url = format!(
         "{}/{}",
-        source.saved_card_url.trim_end_matches('/'),
+        source.config.saved_card_url.trim_end_matches('/'),
         payment_id
     );
-    let (status, text) = request(source, Method::GET, &url, None).await?;
+    let (status, text) = source.request(Method::GET, &url, None).await?;
     ensure!(
         session_still_current(core, source.account, source.sign_in),
         "{} was signed out or switched while checking top-up status",
@@ -461,7 +470,7 @@ pub(crate) async fn poll_saved_card_topup_in(
     parse_saved_card_answer(source.name, &text)
 }
 
-fn validate_amount_cents(amount_cents: u64) -> Result<()> {
+pub(crate) fn validate_amount_cents(amount_cents: u64) -> Result<()> {
     ensure!(
         (MIN_TOPUP_CENTS..=MAX_TOPUP_CENTS).contains(&amount_cents),
         "Top-up amount must be between $1 and $1,000,000"
@@ -482,78 +491,63 @@ fn validate_token_id<'a>(raw: &'a str, name: &str) -> Result<&'a str> {
     Ok(id)
 }
 
-fn configured<'a>(providers: &'a [Provider], presets: &'a [Preset]) -> Vec<Configured<'a>> {
+pub(crate) fn bound_accounts<'a, T>(
+    core: &Core,
+    providers: &'a [Provider],
+    presets: &'a [Preset],
+    pick: impl Fn(&Preset) -> Option<&T>,
+) -> (Vec<String>, Vec<BoundAccount<'a, T>>) {
     let leads = crate::provider::group_leads(providers);
     let mut seen = BTreeSet::new();
-    providers
-        .iter()
-        .filter_map(|provider| {
-            let account = provider.account()?;
-            let preset = presets.iter().find(|preset| preset.id == provider.preset)?;
-            let wallet = preset.wallet.as_ref()?;
-            seen.insert(account).then(|| Configured {
-                account,
-                name: leads
-                    .get(provider.id.as_str())
-                    .map_or(provider.display_name(), |lead| lead.display_name()),
-                url: &wallet.url,
-                checkout_url: &wallet.checkout_url,
-                saved_card_url: &wallet.saved_card_url,
-                provider,
-            })
-        })
-        .collect()
+    let mut accounts = Vec::new();
+    let mut bound = Vec::new();
+    for provider in providers {
+        let Some(account) = provider.account() else {
+            continue;
+        };
+        let Some(preset) = presets.iter().find(|preset| preset.id == provider.preset) else {
+            continue;
+        };
+        let Some(config) = pick(preset) else {
+            continue;
+        };
+        if !seen.insert(account) {
+            continue;
+        }
+        accounts.push(account.to_owned());
+        let Ok(session) = core.state.sign_ins.get(account) else {
+            continue;
+        };
+        if !crate::providers::Account::ready(&session) {
+            continue;
+        }
+        let sign_in = session.epoch();
+        bound.push(BoundAccount {
+            account,
+            name: leads
+                .get(provider.id.as_str())
+                .map_or(provider.display_name(), |lead| lead.display_name()),
+            preset,
+            config,
+            provider,
+            session: Arc::new(Bound::new(session, sign_in)),
+            sign_in,
+        });
+    }
+    (accounts, bound)
 }
 
-fn sources<'a>(core: &Core, configured: Vec<Configured<'a>>) -> Vec<Source<'a>> {
-    configured
-        .into_iter()
-        .filter_map(|entry| {
-            let session = core.state.sign_ins.get(entry.account).ok()?;
-            if !crate::providers::Account::ready(&session) {
-                return None;
-            }
-            let sign_in = session.epoch();
-            Some(Source {
-                account: entry.account,
-                name: entry.name,
-                url: entry.url,
-                checkout_url: entry.checkout_url,
-                saved_card_url: entry.saved_card_url,
-                provider: entry.provider,
-                session: Arc::new(Bound::new(session, sign_in)),
-                sign_in,
-            })
-        })
-        .collect()
-}
-
-fn session_still_current(core: &Core, account: &str, expected_epoch: u64) -> bool {
+pub(crate) fn session_still_current(core: &Core, account: &str, expected_epoch: u64) -> bool {
     core.state.sign_ins.get(account).is_ok_and(|session| {
         session.epoch() == expected_epoch && crate::providers::Account::ready(&session)
     })
 }
 
-async fn request(
-    source: &Source<'_>,
-    method: Method,
-    url: &str,
-    body: Option<&serde_json::Value>,
-) -> Result<(StatusCode, String)> {
-    river_pilot_harness::auth::json_at(
-        Endpoint {
-            auth: AuthScheme::Bearer,
-            ..source.provider.endpoint()
-        },
-        Some(source.session.clone() as Arc<dyn SessionAuth>),
-        method,
-        url,
-        body,
-    )
-    .await
-}
-
-async fn read_one(core: &Core, source: &Source<'_>, respect_backoff: bool) -> Outcome {
+async fn read_one(
+    core: &Core,
+    source: &BoundAccount<'_, Wallet>,
+    respect_backoff: bool,
+) -> Outcome {
     if respect_backoff {
         let scope_key = crate::providers::session_scope_key(source.account);
         if core.state.catalog.is_backoff_busy(&scope_key) {
@@ -567,7 +561,7 @@ async fn read_one(core: &Core, source: &Source<'_>, respect_backoff: bool) -> Ou
             };
         }
     }
-    let response = request(source, Method::GET, source.url, None).await;
+    let response = source.request(Method::GET, &source.config.url, None).await;
     if !session_still_current(core, source.account, source.sign_in) {
         return Outcome::Stale;
     }
@@ -611,7 +605,10 @@ async fn read_one(core: &Core, source: &Source<'_>, respect_backoff: bool) -> Ou
     }
 }
 
-fn parse_wallet_answer(source: &Source<'_>, text: &str) -> Option<ProviderWalletSnapshot> {
+fn parse_wallet_answer(
+    source: &BoundAccount<'_, Wallet>,
+    text: &str,
+) -> Option<ProviderWalletSnapshot> {
     let answer: WalletAnswer = serde_json::from_str(text).ok()?;
     let wallet_id = answer.wallet_id.trim();
     let wallet_label = answer.wallet_label.trim();

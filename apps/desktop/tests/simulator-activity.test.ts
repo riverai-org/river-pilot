@@ -64,6 +64,8 @@ it('encodes and parses per-thread iOS and Android activity with stable primitive
   const items: Item[] = [
     call('thread-cross', { action: 'tap', udid: ios, x: 10, y: 20 }),
     call('thread-cross', { action: 'screenshot', udid: 'android:Pixel_10' }),
+    call('thread-cross', { action: 'inspect', udid: 'android:Pixel_10', diff: true }),
+    call('thread-other', { action: 'release_a11y', udid: 'android:Fold' }),
     call('thread-other', { action: 'launch', udid: 'android:Fold', bundle_id: 'com.app' }),
     call('thread-cross', { action: 'list' }),
   ];
@@ -72,6 +74,8 @@ it('encodes and parses per-thread iOS and Android activity with stable primitive
   expect(parseSimulatorActivity(encoded)).toEqual([
     { udid: ios.toUpperCase(), threadId: 'thread-cross', action: 'tap' },
     { udid: 'android:Fold', threadId: 'thread-other', action: 'launch' },
+    { udid: 'android:Fold', threadId: 'thread-other', action: 'release_a11y' },
+    { udid: 'android:Pixel_10', threadId: 'thread-cross', action: 'inspect' },
     { udid: 'android:Pixel_10', threadId: 'thread-cross', action: 'screenshot' },
   ]);
   expect(parseSimulatorActivity('')).toEqual([]);

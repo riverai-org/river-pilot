@@ -39,6 +39,7 @@
     <string name="nav_settings">Settings</string>
     <string name="connection_settings">Connection settings</string>
     <string name="connection_connected">Connected</string>
+    <string name="connection_syncing">Syncing</string>
     <string name="connection_connecting">Connecting</string>
     <string name="connection_offline">Offline</string>
     <string name="connection_host_offline">%1$s · Offline</string>
@@ -48,4 +49,11 @@
     <string name="sidebar_stop">Stop all</string>
     <string name="sidebar_mac">The computer</string>
     <string name="sidebar_unconfirmed">%1$s did not confirm it: %2$s</string>
+    <string name="sync_banner_syncing">Syncing…</string>
+    <string name="sync_banner_connecting">Connecting…</string>
+    <string name="sync_banner_error">Sync error</string>
+    <string name="threads_syncing">Syncing threads…</string>
+    <string name="threads_connecting">Connecting…</string>
+    <string name="threads_offline">Computer offline</string>
+    <string name="threads_offline_detail">Your threads will appear once the connection returns.</string>
 </resources>

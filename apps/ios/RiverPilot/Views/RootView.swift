@@ -271,11 +271,23 @@ struct HostButton: View {
         host?.name ?? selectedId.flatMap { model.pairing(for: $0)?.hostName } ?? "River Pilot"
     }
 
-    private var available: Bool {
-        guard let host else { return false }
-        return model.store.connectionState(for: host.id) == .open
-            && host.online && host.syncGeneration > 0 && host.error == nil
+    /// Open and either synced or actively syncing, so a long snapshot stays Syncing past 8s
+    /// while genuinely unreachable or errored hosts still flip to Offline.
+    static func isHostReachable(_ host: HostState, store: ThreadStore) -> Bool {
+        store.connectionState(for: host.id) == .open
+            && host.online && host.error == nil
+            && (host.syncGeneration > 0 || store.isSyncing(host: host.id))
     }
+
+    static func isHostConnected(_ host: HostState, store: ThreadStore) -> Bool {
+        store.connectionState(for: host.id) == .open
+            && host.online && host.error == nil
+            && host.syncGeneration > 0 && !store.isSyncing(host: host.id)
+    }
+
+    var available: Bool { host.map { Self.isHostReachable($0, store: model.store) } ?? false }
+    var isConnected: Bool { host.map { Self.isHostConnected($0, store: model.store) } ?? false }
+    var isSyncing: Bool { !isConnected && available }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -293,7 +305,7 @@ struct HostButton: View {
                         .overlay(alignment: .bottomTrailing) {
                             // The connection's state, ringed in the page's colour so it sits apart from the mark.
                             Circle()
-                                .fill(offline ? Theme.Palette.error : host?.online == true ? Theme.Palette.success : Theme.Palette.subtle)
+                                .fill(offline ? Theme.Palette.error : isConnected ? Theme.Palette.success : Theme.Palette.subtle)
                                 .frame(width: 9, height: 9)
                                 .padding(2)
                                 .background(Circle().fill(Theme.Palette.page))
@@ -316,7 +328,7 @@ struct HostButton: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(offline ? "Offline. Connection settings" : "Settings")
+            .accessibilityLabel(offline ? "Offline. Connection settings" : isSyncing ? "Syncing. Settings" : "Settings")
             .accessibilityValue(displayName)
             .accessibilityIdentifier("settings")
         }
