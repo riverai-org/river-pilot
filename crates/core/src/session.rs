@@ -2964,8 +2964,11 @@ pub(crate) async fn handle_in_with_session_policy(
         // Prevent transitive peer-to-third-host forwarding and stop non-user
         // actors (or shared-daemon clients) from bypassing backend/document
         // authorization by targeting a linked peer. Phones (`RemoteControl`)
-        // may forward only permitted thread actions and `answer_question`.
+        // may forward only permitted thread actions and `answer_question`,
+        // and never to a shared host.
         let may_forward = !shared_client
+            && !(matches!(actor, Actor::RemoteControl)
+                && crate::peers::is_shared_host(core, &host))
             && match (&actor, &request) {
                 (Actor::User, _) | (Actor::RemoteControl, Request::Act { .. }) => true,
                 (Actor::RemoteControl, Request::Workflow { operation, .. })

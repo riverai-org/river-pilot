@@ -227,12 +227,12 @@ pub struct ImportArgs {
 }
 
 /// The fields of a thread's row a phone is sent: every property
-/// `RiverPilotThread` has had in any revision of the iOS app's
+/// `RiverPilotThread` decodes across revisions of the iOS app's
 /// `ios/RiverPilotKit/Sources/RiverPilotKit/Protocol/Model.swift` and the Android
-/// app's `android/kit/src/main/kotlin/ai/river/pilot/kit/Model.kt`, so an
-/// app build of any age is sent each field it decodes. Fields are only
+/// app's `android/kit/src/main/kotlin/ai/river/pilot/kit/Model.kt`, plus
+/// additive fields staged for phone clients to decode. Fields are only
 /// added here.
-pub(crate) const PHONE_THREAD_FIELDS: [&str; 20] = [
+pub(crate) const PHONE_THREAD_FIELDS: [&str; 21] = [
     "id",
     "title",
     "cwd",
@@ -253,6 +253,7 @@ pub(crate) const PHONE_THREAD_FIELDS: [&str; 20] = [
     "retry",
     "delegate",
     "setup",
+    "persistent",
 ];
 
 /// Cuts a thread's row to `PHONE_THREAD_FIELDS`.
@@ -443,7 +444,7 @@ fn with_own_host_name(
 }
 
 fn phone_capabilities() -> Value {
-    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true})
+    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "placementEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true})
 }
 
 /// Capabilities advertised for a linked personal peer reached through this
@@ -464,6 +465,7 @@ fn proxied_phone_capabilities(peer: &Peer) -> Value {
         "syncHead": false,
         "commands": true,
         "warpEdits": true,
+        "placementEdits": peer.runs(crate::link::COMMAND_SET_PLACEMENT),
         "newThreads": false,
         "modelSettings": false,
         "needs": true,
@@ -909,6 +911,12 @@ fn prepare_proxied_action(core: &Core, peer: &Peer, action: &mut Action) -> Resu
         }
     }
     match action {
+        Action::SetPlacement { .. } if !peer.runs(crate::link::COMMAND_SET_PLACEMENT) => {
+            bail!(
+                "Linked host {} does not support phone placement edits",
+                peer.host
+            );
+        }
         Action::UpdateWarp { warp, .. } | Action::MoveWarp { warp, .. } => {
             let reader = core.state.reader.lock();
             match reader.warp(warp) {
@@ -934,13 +942,21 @@ fn prepare_proxied_action(core: &Core, peer: &Peer, action: &mut Action) -> Resu
 }
 
 fn filter_proxied_action_reply(peer_host: &str, action: &Action, mut reply: Value) -> Value {
-    if matches!(action, Action::MoveWarp { .. })
-        && let Some(rows) = reply.as_array_mut()
-    {
-        rows.retain(|row| row["host"].as_str() == Some(peer_host));
-        for row in rows {
-            phone_thread(row);
+    match action {
+        Action::MoveWarp { .. } => {
+            if let Some(rows) = reply.as_array_mut() {
+                rows.retain(|row| row["host"].as_str() == Some(peer_host));
+                for row in rows {
+                    phone_thread(row);
+                }
+            }
         }
+        Action::SetPlacement { .. }
+            if reply.is_object() && reply[crate::receipts::REPEATED] != true =>
+        {
+            phone_thread(&mut reply);
+        }
+        _ => {}
     }
     reply
 }
@@ -981,11 +997,21 @@ async fn answer_peer(core: &Core, peer: &Peer, call: &str, args: Value) -> Resul
         "act" => {
             let ActArgs { mut action } = serde_json::from_value(args)?;
             prepare_proxied_action(core, peer, &mut action)?;
-            let reply = peer
-                .call(Request::Act {
-                    action: action.clone(),
-                })
-                .await?;
+            // Older peers that advertise `COMMAND_SET_PLACEMENT` can still
+            // forward bare `Request::Act` transitively, whereas
+            // `Request::Command` refuses non-owning hosts on every build.
+            let request = Request::Act {
+                action: action.clone(),
+            };
+            let request = if matches!(action, Action::SetPlacement { .. }) {
+                request.once(Some(crate::receipts::Command {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    at: chrono::Utc::now().timestamp_millis(),
+                }))
+            } else {
+                request
+            };
+            let reply = peer.call(request).await?;
             Ok(filter_proxied_action_reply(&peer.host, &action, reply))
         }
         "command" => {

@@ -260,15 +260,20 @@ struct HostButton: View {
     @State private var notice = ConnectionNotice()
 
     private var host: HostState? { model.selectedHost }
+    var isShowingAllComputers: Bool { model.isShowingAllComputers }
 
     var selectedId: String? {
-        host?.id
-            ?? (!model.orderingHost.isEmpty && model.isDirectlyPaired(model.orderingHost) ? model.orderingHost : nil)
+        if isShowingAllComputers { return nil }
+        return host?.id
+            ?? (!ThreadGrouping.isAllHosts(model.orderingHost) && model.isDirectlyPaired(model.orderingHost) ? model.orderingHost : nil)
             ?? model.pairings.first?.hostId
     }
 
     var displayName: String {
-        host?.name ?? selectedId.flatMap { model.pairing(for: $0)?.hostName } ?? "River Pilot"
+        if isShowingAllComputers { return "All computers" }
+        return ThreadHostAvailability.cleanHostDisplayName(host?.name)
+            ?? ThreadHostAvailability.cleanHostDisplayName(selectedId.flatMap { model.pairing(for: $0)?.hostName })
+            ?? "River Pilot"
     }
 
     /// Open and either synced or actively syncing, so a long snapshot stays Syncing past 8s
@@ -285,8 +290,16 @@ struct HostButton: View {
             && host.syncGeneration > 0 && !store.isSyncing(host: host.id)
     }
 
-    var available: Bool { host.map { Self.isHostReachable($0, store: model.store) } ?? false }
-    var isConnected: Bool { host.map { Self.isHostConnected($0, store: model.store) } ?? false }
+    var available: Bool {
+        isShowingAllComputers
+            ? model.store.hosts.contains { Self.isHostReachable($0, store: model.store) }
+            : (host.map { Self.isHostReachable($0, store: model.store) } ?? false)
+    }
+    var isConnected: Bool {
+        isShowingAllComputers
+            ? model.store.hosts.contains { Self.isHostConnected($0, store: model.store) }
+            : (host.map { Self.isHostConnected($0, store: model.store) } ?? false)
+    }
     var isSyncing: Bool { !isConnected && available }
 
     var body: some View {

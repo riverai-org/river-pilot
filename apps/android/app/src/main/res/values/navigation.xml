@@ -33,6 +33,7 @@
     <string name="dashboard_refresh_failed">Couldn’t refresh pull requests and results from %1$s.</string>
     <string name="dashboard_loading">Loading pull requests and results from %1$s…</string>
     <string name="sidebar_options">Sidebar options</string>
+    <string name="sidebar_all_computers">All computers</string>
     <string name="sidebar_saved">Saved sidebar</string>
     <string name="sidebar_active">Active</string>
     <string name="sidebar_backlog">Backlog</string>
@@ -46,14 +47,29 @@
     <string name="sidebar_stop_threads">Stop all threads…</string>
     <string name="sidebar_resume_threads">Resume stopped threads</string>
     <string name="sidebar_stop_confirm">Stop all threads?</string>
+    <string name="sidebar_stop_choose_computer">Choose which computer to stop.</string>
+    <string name="sidebar_resume_choose_computer">Choose which computer to resume.</string>
+    <string name="sidebar_resume">Resume</string>
+    <plurals name="sidebar_stop_running"><item quantity="one">%1$d running</item><item quantity="other">%1$d running</item></plurals>
+    <plurals name="sidebar_stop_queued"><item quantity="one">%1$d queued</item><item quantity="other">%1$d queued</item></plurals>
+    <plurals name="sidebar_online_computers"><item quantity="one">%1$d online computer</item><item quantity="other">%1$d online computers</item></plurals>
     <string name="sidebar_stop">Stop all</string>
     <string name="sidebar_mac">The computer</string>
     <string name="sidebar_unconfirmed">%1$s did not confirm it: %2$s</string>
     <string name="sync_banner_syncing">Syncing…</string>
+    <string name="sync_banner_syncing_host">Syncing %1$s…</string>
+    <plurals name="sync_banner_syncing_many"><item quantity="one">Syncing %1$d computer…</item><item quantity="other">Syncing %1$d computers…</item></plurals>
     <string name="sync_banner_connecting">Connecting…</string>
+    <string name="sync_banner_connecting_host">Connecting to %1$s…</string>
+    <plurals name="sync_banner_connecting_many"><item quantity="one">Connecting to %1$d computer…</item><item quantity="other">Connecting to %1$d computers…</item></plurals>
     <string name="sync_banner_error">Sync error</string>
+    <string name="sync_banner_error_host">Couldn’t sync %1$s</string>
+    <plurals name="sync_banner_error_many"><item quantity="one">Sync error on %1$d computer</item><item quantity="other">Sync error on %1$d computers</item></plurals>
+    <string name="sync_banner_host_offline">%1$s offline</string>
+    <plurals name="sync_banner_many_offline"><item quantity="one">%1$d computer offline</item><item quantity="other">%1$d computers offline</item></plurals>
     <string name="threads_syncing">Syncing threads…</string>
     <string name="threads_connecting">Connecting…</string>
     <string name="threads_offline">Computer offline</string>
+    <string name="threads_offline_many">Computers offline</string>
     <string name="threads_offline_detail">Your threads will appear once the connection returns.</string>
 </resources>

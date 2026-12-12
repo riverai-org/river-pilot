@@ -9,6 +9,7 @@ import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.mark
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -93,7 +94,18 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
     val store = model.store
     val hosts by store.hosts.collectAsStateWithLifecycle()
     val connection by store.connection.collectAsStateWithLifecycle()
-    val host = hosts.firstOrNull { it.id == model.orderingHost } ?: hosts.minByOrNull { it.id }
+    val preferredId = model.unifiedOrderingHost(hosts)
+    val sortedHosts = remember(hosts, model.pairings) {
+        val order = model.pairings.withIndex().associate { it.value.hostId to it.index }
+        hosts.sortedWith(compareBy({ order[it.id] ?: Int.MAX_VALUE }, { it.id }))
+    }
+    val host =
+        sortedHosts.firstOrNull { !ThreadGrouping.isAllHosts(model.orderingHost) && it.id == model.orderingHost }
+            ?: sortedHosts.firstOrNull { it.id == preferredId && it.online && it.snapshot?.capabilities?.newThreads == true }
+            ?: sortedHosts.firstOrNull { it.online && it.snapshot?.capabilities?.newThreads == true }
+            ?: sortedHosts.firstOrNull { it.id == preferredId && it.online }
+            ?: sortedHosts.firstOrNull { it.online }
+            ?: sortedHosts.firstOrNull()
     val hostId = host?.id
     val canStart = host != null && host.online && !host.syncing && host.snapshot?.capabilities?.newThreads == true && connection == ConnectionState.Open
     val choices = remember(hosts) {
@@ -228,7 +240,7 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                                         stringResource(if (canStart) R.string.conversation_new_thread else R.string.conversation_choose_thread),
                                         style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     )
-                                    host?.name?.let {
+                                    cleanHostDisplayName(host?.name)?.let {
                                         Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                 }

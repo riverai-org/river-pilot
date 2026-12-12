@@ -78,15 +78,23 @@ public enum SidebarFocus {
     /// Splits a group's rows, in family order (`ThreadGrouping.byWarp`),
     /// into families: a row whose parent is not in the group starts one.
     public static func families(_ rows: [ThreadRow]) -> [ThreadFamily] {
-        let byId = Dictionary(rows.map { ($0.thread.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byKey = Dictionary(rows.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        let parents: ParentLookup? = rows.allSatisfy { $0.resolvedParentKey != nil } ? nil : ParentLookup(keys: byKey.keys)
+        func parentKey(of row: ThreadRow) -> ThreadKey? {
+            if let resolved = row.resolvedParentKey { return resolved }
+            return row.thread.parent.flatMap { parents?.resolveParentKey(childHostId: row.hostId, parentId: $0) }
+        }
         var families: [[ThreadFamily.Member]] = []
         for row in rows {
             var depth = 0
-            var seen: Set<String> = [row.thread.id]
-            var parent = row.thread.parent
-            while let id = parent, let above = byId[id], seen.insert(id).inserted {
+            var seen: Set<ThreadKey> = [row.key]
+            var cur = row
+            while let pk = parentKey(of: cur),
+                let above = byKey[pk],
+                seen.insert(above.key).inserted
+            {
                 depth += 1
-                parent = above.thread.parent
+                cur = above
             }
             let member = ThreadFamily.Member(row: row, depth: depth)
             if depth == 0 || families.isEmpty {

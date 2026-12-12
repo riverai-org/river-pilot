@@ -16,6 +16,7 @@
       "models": true,
       "needs": true,
       "newThreads": true,
+      "placementEdits": true,
       "questionBatches": true,
       "questionDismiss": true,
       "sidebarOrder": true,

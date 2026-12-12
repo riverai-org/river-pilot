@@ -12,36 +12,43 @@ struct ThreadListView: View {
     @State private var scrolled = false
     /// The host and placement whose warps the arrange sheet shows.
     @State private var arranging: WarpArrangement?
+    @State private var scopePicker: (isStop: Bool, hosts: [HostState])?
+    @State private var stopTargets: [HostState]?
 
-    private var host: HostState? { model.selectedHost }
+    private var entries: [HostState] { model.knownComputerEntries }
+    private var host: HostState? { model.isUnifiedSidebar ? nil : entries.first { $0.id == model.orderingHost } }
+    private var shownHosts: [HostState] { model.isUnifiedSidebar ? entries : host.map { [$0] } ?? [] }
 
     private var fallbackHostId: String? {
-        (!model.orderingHost.isEmpty && model.isDirectlyPaired(model.orderingHost) ? model.orderingHost : nil)
+        (!model.isUnifiedSidebar && model.isDirectlyPaired(model.orderingHost) ? model.orderingHost : nil)
             ?? model.pairings.first?.hostId
     }
 
     private var orderingBinding: Binding<String> {
         Binding(
-            get: { host?.id ?? model.orderingHost },
+            get: { model.isUnifiedSidebar ? ThreadGrouping.allHosts : model.orderingHost },
             set: { model.chooseOrderingHost($0) })
     }
 
     var body: some View {
         let store = model.store
         let chief = placement == .active ? model.chief : nil
+        let pairedNames = Dictionary(model.pairings.map { ($0.hostId, $0.hostName) }, uniquingKeysWith: { first, _ in first })
+        let directHostIds = model.directHostIds
         // The Chief of Staff is pinned above the list and keeps its row in it, as on the desktop.
         let sections = ThreadGrouping.byWarp(
-            hosts: store.hosts, orderingHost: host?.id,
-            placement: placement)
+            hosts: store.hosts, orderingHost: model.isUnifiedSidebar ? ThreadGrouping.allHosts : model.orderingHost,
+            placement: placement, preferredOrderingHost: model.unifiedOrderingHost, pairedHostNames: pairedNames)
         let families = sections.map { SidebarFocus.families($0.rows) }
         let rows = sections.flatMap(\.rows)
+        let showHost = Set(rows.map(\.hostId)).count > 1
         let count = FleetCount(rows.map { row in
             FleetThread(hostId: row.hostId, hostName: row.hostName, thread: row.thread, alerts: row.attention == .waiting ? 1 : 0)
         })
         let parts = BarPart.threads(count)
         let needs = rows.filter { Urgency($0) <= .failed }.count
         let empty = ThreadListEmptyState.resolve(
-            host: host, store: store, pairingStatuses: model.pairingStatuses,
+            hosts: shownHosts, store: store, pairingStatuses: model.pairingStatuses,
             fallbackHostId: fallbackHostId, hasPairings: !model.pairings.isEmpty)
         let showSyncBanner = SyncBanner.shouldShow(hasRows: !sections.isEmpty, emptyState: empty)
         let settled = Date().addingTimeInterval(-SidebarFocus.foldIdle)
@@ -52,7 +59,13 @@ struct ThreadListView: View {
                     headline: rows.count == 1 ? "1 thread" : "\(rows.count) threads",
                     bar: parts, key: parts)
                 if showSyncBanner {
-                    SyncBanner(store: store, host: host, pairingStatuses: model.pairingStatuses)
+                    SyncBanner(store: store, hosts: shownHosts, pairingStatuses: model.pairingStatuses)
+                }
+                if let notice = model.stopAllNotice {
+                    HStack(spacing: 8) {
+                        Text(notice).font(.caption).foregroundStyle(Theme.Palette.muted).frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Dismiss", systemImage: "xmark") { model.clearStopAllNotice() }.labelStyle(.iconOnly).font(.caption2.weight(.semibold)).foregroundStyle(Theme.Palette.subtle).buttonStyle(.plain)
+                    }.padding(.vertical, 4).accessibilityIdentifier("stop-resume-notice")
                 }
                 if let chief, let thread = Fleet.threads(hosts: store.hosts).first(where: { $0.key == chief }) {
                     ChiefCard(chief: thread, waiting: NeedsYou.count(model: model)) { model.push(.thread(chief)) }
@@ -81,7 +94,7 @@ struct ThreadListView: View {
                         if section.warpId != nil {
                             // Only a Mac that lets the phone reorder and rename warps offers the arrange sheet.
                             let arrange: (() -> Void)? = store.host(section.hostId)?.snapshot?.capabilities?.warpEdits == true
-                                ? { arranging = WarpArrangement(hostId: section.hostId, placement: section.placement, sections: sections) }
+                                ? { arranging = WarpArrangement(hostId: section.hostId, placement: section.placement, sections: ThreadGrouping.byWarp(hosts: store.hosts, orderingHost: section.hostId, placement: section.placement)) }
                                 : nil
                             ProjectHeader(section: section, families: families[index], fold: refolds, arrange: arrange) {
                                 unfolded.remove(section.id)
@@ -90,7 +103,7 @@ struct ThreadListView: View {
                         }
                         ForEach(arranged.shown) { family in
                             ForEach(family.members, id: \.row.id) { member in
-                                ThreadRowButton(model: model, row: member.row, depth: member.depth, showHost: store.hosts.count > 1)
+                                ThreadRowButton(model: model, row: member.row, depth: member.depth, showHost: showHost)
                                     .listRowBackground(Theme.Palette.tint(section.color))
                             }
                         }
@@ -151,20 +164,60 @@ struct ThreadListView: View {
             ArrangeWarpsSheet(model: model, arrangement: arrangement)
                 .presentationDetents([.medium, .large])
         }
-        .onChange(of: store.hosts.map(\.id), initial: true) { _, ids in
-            if model.orderingHost.isEmpty, let first = ids.sorted().first { model.chooseOrderingHost(first) }
+        .confirmationDialog(
+            scopePicker?.isStop == true ? "Choose which computer to stop" : "Choose which computer to resume",
+            isPresented: Binding(get: { scopePicker != nil }, set: { if !$0 { scopePicker = nil } }), titleVisibility: .visible
+        ) {
+            if let picker = scopePicker {
+                ForEach(picker.hosts) { target in
+                    Button(StopAllReport.pickerLabel(host: target, allHosts: store.hosts, pairedHostNames: pairedNames, directHostIds: directHostIds)) {
+                        applyScope(isStop: picker.isStop, targets: [target])
+                    }
+                }
+                Button("All computers", role: picker.isStop ? .destructive : nil) {
+                    applyScope(isStop: picker.isStop, targets: picker.hosts)
+                }
+            }
         }
-        .refreshable { store.resync(host: host?.id) }
+        .alert("Stop all threads?", isPresented: Binding(get: { stopTargets != nil }, set: { if !$0 { stopTargets = nil } }), presenting: stopTargets) { targets in
+            Button("Stop all", role: .destructive) {
+                stopTargets = nil
+                model.runStopOrResumeAll(isStop: true, targets: targets)
+            }.accessibilityIdentifier("stop-all-confirm")
+            Button("Cancel", role: .cancel) { stopTargets = nil }
+        } message: { targets in Text(StopAllReport.confirmation(hosts: targets, allHosts: store.hosts, pairedHostNames: pairedNames, directHostIds: directHostIds)) }
+        .refreshable { store.resync(host: model.isUnifiedSidebar ? nil : host?.id) }
+    }
+
+    private func applyScope(isStop: Bool, targets: [HostState]) {
+        scopePicker = nil
+        if isStop { stopTargets = targets }
+        else { model.runStopOrResumeAll(isStop: false, targets: targets) }
+    }
+
+    private func triggerStopOrResume(isStop: Bool, scope: ThreadListStopAllScope) {
+        switch scope {
+        case .disabled: break
+        case .immediate(let targets): applyScope(isStop: isStop, targets: targets)
+        case .choose(let hosts): scopePicker = (isStop: isStop, hosts: hosts)
+        }
     }
 
     @ViewBuilder
     private var sidebarOptions: some View {
-        let store = model.store
-        if store.hosts.count > 1 || (!model.orderingHost.isEmpty && host == nil) {
-            Picker("Sidebar on", selection: orderingBinding) {
-                if !model.orderingHost.isEmpty && host == nil { Text("Saved sidebar").tag(model.orderingHost) }
-                ForEach(store.hosts.sorted { $0.id < $1.id }) { host in
-                    Text(host.name).tag(host.id)
+        let stopScope = ThreadListStopAllScope.resolve(model: model)
+        Button("Stop all threads…") { triggerStopOrResume(isStop: true, scope: stopScope) }
+            .disabled(stopScope == .disabled || model.stopAllBusy).accessibilityIdentifier("stop-all")
+        Button("Resume stopped threads") { triggerStopOrResume(isStop: false, scope: stopScope) }
+            .disabled(stopScope == .disabled || model.stopAllBusy).accessibilityIdentifier("resume-all")
+        Divider()
+        let missing = !model.isUnifiedSidebar && !entries.contains { $0.id == model.orderingHost }
+        if entries.count > 1 || missing {
+            Picker("Computers", selection: orderingBinding) {
+                Text("All computers").tag(ThreadGrouping.allHosts)
+                if missing { Text("Saved sidebar").tag(model.orderingHost) }
+                ForEach(entries) { entry in
+                    Text(ThreadHostAvailability.cleanHostDisplayName(entry.name) ?? "A computer").tag(entry.id)
                 }
             }
             .accessibilityIdentifier("sidebar-host")
@@ -196,7 +249,7 @@ struct ThreadListView: View {
             .accessibilityIdentifier("threads-unavailable")
         case .offline(let retryHostId):
             ContentUnavailableView {
-                Label("Computer offline", systemImage: "wifi.slash")
+                Label(shownHosts.count > 1 ? "Computers offline" : "Computer offline", systemImage: "wifi.slash")
             } description: {
                 Text("Your threads will appear once the connection returns.")
             } actions: {
@@ -340,7 +393,7 @@ struct ThreadRowButton: View {
         let activity = ThreadActivity(
             thread: thread, requests: requests, alerts: alerts, runningChildren: running,
             toolNames: ThreadActivity.toolNames(items))
-        let detail = [activity.label, showHost ? row.hostName : nil].compactMap { $0 }.joined(separator: " · ")
+        let detail = [activity.label, showHost && !row.hostName.isEmpty ? row.hostName : nil].compactMap { $0 }.joined(separator: " · ")
         let state = FleetState(thread, needsYou: row.attention == .waiting)
         Button {
             model.push(.thread(ThreadKey(host: row.hostId, thread: row.thread.id)))
@@ -463,6 +516,47 @@ private struct ChiefCard: View {
     }
 }
 
+/// Resolves whether Stop All / Resume acts immediately on one host or opens a scope picker.
+enum ThreadListStopAllScope: Equatable {
+    case disabled, immediate([HostState]), choose([HostState])
+
+    @MainActor
+    static func resolve(model: AppModel) -> Self {
+        let store = model.store
+        let online = store.hosts.filter {
+            $0.online && (store.hostConnections[$0.id] ?? model.pairingStatuses[$0.id]?.state ?? store.connection) == .open
+        }.sorted { $0.id < $1.id }
+        if !model.isUnifiedSidebar { return online.first(where: { $0.id == model.orderingHost }).map { .immediate([$0]) } ?? .disabled }
+        if model.knownComputerEntries.count <= 1 { return online.first.map { .immediate([$0]) } ?? .disabled }
+        return online.isEmpty ? .disabled : (online.count == 1 ? .immediate(online) : .choose(online))
+    }
+
+    @MainActor
+    static func execute(
+        isStop: Bool, targets: [HostState], store: ThreadStore, pairedNames: [String: String] = [:],
+        perHostTimeout: Duration = ThreadStore.stopAllPerHostTimeout
+    ) async -> String {
+        if targets.count == 1 {
+            do {
+                return isStop
+                    ? StopAllReport.stopped(try await store.stopAll(host: targets[0].id, perHostTimeout: perHostTimeout), hosts: store.hosts, pairedHostNames: pairedNames)
+                    : StopAllReport.resumed(try await store.resumeAll(host: targets[0].id, perHostTimeout: perHostTimeout), hosts: store.hosts, pairedHostNames: pairedNames)
+            } catch is CancellationError where Task.isCancelled {
+                return ""
+            } catch {
+                let label = ThreadHostAvailability.cleanHostDisplayName(targets[0].name) ?? "The computer"
+                return "\(label) did not confirm it: \(ThreadStore.hostFailureReason(error))"
+            }
+        }
+        if isStop {
+            let (ok, res) = await store.stopAll(hosts: targets, perHostTimeout: perHostTimeout)
+            return StopAllReport.stoppedAll(succeeded: ok, result: res, hosts: store.hosts, pairedHostNames: pairedNames)
+        }
+        let (ok, res) = await store.resumeAll(hosts: targets, perHostTimeout: perHostTimeout)
+        return StopAllReport.resumedAll(succeeded: ok, result: res, hosts: store.hosts, pairedHostNames: pairedNames)
+    }
+}
+
 /// Never returns `.empty` ("No threads") while the host has no snapshot and is connecting, syncing, or offline.
 enum ThreadListEmptyState: Equatable {
     case syncing, connecting, empty
@@ -470,7 +564,7 @@ enum ThreadListEmptyState: Equatable {
     case offline(retryHostId: String?)
 
     @MainActor
-    private static func effectiveConnection(
+    fileprivate static func effectiveConnection(
         for hostId: String,
         store: ThreadStore,
         pairingStatuses: [String: PairingConnectionStatus]
@@ -480,13 +574,13 @@ enum ThreadListEmptyState: Equatable {
 
     @MainActor
     static func resolve(
-        host: HostState?,
+        hosts: [HostState],
         store: ThreadStore,
         pairingStatuses: [String: PairingConnectionStatus] = [:],
         fallbackHostId: String? = nil,
         hasPairings: Bool = false
     ) -> ThreadListEmptyState {
-        guard let host else {
+        if hosts.isEmpty {
             let state = fallbackHostId.map {
                 effectiveConnection(for: $0, store: store, pairingStatuses: pairingStatuses)
             } ?? store.connection
@@ -495,22 +589,36 @@ enum ThreadListEmptyState: Equatable {
             if case .offline = state { return .offline(retryHostId: fallbackHostId) }
             return .empty
         }
-        let state = effectiveConnection(for: host.id, store: store, pairingStatuses: pairingStatuses)
-        if state == .open, host.online, host.error == nil, store.isSyncing(host: host.id) || host.snapshot == nil {
-            return .syncing
-        }
-        if host.snapshot == nil, host.error == nil, state == .connecting { return .connecting }
-        if host.error != nil { return .unavailable(retryHostId: host.id) }
-        if host.snapshot == nil { return .offline(retryHostId: host.id) }
+        if hosts.contains(where: { effectiveConnection(for: $0.id, store: store, pairingStatuses: pairingStatuses) == .open && $0.online && $0.error == nil && (store.isSyncing(host: $0.id) || $0.snapshot == nil) }) { return .syncing }
+        if hosts.contains(where: { $0.snapshot == nil && $0.error == nil && effectiveConnection(for: $0.id, store: store, pairingStatuses: pairingStatuses) == .connecting }) { return .connecting }
+        let anySnapshot = hosts.contains { $0.snapshot != nil && $0.error == nil }
+        let errored = hosts.filter { $0.error != nil }
+        if !anySnapshot, !errored.isEmpty { return .unavailable(retryHostId: errored.count == 1 ? errored[0].id : nil) }
+        if !anySnapshot { return .offline(retryHostId: hosts.count == 1 ? hosts[0].id : nil) }
         return .empty
+    }
+
+    @MainActor
+    static func resolve(
+        host: HostState?, store: ThreadStore, pairingStatuses: [String: PairingConnectionStatus] = [:],
+        fallbackHostId: String? = nil, hasPairings: Bool = false
+    ) -> ThreadListEmptyState {
+        resolve(hosts: host.map { [$0] } ?? [], store: store, pairingStatuses: pairingStatuses, fallbackHostId: fallbackHostId, hasPairings: hasPairings)
     }
 }
 
 /// A concise, prominent sync state indicator from real connection + snapshot state.
 struct SyncBanner: View {
     let store: ThreadStore
-    let host: HostState?
+    let hosts: [HostState]
     var pairingStatuses: [String: PairingConnectionStatus] = [:]
+
+    init(store: ThreadStore, hosts: [HostState], pairingStatuses: [String: PairingConnectionStatus] = [:]) {
+        self.store = store; self.hosts = hosts; self.pairingStatuses = pairingStatuses
+    }
+    init(store: ThreadStore, host: HostState?, pairingStatuses: [String: PairingConnectionStatus] = [:]) {
+        self.store = store; self.hosts = host.map { [$0] } ?? []; self.pairingStatuses = pairingStatuses
+    }
 
     /// Suppresses the banner when the empty state already displays sync/connect/offline status.
     static func shouldShow(hasRows: Bool, emptyState: ThreadListEmptyState) -> Bool {
@@ -543,36 +651,50 @@ struct SyncBanner: View {
         }
     }
 
-    var isBusy: Bool { isSyncing || isConnecting }
-    private var isError: Bool { !isBusy && host?.error != nil }
+    var isBusy: Bool { !syncingHosts.isEmpty || !connectingHosts.isEmpty }
+    private var isError: Bool { !isBusy && hosts.contains { $0.error != nil } }
 
-    private var activeConnection: ConnectionState {
-        guard let host else { return store.connection }
-        return store.hostConnections[host.id] ?? pairingStatuses[host.id]?.state ?? store.connection
+    private func activeConnection(for host: HostState) -> ConnectionState {
+        ThreadListEmptyState.effectiveConnection(for: host.id, store: store, pairingStatuses: pairingStatuses)
     }
 
-    private var isSyncing: Bool {
-        guard let host, activeConnection == .open, host.online, host.error == nil else { return false }
-        return host.snapshot == nil || store.isSyncing(host: host.id) || !store.isSynced(host: host.id) || store.syncLag(host: host.id) > 0
+    private var syncingHosts: [HostState] {
+        hosts.filter {
+            activeConnection(for: $0) == .open && $0.online && $0.error == nil
+                && ($0.snapshot == nil || store.isSyncing(host: $0.id) || !store.isSynced(host: $0.id) || store.syncLag(host: $0.id) > 0)
+        }
     }
 
-    private var isConnecting: Bool {
-        guard let host, !host.online, host.error == nil else { return false }
-        return activeConnection == .connecting
+    private var connectingHosts: [HostState] {
+        hosts.filter { !$0.online && $0.error == nil && activeConnection(for: $0) == .connecting }
     }
 
     var syncLabel: String {
-        guard let host else { return "" }
-        if isSyncing {
-            let lag = store.syncLag(host: host.id)
-            if host.snapshot != nil, !store.isSyncing(host: host.id), store.isSynced(host: host.id), lag > 0 {
-                return "Syncing · \(lag) behind"
-            }
-            return "Syncing…"
+        guard !hosts.isEmpty else { return "" }
+        let multi = hosts.count > 1
+        let syncing = syncingHosts
+        if !syncing.isEmpty {
+            if syncing.count > 1 { return "Syncing \(syncing.count) computers…" }
+            let h = syncing[0], lag = store.syncLag(host: h.id)
+            let behind = h.snapshot != nil && !store.isSyncing(host: h.id) && store.isSynced(host: h.id) && lag > 0
+            let name = multi ? ThreadHostAvailability.cleanHostDisplayName(h.name) : nil
+            return name.map { behind ? "Syncing \($0) · \(lag) behind" : "Syncing \($0)…" } ?? (behind ? "Syncing · \(lag) behind" : "Syncing…")
         }
-        if isConnecting { return "Connecting…" }
-        if host.error != nil { return "Sync error" }
-        if !host.online { return "Offline" }
+        let connecting = connectingHosts
+        if !connecting.isEmpty {
+            if !multi { return "Connecting…" }
+            return connecting.count == 1 ? (ThreadHostAvailability.cleanHostDisplayName(connecting[0].name).map { "Connecting to \($0)…" } ?? "Connecting…") : "Connecting to \(connecting.count) computers…"
+        }
+        let errored = hosts.filter { $0.error != nil }
+        if !errored.isEmpty {
+            if !multi { return "Sync error" }
+            return errored.count == 1 ? (ThreadHostAvailability.cleanHostDisplayName(errored[0].name).map { "Couldn’t sync \($0)" } ?? "Sync error") : "Sync error on \(errored.count) computers"
+        }
+        let offline = hosts.filter { !$0.online || activeConnection(for: $0) != .open }
+        if !offline.isEmpty {
+            if !multi || offline.count == hosts.count { return "Offline" }
+            return offline.count == 1 ? (ThreadHostAvailability.cleanHostDisplayName(offline[0].name).map { "\($0) offline" } ?? "1 computer offline") : "\(offline.count) computers offline"
+        }
         return "Up to date"
     }
 }

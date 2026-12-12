@@ -17,8 +17,21 @@ struct NewMessageView: View {
     @State private var attempt: NewThreadAttempt?
     @FocusState private var focused: Bool
 
-    /// The Mac a new thread starts on: the one the root pages show.
-    private var host: HostState? { model.selectedHost }
+    private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// True when the composer still matches an existing failed creation attempt;
+    /// retries keep that attempt's exact `(hostId, id, request, warp)` even if
+    /// the warp was dissolved after the host already accepted the first call.
+    private var activeWarp: Warp? {
+        NewThreadAttempt.resolvedWarp(chosenWarp, in: host?.warps ?? [], attempt: attempt, text: trimmedDraft)
+    }
+
+    /// The Mac a new thread starts on: pinned to an unchanged failed attempt's
+    /// original host so unified-mode failover never duplicates a thread on
+    /// another computer, otherwise the host the root pages show.
+    private var host: HostState? {
+        NewThreadAttempt.resolvedHost(attempt: attempt, text: trimmedDraft, warp: chosenWarp?.id, model: model)
+    }
 
     /// The shown Mac starts threads the phone asks for.
     private var canStart: Bool { host?.snapshot?.capabilities?.newThreads == true && host?.online == true }
@@ -58,7 +71,8 @@ struct NewMessageView: View {
                         .disabled(starting)
                         .accessibilityLabel("To \(recipient.thread.title). Remove")
                     } else if canStart {
-                        Text("New thread").font(.subheadline.weight(.semibold))
+                        let targetName = model.isShowingAllComputers ? ThreadHostAvailability.cleanHostDisplayName(host?.name) : nil
+                        Text(targetName.map { "New thread on \($0)" } ?? "New thread").font(.subheadline.weight(.semibold))
                             .accessibilityIdentifier("new-thread")
                     } else {
                         Text("Choose a thread").foregroundStyle(Theme.Palette.subtle)
@@ -127,7 +141,8 @@ struct NewMessageView: View {
 
     /// Which warp a new thread joins; it works in that warp's folder.
     private var warpRow: some View {
-        HStack(spacing: 10) {
+        let shownWarp = activeWarp
+        return HStack(spacing: 10) {
             Text("In").foregroundStyle(Theme.Palette.muted)
             Menu {
                 Button("No warp") { chosenWarp = nil }
@@ -136,10 +151,10 @@ struct NewMessageView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    if let chosenWarp {
-                        Circle().fill(Theme.Palette.warp(chosenWarp.color)).frame(width: 8, height: 8)
+                    if let shownWarp {
+                        Circle().fill(Theme.Palette.warp(shownWarp.color)).frame(width: 8, height: 8)
                     }
-                    Text(chosenWarp?.name ?? "No warp").lineLimit(1)
+                    Text(shownWarp?.name ?? "No warp").lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.Palette.subtle)
                 }
@@ -148,7 +163,7 @@ struct NewMessageView: View {
             }
             .disabled(starting)
             .accessibilityLabel("Warp")
-            .accessibilityValue(chosenWarp?.name ?? "No warp")
+            .accessibilityValue(shownWarp?.name ?? "No warp")
             .accessibilityIdentifier("new-thread-chosenWarp")
             Spacer(minLength: 0)
         }
@@ -158,15 +173,16 @@ struct NewMessageView: View {
 
     private func start(_ text: String) {
         guard let host, !starting else { return }
-        let next = NewThreadAttempt(text: text, warp: chosenWarp?.id)
-        let current = attempt.flatMap { $0.matches(next) ? $0 : nil } ?? next
+        let warp = activeWarp
+        if chosenWarp != nil && warp == nil { chosenWarp = nil }
+        let current = NewThreadAttempt.resolve(existing: attempt, hostId: host.id, text: text, warp: warp?.id)
         attempt = current
         starting = true
         failed = false
         Task {
             do {
                 let key = try await model.store.startThread(
-                    host: host.id, id: current.id, request: current.request, prompt: current.text, warp: current.warp)
+                    host: current.hostId, id: current.id, request: current.request, prompt: current.text, warp: current.warp)
                 dismiss()
                 model.open(host: key.host, thread: key.thread)
             } catch {
@@ -177,7 +193,7 @@ struct NewMessageView: View {
     }
 
     private var box: some View {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = trimmedDraft
         let sendable = !starting
             && (recipient.map { model.store.host($0.hostId)?.online == true || model.store.queuesSends($0.key) } ?? canStart)
         let placeholder = recipient != nil ? "Message…" : canStart ? "What should the new thread do?" : "Choose a thread, then type"
@@ -224,12 +240,49 @@ struct NewMessageView: View {
     }
 }
 
-/// One attempt to start a thread: its IDs and exactly what it sends.
+/// One attempt to start a thread: its IDs, target host, and exactly what it sends.
 struct NewThreadAttempt: Equatable {
     let id = UUID().uuidString.lowercased()
     let request = UUID().uuidString.lowercased()
+    let hostId: String
     let text: String
     let warp: String?
 
-    func matches(_ other: NewThreadAttempt) -> Bool { text == other.text && warp == other.warp }
+    func matches(text: String, warp: String?) -> Bool {
+        self.text == text && self.warp == warp
+    }
+
+    /// Pins retries of an unchanged failed attempt to its original computer so
+    /// unified-mode failover cannot send the same request to another host.
+    @MainActor
+    static func resolvedHost(
+        attempt: NewThreadAttempt?, text: String, warp: String?, model: AppModel
+    ) -> HostState? {
+        if let attempt, attempt.matches(text: text, warp: warp) {
+            return model.store.host(attempt.hostId)
+        }
+        return model.selectedHost
+    }
+
+    /// Keeps `chosen` unchanged while retrying a matching failed attempt (so
+    /// dissolving a warp after a lost reply never regenerates thread/request IDs);
+    /// otherwise validates `chosen` against the target host's full warp list.
+    static func resolvedWarp(
+        _ chosen: Warp?, in hostWarps: [Warp], attempt: NewThreadAttempt? = nil, text: String = ""
+    ) -> Warp? {
+        if let attempt, attempt.matches(text: text, warp: chosen?.id) { return chosen }
+        guard let chosen, hostWarps.contains(where: { $0.id == chosen.id }) else { return nil }
+        return chosen
+    }
+
+    /// Reuses an unchanged failed attempt (preserving `id`, `request`, and `hostId`),
+    /// or creates a fresh attempt for `hostId` when text or warp changed.
+    static func resolve(
+        existing: NewThreadAttempt?, hostId: String, text: String, warp: String?
+    ) -> NewThreadAttempt {
+        if let existing, existing.matches(text: text, warp: warp) {
+            return existing
+        }
+        return NewThreadAttempt(hostId: hostId, text: text, warp: warp)
+    }
 }

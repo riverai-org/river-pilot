@@ -39,6 +39,7 @@ use crate::{
 };
 
 const PREFIX: &str = "key";
+const SHARE_PREFIX: &str = "share";
 #[cfg(target_os = "macos")]
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 #[cfg(not(target_os = "macos"))]
@@ -53,19 +54,29 @@ pub fn keychain_service(instance_id: Option<&str>) -> String {
     crate::flavor::current().keychain_service_for(instance_id)
 }
 
-/// The deterministic `session:<account>` handle for a provider id in this
-/// profile. It is valid under `provider::valid_id` and changes with the config
-/// directory, so rehearsal profiles do not share API-key handles.
-pub fn account_for(config_path: &Path, provider_id: &str) -> String {
+fn prefixed_account_for(prefix: &str, config_path: &Path, id: &str) -> String {
     let profile = config_path
         .parent()
         .unwrap_or_else(|| Path::new(""))
         .to_string_lossy();
     let hash = Sha256::digest(profile.as_bytes());
     let digest = hex::encode(&hash[..4]);
-    let room = 64usize.saturating_sub(PREFIX.len() + 1 + digest.len() + 1);
-    let trimmed = provider_id.chars().take(room).collect::<String>();
-    format!("{PREFIX}-{digest}-{trimmed}")
+    let room = 64usize.saturating_sub(prefix.len() + 1 + digest.len() + 1);
+    let trimmed = id.chars().take(room).collect::<String>();
+    format!("{prefix}-{digest}-{trimmed}")
+}
+
+/// The deterministic `session:<account>` handle for a provider id in this
+/// profile. It is valid under `provider::valid_id` and changes with the config
+/// directory, so rehearsal profiles do not share API-key handles.
+pub fn account_for(config_path: &Path, provider_id: &str) -> String {
+    prefixed_account_for(PREFIX, config_path, provider_id)
+}
+
+/// Deterministic profile-scoped secret slot for a BYO share provider
+/// (`share-{hash}-{id}`), strictly disjoint from model provider `key-{hash}-*` slots.
+pub(crate) fn share_account_for(config_path: &Path, provider_id: &str) -> String {
+    prefixed_account_for(SHARE_PREFIX, config_path, provider_id)
 }
 
 /// Where a profile keeps its API keys: [`SystemSecrets`], the operating
@@ -75,6 +86,12 @@ pub trait Secrets: Send + Sync {
     fn save(&self, account: &str, key: &str) -> Result<()>;
     /// The key saved for `account`.
     fn read(&self, account: &str) -> Result<String>;
+    /// Reads `account`, returning `Ok(None)` only when absent and failing closed
+    /// on store errors. The default fails closed by delegating to [`Self::read`];
+    /// concrete stores override it to map genuine not-found to `Ok(None)`.
+    fn read_optional(&self, account: &str) -> Result<Option<String>> {
+        self.read(account).map(Some)
+    }
     /// Deletes any key saved for `account`; a missing entry is not an error.
     fn delete(&self, account: &str) -> Result<()>;
 }
@@ -385,6 +402,11 @@ fn validate_account_filename(account: &str) -> Result<()> {
 }
 
 impl Secrets for SystemSecrets {
+    fn read(&self, account: &str) -> Result<String> {
+        self.read_optional(account)?
+            .context("No API key is saved for this provider")
+    }
+
     #[cfg(target_os = "macos")]
     fn save(&self, account: &str, key: &str) -> Result<()> {
         security_framework::passwords::set_generic_password(
@@ -396,9 +418,14 @@ impl Secrets for SystemSecrets {
     }
 
     #[cfg(target_os = "macos")]
-    fn read(&self, account: &str) -> Result<String> {
-        let bytes = security_framework::passwords::get_generic_password(&self.service, account)?;
-        String::from_utf8(bytes).context("API key in Keychain is not UTF-8")
+    fn read_optional(&self, account: &str) -> Result<Option<String>> {
+        match security_framework::passwords::get_generic_password(&self.service, account) {
+            Ok(bytes) => Ok(Some(
+                String::from_utf8(bytes).context("API key in Keychain is not UTF-8")?,
+            )),
+            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -418,10 +445,10 @@ impl Secrets for SystemSecrets {
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn read(&self, account: &str) -> Result<String> {
+    fn read_optional(&self, account: &str) -> Result<Option<String>> {
         validate_account_filename(account)?;
         let Some(dir) = open_real_dir_if_exists(&self.fallback_dir)? else {
-            bail!("No API key is saved for this provider")
+            return Ok(None);
         };
         let fd = match rustix::fs::openat(
             &dir,
@@ -433,7 +460,7 @@ impl Secrets for SystemSecrets {
             rustix::fs::Mode::empty(),
         ) {
             Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => bail!("No API key is saved for this provider"),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
             Err(rustix::io::Errno::LOOP) => {
                 bail!("{LABEL} file must be a regular file with mode 0600");
             }
@@ -452,7 +479,9 @@ impl Secrets for SystemSecrets {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .with_context(|| format!("Read {LABEL}"))?;
-        String::from_utf8(bytes).context("API key file is not UTF-8")
+        Ok(Some(
+            String::from_utf8(bytes).context("API key file is not UTF-8")?,
+        ))
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -483,19 +512,21 @@ impl Secrets for SystemSecrets {
     }
 
     #[cfg(windows)]
-    fn read(&self, account: &str) -> Result<String> {
+    fn read_optional(&self, account: &str) -> Result<Option<String>> {
         validate_account_filename(account)?;
         if !verify_fallback_dir_windows(&self.fallback_dir, true)? {
-            bail!("No API key is saved for this provider");
+            return Ok(None);
         }
         let Some(ciphertext) = crate::private_file::read(&self.fallback_dir.join(account), LABEL)?
         else {
-            bail!("No API key is saved for this provider")
+            return Ok(None);
         };
         let entropy = dpapi_entropy(account);
         let plaintext = dpapi_unprotect(&ciphertext, &entropy)
             .context("Decrypting API key with Windows DPAPI")?;
-        String::from_utf8(plaintext).context("API key file is not UTF-8")
+        Ok(Some(
+            String::from_utf8(plaintext).context("API key file is not UTF-8")?,
+        ))
     }
 
     #[cfg(windows)]
@@ -698,6 +729,10 @@ pub(crate) fn clear_for_config(
             );
         }
     }
+    crate::share_byo::reset_secret_accounts(config_path, secrets);
+    if let Some(alias) = alias_config_path {
+        crate::share_byo::reset_secret_accounts(alias, secrets);
+    }
 }
 
 fn accounts_to_clear(config_path: &Path, alias_config_path: Option<&Path>) -> BTreeSet<String> {
@@ -753,7 +788,7 @@ fn accounts_to_clear(config_path: &Path, alias_config_path: Option<&Path>) -> BT
     accounts
 }
 
-fn read_config_for_reset(path: &Path) -> Option<String> {
+pub(crate) fn read_config_for_reset(path: &Path) -> Option<String> {
     #[cfg(unix)]
     let mut file = {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -845,11 +880,12 @@ impl Secrets for MemorySecrets {
     }
 
     fn read(&self, account: &str) -> Result<String> {
-        self.0
-            .lock()
-            .get(account)
-            .cloned()
+        self.read_optional(account)?
             .context("No API key is saved for this provider")
+    }
+
+    fn read_optional(&self, account: &str) -> Result<Option<String>> {
+        Ok(self.0.lock().get(account).cloned())
     }
 
     fn delete(&self, account: &str) -> Result<()> {

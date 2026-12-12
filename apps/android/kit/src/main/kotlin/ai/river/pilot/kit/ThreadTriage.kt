@@ -55,12 +55,18 @@ object ThreadTriage {
         rows.firstOrNull { it.hostId == host && it.thread.delegate == true } ?: rows.firstOrNull { it.thread.delegate == true }
 
     /** Join adjacent loose groups and keep each computer's warp and delegated-family order. */
-    fun sections(hosts: List<HostState>, hostId: String, placement: Placement): List<WarpSection> {
+    fun sections(
+        hosts: List<HostState>,
+        hostId: String?,
+        placement: Placement,
+        preferredOrderingHost: String? = null,
+        pairedHostNames: Map<String, String> = emptyMap(),
+    ): List<WarpSection> {
         val activity = hosts.associate { it.id to ActivityIndex(it.snapshot) }
         val owned = hosts.associate { it.id to it.snapshot?.threads.orEmpty().associateBy { thread -> thread.id } }
         val result = mutableListOf<WarpSection>()
         var loose: MutableList<ThreadRow>? = null
-        for (section in ThreadGrouping.byWarp(hosts, hostId, placement)) {
+        for (section in ThreadGrouping.byWarp(hosts, hostId, placement, preferredOrderingHost, pairedHostNames)) {
             val rows = section.rows.map { row ->
                 val id = row.thread.id
                 val owner = activity[row.hostId] ?: emptyActivity
@@ -126,12 +132,16 @@ object ThreadTriage {
 
     /** Rows already follow family order. Keep the whole family of a request, including its quiet parents. */
     fun fold(rows: List<ThreadRow>, expanded: Boolean, now: Instant, needsOnly: Boolean = false): Fold {
-        val depthById = mutableMapOf<String, Int>()
+        val parents = if (rows.all { it.parentResolved }) null else ParentLookup(rows.map { it.key })
+        val depthByKey = mutableMapOf<ThreadKey, Int>()
         val families = mutableListOf<MutableList<Member>>()
         for (row in rows) {
-            val depth = depthById[row.thread.parent]?.plus(1) ?: 0
-            if (depth == 0) families.add(mutableListOf())
-            depthById[row.thread.id] = depth
+            val parentKey =
+                if (row.parentResolved) row.resolvedParentKey
+                else row.thread.parent?.let { parents?.resolveParentKey(row.hostId, it) }
+            val depth = parentKey?.let { depthByKey[it] }?.plus(1) ?: 0
+            if (depth == 0 || families.isEmpty()) families.add(mutableListOf())
+            depthByKey[row.key] = depth
             families.last().add(Member(row, depth))
         }
         if (needsOnly) {

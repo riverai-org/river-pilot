@@ -25,7 +25,8 @@ use crate::{
     artifact_shares::{
         ShareAudienceKind, ShareCapabilities, ShareError, ShareProvider, ShareProviderStatus,
         ShareRemoteResult, ShareRevoke, ShareState, ShareTargetKind, ShareUpload, get_share,
-        preflight_share, recover_pending_revokes, sync_live_share,
+        mutate_provider_state, preflight_share, read_provider_state, recover_pending_revokes,
+        sync_live_share,
     },
     config::Config,
     model::{ApprovalRule, Workspace},
@@ -235,8 +236,7 @@ fn ensure_test_flag_module() {
     let _ = crate::modules::register(Arc::new(TestShareIsolatedFlagModule));
 }
 
-fn make_core(root: &Path) -> Result<(Core, Arc<RecordingEvents>)> {
-    let store = Store::open(root)?;
+fn make_core_with_store(root: &Path, store: Store) -> Result<(Core, Arc<RecordingEvents>)> {
     let state = Arc::new(State::new(
         Install {
             root: root.to_path_buf(),
@@ -254,6 +254,14 @@ fn make_core(root: &Path) -> Result<(Core, Arc<RecordingEvents>)> {
         .shares
         .set_debounce_for_test(Duration::from_millis(40));
     Ok((core, events))
+}
+
+fn make_core(root: &Path) -> Result<(Core, Arc<RecordingEvents>)> {
+    make_core_with_store(root, Store::open(root)?)
+}
+
+fn make_core_locked(root: &Path) -> Result<(Core, Arc<RecordingEvents>)> {
+    make_core_with_store(root, crate::stop_all_tests::locked_store(root)?)
 }
 
 fn workspace(cwd: &Path) -> Workspace {
@@ -10121,5 +10129,374 @@ async fn remote_gone_during_mid_flight_privacy_change_still_runs_pending_revoke_
     }
 
     core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Provider used to verify `share_provider_state` durability across snapshot/restore
+/// and local-history reset gating: binds `share_id -> owner` in `share_provider_state`
+/// on publish and fails closed on revoke if the binding is missing.
+struct ProviderStateTestProvider {
+    id: String,
+    owner: String,
+    fail_revoke: AtomicBool,
+    revoked_ids: Mutex<Vec<String>>,
+}
+
+impl ProviderStateTestProvider {
+    fn new(id: &str, owner: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            fail_revoke: AtomicBool::new(false),
+            revoked_ids: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ShareProvider for ProviderStateTestProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Provider State Test"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Org".to_owned()
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: false,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        Box::pin(async { ShareProviderStatus::Ready })
+    }
+    fn publish<'a>(
+        &'a self,
+        core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let provider_id = self.id.clone();
+        let owner = self.owner.clone();
+        Box::pin(async move {
+            mutate_provider_state(core, &provider_id, |slot| {
+                let mut map: HashMap<String, String> = slot
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                map.insert(req.share_id.clone(), owner);
+                *slot = Some(serde_json::to_string(&map)?);
+                Ok(())
+            })?;
+            let remote_id = format!("rem-{}", req.share_id);
+            Ok(ShareRemoteResult {
+                url: format!("https://example.test/s/{remote_id}"),
+                remote_id,
+                revision: Some(req.revision),
+                audience_label: Some("Org".to_owned()),
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        Box::pin(async move {
+            let remote_id = req
+                .remote_id
+                .unwrap_or_else(|| format!("rem-{}", req.share_id));
+            Ok(ShareRemoteResult {
+                url: format!("https://example.test/s/{remote_id}"),
+                remote_id,
+                revision: Some(req.revision),
+                audience_label: Some("Org".to_owned()),
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        let provider_id = self.id.clone();
+        let expected_owner = self.owner.clone();
+        Box::pin(async move {
+            if self.fail_revoke.load(Ordering::SeqCst) {
+                bail!("simulated transient revoke error");
+            }
+            let raw = read_provider_state(core, &provider_id)?
+                .ok_or_else(|| anyhow::anyhow!("missing provider state for {provider_id}"))?;
+            let map: HashMap<String, String> = serde_json::from_str(&raw)?;
+            let recorded = map
+                .get(&req.share_id)
+                .ok_or_else(|| anyhow::anyhow!("missing owner binding for {}", req.share_id))?;
+            anyhow::ensure!(
+                recorded == &expected_owner,
+                "owner mismatch: {recorded} != {expected_owner}"
+            );
+            self.revoked_ids.lock().push(req.share_id);
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_provider_state_additive_compat_local_only_and_rollback_safe() -> Result<()> {
+    // 1. Local-only boundary: declared in `log::LOCAL`, never in `log::TABLES`.
+    assert!(crate::log::LOCAL.contains(&"share_provider_state"));
+    assert!(
+        crate::log::TABLES
+            .iter()
+            .all(|table| table.name != "share_provider_state"),
+        "share_provider_state must stay strictly local and never replicate via log::TABLES"
+    );
+
+    // 2. Old DB without `share_provider_state` opens cleanly on new code without forcing a
+    //    `user_version` bump.
+    let dir = tempfile::tempdir()?;
+    let initial_uv: i64 = {
+        let store = Store::open(dir.path())?;
+        store
+            .conn
+            .execute_batch("DROP TABLE share_provider_state;")?;
+        store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?
+    };
+    let (core, _events) = make_core_locked(dir.path())?;
+    assert_eq!(read_provider_state(&core, "prov-a")?, None);
+    let uv_after_open: i64 =
+        core.state
+            .store
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(
+        uv_after_open, initial_uv,
+        "creating share_provider_state must not bump PRAGMA user_version"
+    );
+
+    // 3. Writes persist durably, errors roll back atomically, and provider keys stay isolated.
+    mutate_provider_state(&core, "prov-a", |slot| {
+        *slot = Some(r#"{"owner":"acct-1"}"#.to_owned());
+        Ok(())
+    })?;
+    mutate_provider_state(&core, "prov-b", |slot| {
+        *slot = Some(r#"{"owner":"acct-2"}"#.to_owned());
+        Ok(())
+    })?;
+    assert!(
+        mutate_provider_state::<(), _>(&core, "prov-a", |slot| {
+            *slot = Some("corrupted".to_owned());
+            bail!("abort transaction")
+        })
+        .is_err()
+    );
+    assert_eq!(
+        read_provider_state(&core, "prov-a")?.as_deref(),
+        Some(r#"{"owner":"acct-1"}"#)
+    );
+    assert_eq!(
+        read_provider_state(&core, "prov-b")?.as_deref(),
+        Some(r#"{"owner":"acct-2"}"#)
+    );
+    let uv_after_write: i64 =
+        core.state
+            .store
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(
+        uv_after_write, initial_uv,
+        "writing share_provider_state alone must not raise PRAGMA user_version"
+    );
+    // 4. Rollback safety: a DB holding `share_provider_state` keeps `initial_uv` (accepted by
+    //    previous binaries), existing queries succeed, and rows survive intact when reopened.
+    crate::stop_all_tests::reopen_with(core, || {
+        let conn = rusqlite::Connection::open(dir.path().join("threads.sqlite"))?;
+        let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(uv, initial_uv);
+        let thread_count: i64 = conn.query_row("SELECT count(*) FROM threads", [], |r| r.get(0))?;
+        assert_eq!(thread_count, 0);
+        Ok(())
+    })
+    .await?;
+    let (core_reopen, _e2) = make_core(dir.path())?;
+    assert_eq!(
+        read_provider_state(&core_reopen, "prov-a")?.as_deref(),
+        Some(r#"{"owner":"acct-1"}"#)
+    );
+    assert_eq!(
+        read_provider_state(&core_reopen, "prov-b")?.as_deref(),
+        Some(r#"{"owner":"acct-2"}"#)
+    );
+    core_reopen.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_provider_state_survives_snapshot_restore_and_enables_revoke() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let root_a = source.path().join("data-a");
+    let config_a = source.path().join("config-a.toml");
+    fs_err::write(&config_a, "")?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("report.md");
+    fs_err::write(&doc, "# Snapshot Report\n")?;
+
+    // 1. Publish a share on host A; provider persists owner binding in `share_provider_state`.
+    let share_id = {
+        let (core_a, _events) = make_core(&root_a)?;
+        let provider_a = ProviderStateTestProvider::new("stateful-prov", "owner-1");
+        core_a.state.shares.set_test_providers(vec![provider_a]);
+        let tid = create_thread(&core_a, "Snapshot Share Thread", ws.path())?;
+        let created = create_file_share(&core_a, &tid, "stateful-prov", "report.md", false).await?;
+        let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+        assert!(read_provider_state(&core_a, "stateful-prov")?.is_some());
+
+        // Write a standard River Pilot snapshot archive from host A.
+        let archive = source.path().join("snap.tar.zst");
+        {
+            let store = core_a.state.store.lock();
+            crate::snapshot::write(
+                &store.conn,
+                &root_a,
+                &config_a,
+                &store.host,
+                "0.0.0-test",
+                &ws.path().to_string_lossy(),
+                Vec::new(),
+                "",
+                &archive,
+                &mut |_| {},
+            )?;
+        }
+        core_a.state.agent.shutdown();
+        share_id
+    };
+
+    // 2. Restore the snapshot into a brand-new empty directory on host B.
+    let dest = tempfile::tempdir()?;
+    let root_b = dest.path().join("data-b");
+    let config_b = dest.path().join("config-b.toml");
+    let archive = source.path().join("snap.tar.zst");
+    crate::snapshot::restore(
+        &archive,
+        &root_b,
+        &config_b,
+        false,
+        &ws.path().to_string_lossy(),
+    )?;
+
+    // 3. Open Core on restored `root_b`: `share_provider_state` MUST still hold the owner
+    //    binding so `share_revoke` succeeds cleanly!
+    let (core_b, _events_b) = make_core(&root_b)?;
+    let provider_b = ProviderStateTestProvider::new("stateful-prov", "owner-1");
+    core_b
+        .state
+        .shares
+        .set_test_providers(vec![provider_b.clone()]);
+    let saved = read_provider_state(&core_b, "stateful-prov")?
+        .expect("share_provider_state must survive snapshot/restore into a fresh directory");
+    assert!(saved.contains(&share_id));
+
+    let share_row =
+        get_share(&core_b.state.store.lock(), &share_id)?.expect("restored share row present");
+    let revoked = handle(
+        &core_b,
+        Actor::User,
+        Request::Workflow {
+            thread_id: share_row.thread_id.unwrap(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(revoked["share"]["state"], "revoked");
+    assert_eq!(provider_b.revoked_ids.lock().as_slice(), &[share_id]);
+
+    core_b.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_provider_state_cleared_only_after_history_reset_revokes_all_shares() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("data");
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("reset.md"), "# Reset test\n")?;
+
+    let (core, _events) = make_core_locked(&root)?;
+    let provider = ProviderStateTestProvider::new("reset-prov", "owner-1");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "History Reset Thread", ws.path())?;
+    let _created = create_file_share(&core, &tid, "reset-prov", "reset.md", false).await?;
+    assert!(read_provider_state(&core, "reset-prov")?.is_some());
+
+    // 1. While remote revoke fails, `delete_local_history` refuses and preserves
+    //    `share_provider_state` so subsequent retry still has owner bindings.
+    provider.fail_revoke.store(true, Ordering::SeqCst);
+    let refused = handle(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "delete_local_history".into(),
+            params: json!({ "id": Uuid::new_v4().to_string() }),
+        },
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "delete_local_history must fail while share revokes are failing"
+    );
+    let archive = dir.path().join("archive");
+    assert!(
+        crate::local_history::prepare(&root, &archive, None)?.is_none(),
+        "local_history::prepare must refuse to swap DB while revokes are still pending"
+    );
+    assert!(
+        read_provider_state(&core, "reset-prov")?.is_some(),
+        "share_provider_state must NOT be cleared while revokes are pending"
+    );
+
+    // 2. Once revoke succeeds, retry schedules restart; wait for the restart task and for
+    //    `reopen_with` to block on the store lock until the SQLite connection has actually
+    //    closed (preventing Windows sharing violations when `local_history::prepare` moves
+    //    `threads.sqlite`).
+    provider.fail_revoke.store(false, Ordering::SeqCst);
+    let restart = core.state.restart.notified();
+    handle(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "delete_local_history_retry".into(),
+            params: json!({}),
+        },
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(5), restart)
+        .await
+        .expect("delete_local_history_retry must schedule restart");
+
+    let pending = crate::stop_all_tests::reopen_with(core, || {
+        crate::local_history::prepare(&root, &archive, None)
+    })
+    .await?;
+    assert!(
+        pending.is_some(),
+        "local_history::prepare must swap in a fresh DB once revokes succeed"
+    );
+    let (core_after, _events2) = make_core(&root)?;
+    assert_eq!(
+        read_provider_state(&core_after, "reset-prov")?,
+        None,
+        "history reset must clear share_provider_state after all shares are revoked"
+    );
+    core_after.state.agent.shutdown();
     Ok(())
 }

@@ -115,6 +115,9 @@ mod host_install_tests;
 pub mod hosted_search;
 #[cfg(test)]
 mod hosted_search_tests;
+pub(crate) mod http_body;
+#[cfg(test)]
+mod http_body_tests;
 pub mod instance;
 pub mod instructions;
 #[cfg(all(test, unix))]
@@ -331,6 +334,9 @@ mod search_tests;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+pub mod share_byo;
+#[cfg(test)]
+mod share_byo_tests;
 pub mod share_github;
 #[cfg(test)]
 mod share_github_tests;

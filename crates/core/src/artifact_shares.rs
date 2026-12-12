@@ -388,6 +388,83 @@ pub struct ShareRemoteResult {
     pub audience_label: Option<String>,
 }
 
+/// Reads the local-only, non-secret state blob persisted for `provider` in
+/// `share_provider_state` (`log::LOCAL`).
+///
+/// Never store secrets, OAuth tokens, API keys, or credentials in this table —
+/// only non-secret provider metadata such as owner bindings, remote IDs, and
+/// revision watermarks.
+pub fn read_provider_state(core: &Core, provider: &str) -> Result<Option<String>> {
+    let provider = provider.trim();
+    ensure!(!provider.is_empty(), "Share provider ID must not be empty");
+    let store = core.state.store.lock();
+    store
+        .conn
+        .query_row(
+            "SELECT body FROM share_provider_state WHERE provider = ?1",
+            [provider],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Reading share_provider_state row")
+}
+
+/// Atomically reads and updates the local-only, non-secret state blob persisted
+/// for `provider` in `share_provider_state` (`log::LOCAL`) inside a durable
+/// SQLite transaction.
+///
+/// Never store secrets, OAuth tokens, API keys, or credentials in this table —
+/// only non-secret provider metadata such as owner bindings, remote IDs, and
+/// revision watermarks.
+///
+/// The closure receives `&mut Option<String>`: leave it unchanged to skip
+/// writing, set `Some(body)` to upsert, or set `None` to remove the row.
+/// Returning `Err` rolls back the transaction without modifying stored state.
+///
+/// `f` runs while holding the non-reentrant store lock, so it must not call
+/// [`read_provider_state`] or any other helper that acquires the store lock.
+pub fn mutate_provider_state<T, F>(core: &Core, provider: &str, f: F) -> Result<T>
+where
+    F: FnOnce(&mut Option<String>) -> Result<T>,
+{
+    let provider = provider.trim();
+    ensure!(!provider.is_empty(), "Share provider ID must not be empty");
+    let mut store = core.state.store.lock();
+    store.with_durable_commit(|store| {
+        store.atomically("mutate_share_provider_state", |store| {
+            let existing: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT body FROM share_provider_state WHERE provider = ?1",
+                    [provider],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("Reading share_provider_state row")?;
+            let mut next = existing.clone();
+            let out = f(&mut next)?;
+            if next != existing {
+                match next {
+                    Some(body) => {
+                        store.conn.execute(
+                            "INSERT INTO share_provider_state(provider, body) VALUES(?1, ?2)
+                             ON CONFLICT(provider) DO UPDATE SET body = excluded.body",
+                            params![provider, body],
+                        )?;
+                    }
+                    None => {
+                        store.conn.execute(
+                            "DELETE FROM share_provider_state WHERE provider = ?1",
+                            [provider],
+                        )?;
+                    }
+                }
+            }
+            Ok(out)
+        })
+    })
+}
+
 /// Request handed to a [`ShareProvider`] to revoke a published share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareRevoke {
@@ -1653,7 +1730,7 @@ fn decode_valid_utf16_plain_text(rest: &[u8], little_endian: bool) -> Option<Str
 /// compressed, PDF/Office document, or raster image format that is refused in
 /// v1 (text-only sharing: plain text, Markdown, HTML, SVG, JSON, CSV, source
 /// code, briefs, and plans).
-fn is_unsupported_binary_or_image(bytes: &[u8], path: Option<&Path>) -> bool {
+pub(crate) fn is_unsupported_binary_or_image(bytes: &[u8], path: Option<&Path>) -> bool {
     if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str())
         && matches!(
             ext.to_ascii_lowercase().as_str(),

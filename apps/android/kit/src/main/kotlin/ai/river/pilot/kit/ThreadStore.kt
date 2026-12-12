@@ -243,6 +243,8 @@ data class TranscriptState(
 sealed class StoreError(message: String) : Exception(message) {
     class HostNotReady : StoreError("Wait for the desktop host to reconnect before answering.")
 
+    class TimedOut : StoreError("timed out")
+
     class BatchesUnsupported : StoreError("Update River Pilot on the desktop host to answer question batches.")
 
     class DismissUnsupported : StoreError("Update River Pilot on the desktop host to close questions without answering.")
@@ -1252,15 +1254,70 @@ class ThreadStore(
     }
 
     /** Stops every running turn and pauses every persistent thread on `host` and the hosts linked to it. */
-    suspend fun stopAll(host: String): StoppedAll {
+    suspend fun stopAll(
+        host: String,
+        perHostTimeoutMs: Long = STOP_ALL_PER_HOST_TIMEOUT_MS,
+    ): StoppedAll = withTimeoutOrNull(perHostTimeoutMs) { sendStopAll(host) } ?: throw StoreError.TimedOut()
+
+    private suspend fun sendStopAll(host: String): StoppedAll {
         val result = relay.call(host, "act", buildJsonObject { put("action", Action.StopAll.json) })
         return withContext(work) { result.decode<StoppedAll>() }
     }
 
+    /** Stops every running turn across `hosts` sequentially so every directly reachable host is reached without double-counting. */
+    suspend fun stopAll(
+        hosts: List<HostState>,
+        perHostTimeoutMs: Long = STOP_ALL_PER_HOST_TIMEOUT_MS,
+    ): Pair<Int, StoppedAll> =
+        runHostAction(hosts, perHostTimeoutMs, ::sendStopAll) { it.failures }.let { (ok, vals, failures) ->
+            ok to StoppedAll(vals.sumOf { it.stopped }, vals.sumOf { it.paused }, failures)
+        }
+
     /** Releases what Stop All paused: persistent threads tick again and interrupted turns resume. */
-    suspend fun resumeAll(host: String): ResumedAll {
+    suspend fun resumeAll(
+        host: String,
+        perHostTimeoutMs: Long = STOP_ALL_PER_HOST_TIMEOUT_MS,
+    ): ResumedAll = withTimeoutOrNull(perHostTimeoutMs) { sendResumeAll(host) } ?: throw StoreError.TimedOut()
+
+    private suspend fun sendResumeAll(host: String): ResumedAll {
         val result = relay.call(host, "act", buildJsonObject { put("action", Action.ResumeAll.json) })
         return withContext(work) { result.decode<ResumedAll>() }
+    }
+
+    /** Releases Stop All across `hosts` sequentially so every directly reachable host is reached without double-counting. */
+    suspend fun resumeAll(
+        hosts: List<HostState>,
+        perHostTimeoutMs: Long = STOP_ALL_PER_HOST_TIMEOUT_MS,
+    ): Pair<Int, ResumedAll> =
+        runHostAction(hosts, perHostTimeoutMs, ::sendResumeAll) { it.failures }.let { (ok, vals, failures) ->
+            ok to ResumedAll(vals.sumOf { it.resumed }, failures)
+        }
+
+    private suspend fun <T> runHostAction(
+        hosts: List<HostState>,
+        perHostTimeoutMs: Long,
+        call: suspend (String) -> T,
+        extractFailures: (T) -> List<String>,
+    ): Triple<Int, List<T>, List<String>> {
+        val values = mutableListOf<T>()
+        val failures = mutableListOf<String>()
+        for (host in hosts.sortedBy { it.id }) {
+            val label = cleanHostDisplayName(host.name) ?: "A computer"
+            try {
+                val res = withTimeoutOrNull(perHostTimeoutMs) { call(host.id) }
+                if (res == null) {
+                    failures.add("$label: timed out")
+                } else {
+                    values.add(res)
+                    failures.addAll(extractFailures(res))
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                failures.add("$label: ${hostFailureReason(e)}")
+            }
+        }
+        return Triple(values.size, values, failures)
     }
 
     /**
@@ -1963,6 +2020,13 @@ class ThreadStore(
     }
 
     companion object {
+        fun hostFailureReason(e: Throwable): String = when (e) {
+            is RelayError.HostError -> e.hostMessage
+            is RelayError.NotConnected -> "not connected"
+            is RelayError.ConnectionLost -> "connection lost"
+            else -> e.message ?: "did not confirm"
+        }
+
         /** The longest text read without being asked: a longer one stays cut until the reader asks for it. */
         const val AUTO_TEXT_BYTES = 256L * 1024
 
@@ -1974,6 +2038,9 @@ class ThreadStore(
 
         /** How long a picked file waits for its host to load before it is refused. */
         const val READY_WAIT = 30_000L
+
+        /** Per-computer deadline for Stop All / Resume fan-out so one hung route never blocks the rest. */
+        const val STOP_ALL_PER_HOST_TIMEOUT_MS = 15_000L
 
         private const val CACHE_COUNT_LIMIT = 8
         private const val PREFETCH_LIMIT = 4

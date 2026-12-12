@@ -421,12 +421,37 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
     }
 }
 
+/// What `stop_all` did: turns interrupted, persistent threads paused, and hosts not reached.
+public struct StoppedAll: Codable, Hashable, Sendable {
+    public var stopped: Int, paused: Int, failures: [String]
+    public init(stopped: Int = 0, paused: Int = 0, failures: [String] = []) { self.stopped = stopped; self.paused = paused; self.failures = failures }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        stopped = try c.decodeIfPresent(Int.self, forKey: .stopped) ?? 0
+        paused = try c.decodeIfPresent(Int.self, forKey: .paused) ?? 0
+        failures = try c.decodeIfPresent([String].self, forKey: .failures) ?? []
+    }
+}
+
+/// What `resume_all` did.
+public struct ResumedAll: Codable, Hashable, Sendable {
+    public var resumed: Int, failures: [String]
+    public init(resumed: Int = 0, failures: [String] = []) { self.resumed = resumed; self.failures = failures }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        resumed = try c.decodeIfPresent(Int.self, forKey: .resumed) ?? 0
+        failures = try c.decodeIfPresent([String].self, forKey: .failures) ?? []
+    }
+}
+
 /// The `act` actions `Actor::RemoteControl` may run, as the host parses them.
 public enum Action: Sendable, Equatable {
     /// Always a steer: it joins the running turn at its next model call, and on an
     /// idle thread it starts one. The app has no other delivery.
     case send(threadId: String, request: String, prompt: String)
     case stop(threadId: String)
+    case stopAll
+    case resumeAll
     case approve(threadId: String, request: String, allow: Bool)
     case setUnread(threadId: String, unread: Bool)
     case cancelTool(threadId: String, call: String)
@@ -453,6 +478,10 @@ public enum Action: Sendable, Equatable {
             ]
         case .stop(let threadId):
             return ["action": "stop", "id": .string(threadId)]
+        case .stopAll:
+            return ["action": "stop_all", "include_acting": true]
+        case .resumeAll:
+            return ["action": "resume_all"]
         case .approve(let threadId, let request, let allow):
             return ["action": "approve", "id": .string(threadId), "request": .string(request), "allow": .bool(allow), "answers": [:]]
         case .setUnread(let threadId, let unread):

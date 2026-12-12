@@ -41,6 +41,10 @@ final class AppModel {
     var showingOffline = false
     var pendingReply: ThreadKey?
     var startupError: String?
+    /// Whether a Stop All / Resume run is currently in flight across one or more computers.
+    private(set) var stopAllBusy = false
+    /// Completion summary from Stop All / Resume, held on `AppModel` across navigation.
+    private(set) var stopAllNotice: String?
 
     /// The unpaired computer an Add a computer flow was opened for.
     struct PairingTarget: Equatable, Sendable {
@@ -70,7 +74,7 @@ final class AppModel {
 
     /// The currently selected paired computer (or the most recently paired), or `nil` until paired.
     var pairing: DirectPairing? {
-        pairings.first { $0.hostId == orderingHost } ?? pairings.last
+        (!ThreadGrouping.isAllHosts(orderingHost) ? pairings.first { $0.hostId == orderingHost } : nil) ?? pairings.last
     }
 
     /// The path the selected pairing's Iroh connection takes now; `nil` on `wss://` or disconnected.
@@ -90,18 +94,85 @@ final class AppModel {
         pairings.contains { $0.hostId == hostId }
     }
 
+    /// Host IDs currently reached over an open direct pairing (not a hub proxy); `nil` when unpaired.
+    var directHostIds: Set<String>? {
+        if !pairingStatuses.isEmpty {
+            return Set(pairingStatuses.compactMap { $0.value.state == .open ? $0.key : nil })
+        }
+        return pairings.isEmpty ? nil : Set(pairings.map(\.hostId))
+    }
+
     func pairing(for hostId: String) -> DirectPairing? {
         pairings.first { $0.hostId == hostId }
     }
 
-    /// The host currently shown across root pages: `orderingHost` if known, else first online,
-    /// else first known host.
-    var selectedHost: HostState? {
+    var isUnifiedSidebar: Bool { ThreadGrouping.isAllHosts(orderingHost) }
+
+    var knownComputerEntries: [HostState] {
+        let live = store.hosts
+        let byId = Set(live.map(\.id))
+        let extra = pairings.filter { !byId.contains($0.hostId) }.map {
+            HostState(id: $0.hostId, name: $0.hostName, online: false, lastSeen: .distantPast, snapshot: nil, warps: [], questionBatches: false, error: nil, syncGeneration: 0)
+        }
+        return (live + extra).sorted { $0.id < $1.id }
+    }
+
+    var isShowingAllComputers: Bool { isUnifiedSidebar && knownComputerEntries.count > 1 }
+
+    var unifiedOrderingHost: String? {
         let hosts = store.hosts.sorted { $0.id < $1.id }
-        if !orderingHost.isEmpty, let matched = hosts.first(where: { $0.id == orderingHost }) {
+        return pairings.first(where: { p in hosts.contains { $0.id == p.hostId && $0.online && $0.snapshot != nil } })?.hostId
+            ?? pairings.first(where: { p in hosts.contains { $0.id == p.hostId && $0.snapshot != nil } })?.hostId
+            ?? hosts.first(where: { $0.online && $0.snapshot != nil })?.id
+            ?? hosts.first(where: { $0.snapshot != nil })?.id
+            ?? pairings.first?.hostId
+    }
+
+    /// The host currently shown across root pages: `orderingHost` when explicitly selected
+    /// (returning `nil` if an explicitly selected paired computer is offline with no cached
+    /// snapshot, so header, Settings, and New Message never fall back to a different computer),
+    /// or `unifiedOrderingHost` / first online / first known host in unified mode.
+    var selectedHost: HostState? {
+        let order = Dictionary(uniqueKeysWithValues: pairings.enumerated().map { ($0.element.hostId, $0.offset) })
+        let hosts = store.hosts.sorted { (order[$0.id] ?? Int.max, $0.id) < (order[$1.id] ?? Int.max, $1.id) }
+        if !ThreadGrouping.isAllHosts(orderingHost) {
+            if let matched = hosts.first(where: { $0.id == orderingHost }) {
+                return matched
+            }
+            if isDirectlyPaired(orderingHost) {
+                return nil
+            }
+        }
+        if let preferred = unifiedOrderingHost, let matched = hosts.first(where: { $0.id == preferred && $0.online }) {
             return matched
         }
         return hosts.first { $0.online } ?? hosts.first
+    }
+
+    func clearStopAllNotice() {
+        stopAllNotice = nil
+    }
+
+    /// Runs confirmed Stop All / Resume on `AppModel` so navigating away from `ThreadListView`
+    /// never loses the in-flight task or its completion notice.
+    @discardableResult
+    func runStopOrResumeAll(
+        isStop: Bool,
+        targets: [HostState],
+        perHostTimeout: Duration = ThreadStore.stopAllPerHostTimeout
+    ) -> Task<Void, Never>? {
+        guard !targets.isEmpty, !stopAllBusy else { return nil }
+        let pairedNames = Dictionary(pairings.map { ($0.hostId, $0.hostName) }, uniquingKeysWith: { first, _ in first })
+        stopAllBusy = true
+        return Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.stopAllBusy = false }
+            let message = await ThreadListStopAllScope.execute(
+                isStop: isStop, targets: targets, store: self.store,
+                pairedNames: pairedNames, perHostTimeout: perHostTimeout)
+            guard !Task.isCancelled else { return }
+            self.stopAllNotice = message
+        }
     }
 
     /// Selects the computer whose sidebar order Threads displays. If the newly chosen paired
@@ -110,16 +181,13 @@ final class AppModel {
         guard orderingHost != hostId else { return }
         orderingHost = hostId
         defaults.set(hostId, forKey: Self.orderingHostKey)
-        guard !hostId.isEmpty, isDirectlyPaired(hostId) else { return }
-        let suspended = pairingStatuses[hostId]?.suspended == true
-        let offline: Bool
-        if case .offline = store.connectionState(for: hostId) {
-            offline = true
-        } else {
-            offline = store.host(hostId)?.online == false
-        }
-        if suspended || offline {
-            reconnect(hostId: hostId)
+        let targets = ThreadGrouping.isAllHosts(hostId) ? pairings.map(\.hostId) : (isDirectlyPaired(hostId) ? [hostId] : [])
+        for targetId in targets {
+            let suspended = pairingStatuses[targetId]?.suspended == true
+            let offline: Bool
+            if case .offline = store.connectionState(for: targetId) { offline = true }
+            else { offline = store.host(targetId)?.online == false }
+            if suspended || offline { reconnect(hostId: targetId) }
         }
     }
 
@@ -789,11 +857,10 @@ final class AppModel {
             }
         }
         store.pruneUnownedCachedHosts(keeping: keep)
-        if !orderingHost.isEmpty && !keep.contains(orderingHost) {
+        if !isUnifiedSidebar && !keep.contains(orderingHost) {
             let fallback =
-                store.hosts.first { $0.online && keep.contains($0.id) }?.id
-                ?? pairings.first?.hostId
-                ?? ""
+                pairings.count > 1 ? ThreadGrouping.allHosts
+                : (store.hosts.first { $0.online && keep.contains($0.id) }?.id ?? pairings.first?.hostId ?? "")
             orderingHost = fallback
             defaults.set(fallback, forKey: Self.orderingHostKey)
         }
@@ -1021,7 +1088,7 @@ final class AppModel {
 
     /// The Chief of Staff pinned atop Threads: on the Mac the app shows, if it has one.
     var chief: ThreadKey? {
-        let preferred = selectedHost?.id ?? (orderingHost.isEmpty ? nil : orderingHost)
+        let preferred = isUnifiedSidebar ? unifiedOrderingHost : (selectedHost?.id ?? orderingHost)
         return Fleet.chief(hosts: store.hosts, preferring: preferred)
     }
 
@@ -1358,6 +1425,7 @@ final class AppModel {
             }
         }
 
+        let previousCount = pairings.count
         let replacedPairing = pairing(for: paired.hostId)
         let oldEndpointClient: (any IrohClient)?
         if let adoptedClient, let welcomedEndpoint {
@@ -1404,8 +1472,16 @@ final class AppModel {
         pairingCompletions += 1
         pairingState = .idle
         notice = nil
-        orderingHost = paired.hostId
-        defaults.set(paired.hostId, forKey: Self.orderingHostKey)
+        let keepExplicitFilter = previousCount > 1 && isDirectlyPaired(orderingHost)
+        if replacedPairing == nil, pairings.count > 1 {
+            if !keepExplicitFilter {
+                orderingHost = ThreadGrouping.allHosts
+                defaults.set(ThreadGrouping.allHosts, forKey: Self.orderingHostKey)
+            }
+        } else if !isUnifiedSidebar || pairings.count == 1 {
+            orderingHost = paired.hostId
+            defaults.set(paired.hostId, forKey: Self.orderingHostKey)
+        }
         store.unsuppressHost(paired.hostId, generation: nil)
 
         if let previousPendingEndpoint, previousPendingEndpoint != welcomedEndpoint {
@@ -1716,11 +1792,10 @@ final class AppModel {
 
         let suppression = store.suppressHost(hostId)
         pruneRoutes(for: hostId)
-        if orderingHost == hostId {
+        if orderingHost == hostId || (isUnifiedSidebar && pairings.count == 1) {
             let nextHost =
-                store.hosts.first { $0.online && $0.id != hostId }?.id
-                ?? pairings.first?.hostId
-                ?? ""
+                pairings.count > 1 ? ThreadGrouping.allHosts
+                : (store.hosts.first { $0.online && $0.id != hostId }?.id ?? pairings.first?.hostId ?? "")
             orderingHost = nextHost
             defaults.set(nextHost, forKey: Self.orderingHostKey)
         }

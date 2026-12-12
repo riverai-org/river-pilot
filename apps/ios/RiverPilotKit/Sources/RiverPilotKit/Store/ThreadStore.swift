@@ -755,6 +755,104 @@ public final class ThreadStore {
         }
     }
 
+    /// Per-computer deadline for Stop All / Resume fan-out so one hung route never blocks the rest.
+    public static let stopAllPerHostTimeout: Duration = .seconds(15)
+
+    public func stopAll(host: String, perHostTimeout: Duration = ThreadStore.stopAllPerHostTimeout) async throws -> StoppedAll {
+        let relay = self.relay
+        guard let res = try await withRouteTimeout(perHostTimeout, {
+            try await relay.call(host: host, "act", args: ["action": Action.stopAll.json]).decode(StoppedAll.self)
+        }) else { throw StoreError.timedOut }
+        return res
+    }
+
+    public func resumeAll(host: String, perHostTimeout: Duration = ThreadStore.stopAllPerHostTimeout) async throws -> ResumedAll {
+        let relay = self.relay
+        guard let res = try await withRouteTimeout(perHostTimeout, {
+            try await relay.call(host: host, "act", args: ["action": Action.resumeAll.json]).decode(ResumedAll.self)
+        }) else { throw StoreError.timedOut }
+        return res
+    }
+
+    public func stopAll(
+        hosts: [HostState], perHostTimeout: Duration = ThreadStore.stopAllPerHostTimeout
+    ) async -> (succeeded: Int, result: StoppedAll) {
+        let relay = self.relay
+        let (ok, vals, failures) = await runHostAction(
+            hosts, perHostTimeout: perHostTimeout,
+            call: { hostId in try await relay.call(host: hostId, "act", args: ["action": Action.stopAll.json]).decode(StoppedAll.self) },
+            failures: \.failures)
+        return (ok, StoppedAll(stopped: vals.reduce(0) { $0 + $1.stopped }, paused: vals.reduce(0) { $0 + $1.paused }, failures: failures))
+    }
+
+    public func resumeAll(
+        hosts: [HostState], perHostTimeout: Duration = ThreadStore.stopAllPerHostTimeout
+    ) async -> (succeeded: Int, result: ResumedAll) {
+        let relay = self.relay
+        let (ok, vals, failures) = await runHostAction(
+            hosts, perHostTimeout: perHostTimeout,
+            call: { hostId in try await relay.call(host: hostId, "act", args: ["action": Action.resumeAll.json]).decode(ResumedAll.self) },
+            failures: \.failures)
+        return (ok, ResumedAll(resumed: vals.reduce(0) { $0 + $1.resumed }, failures: failures))
+    }
+
+    public static func hostFailureReason(_ error: any Error) -> String {
+        switch error as? RelayError {
+        case .hostError(_, _, let msg): msg; case .notConnected: "not connected"; case .connectionLost: "connection lost"; default: error.localizedDescription
+        }
+    }
+
+    private func runHostAction<T: Sendable>(
+        _ hosts: [HostState], perHostTimeout: Duration,
+        call: @escaping @Sendable (String) async throws -> T, failures extract: (T) -> [String]
+    ) async -> (Int, [T], [String]) {
+        var vals: [T] = [], failures: [String] = []
+        for host in hosts.sorted(by: { $0.id < $1.id }) {
+            if Task.isCancelled { break }
+            let hostId = host.id
+            let label = ThreadHostAvailability.cleanHostDisplayName(host.name) ?? "A computer"
+            do {
+                if let res = try await withRouteTimeout(perHostTimeout, { try await call(hostId) }) {
+                    vals.append(res)
+                    failures += extract(res)
+                } else {
+                    failures.append("\(label): timed out")
+                }
+            } catch is CancellationError where Task.isCancelled {
+                break
+            } catch {
+                failures.append("\(label): \(Self.hostFailureReason(error))")
+            }
+        }
+        return (vals.count, vals, failures)
+    }
+
+    /// Races `work` against `timeout`, cancelling `work` on timeout and preserving outer task cancellation
+    /// without blocking on non-cancellable transport continuations.
+    private func withRouteTimeout<T: Sendable>(
+        _ timeout: Duration, _ work: @escaping @Sendable () async throws -> T
+    ) async throws -> T? {
+        try Task.checkCancellation()
+        let race = RouteTimeoutRace<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let workTask = Task {
+                    do { race.finish(.success(try await work())) }
+                    catch is CancellationError { race.finish(.failure(CancellationError())) }
+                    catch { race.finish(.failure(error)) }
+                }
+                let timerTask = Task {
+                    do { try await Task.sleep(for: timeout); race.finish(.success(nil)) }
+                    catch {}
+                }
+                race.setTasks(work: workTask, timer: timerTask)
+                race.bind(cont)
+            }
+        } onCancel: {
+            race.finish(.failure(CancellationError()))
+        }
+    }
+
     public func answer(host: String, threadId: String, id: String, answers: [String: Answer]) async throws {
         guard syncs[host]?.ready == true else {
             throw StoreError.hostNotReady
@@ -1492,6 +1590,7 @@ public final class ThreadStore {
 
 public enum StoreError: Error, LocalizedError, Equatable {
     case hostNotReady
+    case timedOut
     case batchesUnsupported
     case dismissUnsupported
     case wrongThread(String, String)
@@ -1502,6 +1601,7 @@ public enum StoreError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .hostNotReady: "Wait for the desktop host to reconnect before answering."
+        case .timedOut: "timed out"
         case .batchesUnsupported: "Update River Pilot on the desktop host to answer question batches."
         case .dismissUnsupported: "Update River Pilot on the desktop host to close questions without answering."
         case .wrongThread(let got, let wanted): "Transcript page for \(got) does not belong to \(wanted)"
@@ -1509,6 +1609,47 @@ public enum StoreError: Error, LocalizedError, Equatable {
         case .visibleHistoryLimit: "The visible history could not be refreshed within 20 pages or 8 MiB; cached messages were kept."
         case .newThreadsUnsupported: "Update River Pilot on the computer to start threads from the phone."
         }
+    }
+}
+
+private final class RouteTimeoutRace<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, any Error>?
+    private var settled = false
+    private var pending: Result<T?, any Error>?
+    private var workTask: Task<Void, Never>?
+    private var timerTask: Task<Void, Never>?
+
+    func bind(_ cont: CheckedContinuation<T?, any Error>) {
+        let immediate: Result<T?, any Error>? = lock.withLock {
+            if let pending { self.pending = nil; return pending }
+            continuation = cont
+            return nil
+        }
+        if let immediate { cont.resume(with: immediate) }
+    }
+
+    func setTasks(work: Task<Void, Never>, timer: Task<Void, Never>) {
+        let shouldCancel: Bool = lock.withLock {
+            if settled { return true }
+            workTask = work; timerTask = timer
+            return false
+        }
+        if shouldCancel { work.cancel(); timer.cancel() }
+    }
+
+    func finish(_ result: Result<T?, any Error>) {
+        let (cont, work, timer): (CheckedContinuation<T?, any Error>?, Task<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+            guard !settled else { return (nil, nil, nil) }
+            settled = true
+            let c = continuation; continuation = nil
+            let w = workTask; workTask = nil
+            let t = timerTask; timerTask = nil
+            if c == nil { pending = result }
+            return (c, w, t)
+        }
+        work?.cancel(); timer?.cancel()
+        cont?.resume(with: result)
     }
 }
 

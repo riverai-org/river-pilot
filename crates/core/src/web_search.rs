@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use crate::config::WebSearch as Settings;
+use crate::http_body::{ReadCappedError, read_capped};
 
 /// The tool's name, offered only while a key is saved.
 pub const TOOL: &str = "web_search";
@@ -287,10 +288,20 @@ impl WebSearch {
                 }
             })?;
         let status = response.status();
-        let bytes = self
-            .read_capped(response)
+        let bytes = read_capped(response, MAX_REPLY_BYTES)
             .await
-            .map_err(|error| anyhow!(scrub(format!("{error:#}"))))?;
+            .map_err(|error| match error {
+                ReadCappedError::TooLarge => {
+                    anyhow!("Serper's reply is larger than {MAX_REPLY_BYTES} bytes")
+                }
+                ReadCappedError::Timeout => anyhow!(
+                    "Serper did not finish answering within {} seconds",
+                    self.timeout.as_secs_f32()
+                ),
+                ReadCappedError::Transport(error) => {
+                    anyhow!(scrub(format!("Reading Serper's reply: {error}")))
+                }
+            })?;
         if !status.is_success() {
             let detail = serde_json::from_slice::<Value>(&bytes)
                 .ok()
@@ -313,32 +324,6 @@ impl WebSearch {
         result.insert("type".to_owned(), json!(args.kind));
         result.insert("usage".to_owned(), json!(usage));
         Ok(Value::Object(result))
-    }
-
-    /// The reply body, refused once it passes `MAX_REPLY_BYTES` rather than
-    /// buffered whole.
-    async fn read_capped(&self, mut response: reqwest::Response) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        loop {
-            let chunk = response.chunk().await.map_err(|error| {
-                if error.is_timeout() {
-                    anyhow!(
-                        "Serper did not finish answering within {} seconds",
-                        self.timeout.as_secs_f32()
-                    )
-                } else {
-                    anyhow!("Reading Serper's reply: {error}")
-                }
-            })?;
-            let Some(chunk) = chunk else {
-                return Ok(bytes);
-            };
-            ensure!(
-                bytes.len() + chunk.len() <= MAX_REPLY_BYTES,
-                "Serper's reply is larger than {MAX_REPLY_BYTES} bytes"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
     }
 }
 

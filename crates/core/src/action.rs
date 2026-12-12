@@ -699,6 +699,7 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::DismissAlert { .. }
             | Action::DismissError { .. }
             | Action::SetModel { .. }
+            | Action::SetPlacement { .. }
             // The phone rearranges and renames warps from a sheet; threads stay in the desktop's order.
             | Action::MoveWarp { .. }
             | Action::UpdateWarp { .. } => true,
@@ -721,7 +722,6 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::ForkToHost { .. }
             | Action::CloseThread { .. }
             | Action::DeleteThread { .. }
-            | Action::SetPlacement { .. }
             | Action::SetHold { .. }
             | Action::SetReportsTo { .. }
             | Action::SetPersistent { .. }
@@ -759,7 +759,7 @@ pub fn authorize(actor: &Actor, action: &Action) -> Result<()> {
     }
     match actor {
         Actor::RemoteControl => bail!(
-            "Remote control may only send, stop, approve, answer, change the model, and manage the queue; {} is desktop-only",
+            "Remote control may only send, stop, approve, answer, change the model or placement, arrange warps, and manage the queue; {} is desktop-only",
             action.name()
         ),
         Actor::OnBehalf { authority, .. } => bail!(

@@ -7,9 +7,11 @@ import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.WarpSection
 import ai.river.pilot.kit.mark
 import androidx.compose.animation.core.LinearEasing
@@ -89,6 +91,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -121,10 +124,12 @@ fun Refreshable(onRefresh: () -> Unit, content: @Composable () -> Unit) {
 }
 
 internal sealed interface SyncBannerState {
-    val isBusy: Boolean get() = this !is SyncError
+    enum class Kind { Syncing, Connecting, Offline }
+    val isBusy: Boolean get() = this is Syncing || this is Connecting || (this is HostStatus && kind != Kind.Offline)
     data object Syncing : SyncBannerState
     data object Connecting : SyncBannerState
-    data class SyncError(val hostId: String) : SyncBannerState
+    data class SyncError(val hostId: String?, val hostName: String? = null, val count: Int = 1) : SyncBannerState
+    data class HostStatus(val kind: Kind, val hostName: String?, val count: Int) : SyncBannerState
 }
 
 internal sealed interface ThreadListEmptyState {
@@ -137,14 +142,14 @@ internal sealed interface ThreadListEmptyState {
 
 /** Never claims "No threads" while the host has no snapshot and is connecting, syncing, or offline. */
 internal fun resolveThreadListEmptyState(
-    host: HostState?,
+    hosts: List<HostState>,
     connection: ConnectionState,
     hostConnections: Map<String, ConnectionState> = emptyMap(),
     pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
     hasPairings: Boolean = false,
     fallbackHostId: String? = null,
 ): ThreadListEmptyState {
-    if (host == null) {
+    if (hosts.isEmpty()) {
         val state =
             fallbackHostId?.let { effectiveHostConnection(it, connection, hostConnections, pairingStatuses) }
                 ?: connection
@@ -154,45 +159,69 @@ internal fun resolveThreadListEmptyState(
             else -> ThreadListEmptyState.Empty
         }
     }
-    val state = effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses)
+    if (hosts.any { isHostSyncing(it, connection, hostConnections, pairingStatuses) }) return ThreadListEmptyState.Syncing
+    if (hosts.any { it.snapshot == null && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting }) {
+        return ThreadListEmptyState.Connecting
+    }
+    val anySnapshot = hosts.any { it.snapshot != null && it.error == null }
+    val errored = hosts.filter { it.error != null }
     return when {
-        state == ConnectionState.Open && host.online && host.error == null && (host.syncing || host.snapshot == null) ->
-            ThreadListEmptyState.Syncing
-        host.snapshot == null && host.error == null && state == ConnectionState.Connecting ->
-            ThreadListEmptyState.Connecting
-        host.error != null -> ThreadListEmptyState.Unavailable(host.id)
-        host.snapshot == null -> ThreadListEmptyState.Offline(host.id)
+        !anySnapshot && errored.isNotEmpty() -> ThreadListEmptyState.Unavailable(errored.singleOrNull()?.id)
+        !anySnapshot -> ThreadListEmptyState.Offline(hosts.singleOrNull()?.id)
         else -> ThreadListEmptyState.Empty
     }
 }
 
+internal fun resolveThreadListEmptyState(
+    host: HostState?, connection: ConnectionState, hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(), hasPairings: Boolean = false, fallbackHostId: String? = null,
+): ThreadListEmptyState = resolveThreadListEmptyState(listOfNotNull(host), connection, hostConnections, pairingStatuses, hasPairings, fallbackHostId)
+
 /** Resolves the top sync banner, suppressing it when the empty state already shows sync/connect status. */
 internal fun resolveSyncBannerState(
-    host: HostState?,
+    hosts: List<HostState>,
     connection: ConnectionState,
     hostConnections: Map<String, ConnectionState> = emptyMap(),
     pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
     hasRows: Boolean,
     emptyState: ThreadListEmptyState,
 ): SyncBannerState? {
-    if (host == null || (!hasRows && emptyState != ThreadListEmptyState.Empty)) return null
-    val state = effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses)
-    return when {
-        state == ConnectionState.Open && host.online && host.error == null && (host.syncing || host.snapshot == null) ->
-            SyncBannerState.Syncing
-        !host.online && host.error == null && state == ConnectionState.Connecting -> SyncBannerState.Connecting
-        host.error != null -> SyncBannerState.SyncError(host.id)
-        else -> null
+    if (hosts.isEmpty() || (!hasRows && emptyState != ThreadListEmptyState.Empty)) return null
+    val multi = hosts.size > 1
+    val syncing = hosts.filter { isHostSyncing(it, connection, hostConnections, pairingStatuses) }
+    if (syncing.isNotEmpty()) return if (!multi) SyncBannerState.Syncing else SyncBannerState.HostStatus(SyncBannerState.Kind.Syncing, cleanHostDisplayName(syncing.singleOrNull()?.name), syncing.size)
+    val connecting = hosts.filter { !it.online && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting }
+    if (connecting.isNotEmpty()) return if (!multi) SyncBannerState.Connecting else SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, cleanHostDisplayName(connecting.singleOrNull()?.name), connecting.size)
+    val errored = hosts.filter { it.error != null }
+    if (errored.isNotEmpty()) return if (!multi) SyncBannerState.SyncError(errored[0].id) else SyncBannerState.SyncError(errored.singleOrNull()?.id, cleanHostDisplayName(errored.singleOrNull()?.name), errored.size)
+    if (multi) {
+        val offline = hosts.filter { !it.online || effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) != ConnectionState.Open }
+        if (offline.isNotEmpty() && (hasRows || offline.size < hosts.size)) return SyncBannerState.HostStatus(SyncBannerState.Kind.Offline, cleanHostDisplayName(offline.singleOrNull()?.name), offline.size)
     }
+    return null
 }
 
+internal fun resolveSyncBannerState(
+    host: HostState?, connection: ConnectionState, hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(), hasRows: Boolean, emptyState: ThreadListEmptyState,
+): SyncBannerState? = resolveSyncBannerState(listOfNotNull(host), connection, hostConnections, pairingStatuses, hasRows, emptyState)
+
 @Composable
-internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String) -> Unit)? = null) {
-    val text = stringResource(when (state) {
-        SyncBannerState.Syncing -> R.string.sync_banner_syncing
-        SyncBannerState.Connecting -> R.string.sync_banner_connecting
-        is SyncBannerState.SyncError -> R.string.sync_banner_error
-    })
+internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) -> Unit)? = null) {
+    val text = when (state) {
+        SyncBannerState.Syncing -> stringResource(R.string.sync_banner_syncing)
+        SyncBannerState.Connecting -> stringResource(R.string.sync_banner_connecting)
+        is SyncBannerState.SyncError -> when {
+            state.count > 1 -> pluralStringResource(R.plurals.sync_banner_error_many, state.count, state.count)
+            state.hostName != null -> stringResource(R.string.sync_banner_error_host, state.hostName)
+            else -> stringResource(R.string.sync_banner_error)
+        }
+        is SyncBannerState.HostStatus -> when (state.kind) {
+            SyncBannerState.Kind.Syncing -> if (state.count > 1 || state.hostName == null) pluralStringResource(R.plurals.sync_banner_syncing_many, state.count, state.count) else stringResource(R.string.sync_banner_syncing_host, state.hostName)
+            SyncBannerState.Kind.Connecting -> if (state.count > 1 || state.hostName == null) pluralStringResource(R.plurals.sync_banner_connecting_many, state.count, state.count) else stringResource(R.string.sync_banner_connecting_host, state.hostName)
+            SyncBannerState.Kind.Offline -> if (state.count > 1 || state.hostName == null) pluralStringResource(R.plurals.sync_banner_many_offline, state.count, state.count) else stringResource(R.string.sync_banner_host_offline, state.hostName)
+        }
+    }
     val isError = state is SyncBannerState.SyncError
     Surface(
         modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).testTag("sync-banner")
@@ -230,14 +259,23 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val selected = model.orderingHost
-    val host = if (selected.isEmpty()) hosts.minByOrNull { it.id } else hosts.firstOrNull { it.id == selected }
+    val unified = ThreadGrouping.isAllHosts(selected)
+    val pairedNames = remember(model.pairings) { model.pairings.associate { it.hostId to it.hostName } }
+    val knownHosts = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
+    val host = if (unified) null else knownHosts.firstOrNull { it.id == selected }
+    val shownHosts = if (unified) knownHosts else listOfNotNull(host)
+    val preferredHostId = remember(hosts, model.pairings) { model.unifiedOrderingHost(hosts) }
     val fallbackHostId =
-        selected.takeIf { it.isNotEmpty() && model.pairingFor(it) != null }
+        selected.takeIf { !unified && model.pairingFor(it) != null }
             ?: model.pairings.firstOrNull()?.hostId
-    val sections = remember(hosts, host?.id, placement) { host?.let { ThreadTriage.sections(hosts, it.id, placement) }.orEmpty() }
-    val chief = remember(fleet, host?.id) { ThreadTriage.chief(fleet, host?.id) }
+    val sections = remember(hosts, selected, preferredHostId, placement, pairedNames) {
+        if (unified) ThreadTriage.sections(hosts, null, placement, preferredHostId, pairedNames)
+        else host?.let { ThreadTriage.sections(hosts, it.id, placement, pairedHostNames = pairedNames) }.orEmpty()
+    }
+    val showHost = remember(sections) { sections.asSequence().flatMap { it.rows.asSequence() }.map { it.hostId }.toSet().size > 1 }
+    val chief = remember(fleet, selected, preferredHostId) { ThreadTriage.chief(fleet, if (unified) preferredHostId else host?.id) }
     val needsOnly = model.sidebarNeedsYou
-    var editing by rememberSaveable(selected, placement) { mutableStateOf(false) }
+    var arrangingHostId by rememberSaveable(selected, placement) { mutableStateOf<String?>(null) }
     val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
     var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
     val folds = remember(sections, needsOnly, expandedVersion) {
@@ -248,17 +286,16 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val owners = remember(hosts) { hosts.associateBy { it.id } }
     val scope = rememberCoroutineScope()
-    val editable = host?.snapshot?.capabilities?.warpEdits == true
     val counts = remember(sections) { sections.flatMap { it.rows }.groupingBy { it.overviewState }.eachCount() }
     val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
     val needsCount = counts.getOrDefault(OverviewState.NeedsYou, 0) + counts.getOrDefault(OverviewState.Stopped, 0)
-    val emptyState = remember(host, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId) {
-        resolveThreadListEmptyState(host, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId)
+    val emptyState = remember(shownHosts, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId) {
+        resolveThreadListEmptyState(shownHosts, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId)
     }
-    val syncBanner = remember(host, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState) {
-        resolveSyncBannerState(host, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
+    val syncBanner = remember(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState) {
+        resolveSyncBannerState(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
     }
-    Refreshable(onRefresh = { model.store.resync(host?.id) }) {
+    Refreshable(onRefresh = { model.store.resync(if (unified) null else host?.id) }) {
         LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), state = rememberRootListState(onHeaderScrolled), contentPadding = PaddingValues(bottom = bottomClearance)) {
             item(key = "overview") {
                 ThreadOverview(placement, counts)
@@ -285,7 +322,7 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
                                 Button(onClick = { model.store.resync(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
                             }
                         is ThreadListEmptyState.Offline ->
-                            Unavailable(stringResource(R.string.threads_offline), Modifier.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail)) {
+                            Unavailable(stringResource(if (shownHosts.size > 1) R.string.threads_offline_many else R.string.threads_offline), Modifier.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail)) {
                                 Button(onClick = { model.reconnect(state.retryHostId); model.store.resync(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
                             }
                         ThreadListEmptyState.Empty ->
@@ -309,22 +346,22 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
                         SectionSurface(section.color, first = true, last = false, dividerStart = titleInset) {
                             ProjectHeader(
                                 section,
-                                canArrange = editable,
+                                canArrange = owners[section.hostId]?.snapshot?.capabilities?.warpEdits == true,
                                 onCollapse = if (canCollapse) ({ expanded[section.id] = false; expandedVersion++ }) else null,
-                                arrange = { editing = true },
+                                arrange = { arrangingHostId = section.hostId },
                             )
                         }
                     }
                     itemsIndexed(fold.members, key = { _, member -> "${section.id}/${member.row.id}" }) { index, member ->
                         val row = member.row
                         val owner = owners[row.hostId]
-                        val online = connection == ConnectionState.Open && owner?.online == true && !owner.syncing && owner.error == null
+                        val online = owner != null && isHostConnected(owner, connection, hostConnections, pairingStatuses)
                         SectionSurface(
                             section.color, first = !project && index == 0,
                             last = index == fold.members.lastIndex && fold.quiet == 0,
                             dividerStart = rowTextInset + threadIndent(member.depth),
                         ) {
-                            ThreadRowView(row, member.depth, hosts.size > 1, online, onOpen = { model.open(row.key) },
+                            ThreadRowView(row, member.depth, showHost, online, onOpen = { model.open(row.key) },
                                 onAction = { action -> scope.launch { model.store.act(row.hostId, action) } })
                         }
                     }
@@ -339,8 +376,11 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
             }
         }
     }
-    if (editing && editable) {
-        ArrangeWarpsSheet(model, host.id, placement, sections, onClose = { editing = false })
+    arrangingHostId?.let { targetHostId ->
+        if (owners[targetHostId]?.snapshot?.capabilities?.warpEdits == true) {
+            val hostSections = remember(hosts, targetHostId, placement, pairedNames) { ThreadTriage.sections(hosts, targetHostId, placement, pairedHostNames = pairedNames) }
+            ArrangeWarpsSheet(model, targetHostId, placement, hostSections, onClose = { arrangingHostId = null })
+        }
     }
 }
 
@@ -461,7 +501,7 @@ internal fun ThreadRowView(
     val windowWidth = LocalWindowInfo.current.containerSize.width
     val inlineTime = with(LocalDensity.current) { windowWidth.toDp() - indent >= 300.dp && fontScale <= 1.3f }
     val time = messageAge(thread.lastUsedAt, sidebar = true)
-    val detail = listOfNotNull(row.activity, row.hostName.takeIf { showHost }, time.takeUnless { inlineTime }).joinToString(" · ")
+    val detail = listOfNotNull(row.activity, row.hostName.takeIf { showHost && it.isNotEmpty() }, time.takeUnless { inlineTime }).joinToString(" · ")
     Box(Modifier.fillMaxWidth().clipToBounds().anchoredDraggable(swipe, Orientation.Horizontal, enabled = online)) {
         if (online) {
             // Slide the actions in with the thread. Even a full swipe only reveals them.

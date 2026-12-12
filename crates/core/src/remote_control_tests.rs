@@ -49,6 +49,9 @@ fn remote_control_steers_threads_and_arranges_warps_but_not_threads() {
         json!({"action":"approve","id":"t","request":"r","allow":true,"answers":{}}),
         json!({"action":"set_unread","id":"t","unread":false}),
         json!({"action":"set_model","id":"t","model":"m","effort":"high","window":0}),
+        json!({"action":"set_placement","id":"t","placement":"backlog"}),
+        json!({"action":"set_placement","id":"t","placement":"retired"}),
+        json!({"action":"set_placement","id":"t","placement":"active"}),
         json!({"action":"move_warp","warp":"w","placement":"active","before":null}),
         json!({"action":"update_warp","warp":"w","name":"Payments","color":null}),
     ];
@@ -2552,5 +2555,815 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         !moved_ids.contains(&shared_tid.as_str()),
         "MoveWarp reply must strip shifted shared-host threads: {moved}"
     );
+    Ok(())
+}
+
+#[test]
+fn phone_snapshot_and_events_advertise_placement_edits_and_persistent_field() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let plain_id = thread(&mut store, root.path(), "Regular")?;
+    let standing_id = thread(&mut store, root.path(), "Standing")?;
+    store.set_persistent(&standing_id, Some(crate::model::Persistence::new(3600)))?;
+
+    for args in [
+        SnapshotArgs::default(),
+        serde_json::from_value(json!({"retired": false}))?,
+    ] {
+        let snap = phone_snapshot(&store, args)?;
+        assert_eq!(snap["capabilities"]["placementEdits"], json!(true));
+        let rows = snap["threads"].as_array().context("threads array")?;
+        let standing = rows
+            .iter()
+            .find(|r| r["id"] == standing_id)
+            .context("standing thread present")?;
+        assert_eq!(standing["persistent"]["tickSecs"], json!(3600));
+        let plain = rows
+            .iter()
+            .find(|r| r["id"] == plain_id)
+            .context("plain thread present")?;
+        assert!(
+            plain.get("persistent").is_none(),
+            "non-persistent thread omits additive persistent field: {plain}"
+        );
+    }
+
+    let standing_row = serde_json::to_value(store.view(&store.thread(&standing_id)?)?)?;
+    let event = for_phone(
+        "river-pilot-event",
+        &json!({"kind": "thread", "thread": standing_row}),
+    );
+    assert_eq!(event["thread"]["persistent"]["tickSecs"], json!(3600));
+    Ok(())
+}
+
+struct SharedSpy {
+    forwarded: std::sync::Arc<parking_lot::Mutex<Vec<crate::session::Request>>>,
+}
+
+impl crate::peers::Session for SharedSpy {
+    fn request(
+        &self,
+        request: crate::session::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + '_>>
+    {
+        self.forwarded.lock().push(request);
+        Box::pin(async { Ok(json!({"ok": true})) })
+    }
+
+    fn connected(&self) -> bool {
+        true
+    }
+
+    fn state(&self) -> serde_json::Value {
+        json!({"state": "connected"})
+    }
+
+    fn is_shared(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn phone_set_placement_moves_retires_clears_persistence_and_enforces_refusals() -> Result<()>
+{
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    let standing = crate::projector_tests::thread(&core, "Standing monitor")?;
+    let running = crate::projector_tests::thread(&core, "Busy turn")?;
+    let pinned = crate::projector_tests::thread(&core, "Chief")?;
+    let parent = crate::projector_tests::thread(&core, "Parent")?;
+    let child = crate::projector_tests::thread(&core, "Delegated child")?;
+    let deleted = crate::projector_tests::thread(&core, "Deleted")?;
+
+    {
+        let mut store = core.state.store.lock();
+        // Give every thread a user item so retiring keeps it instead of deleting empty.
+        for id in [&standing, &running, &pinned, &parent, &child, &deleted] {
+            item(&mut store, id, &format!("u-{id}"), "user", "keep")?;
+        }
+        store.set_persistent(&standing, Some(crate::model::Persistence::new(1800)))?;
+        let mut standing_row = store.thread(&standing)?;
+        standing_row.reminder = Some(crate::model::ThreadReminder {
+            until: "2026-12-13T00:00:00Z".into(),
+            text: "check back".into(),
+            failures: 0,
+        });
+        store.save_thread(&standing_row)?;
+
+        let mut running_row = store.thread(&running)?;
+        running_row.status = crate::model::Status::Running;
+        store.save_thread(&running_row)?;
+
+        let mut pinned_row = store.thread(&pinned)?;
+        pinned_row.delegate = true;
+        store.save_thread(&pinned_row)?;
+
+        let mut child_row = store.thread(&child)?;
+        child_row.parent = Some(parent.clone());
+        child_row.delegation = Some(crate::model::Delegation::Working);
+        store.save_thread(&child_row)?;
+
+        store.patch(json!({"id": deleted, "placement": "retired"}))?;
+        store.delete_thread(&deleted)?;
+    }
+
+    // Replicate a thread from a live shared host AND one from a remembered offline shared host.
+    let shared_forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let live_shared_host = "shared-live-box";
+    let offline_shared_host = "shared-offline-box";
+    core.state.peers.register(Arc::new(crate::peers::Peer::new(
+        live_shared_host.into(),
+        "Live Shared".into(),
+        Arc::new(SharedSpy {
+            forwarded: shared_forwarded.clone(),
+        }),
+    )))?;
+    let shared_root = tempfile::tempdir()?;
+    let shared_core = crate::projector_tests::core(shared_root.path())?;
+    let live_shared_tid = crate::projector_tests::thread(&shared_core, "Shared live thread")?;
+    let offline_shared_tid = crate::projector_tests::thread(&shared_core, "Shared offline thread")?;
+    {
+        let mut live_row = shared_core.state.store.lock().thread(&live_shared_tid)?;
+        live_row.host = live_shared_host.into();
+        let mut offline_row = shared_core.state.store.lock().thread(&offline_shared_tid)?;
+        offline_row.host = offline_shared_host.into();
+        crate::replica::apply_snapshot(
+            &core,
+            live_shared_host,
+            &json!({"threads": [live_row], "needsHuman": [], "repoUrls": {}, "warps": [], "dissolvedWarps": []}),
+        )?;
+        core.state.store.lock().remember_peer_mode(
+            offline_shared_host,
+            "Offline Shared",
+            &[],
+            true,
+        )?;
+        crate::replica::apply_snapshot(
+            &core,
+            offline_shared_host,
+            &json!({"threads": [offline_row], "needsHuman": [], "repoUrls": {}, "warps": [], "dissolvedWarps": []}),
+        )?;
+    }
+
+    // 1. Active -> Backlog preserves persistence (matching desktop).
+    crate::remote_control::answer(
+        &core,
+        "act",
+        json!({"action": {"action": "set_placement", "id": standing, "placement": "backlog"}}),
+    )
+    .await?;
+    {
+        let row = core.state.store.lock().thread(&standing)?;
+        assert_eq!(row.placement, crate::model::Placement::Backlog);
+        assert!(
+            row.persistent.is_some(),
+            "moving to backlog keeps persistence"
+        );
+    }
+
+    // 2. Backlog -> Active moves back cleanly.
+    crate::remote_control::answer(
+        &core,
+        "act",
+        json!({"action": {"action": "set_placement", "id": standing, "placement": "active"}}),
+    )
+    .await?;
+    assert_eq!(
+        core.state.store.lock().thread(&standing)?.placement,
+        crate::model::Placement::Active
+    );
+
+    // 3. Active -> Retired via command clears persistence, sleep, and reminder, and deduplicates repeats.
+    let retire_cmd = json!({
+        "command": {"id": "phone-retire-standing", "at": chrono::Utc::now().timestamp_millis()},
+        "action": {"action": "set_placement", "id": standing, "placement": "retired"},
+    });
+    crate::remote_control::answer(&core, "command", retire_cmd.clone()).await?;
+    {
+        let row = core.state.store.lock().thread(&standing)?;
+        assert_eq!(row.placement, crate::model::Placement::Retired);
+        assert!(row.persistent.is_none(), "retiring turns persistence off");
+        assert!(row.sleep.is_none(), "retiring clears armed sleep/tick");
+        assert!(row.reminder.is_none(), "retiring clears dated reminder");
+    }
+    // Restore on desktop, then replay the phone's retire command: must be a no-op repeat.
+    crate::session::handle_in(
+        &core,
+        Actor::User,
+        crate::session::Request::Act {
+            action: Action::SetPlacement {
+                id: standing.clone(),
+                placement: crate::model::Placement::Active,
+            },
+        },
+        None,
+    )
+    .await?;
+    let repeat = crate::remote_control::answer(&core, "command", retire_cmd).await?;
+    assert_eq!(repeat[crate::receipts::REPEATED], json!(true));
+    assert_eq!(
+        core.state.store.lock().thread(&standing)?.placement,
+        crate::model::Placement::Active
+    );
+
+    // 4. Refusal cases preserve all patch_thread invariants.
+    // Busy thread cannot be retired.
+    let busy_err = crate::remote_control::answer(
+        &core,
+        "act",
+        json!({"action": {"action": "set_placement", "id": running, "placement": "retired"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{busy_err:#}").contains("Stop the active turn"),
+        "{busy_err:#}"
+    );
+    assert_eq!(
+        core.state.store.lock().thread(&running)?.placement,
+        crate::model::Placement::Active
+    );
+
+    // Pinned thread cannot move to Backlog or Retire.
+    for placement in ["backlog", "retired"] {
+        assert!(
+            crate::remote_control::answer(
+                &core,
+                "act",
+                json!({"action": {"action": "set_placement", "id": pinned, "placement": placement}}),
+            )
+            .await
+            .is_err(),
+            "pinned thread must not move to {placement}"
+        );
+    }
+    assert_eq!(
+        core.state.store.lock().thread(&pinned)?.placement,
+        crate::model::Placement::Active
+    );
+
+    // Delegated child cannot move separately; parent with unresolved child cannot retire.
+    assert!(
+        crate::remote_control::answer(
+            &core,
+            "act",
+            json!({"action": {"action": "set_placement", "id": child, "placement": "backlog"}}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        crate::remote_control::answer(
+            &core,
+            "act",
+            json!({"action": {"action": "set_placement", "id": parent, "placement": "retired"}}),
+        )
+        .await
+        .is_err()
+    );
+
+    // Deleted and unknown threads are refused.
+    for missing in [deleted.as_str(), "00000000-0000-4000-8000-000000000099"] {
+        assert!(
+            crate::remote_control::answer(
+                &core,
+                "act",
+                json!({"action": {"action": "set_placement", "id": missing, "placement": "backlog"}}),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // 5. Shared-host threads are excluded from phone snapshots and needs, and refused on all forwarded phone actions.
+    {
+        let mut store = core.state.store.lock();
+        for (item_id, tid) in [
+            ("q-local", standing.as_str()),
+            ("q-shared-live", live_shared_tid.as_str()),
+            ("q-shared-offline", offline_shared_tid.as_str()),
+        ] {
+            store.event(&json!({
+                "kind": "item",
+                "threadId": tid,
+                "item": {
+                    "id": item_id,
+                    "threadId": tid,
+                    "kind": "question",
+                    "state": "pending",
+                    "text": "Choose",
+                    "request": {"id": item_id, "question": true, "questions": [{"id": "q1", "question": "Choose"}]}
+                }
+            }))?;
+        }
+        for args in [
+            SnapshotArgs::default(),
+            serde_json::from_value(json!({"retired": false}))?,
+        ] {
+            let snap = phone_snapshot(&store, args)?;
+            let ids: Vec<&str> = snap["threads"]
+                .as_array()
+                .context("threads array")?
+                .iter()
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            assert!(ids.contains(&standing.as_str()));
+            assert!(!ids.contains(&live_shared_tid.as_str()));
+            assert!(!ids.contains(&offline_shared_tid.as_str()));
+        }
+        let needs = crate::mobile_needs::read(&store)?;
+        let need_threads: Vec<&str> = needs["needs"]
+            .as_array()
+            .context("needs array")?
+            .iter()
+            .filter_map(|row| row["threadId"].as_str())
+            .collect();
+        assert!(
+            need_threads.contains(&standing.as_str()),
+            "owned thread's pending question must appear in mobile_needs: {needs}"
+        );
+        assert!(!need_threads.contains(&live_shared_tid.as_str()));
+        assert!(!need_threads.contains(&offline_shared_tid.as_str()));
+    }
+    for shared_tid in [&live_shared_tid, &offline_shared_tid] {
+        for action in [
+            json!({"action": "set_placement", "id": shared_tid, "placement": "retired"}),
+            json!({"action": "stop", "id": shared_tid}),
+        ] {
+            let act_err = crate::remote_control::answer(&core, "act", json!({"action": action}))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{act_err:#}").contains("may not forward"),
+                "shared-host thread act must be refused: {act_err:#}"
+            );
+        }
+        let ans_err = crate::remote_control::answer(
+            &core,
+            "answer_question",
+            json!({"threadId": shared_tid, "id": "q1", "answers": {}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{ans_err:#}").contains("may not forward"),
+            "shared-host thread answer_question must be refused: {ans_err:#}"
+        );
+        let cmd_err = crate::remote_control::answer(
+            &core,
+            "command",
+            json!({
+                "command": {"id": format!("cmd-{shared_tid}"), "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "set_placement", "id": shared_tid, "placement": "retired"},
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{cmd_err:#}").contains("may not forward"),
+            "shared-host thread command must be refused: {cmd_err:#}"
+        );
+    }
+    assert!(
+        shared_forwarded.lock().is_empty(),
+        "no phone request may ever reach a shared host: {:?}",
+        shared_forwarded.lock()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_shared_host_exclusion()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let new_peer_root = tempfile::tempdir()?;
+    let old_peer_root = tempfile::tempdir()?;
+    let shared_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let new_peer = crate::projector_tests::core(new_peer_root.path())?;
+    let old_peer = crate::projector_tests::core(old_peer_root.path())?;
+    let shared_core = crate::projector_tests::core(shared_root.path())?;
+
+    let hub_tid = crate::projector_tests::thread(&hub, "Hub local thread")?;
+    let peer_tid = crate::projector_tests::thread(&new_peer, "Peer personal thread")?;
+    let isolated_tid = crate::projector_tests::thread(&new_peer, "Peer isolated thread")?;
+    let old_peer_tid = crate::projector_tests::thread(&old_peer, "Old peer thread")?;
+    let shared_on_both_tid = crate::projector_tests::thread(&shared_core, "Shared on both")?;
+    let shared_only_p_tid = crate::projector_tests::thread(&shared_core, "Shared only on P")?;
+
+    {
+        let mut store = new_peer.state.store.lock();
+        item(&mut store, &peer_tid, "u-peer", "user", "keep")?;
+        store.set_persistent(&peer_tid, Some(crate::model::Persistence::new(900)))?;
+        store.set_scratchpad(&peer_tid, "secret hub scratchpad", 0)?;
+        let mut priv_row = store.thread(&isolated_tid)?;
+        priv_row.flags.insert("isolated".into());
+        store.save_thread(&priv_row)?;
+    }
+
+    let spy_forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let shared_host = "shared-team-daemon";
+    new_peer
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            shared_host.into(),
+            "Team Shared".into(),
+            Arc::new(SharedSpy {
+                forwarded: spy_forwarded.clone(),
+            }),
+        )))?;
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        shared_host.into(),
+        "Team Shared".into(),
+        Arc::new(SharedSpy {
+            forwarded: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+    {
+        let mut both_row = shared_core.state.store.lock().thread(&shared_on_both_tid)?;
+        both_row.host = shared_host.into();
+        let mut only_p_row = shared_core.state.store.lock().thread(&shared_only_p_tid)?;
+        only_p_row.host = shared_host.into();
+        crate::replica::apply_snapshot(
+            &new_peer,
+            shared_host,
+            &json!({"threads": [both_row.clone(), only_p_row], "needsHuman": [], "repoUrls": {}, "warps": [], "dissolvedWarps": []}),
+        )?;
+        crate::replica::apply_snapshot(
+            &hub,
+            shared_host,
+            &json!({"threads": [both_row], "needsHuman": [], "repoUrls": {}, "warps": [], "dissolvedWarps": []}),
+        )?;
+    }
+
+    let new_peer_calls = Arc::new(AtomicUsize::new(0));
+    let old_peer_calls = Arc::new(AtomicUsize::new(0));
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        new_peer.state.host.clone(),
+        "new-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: new_peer.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: vec![crate::link::COMMAND_SET_PLACEMENT.into()],
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: new_peer_calls.clone(),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        old_peer.state.host.clone(),
+        "old-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: old_peer.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: Vec::new(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: old_peer_calls.clone(),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+
+    // 1. Old peer without COMMAND_SET_PLACEMENT advertises placementEdits=false and rejects SetPlacement on the hub.
+    let old_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &old_peer.state.host,
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(old_snap["capabilities"]["placementEdits"], json!(false));
+    let calls_before = old_peer_calls.load(Ordering::SeqCst);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &old_peer.state.host,
+            "act",
+            json!({"action": {"action": "set_placement", "id": old_peer_tid, "placement": "backlog"}}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        old_peer_calls.load(Ordering::SeqCst),
+        calls_before,
+        "old peer without COMMAND_SET_PLACEMENT must be rejected on hub before calling peer"
+    );
+
+    // 2. New peer advertises placementEdits=true and includes persistent in proxied snapshot.
+    let new_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer.state.host,
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(new_snap["capabilities"]["placementEdits"], json!(true));
+    assert_eq!(new_snap["threads"][0]["persistent"]["tickSecs"], json!(900));
+
+    // 3. Proxied SetPlacement works on peer's personal thread, trims desktop-only fields, clears persistence on retire, and preserves command repeat replies.
+    let backlogged = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer.state.host,
+        "act",
+        json!({"action": {"action": "set_placement", "id": peer_tid, "placement": "backlog"}}),
+    )
+    .await?;
+    assert_eq!(backlogged["placement"], json!("backlog"));
+    assert!(
+        backlogged.get("scratchpad").is_none(),
+        "proxied SetPlacement reply must trim desktop-only fields: {backlogged}"
+    );
+    assert!(
+        new_peer
+            .state
+            .store
+            .lock()
+            .thread(&peer_tid)?
+            .persistent
+            .is_some()
+    );
+
+    let retire_cmd = json!({
+        "command": {"id": "proxy-retire-1", "at": chrono::Utc::now().timestamp_millis()},
+        "action": {"action": "set_placement", "id": peer_tid, "placement": "retired"},
+    });
+    let retired = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer.state.host,
+        "command",
+        retire_cmd.clone(),
+    )
+    .await?;
+    assert_eq!(retired["placement"], json!("retired"));
+    assert!(retired.get("persistent").is_none());
+    assert!(
+        new_peer
+            .state
+            .store
+            .lock()
+            .thread(&peer_tid)?
+            .persistent
+            .is_none()
+    );
+    let repeat = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer.state.host,
+        "command",
+        retire_cmd,
+    )
+    .await?;
+    assert_eq!(repeat[crate::receipts::REPEATED], json!(true));
+
+    // 4. Isolated thread on peer is refused by #30936.
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &new_peer.state.host,
+            "act",
+            json!({"action": {"action": "set_placement", "id": isolated_tid, "placement": "backlog"}}),
+        )
+        .await
+        .is_err()
+    );
+
+    // 5. Hub's own thread and shared-host threads (both known to H and known only to P) are refused.
+    let before_owner_checks = new_peer_calls.load(Ordering::SeqCst);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &new_peer.state.host,
+            "act",
+            json!({"action": {"action": "set_placement", "id": hub_tid, "placement": "backlog"}}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &new_peer.state.host,
+            "act",
+            json!({"action": {"action": "set_placement", "id": shared_on_both_tid, "placement": "retired"}}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        new_peer_calls.load(Ordering::SeqCst),
+        before_owner_checks,
+        "threads known on hub to belong to another host must fail before calling peer"
+    );
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &new_peer.state.host,
+            "act",
+            json!({"action": {"action": "set_placement", "id": shared_only_p_tid, "placement": "retired"}}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        spy_forwarded.lock().is_empty(),
+        "shared host S must never receive proxied SetPlacement: {:?}",
+        spy_forwarded.lock()
+    );
+    Ok(())
+}
+
+/// Models an older deployed peer that advertises `COMMAND_SET_PLACEMENT` and
+/// still forwards bare `Request::Act` transitively to a third host, while
+/// enforcing that `Request::Command` runs only on the owning host. Proxied
+/// `act` `SetPlacement` must travel as `Request::Command` so a third host's
+/// thread (absent from hub H's local store) can never be moved through P.
+#[tokio::test]
+async fn hub_proxy_set_placement_wraps_act_as_command_to_block_transitive_forwarding_on_older_peers()
+-> Result<()> {
+    use std::sync::Arc;
+
+    struct LegacyTransitivePeerSession {
+        peer_core: crate::app::Core,
+        caller_host: String,
+        third_host: String,
+        third_forwarded: Arc<parking_lot::Mutex<Vec<crate::session::Request>>>,
+        seen_requests: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+    }
+    impl crate::peers::Session for LegacyTransitivePeerSession {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + '_>,
+        > {
+            let peer_core = self.peer_core.clone();
+            let caller_host = self.caller_host.clone();
+            let third_host = self.third_host.clone();
+            let third_forwarded = self.third_forwarded.clone();
+            let seen_requests = self.seen_requests.clone();
+            Box::pin(async move {
+                seen_requests.lock().push(request.name());
+                match &request {
+                    // Older peer's `session.rs` transitively forwarded bare `Request::Act`
+                    // targeting a replicated thread owned by third host T.
+                    crate::session::Request::Act { action }
+                        if action.thread_id().is_some_and(|tid| {
+                            matches!(
+                                crate::peers::owner(&peer_core, tid),
+                                crate::peers::Owner::Peer(ref host) if host == &third_host
+                            )
+                        }) =>
+                    {
+                        third_forwarded.lock().push(request);
+                        Ok(json!({"placement": "retired"}))
+                    }
+                    // Every build advertising `COMMAND_SET_PLACEMENT` refuses forwarding
+                    // `Request::Command` to a non-owning host.
+                    crate::session::Request::Command { command, run }
+                        if matches!(
+                            run.as_ref(),
+                            crate::session::Request::Act { action }
+                                if action.thread_id().is_some_and(|tid| {
+                                    matches!(
+                                        crate::peers::owner(&peer_core, tid),
+                                        crate::peers::Owner::Peer(ref host) if host == &third_host
+                                    )
+                                })
+                        ) =>
+                    {
+                        anyhow::bail!(
+                            "command {}: {} names a thread on {third_host}; a command runs on the host that owns its thread",
+                            command.id,
+                            run.label()
+                        )
+                    }
+                    _ => {
+                        crate::session::handle_in(
+                            &peer_core,
+                            crate::action::Actor::Peer(caller_host),
+                            request,
+                            None,
+                        )
+                        .await
+                    }
+                }
+            })
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn state(&self) -> serde_json::Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "shared": false,
+                    "capabilities": [crate::link::COMMAND_SET_PLACEMENT],
+                }
+            })
+        }
+    }
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let third_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+    let third_core = crate::projector_tests::core(third_root.path())?;
+
+    let own_tid = crate::projector_tests::thread(&peer_core, "Peer own thread")?;
+    {
+        let mut store = peer_core.state.store.lock();
+        item(&mut store, &own_tid, "u-own", "user", "keep")?;
+        store.set_scratchpad(&own_tid, "private peer notes", 0)?;
+    }
+
+    let third_host = "third-host-t";
+    let third_tid = crate::projector_tests::thread(&third_core, "Third host thread")?;
+    let mut third_row = third_core.state.store.lock().thread(&third_tid)?;
+    third_row.host = third_host.into();
+    // Replicate third_tid onto P ONLY (hub H has no local row for third_tid).
+    crate::replica::apply_snapshot(
+        &peer_core,
+        third_host,
+        &json!({"threads": [third_row], "needsHuman": [], "repoUrls": {}, "warps": [], "dissolvedWarps": []}),
+    )?;
+
+    let third_forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "legacy-vm".into(),
+        Arc::new(LegacyTransitivePeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            third_host: third_host.into(),
+            third_forwarded: third_forwarded.clone(),
+            seen_requests: seen_requests.clone(),
+        }),
+    )))?;
+
+    // 1. Proxied `act` SetPlacement for third_tid (absent from H) travels as `command`,
+    //    is refused by legacy peer P, and never reaches third host T.
+    let err = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "act",
+        json!({"action": {"action": "set_placement", "id": third_tid, "placement": "retired"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("host that owns its thread"),
+        "legacy peer must refuse non-owning SetPlacement command: {err:#}"
+    );
+    assert!(
+        third_forwarded.lock().is_empty(),
+        "third host T must never receive SetPlacement via legacy peer P: {:?}",
+        third_forwarded.lock()
+    );
+    assert_eq!(seen_requests.lock().as_slice(), &["command"]);
+
+    // 2. Proxied `act` SetPlacement for P's own thread also travels as `command`,
+    //    updates P's thread, and trims desktop-only fields from the reply.
+    let moved = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "act",
+        json!({"action": {"action": "set_placement", "id": own_tid, "placement": "backlog"}}),
+    )
+    .await?;
+    assert_eq!(moved["placement"], json!("backlog"));
+    assert!(moved.get("scratchpad").is_none());
+    assert_eq!(
+        peer_core.state.store.lock().thread(&own_tid)?.placement,
+        crate::model::Placement::Backlog
+    );
+    assert_eq!(seen_requests.lock().as_slice(), &["command", "command"]);
     Ok(())
 }

@@ -87,6 +87,8 @@ pub const OPEN_ITEM: &str = "r.rowid IN (
 pub const LOCAL: &[&str] = &[
     // Local ledger of externally shared artifacts and crash-safe revocation tombstones (`crate::artifact_shares`).
     "artifact_shares",
+    // Local-only, non-secret share provider state (owner bindings, remote IDs, revision watermarks; never secrets/tokens).
+    "share_provider_state",
     // Receipts of the commands this host ran, so a repeat runs nothing.
     "command_receipts",
     "daily_blocks",

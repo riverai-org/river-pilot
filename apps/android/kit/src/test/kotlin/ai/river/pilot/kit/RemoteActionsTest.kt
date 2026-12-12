@@ -637,7 +637,7 @@ class RemoteActionsTest {
             val resumed = async { harness.store.resumeAll(Fixtures.MAC) }
             runCurrent()
             assertEquals(StoppedAll(stopped = 2, paused = 1, failures = listOf("vm-office: timed out")), stopped.await())
-            assertEquals("Stopped 3 threads. Resume stopped threads brings them back. 1 not reached: vm-office: timed out.", StopAllReport.stopped(stopped.await()))
+            assertEquals("Stopped 3 threads. Resume stopped threads brings them back. 1 computer error: vm-office: timed out.", StopAllReport.stopped(stopped.await()))
             assertEquals("Resumed 1 thread.", StopAllReport.resumed(resumed.await()))
             assertEquals("Nothing was stopped by Stop all.", StopAllReport.resumed(ResumedAll()))
             assertEquals(

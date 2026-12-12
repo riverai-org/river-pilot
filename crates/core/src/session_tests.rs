@@ -3474,14 +3474,36 @@ async fn a_retire_is_a_command_a_daemon_that_lists_it_runs_once() -> Result<()> 
         crate::model::Placement::Active,
         "the repeat ran nothing"
     );
-    let phone = handle(
+    let phone_retire = || place(crate::model::Placement::Retired).once(command("c-phone-retire"));
+    handle(&core, Actor::RemoteControl, phone_retire()).await?;
+    assert_eq!(placement(&core)?, crate::model::Placement::Retired);
+    handle(&core, Actor::User, place(crate::model::Placement::Active)).await?;
+    let phone_rev = core.state.store.lock().thread(thread)?.rev;
+    assert_eq!(
+        handle(&core, Actor::RemoteControl, phone_retire()).await?,
+        json!({crate::receipts::REPEATED: true, "id": thread, "rev": phone_rev}),
+    );
+    assert_eq!(
+        placement(&core)?,
+        crate::model::Placement::Active,
+        "a phone retire command also runs once"
+    );
+    let phone_rename = handle(
         &core,
         Actor::RemoteControl,
-        place(crate::model::Placement::Retired).once(command("c-phone-retire")),
+        Request::Act {
+            action: crate::action::Action::SetTitle {
+                id: thread.into(),
+                title: "Renamed by phone".into(),
+            },
+        }
+        .once(command("c-phone-rename")),
     )
     .await;
-    assert!(phone.is_err(), "a phone may not retire");
-    assert_eq!(placement(&core)?, crate::model::Placement::Active);
+    assert!(
+        phone_rename.is_err(),
+        "desktop-only commands remain refused"
+    );
 
     let empty = "c4000000-0000-4000-8000-00000000000c";
     core.state

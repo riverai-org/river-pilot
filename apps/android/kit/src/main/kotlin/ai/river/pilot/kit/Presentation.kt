@@ -19,6 +19,8 @@ data class ThreadRow(
     val attention: Attention,
     val warpName: String?,
     val activity: String? = null,
+    val parentResolved: Boolean = false,
+    val resolvedParentKey: ThreadKey? = null,
 ) {
     val id: String get() = "$hostId/${thread.id}"
     val key: ThreadKey get() = ThreadKey(hostId, thread.id)
@@ -37,7 +39,46 @@ data class WarpSection(
 internal fun Snapshot.pendingThreadIds(): Set<String> =
     items.asSequence().filter { it.isPendingRequest }.mapTo(hashSetOf()) { it.threadId }
 
+private val UUID_HOST_ID = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+fun cleanHostDisplayName(raw: String?): String? =
+    raw?.let(::displayPairingName)?.takeIf { it.isNotEmpty() && !UUID_HOST_ID.matches(it) }
+
+/**
+ * Resolves a child's `parent` ID to its owning [ThreadKey]: same-host always wins;
+ * falls back to a cross-host key only when exactly one distinct host holds that thread ID.
+ */
+internal class ParentLookup(keys: Iterable<ThreadKey>) {
+    private val present = HashSet<ThreadKey>()
+    private val uniqueByThreadId = HashMap<String, ThreadKey>()
+
+    init {
+        val ambiguous = HashSet<String>()
+        for (key in keys) {
+            if (!present.add(key)) continue
+            if (key.thread in ambiguous) continue
+            val existing = uniqueByThreadId[key.thread]
+            if (existing == null) {
+                uniqueByThreadId[key.thread] = key
+            } else if (existing != key) {
+                uniqueByThreadId.remove(key.thread)
+                ambiguous.add(key.thread)
+            }
+        }
+    }
+
+    fun resolveParentKey(childHostId: String, parentId: String): ThreadKey? {
+        val sameHost = ThreadKey(childHostId, parentId)
+        if (sameHost in present) return sameHost
+        return uniqueByThreadId[parentId]
+    }
+}
+
 object ThreadGrouping {
+    const val ALL_HOSTS = "all"
+
+    fun isAllHosts(hostId: String?): Boolean = hostId.isNullOrEmpty() || hostId == ALL_HOSTS
+
     fun attention(thread: RiverPilotThread, pending: Boolean): Attention =
         when {
             thread.status == ThreadStatus.Waiting || pending ->
@@ -52,6 +93,8 @@ object ThreadGrouping {
         hosts: List<HostState>,
         orderingHost: String? = null,
         placement: Placement? = null,
+        preferredOrderingHost: String? = null,
+        pairedHostNames: Map<String, String> = emptyMap(),
     ): List<WarpSection> {
         val owners = hosts.associateByFirst { it.id }
         val waitingByOwner = owners.mapValues { (_, owner) ->
@@ -60,79 +103,168 @@ object ThreadGrouping {
             val alerted = snapshot.alerts.filterValues { it > 0 }.keys
             if (alerted.isEmpty()) pending else pending + alerted
         }
+        val directOwned = buildMap {
+            for (h in hosts) h.snapshot?.let { s ->
+                for (t in s.threads) putIfAbsent(ThreadKey(h.id, t.id), t)
+                for (r in s.sidebarThreads.orEmpty()) if (r.host == h.id) putIfAbsent(ThreadKey(h.id, r.id), r.thread)
+            }
+        }
+        val retiredByOwner = hosts.associate { h ->
+            h.id to (h.snapshot?.retiredTitles?.keys.orEmpty() + h.snapshot?.threads.orEmpty().filter { it.placement == Placement.Retired }.map { it.id })
+        }
+        val unified = isAllHosts(orderingHost)
+        val orderedHosts = hosts.filter { it.snapshot != null && (unified || it.id == orderingHost) }
+            .sortedWith(compareBy({ if (it.id == preferredOrderingHost) 0 else 1 }, { if (it.online) 0 else 1 }, { it.id }))
+        val warpsById = (orderedHosts + hosts.sortedBy { it.id }).flatMap { it.warps }.associateByFirst { it.id }
+        val allKeys = HashSet<ThreadKey>()
+        val seenKeys = HashSet<ThreadKey>()
+        val resolvedByKey = HashMap<ThreadKey, RiverPilotThread>()
+        val entriesByHost =
+            orderedHosts.mapIndexed { hostIndex, host ->
+                val snapshot = host.snapshot!!
+                val rawEntries =
+                    (snapshot.sidebarThreads?.map { Triple(it.host, it.hostName, it.thread) }
+                        ?: snapshot.threads.map { Triple(host.id, null, it) })
+                        .filter { it.third.placement != Placement.Retired }
+                        .sortedWith(compareBy({ it.third.placement != Placement.Active }, { it.third.position }, { it.third.id }, { it.first }))
+                val resolved = mutableListOf<Triple<String, String?, RiverPilotThread>>()
+                for ((ownerId, entryHostName, raw) in rawEntries) {
+                    val dedupKey = ThreadKey(ownerId, raw.id)
+                    if (dedupKey in seenKeys) continue
+                    val direct = directOwned[dedupKey]
+                    if (unified && ownerId != host.id && (direct?.placement == Placement.Retired || raw.id in retiredByOwner[ownerId].orEmpty())) continue
+                    val thread =
+                        when {
+                            direct == null -> raw
+                            unified -> direct.copy(position = raw.position)
+                            else -> direct.copy(placement = raw.placement, position = raw.position, warp = raw.warp, parent = raw.parent)
+                        }
+                    if (thread.placement == Placement.Retired) continue
+                    allKeys.add(dedupKey)
+                    if (placement != null && thread.placement != placement) continue
+                    seenKeys.add(dedupKey)
+                    resolvedByKey[dedupKey] = thread
+                    resolved.add(Triple(ownerId, entryHostName, thread))
+                }
+                Triple(hostIndex, host, resolved)
+            }
+        val parents = ParentLookup(allKeys)
         val sections = LinkedHashMap<String, WarpSection>()
         val rowsBySection = HashMap<String, MutableList<ThreadRow>>()
-        for (host in hosts.sortedBy { it.id }) {
-            if (orderingHost != null && host.id != orderingHost) continue
-            val snapshot = host.snapshot ?: continue
+        val sectionByKey = HashMap<ThreadKey, String>()
+        val loose = HashMap<Pair<ThreadKey, Placement>, String>()
+        val lastLoose = HashMap<Placement, String>()
+        for ((hostIndex, host, resolvedEntries) in entriesByHost) {
             val warps = host.warps.associateByFirst { it.id }
-            val sidebar = snapshot.sidebarThreads.orEmpty().associateByFirst { it.id }
-            val threads = SidebarOrdering.threads(host).filter { placement == null || it.placement == placement }
-            val byId = threads.associateByFirst { it.id }
-            for (thread in threads) {
-                val warp = thread.warp?.let { warps[it] }
-                val group = thread.warp ?: if (thread.parent == null) thread.id else {
-                    var root = thread
-                    val visited = hashSetOf(root.id)
-                    while (true) {
-                        val parent = root.parent?.let { byId[it] } ?: break
-                        if (!visited.add(parent.id)) break
-                        root = parent
+            var run: Pair<String, Placement>? = null
+            for ((ownerId, entryHostName, thread) in resolvedEntries) {
+                val dedupKey = ThreadKey(ownerId, thread.id)
+                var curKey = dedupKey
+                var curThread = thread
+                val visited = hashSetOf(curKey)
+                var ancestorSection: String? = null
+                var ancestorWarp: String? = null
+                while (true) {
+                    val parentId = curThread.parent ?: break
+                    val parentKey = parents.resolveParentKey(curKey.host, parentId) ?: break
+                    if (ancestorSection == null) {
+                        ancestorSection = sectionByKey[parentKey]?.takeIf { sections[it]?.placement == thread.placement }
                     }
-                    root.id
+                    val parent = resolvedByKey[parentKey] ?: break
+                    if (ancestorWarp == null && parent.placement == thread.placement && parent.warp != null) {
+                        ancestorWarp = parent.warp
+                    }
+                    if (!visited.add(parentKey)) break
+                    curKey = parentKey
+                    curThread = parent
                 }
-                val key = "${host.id}/${thread.placement.name.lowercase()}/$group"
-                val ownerId = sidebar[thread.id]?.host ?: host.id
+                val rootKey = curKey
+                val effectiveWarp = thread.warp ?: ancestorWarp
+                val rowWarp = thread.warp?.let { warps[it] ?: warpsById[it] }
+                val sectionWarp = effectiveWarp?.let { warps[it] ?: warpsById[it] }
+                val place = thread.placement.name.lowercase()
+                val key = if (effectiveWarp != null) {
+                    run = null
+                    if (unified) "all/$place/warp/$effectiveWarp" else "${host.id}/$place/$effectiveWarp"
+                } else {
+                    val trailing = if (unified && hostIndex > 0) lastLoose[thread.placement]?.takeIf { sections[it]?.warpId == null } else null
+                    val chosen = ancestorSection ?: loose[rootKey to thread.placement] ?: run?.takeIf { it.second == thread.placement }?.first ?: trailing
+                        ?: if (unified) "all/$place/loose/${host.id}/${rootKey.thread}" else "${host.id}/$place/${rootKey.thread}"
+                    if (sections[chosen]?.warpId == null) {
+                        loose[rootKey to thread.placement] = chosen
+                        run = chosen to thread.placement
+                    } else {
+                        run = null
+                    }
+                    chosen
+                }
+                sectionByKey.putIfAbsent(dedupKey, key)
                 val owner = owners[ownerId]
-                val sidebarHostName = sidebar[thread.id]?.hostName?.let(::displayPairingName)?.takeIf { it.isNotEmpty() }
+                val hostName = cleanHostDisplayName(owner?.name) ?: cleanHostDisplayName(pairedHostNames[ownerId])
+                    ?: cleanHostDisplayName(entryHostName) ?: hosts.ownerHostName(ownerId, thread.id, pairedHostNames[ownerId]) ?: ""
                 val row =
                     ThreadRow(
                         hostId = ownerId,
-                        hostName = owner?.name ?: sidebarHostName ?: ownerId,
+                        hostName = hostName,
                         hostOnline = owner?.online == true,
                         thread = thread,
                         attention = attention(thread, thread.id in waitingByOwner[ownerId].orEmpty()),
-                        warpName = warp?.name,
+                        warpName = rowWarp?.name,
+                        parentResolved = true,
+                        resolvedParentKey = thread.parent?.let { parents.resolveParentKey(ownerId, it) },
                     )
+                val sectionHostId = if (!unified || effectiveWarp == null) host.id
+                    else listOfNotNull(host, owner).firstOrNull { h -> h.warps.any { it.id == effectiveWarp } && h.snapshot?.capabilities?.warpEdits == true }?.id
+                        ?: orderedHosts.firstOrNull { h -> h.warps.any { it.id == effectiveWarp } && h.snapshot?.capabilities?.warpEdits == true }?.id
+                        ?: orderedHosts.firstOrNull { h -> h.warps.any { it.id == effectiveWarp } }?.id
+                        ?: if (warps[effectiveWarp] != null) host.id else ownerId
                 sections.getOrPut(key) {
+                    lastLoose[thread.placement] = key
                     WarpSection(
                         id = key,
-                        hostId = host.id,
-                        warpId = thread.warp,
+                        hostId = sectionHostId,
+                        warpId = effectiveWarp,
                         placement = thread.placement,
-                        title = warp?.name ?: if (thread.warp == null) "Threads" else "Warp",
-                        color = warp?.color,
+                        title = sectionWarp?.name ?: if (effectiveWarp == null) "Threads" else "Warp",
+                        color = sectionWarp?.color,
                         rows = emptyList(),
                     )
                 }
                 rowsBySection.getOrPut(key) { mutableListOf() }.add(row)
             }
         }
-        return sections.values.map { it.copy(rows = familyOrder(rowsBySection[it.id].orEmpty())) }
+        return sections.values.map { it.copy(rows = familyOrder(rowsBySection[it.id].orEmpty(), parents)) }
     }
 
-    private fun familyOrder(rows: List<ThreadRow>): List<ThreadRow> {
-        if (rows.none { it.thread.parent != null }) return rows.distinctBy { it.thread.id }
-        val byId = rows.associateByFirst { it.thread.id }
+    private fun familyOrder(rows: List<ThreadRow>, parents: ParentLookup? = null): List<ThreadRow> {
+        if (rows.none { it.thread.parent != null }) return rows.distinctBy { it.id }
+        val byKey = rows.associateByFirst { it.key }
+        val lookup = parents ?: if (rows.all { it.parentResolved }) null else ParentLookup(byKey.keys)
+        fun parentOf(row: ThreadRow): ThreadRow? {
+            val parentKey =
+                if (row.parentResolved) row.resolvedParentKey
+                else row.thread.parent?.let { lookup?.resolveParentKey(row.hostId, it) }
+            return parentKey?.let { byKey[it] }
+        }
         val children = HashMap<String, MutableList<ThreadRow>>()
-        for (row in rows) row.thread.parent?.let { children.getOrPut(it) { mutableListOf() }.add(row) }
+        for (row in rows) parentOf(row)?.let { children.getOrPut(it.id) { mutableListOf() }.add(row) }
         val emitted = HashSet<String>()
         val result = mutableListOf<ThreadRow>()
         for (row in rows) {
-            if (row.thread.id in emitted) continue
+            if (row.id in emitted) continue
             var root = row
-            val ancestors = hashSetOf(root.thread.id)
+            val ancestors = hashSetOf(root.id)
             while (true) {
-                val parent = root.thread.parent?.let { byId[it] } ?: break
-                if (!ancestors.add(parent.thread.id)) break
+                val parent = parentOf(root) ?: break
+                if (!ancestors.add(parent.id)) { root = row; break }
                 root = parent
             }
             val pending = ArrayDeque(listOf(root))
             while (true) {
                 val member = pending.removeLastOrNull() ?: break
-                if (!emitted.add(member.thread.id)) continue
+                if (!emitted.add(member.id)) continue
                 result.add(member)
-                pending.addAll(children[member.thread.id].orEmpty().asReversed())
+                pending.addAll(children[member.id].orEmpty().asReversed())
             }
         }
         return result
@@ -182,7 +314,7 @@ fun List<HostState>.ownerHostName(
     threadId: String? = null,
     pairedName: String? = null,
 ): String? {
-    fun clean(raw: String?): String? = raw?.let(::displayPairingName)?.takeIf { it.isNotEmpty() }
+    fun clean(raw: String?): String? = cleanHostDisplayName(raw)
     clean(firstOrNull { it.id == hostId }?.name)?.let { return it }
     clean(pairedName)?.let { return it }
     if (threadId != null) {
@@ -447,26 +579,131 @@ object StopAllReport {
         many: String,
     ) = "$count ${if (count == 1) one else many}"
 
-    private fun missed(failures: List<String>) = if (failures.isEmpty()) "" else " ${failures.size} not reached: ${failures.joinToString("; ")}."
+    private fun sanitizeFailure(raw: String, hosts: List<HostState>, pairedHostNames: Map<String, String>): Pair<Boolean, String> {
+        val idx = raw.indexOf(':')
+        if (idx > 0) {
+            val head = raw.substring(0, idx).trim()
+            val rest = raw.substring(idx + 1).trim()
+            if (UUID_HOST_ID.matches(head)) {
+                val knownHost = hosts.any { it.id == head || head in linkedHostIds(it) } || head in pairedHostNames
+                if (knownHost) {
+                    val label = hosts.ownerHostName(head, pairedName = pairedHostNames[head]) ?: "Another computer"
+                    return false to "$label: $rest"
+                }
+                return true to "A thread: $rest"
+            }
+            cleanHostDisplayName(head)?.let { return false to "$it: $rest" }
+        }
+        return false to (displayPairingName(raw).ifEmpty { "Unknown error" })
+    }
+
+    private fun missed(failures: List<String>, hosts: List<HostState> = emptyList(), pairedHostNames: Map<String, String> = emptyMap()): String {
+        if (failures.isEmpty()) return ""
+        val (threadErrs, hostErrs) = failures.map { sanitizeFailure(it, hosts, pairedHostNames) }.partition { it.first }
+        return buildString {
+            if (hostErrs.isNotEmpty()) append(" ${count(hostErrs.size, "computer error", "computer errors")}: ${hostErrs.joinToString("; ") { it.second }}.")
+            if (threadErrs.isNotEmpty()) append(" ${count(threadErrs.size, "thread error", "thread errors")}: ${threadErrs.joinToString("; ") { it.second }}.")
+        }
+    }
+
+    private fun isDirect(hostId: String, directHostIds: Set<String>?): Boolean =
+        directHostIds == null || hostId in directHostIds
+
+    /** Peer host IDs linked to [host] via its replicated sidebar rows (empty when routed through a hub proxy). */
+    fun linkedHostIds(host: HostState, directHostIds: Set<String>? = null): Set<String> =
+        if (!isDirect(host.id, directHostIds)) emptySet()
+        else host.snapshot?.sidebarThreads.orEmpty().mapTo(LinkedHashSet()) { it.host }.apply { remove(host.id) }
+
+    /** Picker display label including linked computers when [host] forwards Stop All / Resume to them. */
+    fun pickerLabel(
+        host: HostState,
+        allHosts: List<HostState>,
+        pairedHostNames: Map<String, String> = emptyMap(),
+        directHostIds: Set<String>? = null,
+    ): String {
+        val base = cleanHostDisplayName(host.name) ?: cleanHostDisplayName(pairedHostNames[host.id]) ?: "A computer"
+        val linked = linkedHostIds(host, directHostIds).sorted()
+        if (linked.isEmpty()) return base
+        val names = linked.mapNotNull { allHosts.ownerHostName(it, pairedName = pairedHostNames[it]) }
+        return if (names.size == linked.size && names.size <= 2) "$base (+ ${names.joinToString(", ")})" else "$base and linked computers"
+    }
+
+    /** Running turns and queued messages across [targets] and every host linked to them (deduplicated). */
+    fun counts(
+        targets: List<HostState>,
+        allHosts: List<HostState>,
+        directHostIds: Set<String>? = null,
+    ): Pair<Int, Int> {
+        val directTargets = targets.filter { isDirect(it.id, directHostIds) }
+        val coveredIds = targets.flatMapTo(LinkedHashSet()) { linkedHostIds(it, directHostIds) + it.id }
+        val known = allHosts.filter { it.id in coveredIds && it.snapshot != null }
+        val knownIds = known.mapTo(HashSet()) { it.id }
+        val runningKnown = known.sumOf { h -> h.snapshot?.threads.orEmpty().count { it.isRunning } }
+        val runningLinked = directTargets.flatMap { it.snapshot?.sidebarThreads.orEmpty() }
+            .filter { it.host !in knownIds }.distinctBy { ThreadKey(it.host, it.id) }.count { it.status.isBusy }
+        val queued = known.sumOf { h -> h.snapshot?.queued.orEmpty().size }
+        return (runningKnown + runningLinked) to queued
+    }
 
     /** What Stop All will do, from what the phone holds of `host`: its running turns and queued messages. */
     fun confirmation(
         host: String,
         running: Int,
         queued: Int,
+        includesLinked: Boolean = true,
     ): String =
         listOfNotNull(
-            "Every running turn on $host and the hosts linked to it stops, and its persistent threads stop ticking.",
+            "Every running turn on ${if (includesLinked) "$host and the hosts linked to it" else host} stops, and its persistent threads stop ticking.",
             "${count(running, "turn is", "turns are")} running on $host now.",
             "${count(queued, "queued message stays", "queued messages stay")} queued.".takeIf { queued > 0 },
             "Resume stopped threads brings them back.",
         ).joinToString(" ")
 
-    fun stopped(result: StoppedAll): String =
-        "Stopped ${count(result.stopped + result.paused, "thread", "threads")}. Resume stopped threads brings them back.${missed(result.failures)}"
+    fun confirmation(
+        hosts: List<HostState>,
+        allHosts: List<HostState> = hosts,
+        pairedHostNames: Map<String, String> = emptyMap(),
+        directHostIds: Set<String>? = null,
+    ): String {
+        val (running, queued) = counts(hosts, allHosts, directHostIds)
+        if (hosts.size == 1) {
+            return confirmation(
+                pickerLabel(hosts[0], allHosts, pairedHostNames, directHostIds),
+                running,
+                queued,
+                includesLinked = isDirect(hosts[0].id, directHostIds),
+            )
+        }
+        return listOfNotNull(
+            "Every running turn on all ${hosts.size} computers stops, and their persistent threads stop ticking.",
+            "${count(running, "turn is", "turns are")} running now.",
+            "${count(queued, "queued message stays", "queued messages stay")} queued.".takeIf { queued > 0 },
+            "Resume stopped threads brings them back.",
+        ).joinToString(" ")
+    }
 
-    fun resumed(result: ResumedAll): String =
-        (if (result.resumed > 0) "Resumed ${count(result.resumed, "thread", "threads")}." else "Nothing was stopped by Stop all.") + missed(result.failures)
+    fun stopped(result: StoppedAll, hosts: List<HostState> = emptyList(), pairedHostNames: Map<String, String> = emptyMap()): String {
+        val total = result.stopped + result.paused
+        val suffix = missed(result.failures, hosts, pairedHostNames)
+        if (total == 0) {
+            return if (suffix.isEmpty()) "Nothing is running." else "Couldn't confirm Stop all.$suffix"
+        }
+        return "Stopped ${count(total, "thread", "threads")}. Resume stopped threads brings them back.$suffix"
+    }
+
+    fun stoppedAll(succeeded: Int, result: StoppedAll, hosts: List<HostState> = emptyList(), pairedHostNames: Map<String, String> = emptyMap()): String =
+        if (succeeded == 0) "Could not stop threads: ${result.failures.joinToString("; ") { sanitizeFailure(it, hosts, pairedHostNames).second }}." else stopped(result, hosts, pairedHostNames)
+
+    fun resumed(result: ResumedAll, hosts: List<HostState> = emptyList(), pairedHostNames: Map<String, String> = emptyMap()): String {
+        val suffix = missed(result.failures, hosts, pairedHostNames)
+        if (result.resumed == 0) {
+            return if (suffix.isEmpty()) "Nothing was stopped by Stop all." else "Couldn't confirm Resume.$suffix"
+        }
+        return "Resumed ${count(result.resumed, "thread", "threads")}.$suffix"
+    }
+
+    fun resumedAll(succeeded: Int, result: ResumedAll, hosts: List<HostState> = emptyList(), pairedHostNames: Map<String, String> = emptyMap()): String =
+        if (succeeded == 0) "Could not resume threads: ${result.failures.joinToString("; ") { sanitizeFailure(it, hosts, pairedHostNames).second }}." else resumed(result, hosts, pairedHostNames)
 }
 
 /** Shows "offline" only after a sustained outage, so brief gaps leave the page in place. */

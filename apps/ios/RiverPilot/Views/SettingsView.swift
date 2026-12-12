@@ -8,22 +8,12 @@ struct SettingsView: View {
     @AppStorage(Appearance.key) private var appearance = Appearance.automatic
     @State private var forgetting: (id: String, name: String)?
 
-    private var entries: [HostState] {
-        let live = model.store.hosts
-        let byId = Set(live.map(\.id))
-        let extra = model.pairings
-            .filter { !byId.contains($0.hostId) }
-            .map { paired in
-                HostState(
-                    id: paired.hostId, name: paired.hostName, online: false, lastSeen: .distantPast,
-                    snapshot: nil, warps: [], questionBatches: false, error: nil, syncGeneration: 0)
-            }
-        return (live + extra).sorted { $0.id < $1.id }
-    }
+    private var entries: [HostState] { model.knownComputerEntries }
 
     private var shownHostId: String? {
-        model.selectedHost?.id
-            ?? (!model.orderingHost.isEmpty && entries.contains(where: { $0.id == model.orderingHost })
+        if model.isShowingAllComputers { return nil }
+        return model.selectedHost?.id
+            ?? (!ThreadGrouping.isAllHosts(model.orderingHost) && entries.contains(where: { $0.id == model.orderingHost })
                 ? model.orderingHost : entries.first?.id)
     }
 
@@ -86,7 +76,9 @@ struct SettingsView: View {
                 } header: {
                     Text("Computers")
                 } footer: {
-                    if entries.count > 1 { Text("Threads shows the list of the computer with the tick.") }
+                    if entries.count > 1 {
+                        Text(model.isUnifiedSidebar ? "Threads shows all computers together. Tap a computer to filter to it." : "Threads shows the list of the computer with the tick.")
+                    }
                 }
                 Section("Appearance") {
                     Picker("Appearance", selection: $appearance) {
@@ -289,14 +281,16 @@ struct OfflineSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let host = model.selectedHost
+        let allMode = model.isShowingAllComputers
+        let host = allMode ? nil : model.selectedHost
         let paired =
-            host.flatMap { model.pairing(for: $0.id) }
-            ?? (!model.orderingHost.isEmpty ? model.pairing(for: model.orderingHost) : nil)
+            allMode ? nil
+            : host.flatMap { model.pairing(for: $0.id) }
+            ?? (!ThreadGrouping.isAllHosts(model.orderingHost) ? model.pairing(for: model.orderingHost) : nil)
             ?? model.pairings.first
         let targetId = host?.id ?? paired?.hostId
         let displayName = host?.name ?? paired?.hostName
-        let keeps = host?.snapshot?.capabilities?.commands == true
+        let keeps = allMode ? model.store.hosts.contains { $0.snapshot?.capabilities?.commands == true } : host?.snapshot?.capabilities?.commands == true
         NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
                 Text(

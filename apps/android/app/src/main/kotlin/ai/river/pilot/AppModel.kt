@@ -9,6 +9,7 @@ import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRefusal
 import ai.river.pilot.kit.DirectRoute
 import ai.river.pilot.kit.EndpointFate
+import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.IrohDiagnostics
 import ai.river.pilot.kit.IrohEndpoints
 import ai.river.pilot.kit.IrohPath
@@ -31,9 +32,12 @@ import ai.river.pilot.kit.RelayTransport
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.SocketCheck
 import ai.river.pilot.kit.SocketFreshness
+import ai.river.pilot.kit.StopAllReport
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.TransportKeyFile
+import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.displayPairingName
 import ai.river.pilot.kit.endpointAfter
 import ai.river.pilot.kit.sameRiverPilotAs
@@ -57,6 +61,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -362,6 +367,29 @@ class AppModel(
     var orderingHost by mutableStateOf(preferences.getString(ORDERING_HOST, "").orEmpty())
         private set
 
+    val isUnifiedSidebar: Boolean get() = ThreadGrouping.isAllHosts(orderingHost)
+
+    fun knownComputerEntries(hosts: List<HostState>): List<HostState> {
+        val byId = hosts.associateBy { it.id }
+        return (hosts + pairings.filter { it.hostId !in byId }.map { HostState(it.hostId, it.hostName, online = false, lastSeen = 0L) }).sortedBy { it.id }
+    }
+
+    fun unifiedOrderingHost(hosts: List<HostState> = store.hosts.value): String? =
+        pairings.firstOrNull { p -> hosts.any { it.id == p.hostId && it.online && it.snapshot != null } }?.hostId
+            ?: pairings.firstOrNull { p -> hosts.any { it.id == p.hostId && it.snapshot != null } }?.hostId
+            ?: hosts.firstOrNull { it.online && it.snapshot != null }?.id
+            ?: hosts.firstOrNull { it.snapshot != null }?.id
+            ?: pairings.firstOrNull()?.hostId
+
+    private fun reconcileOrderingAfterRemoval(hostId: String, remaining: List<DirectPairing>) {
+        if (orderingHost == hostId || (isUnifiedSidebar && remaining.size == 1)) {
+            chooseOrderingHost(
+                if (remaining.size > 1) ThreadGrouping.ALL_HOSTS
+                else store.hosts.value.firstOrNull { it.online && it.id != hostId }?.id ?: remaining.firstOrNull()?.hostId.orEmpty(),
+            )
+        }
+    }
+
     var sidebarNeedsYou by mutableStateOf(preferences.getBoolean("sidebarNeedsYou", false))
         private set
 
@@ -372,6 +400,61 @@ class AppModel(
 
     private var started = false
     private var pauseJob: Job? = null
+    private var stopAllJob: Job? = null
+
+    private val _stopAllBusy = MutableStateFlow(false)
+    val stopAllBusy: StateFlow<Boolean> get() = _stopAllBusy
+
+    private val _stopAllNotice = MutableStateFlow<String?>(null)
+    val stopAllNotice: StateFlow<String?> get() = _stopAllNotice
+
+    fun clearStopAllNotice(expected: String? = null) {
+        if (expected == null) _stopAllNotice.value = null
+        else _stopAllNotice.compareAndSet(expected, null)
+    }
+
+    /** Runs confirmed Stop All / Resume on [scope] so navigating away from the sidebar never cancels remaining computers. */
+    fun runStopOrResumeAll(
+        isStop: Boolean,
+        targets: List<HostState>,
+        perHostTimeoutMs: Long = ThreadStore.STOP_ALL_PER_HOST_TIMEOUT_MS,
+    ) {
+        if (targets.isEmpty() || _stopAllBusy.value) return
+        val pairedNames = pairings.associate { it.hostId to it.hostName }
+        val fallbackName = application.getString(R.string.sidebar_mac)
+        val allLabel = application.getString(R.string.sidebar_all_computers)
+        val targetLabel = if (targets.size == 1) cleanHostDisplayName(targets[0].name) ?: fallbackName else allLabel
+        _stopAllBusy.value = true
+        stopAllJob =
+            scope.launch {
+                val message =
+                    try {
+                        when {
+                            isStop && targets.size == 1 ->
+                                StopAllReport.stopped(store.stopAll(targets[0].id, perHostTimeoutMs), store.hosts.value, pairedNames)
+                            isStop ->
+                                store.stopAll(targets, perHostTimeoutMs).let { (ok, r) ->
+                                    StopAllReport.stoppedAll(ok, r, store.hosts.value, pairedNames)
+                                }
+                            targets.size == 1 ->
+                                StopAllReport.resumed(store.resumeAll(targets[0].id, perHostTimeoutMs), store.hosts.value, pairedNames)
+                            else ->
+                                store.resumeAll(targets, perHostTimeoutMs).let { (ok, r) ->
+                                    StopAllReport.resumedAll(ok, r, store.hosts.value, pairedNames)
+                                }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        val reason = ThreadStore.hostFailureReason(failure)
+                        store.error.value = reason
+                        application.getString(R.string.sidebar_unconfirmed, targetLabel, reason)
+                    } finally {
+                        _stopAllBusy.value = false
+                    }
+                _stopAllNotice.value = message
+            }
+    }
 
     /**
      * What each change of the phone's network does: a switch (another default network, the same
@@ -407,9 +490,11 @@ class AppModel(
                 }.collect { keep ->
                     if (keep != null) {
                         store.pruneUnownedCachedHosts(keep)
-                        if (orderingHost.isNotEmpty() && orderingHost !in keep) {
+                        if (!isUnifiedSidebar && orderingHost !in keep) {
                             chooseOrderingHost(
-                                store.hosts.value.firstOrNull { it.online }?.id
+                                if (pairings.size > 1) ThreadGrouping.ALL_HOSTS
+                                else store.hosts.value.firstOrNull { it.online && it.id in keep }?.id
+                                    ?: keep.firstOrNull()
                                     ?: pairings.firstOrNull()?.hostId.orEmpty(),
                             )
                         }
@@ -588,12 +673,7 @@ class AppModel(
         }
         store.forgetHosts(setOf(hostId))
         pruneRoutesFor(hostId)
-        if (orderingHost == hostId) {
-            val nextHost =
-                store.hosts.value.firstOrNull { it.online && it.id != hostId }?.id
-                    ?: remaining.firstOrNull()?.hostId.orEmpty()
-            chooseOrderingHost(nextHost)
-        }
+        reconcileOrderingAfterRemoval(hostId, remaining)
         removals.attempt()
     }
 
@@ -696,12 +776,7 @@ class AppModel(
                 }
                 store.forgetHosts(setOf(hostId))
                 pruneRoutesFor(hostId)
-                if (orderingHost == hostId) {
-                    val nextHost =
-                        store.hosts.value.firstOrNull { it.online && it.id != hostId }?.id
-                            ?: remaining.firstOrNull()?.hostId.orEmpty()
-                    chooseOrderingHost(nextHost)
-                }
+                reconcileOrderingAfterRemoval(hostId, remaining)
                 notice =
                     if (event.keyReset) {
                         "${event.pairing.hostName} reset its connection key. Pair again to reconnect."
@@ -742,6 +817,7 @@ class AppModel(
         switchOrdering: Boolean,
     ) {
         removals.drop { it.sameRiverPilotAs(welcomed) }
+        val previousSize = pairings.size
         val replaced = pairings.firstOrNull { it.hostId == welcomed.hostId }
         val next =
             if (replaced != null) {
@@ -756,8 +832,13 @@ class AppModel(
                 if (before != welcomed) stopUsing(before, next)
             }
         }
-        if (switchOrdering && orderingHost != welcomed.hostId) {
-            chooseOrderingHost(welcomed.hostId)
+        if (switchOrdering) {
+            val keepExplicitFilter = !isUnifiedSidebar && previousSize > 1 && next.any { it.hostId == orderingHost }
+            if (replaced == null && next.size > 1) {
+                if (!keepExplicitFilter) chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
+            } else if ((!isUnifiedSidebar || next.size == 1) && orderingHost != welcomed.hostId) {
+                chooseOrderingHost(welcomed.hostId)
+            }
         }
     }
 
@@ -974,10 +1055,11 @@ class AppModel(
         preferences.edit { putString(ORDERING_HOST, id) }
         // Switching to a directly paired computer that is offline or suspended kicks a reconnect right away.
         val relay = multiRelay ?: return
-        if (id.isNotEmpty() && isDirectlyPaired(id)) {
-            val status = relay.slotStates.value[id]
+        val targets = if (ThreadGrouping.isAllHosts(id)) pairings.map { it.hostId } else listOf(id).filter(::isDirectlyPaired)
+        for (target in targets) {
+            val status = relay.slotStates.value[target]
             if (status != null && (status.suspended || status.state is ConnectionState.Offline)) {
-                reconnect(id, fresh = true)
+                reconnect(target, fresh = true)
             }
         }
     }
@@ -986,6 +1068,8 @@ class AppModel(
     internal suspend fun close() {
         pauseJob?.cancel()
         pauseJob = null
+        stopAllJob?.cancel()
+        stopAllJob = null
         lifecycleObserver?.let {
             ProcessLifecycleOwner.get().lifecycle.removeObserver(it)
             lifecycleObserver = null

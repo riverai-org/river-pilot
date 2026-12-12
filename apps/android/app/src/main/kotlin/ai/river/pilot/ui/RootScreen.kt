@@ -11,13 +11,16 @@ import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.StopAllReport
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.isUnpairedHost
 import ai.river.pilot.kit.mark
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -66,16 +69,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -88,9 +90,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 
 private val rootControlSize = 34.dp
 private val rootControlPadding = (RiverPilotMetrics.touchTarget - rootControlSize) / 2
@@ -131,11 +133,6 @@ private fun PairedShell(model: AppModel) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(model, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { model.dashboard.follow(model.store) }
-    }
-    LaunchedEffect(hosts.map { it.id }) {
-        if (hosts.isNotEmpty()) {
-            if (model.orderingHost.isEmpty()) hosts.minOfOrNull { it.id }?.let(model::chooseOrderingHost)
-        }
     }
 
     if (model.showSettings) {
@@ -185,6 +182,13 @@ private fun PairedShell(model: AppModel) {
     var headerScrolled by remember(page) { mutableStateOf(false) }
     val pageColor = RiverPilotPalette.page
     val notices = remember { SnackbarHostState() }
+    LaunchedEffect(model) {
+        model.stopAllNotice.filterNotNull().collectLatest { message ->
+            notices.currentSnackbarData?.dismiss()
+            notices.showSnackbar(message)
+            model.clearStopAllNotice(message)
+        }
+    }
     Scaffold(containerColor = pageColor, contentColor = MaterialTheme.colorScheme.onSurface,
         // Above the floating dock, which the page draws over its own content.
         snackbarHost = { SnackbarHost(notices, Modifier.padding(bottom = if (keyboard) 0.dp else floatingDockClearance)) },
@@ -216,7 +220,7 @@ private fun PairedShell(model: AppModel) {
                         )
                     }
                     if (threads) Box {
-                        SidebarOptions(model, placement, { placement = it }, { questions = true }, notices)
+                        SidebarOptions(model, placement, { placement = it }, { questions = true })
                     }
                 }
             }
@@ -249,31 +253,36 @@ private fun SidebarOptions(
     placement: Placement,
     onPlacement: (Placement) -> Unit,
     onQuestions: () -> Unit,
-    notices: SnackbarHostState,
 ) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
+    val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
+    val pairedStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
+    val stopAllBusy by model.stopAllBusy.collectAsStateWithLifecycle()
     var open by remember { mutableStateOf(false) }
     var stopHost by rememberSaveable { mutableStateOf<String?>(null) }
-    // Stop All acts on one computer and the hosts linked to it: the one whose sidebar is shown.
-    val shown = if (model.orderingHost.isEmpty()) hosts.minByOrNull { it.id } else hosts.firstOrNull { it.id == model.orderingHost }
-    val reachable = shown != null && shown.online && connection == ConnectionState.Open
+    var scopeDialogStop by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val saved = model.orderingHost
+    val unified = ThreadGrouping.isAllHosts(saved)
+    val computerEntries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
+    val multiComputer = computerEntries.size > 1
+    val onlineHosts = remember(hosts, connection, hostConnections, pairedStatuses) {
+        hosts.filter { it.online && effectiveHostConnection(it.id, connection, hostConnections, pairedStatuses) == ConnectionState.Open }.sortedBy { it.id }
+    }
+    val explicitTarget = when { !unified -> hosts.firstOrNull { it.id == saved }; !multiComputer -> hosts.singleOrNull(); else -> null }
+    val reachable = (if (unified && multiComputer) onlineHosts.isNotEmpty() else explicitTarget != null && onlineHosts.any { it.id == explicitTarget.id }) && !stopAllBusy
 
-    val resources = LocalResources.current
-    fun report(action: suspend () -> String) {
-        scope.launch {
-            val message =
-                try {
-                    action()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    model.store.error.value = failure.message
-                    resources.getString(R.string.sidebar_unconfirmed, shown?.name ?: resources.getString(R.string.sidebar_mac), failure.message)
-                }
-            notices.showSnackbar(message)
+    val pairedNames = remember(model.pairings) { model.pairings.associate { it.hostId to it.hostName } }
+    val directHostIds: Set<String>? =
+        remember(model.pairings, pairedStatuses) {
+            when {
+                pairedStatuses.isNotEmpty() -> pairedStatuses.filterValues { it.state == ConnectionState.Open }.keys
+                model.pairings.isNotEmpty() -> model.pairings.mapTo(HashSet()) { it.hostId }
+                else -> null
+            }
         }
+    fun runScope(isStop: Boolean, targets: List<HostState>) {
+        model.runStopOrResumeAll(isStop, targets)
     }
     IconButton(onClick = { open = true }, modifier = Modifier.testTag("sidebar-options")) {
         Icon(
@@ -286,40 +295,36 @@ private fun SidebarOptions(
     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
         DropdownMenuItem(text = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.titleMedium) }, onClick = { open = false; onQuestions() }, modifier = Modifier.testTag("needs-inbox"))
         HorizontalDivider()
-        DropdownMenuItem(text = { Text(stringResource(R.string.sidebar_stop_threads)) }, enabled = reachable, onClick = { open = false; stopHost = shown?.id }, modifier = Modifier.testTag("stop-all"))
+        DropdownMenuItem(text = { Text(stringResource(R.string.sidebar_stop_threads)) }, enabled = reachable, onClick = {
+            open = false
+            when { explicitTarget != null -> stopHost = explicitTarget.id; onlineHosts.size == 1 -> stopHost = onlineHosts[0].id; onlineHosts.size > 1 -> scopeDialogStop = true }
+        }, modifier = Modifier.testTag("stop-all"))
         DropdownMenuItem(
             text = { Text(stringResource(R.string.sidebar_resume_threads)) },
             enabled = reachable,
             modifier = Modifier.testTag("resume-all"),
             onClick = {
                 open = false
-                val host = shown ?: return@DropdownMenuItem
-                report { StopAllReport.resumed(model.store.resumeAll(host.id)) }
+                when { explicitTarget != null -> runScope(false, listOf(explicitTarget)); onlineHosts.size == 1 -> runScope(false, onlineHosts); onlineHosts.size > 1 -> scopeDialogStop = false }
             },
         )
         HorizontalDivider()
-        val saved = model.orderingHost
-        val pairedStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
-        val computerEntries =
-            remember(hosts, model.pairings) {
-                val byId = hosts.associateBy { it.id }
-                val extras =
-                    model.pairings
-                        .filter { it.hostId !in byId }
-                        .map { HostState(it.hostId, it.hostName, online = false, lastSeen = 0L) }
-                (hosts + extras).sortedBy { it.id }
-            }
-        val missing = saved.isNotEmpty() && computerEntries.none { it.id == saved }
+        val missing = !unified && computerEntries.none { it.id == saved }
         if (computerEntries.size > 1 || missing) {
+            Choice(stringResource(R.string.sidebar_all_computers), selected = unified, modifier = Modifier.testTag("sidebar-host-all")) {
+                model.chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
+                open = false
+            }
             if (missing) Choice(stringResource(R.string.sidebar_saved), selected = true) { open = false }
             for (host in computerEntries) {
+                val conn = effectiveHostConnection(host.id, connection, hostConnections, pairedStatuses)
                 val statusDot =
                     when {
-                        host.online -> StatusColors.online
-                        pairedStatuses[host.id]?.state == ConnectionState.Connecting -> RiverPilotPalette.subtle
+                        host.online && conn == ConnectionState.Open -> StatusColors.online
+                        conn == ConnectionState.Connecting -> RiverPilotPalette.subtle
                         else -> MaterialTheme.colorScheme.outline
                     }
-                Choice(host.name, selected = host.id == saved, statusColor = statusDot) {
+                Choice(cleanHostDisplayName(host.name) ?: stringResource(R.string.sidebar_mac), selected = !unified && host.id == saved, modifier = Modifier.testTag("sidebar-host-${host.id}"), statusColor = statusDot) {
                     model.chooseOrderingHost(host.id)
                     open = false
                 }
@@ -333,32 +338,87 @@ private fun SidebarOptions(
             }
         }
     }
+    scopeDialogStop?.let { isStop ->
+        if (onlineHosts.isEmpty()) LaunchedEffect(isStop) { scopeDialogStop = null }
+        else HostScopeDialog(onlineHosts, hosts, pairedNames, directHostIds, isStop, onDismiss = { scopeDialogStop = null }) { scopeDialogStop = null; runScope(isStop, it) }
+    }
     if (stopHost != null) {
-        val target = shown?.takeIf { it.id == stopHost && reachable }
+        val target = onlineHosts.firstOrNull { it.id == stopHost }
         if (target == null) {
             LaunchedEffect(stopHost) { stopHost = null }
         } else {
-            StopAllDialog(target, onDismiss = { stopHost = null }) {
+            StopAllDialog(target, hosts, pairedNames, directHostIds, onDismiss = { stopHost = null }) {
                 stopHost = null
-                report { StopAllReport.stopped(model.store.stopAll(target.id)) }
+                runScope(true, listOf(target))
             }
         }
     }
+}
+
+@Composable
+private fun HostScopeDialog(
+    hosts: List<HostState>,
+    allHosts: List<HostState>,
+    pairedNames: Map<String, String>,
+    directHostIds: Set<String>?,
+    isStop: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (List<HostState>) -> Unit,
+) {
+    var picked by rememberSaveable(isStop) { mutableStateOf<String?>(null) }
+    val targets = when (picked) { null -> emptyList(); ThreadGrouping.ALL_HOSTS -> hosts; else -> hosts.filter { it.id == picked } }
+    val prefix = if (isStop) "stop-all" else "resume-all"
+    @Composable fun Option(label: String, detail: String?, selected: Boolean, tag: String, onSelect: () -> Unit) {
+        Row(Modifier.fillMaxWidth().clickable(onClick = onSelect).padding(vertical = 4.dp).testTag(tag), verticalAlignment = Alignment.CenterVertically) {
+            RadioButton(selected = selected, onClick = onSelect); Spacer(Modifier.width(8.dp))
+            Column { Text(label, style = MaterialTheme.typography.bodyMedium); if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted) }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(if (isStop) R.string.sidebar_stop_confirm else R.string.sidebar_resume_threads)) },
+        text = {
+            Column {
+                Text(stringResource(if (isStop) R.string.sidebar_stop_choose_computer else R.string.sidebar_resume_choose_computer))
+                Spacer(Modifier.size(8.dp))
+                for (host in hosts) {
+                    val (running, queued) = StopAllReport.counts(listOf(host), allHosts, directHostIds)
+                    val detail = if (isStop) {
+                        pluralStringResource(R.plurals.sidebar_stop_running, running, running) +
+                            if (queued > 0) " · ${pluralStringResource(R.plurals.sidebar_stop_queued, queued, queued)}" else ""
+                    } else null
+                    Option(StopAllReport.pickerLabel(host, allHosts, pairedNames, directHostIds), detail, picked == host.id, "$prefix-host-${host.id}") { picked = host.id }
+                }
+                Option(stringResource(R.string.sidebar_all_computers), pluralStringResource(R.plurals.sidebar_online_computers, hosts.size, hosts.size), picked == ThreadGrouping.ALL_HOSTS, "$prefix-host-all") { picked = ThreadGrouping.ALL_HOSTS }
+                if (isStop && targets.isNotEmpty()) {
+                    Spacer(Modifier.size(8.dp))
+                    Text(StopAllReport.confirmation(targets, allHosts, pairedNames, directHostIds), style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { if (targets.isNotEmpty()) onConfirm(targets) }, enabled = targets.isNotEmpty(), modifier = Modifier.testTag("$prefix-confirm")) {
+                Text(stringResource(if (isStop) R.string.sidebar_stop else R.string.sidebar_resume), color = if (isStop) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
+    )
 }
 
 /** Says what Stop All will do on `host` before it does it, as the desktop's confirmation does. */
 @Composable
 private fun StopAllDialog(
     host: HostState,
+    allHosts: List<HostState>,
+    pairedNames: Map<String, String>,
+    directHostIds: Set<String>?,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    val running = host.snapshot?.threads.orEmpty().count { it.isRunning }
-    val queued = host.snapshot?.queued.orEmpty().size
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sidebar_stop_confirm)) },
-        text = { Text(StopAllReport.confirmation(host.name, running, queued)) },
+        text = { Text(StopAllReport.confirmation(listOf(host), allHosts, pairedNames, directHostIds)) },
         confirmButton = { TextButton(onClick = onConfirm, modifier = Modifier.testTag("stop-all-confirm")) { Text(stringResource(R.string.sidebar_stop), color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
@@ -368,6 +428,7 @@ private fun StopAllDialog(
 private fun Choice(
     label: String,
     selected: Boolean,
+    modifier: Modifier = Modifier,
     statusColor: androidx.compose.ui.graphics.Color? = null,
     onClick: () -> Unit,
 ) {
@@ -378,6 +439,7 @@ private fun Choice(
             statusColor?.let { color ->
                 { Spacer(Modifier.size(8.dp).background(color, CircleShape)) }
             },
+        modifier = modifier,
         onClick = onClick,
     )
 }
@@ -391,12 +453,17 @@ internal fun resolveRootHostId(
     orderingHost: String,
     hosts: List<HostState>,
     pairings: List<DirectPairing>,
-): String? =
-    orderingHost.takeIf { id ->
-        id.isNotEmpty() && (hosts.any { it.id == id } || pairings.any { it.hostId == id })
+): String? {
+    if (ThreadGrouping.isAllHosts(orderingHost)) {
+        val known = (hosts.map { it.id } + pairings.map { it.hostId }).toSet()
+        return if (known.size > 1) null else known.firstOrNull()
+    }
+    return orderingHost.takeIf { id ->
+        hosts.any { it.id == id } || pairings.any { it.hostId == id }
     } ?: hosts.firstOrNull { it.online }?.id
         ?: hosts.firstOrNull()?.id
         ?: pairings.firstOrNull()?.hostId
+}
 
 /**
  * Resolves `hostId`'s active-route connection state: `MultiRelay`'s per-host
@@ -431,6 +498,15 @@ internal fun isHostConnected(
 ): Boolean =
     effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open &&
         host.online && host.error == null && host.snapshot != null && !host.syncing
+
+internal fun isHostSyncing(
+    host: HostState,
+    connection: ConnectionState,
+    hostConnections: Map<String, ConnectionState> = emptyMap(),
+    pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
+): Boolean =
+    effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open &&
+        host.online && host.error == null && (host.syncing || host.snapshot == null)
 
 /** The settings button; after a sustained outage it says so instead. */
 @Composable
@@ -478,7 +554,8 @@ fun ConnectionStatus(
     LaunchedEffect(unpaired) {
         if (unpaired) showingOffline = false
     }
-    val hostName = host?.name ?: pairedName ?: stringResource(R.string.app_name)
+    val knownCount = remember(hosts, model.pairings) { (hosts.map { it.id } + model.pairings.map { it.hostId }).toSet().size }
+    val hostName = if (hostId == null && knownCount > 1) stringResource(R.string.sidebar_all_computers) else cleanHostDisplayName(host?.name) ?: cleanHostDisplayName(pairedName) ?: stringResource(R.string.app_name)
     if (showHost) {
         val state = stringResource(when {
             offline -> R.string.connection_offline
