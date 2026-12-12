@@ -830,20 +830,25 @@ impl Server {
         let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = mpsc::channel::<String>(QUEUE);
         let device = admitted.phone.id.clone();
+        let initial_hosts = crate::remote_control::advertised_hosts(&self.core, &self.host);
         // On the feed and listed as connected before the phone hears it is
         // in, so nothing after its welcome passes it by.
         let feed = {
-            let (core, feed, tx, host) = (
+            let (core, feed, tx, own, initial) = (
                 self.core.clone(),
                 self.feed.clone(),
                 tx.clone(),
-                self.host.id.clone(),
+                self.host.clone(),
+                initial_hosts.clone(),
             );
-            tokio::task::spawn_blocking(move || feed.subscribe(&core.state.store.lock(), tx, host))
-                .await
-                .context("joining the phone feed")??
+            tokio::task::spawn_blocking(move || {
+                feed.subscribe_with_peers(&core.state.store.lock(), tx, own, initial)
+            })
+            .await
+            .context("joining the phone feed")??
         };
         feed.watch(true);
+        feed.sync_hosts(&self.core);
         #[cfg(test)]
         let paused = self.before_join.lock().clone();
         #[cfg(test)]
@@ -887,7 +892,7 @@ impl Server {
             iroh: crate::phone_endpoint::offer(),
         };
         let hosts = RelayToClient::Hosts {
-            hosts: vec![self.host.clone()],
+            hosts: initial_hosts,
         };
         // Wait a full period before the first ping: the phone just finished
         // its handshake, and an immediate t=0 ping can race a revocation
@@ -1049,12 +1054,10 @@ impl Server {
             if line.hung_up().is_some() {
                 return;
             }
-            let answered = if host != own {
-                Err(anyhow!(
-                    "This River Pilot is {own}; it does not serve host {host}"
-                ))
-            } else {
+            let answered = if host == own {
                 answer(&core, &call, args, &device, &generation).await
+            } else {
+                crate::remote_control::answer_for_host(&core, &own, &host, &call, args).await
             };
             let frame = match answered {
                 Ok(result) => RelayToClient::Result { host, id, result },

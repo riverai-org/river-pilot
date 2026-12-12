@@ -9,7 +9,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -117,8 +116,6 @@ internal fun ConversationComposer(
     canSend: Boolean, onSend: () -> Unit, stop: ActionFeedback?, canStop: Boolean, onStop: () -> Unit,
     /** Opens the file picker; null on a computer that takes no attachments, and while a question is being answered. */
     onAttach: (() -> Unit)? = null, canAttach: Boolean = false,
-    /** Long-pressing Send while steering offers to queue the message for after the turn. */
-    onSendAfterTurn: (() -> Unit)? = null,
     /** Inline model selector label; null when model selection is unavailable or while answering a question. */
     modelLabel: String? = null, canChooseModel: Boolean = false, onChooseModel: (() -> Unit)? = null,
     /** Keeps the composer expanded while an associated modal (such as the model sheet) is open. */
@@ -212,7 +209,7 @@ internal fun ConversationComposer(
                             if (stop != null) {
                                 ComposerStopButton(stop, canStop, onStop, control, controlBorder)
                             }
-                            ComposerSendButton(writtenAnswer, canSend, onSend, onSendAfterTurn)
+                            ComposerSendButton(writtenAnswer, canSend, onSend)
                         }
                     }
                 },
@@ -464,22 +461,18 @@ private fun ComposerSendButton(
     writtenAnswer: Boolean,
     canSend: Boolean,
     onSend: () -> Unit,
-    onSendAfterTurn: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
-    var sendMenu by remember { mutableStateOf(false) }
     Box {
         val sendLabel = if (writtenAnswer) "Send written answer" else "Send"
         val sendModifier =
             Modifier.size(RiverPilotMetrics.touchTarget)
                 .clip(CircleShape)
-                .combinedClickable(
+                .clickable(
                     enabled = canSend,
                     role = Role.Button,
                     onClickLabel = sendLabel,
-                    onLongClickLabel = if (onSendAfterTurn != null) stringResource(R.string.conversation_queue_for_turn) else null,
                     onClick = onSend,
-                    onLongClick = if (onSendAfterTurn != null) ({ sendMenu = true }) else null,
                 )
                 .testTag("send")
         Box(sendModifier, contentAlignment = Alignment.Center) {
@@ -492,18 +485,6 @@ private fun ComposerSendButton(
                     sendLabel,
                     Modifier.size(18.dp),
                     tint = if (canSend) colors.onPrimary else colors.onSurfaceVariant,
-                )
-            }
-        }
-        if (onSendAfterTurn != null) {
-            DropdownMenu(expanded = sendMenu && canSend, onDismissRequest = { sendMenu = false }) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.conversation_queue_for_turn)) },
-                    onClick = {
-                        sendMenu = false
-                        onSendAfterTurn()
-                    },
-                    modifier = Modifier.testTag("send-menu-after-turn"),
                 )
             }
         }

@@ -1,13 +1,14 @@
 # frozen_string_literal: true
 
 require "base64"
+require File.expand_path("lib/testflight_groups", File.dirname(configfile_path))
 
 # The private repository match keeps the signing certificate and profile in,
 # and the Apple team; set both before the first release (docs/releasing.md).
 git_url(ENV.fetch("IOS_MATCH_GIT_URL"))
 storage_mode("git")
 type("appstore")
-app_identifier(["ai.river.pilot"])
+app_identifier([RiverPilotTestFlight.app_store_identifier])
 team_id(ENV.fetch("APPLE_TEAM_ID"))
 
 # A token that can read the match repository (write, to store a profile). The

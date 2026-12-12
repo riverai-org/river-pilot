@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use river_pilot_relay_protocol::FORWARDED_EVENTS;
+use river_pilot_relay_protocol::{FORWARDED_EVENTS, HostInfo, RelayToClient};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
@@ -55,11 +55,22 @@ struct EventFrame<'a> {
     payload: &'a RawValue,
 }
 
+/// State for a direct phone transport that also proxies connected personal
+/// linked peers (`RelayToClient::Hosts` updates and peer-tagged live events).
+struct ProxyState {
+    own: HostInfo,
+    last_hosts: Mutex<Vec<HostInfo>>,
+}
+
 /// One transport's end of the feed.
 struct Sink {
     tx: mpsc::Sender<String>,
-    /// The host id each frame names.
+    /// The host id each own-host event frame names.
     host: String,
+    /// Present on direct phone sessions (`phone_endpoint`, `phone_server`) that
+    /// advertise and proxy personal linked peers; `None` for single-host
+    /// callers such as `Feed::subscribe`.
+    proxy: Option<ProxyState>,
     /// Whether a phone is watching through this transport; events reach
     /// only a sink that has one.
     watching: AtomicBool,
@@ -68,9 +79,13 @@ struct Sink {
 
 impl Sink {
     fn queue(&self, event: &str, payload: &RawValue) {
+        self.queue_for_host(&self.host, event, payload);
+    }
+
+    fn queue_for_host(&self, host: &str, event: &str, payload: &RawValue) {
         let frame = EventFrame {
             kind: "event",
-            host: &self.host,
+            host,
             event,
             payload,
         };
@@ -81,6 +96,31 @@ impl Sink {
                 }
             }
             Err(error) => warn!(event, %error, "encoding a forwarded event"),
+        }
+    }
+
+    fn queue_hosts(&self, core: &Core) {
+        let Some(proxy) = &self.proxy else {
+            return;
+        };
+        // Hold `last_hosts` while computing and queuing so racing
+        // `river-pilot-hosts` events cannot enqueue an older host list last.
+        let mut last = proxy.last_hosts.lock();
+        let hosts = crate::remote_control::advertised_hosts(core, &proxy.own);
+        if *last == hosts {
+            return;
+        }
+        let frame = RelayToClient::Hosts {
+            hosts: hosts.clone(),
+        };
+        match serde_json::to_string(&frame) {
+            Ok(text) => {
+                *last = hosts;
+                if self.tx.try_send(text).is_err() {
+                    self.overflow.notify_one();
+                }
+            }
+            Err(error) => warn!(%error, "encoding a hosts update for a phone"),
         }
     }
 }
@@ -111,6 +151,15 @@ impl Subscription {
         if watching && !was {
             self.feed.repeat_head.store(true, Ordering::Relaxed);
             self.feed.wake.notify_one();
+        }
+    }
+
+    /// Re-checks `advertised_hosts` after starting to watch and queues a
+    /// `RelayToClient::Hosts` update if linked peers changed since the initial
+    /// snapshot.
+    pub(crate) fn sync_hosts(&self, core: &Core) {
+        if self.sink.watching.load(Ordering::Relaxed) {
+            self.sink.queue_hosts(core);
         }
     }
 
@@ -180,6 +229,37 @@ impl Feed {
         tx: mpsc::Sender<String>,
         host: String,
     ) -> Result<Subscription> {
+        self.subscribe_inner(store, tx, host, None)
+    }
+
+    /// Subscribes a direct phone transport that advertises and proxies
+    /// connected personal linked peers alongside `own`.
+    pub(crate) fn subscribe_with_peers(
+        self: &Arc<Self>,
+        store: &Store,
+        tx: mpsc::Sender<String>,
+        own: HostInfo,
+        initial_hosts: Vec<HostInfo>,
+    ) -> Result<Subscription> {
+        let host = own.id.clone();
+        self.subscribe_inner(
+            store,
+            tx,
+            host,
+            Some(ProxyState {
+                own,
+                last_hosts: Mutex::new(initial_hosts),
+            }),
+        )
+    }
+
+    fn subscribe_inner(
+        self: &Arc<Self>,
+        store: &Store,
+        tx: mpsc::Sender<String>,
+        host: String,
+        proxy: Option<ProxyState>,
+    ) -> Result<Subscription> {
         // Read before the sidebar lock: an emit holding the store lock
         // takes it.
         let threads = store.threads()?;
@@ -194,6 +274,7 @@ impl Feed {
         let sink = Arc::new(Sink {
             tx,
             host,
+            proxy,
             watching: AtomicBool::new(false),
             overflow: Notify::new(),
         });
@@ -270,6 +351,78 @@ impl Feed {
             return;
         }
         broadcast(&sinks, name, &for_phone(name, payload));
+    }
+
+    /// Streams a live event from a connected personal linked peer `host` to
+    /// direct phone transports that proxy linked peers. Hub-merged
+    /// `river-pilot-warps` updates are filtered to personal warps
+    /// (`sharedHost == null`) so shared-host warps never leak into a personal
+    /// peer's warp list while live warp edits still reach the phone.
+    pub(crate) fn forward_for_host(
+        &self,
+        host: &str,
+        name: &str,
+        payload: &Value,
+        is_owned: impl Fn(&str) -> bool,
+    ) {
+        if name == "river-pilot-event"
+            && payload["kind"] == "thread"
+            && payload["thread"]["host"]
+                .as_str()
+                .is_some_and(|thread_host| thread_host != host)
+        {
+            return;
+        }
+        if name == "river-pilot-event"
+            && let Some(item_tid) = payload["item"]["threadId"].as_str()
+            && !is_owned(item_tid)
+        {
+            return;
+        }
+        let send_name = if name == "river-pilot-needs-human" {
+            NEEDS_CHANGED
+        } else if FORWARDED_EVENTS.contains(&name) {
+            name
+        } else {
+            return;
+        };
+        let sinks: Vec<Arc<Sink>> = self
+            .watching()
+            .into_iter()
+            .filter(|sink| sink.proxy.is_some())
+            .collect();
+        if sinks.is_empty() {
+            return;
+        }
+        let body = if send_name == NEEDS_CHANGED {
+            json!({})
+        } else if send_name == "river-pilot-warps" {
+            let mut filtered = payload.clone();
+            if let Some(warps) = filtered.as_array_mut() {
+                warps.retain(crate::remote_control::is_personal_warp);
+            }
+            for_phone(send_name, &filtered)
+        } else {
+            let filtered =
+                crate::remote_control::filter_proxied_event(send_name, payload, is_owned);
+            for_phone(send_name, &filtered)
+        };
+        match serde_json::value::to_raw_value(&body) {
+            Ok(raw) => {
+                for sink in &sinks {
+                    sink.queue_for_host(host, send_name, &raw);
+                }
+            }
+            Err(error) => warn!(event = send_name, %error, "encoding a proxied peer event"),
+        }
+    }
+
+    /// Pushes an updated `RelayToClient::Hosts` frame to direct phone
+    /// transports whose advertised personal-peer list changed.
+    pub(crate) fn send_hosts(&self, core: &Core) {
+        for sink in self.watching() {
+            sink.queue_hosts(core);
+        }
     }
 
     /// Sends the pending sidebar batch to the phones watching.

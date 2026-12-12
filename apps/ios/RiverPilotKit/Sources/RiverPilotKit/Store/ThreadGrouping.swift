@@ -237,16 +237,17 @@ public struct PendingSend: Identifiable, Hashable, Sendable, Codable {
     /// Its command went to the host at least once, so its outcome may be
     /// unknown.
     public var attempted = false
-    /// How the send asked to reach the thread; a send saved by a build from
-    /// before steering waits for the turn, as it did then.
-    public var delivery: Delivery = .queue
+    /// An earlier build sent this command as `queue` before this build saw
+    /// it. Its command goes again exactly as it went then, so a host that
+    /// matches receipts exactly answers it; a host that steers every phone
+    /// send steers it all the same. Every other send steers.
+    public var sentAsQueue = false
     public var id: String { item.id }
 
-    public init(item: Item, error: String? = nil, command: SendCommand? = nil, delivery: Delivery = .queue) {
+    public init(item: Item, error: String? = nil, command: SendCommand? = nil) {
         self.item = item
         self.error = error
         self.command = command
-        self.delivery = delivery
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -259,7 +260,8 @@ public struct PendingSend: Identifiable, Hashable, Sendable, Codable {
         error = try container.decodeIfPresent(String.self, forKey: .error)
         command = try container.decodeIfPresent(SendCommand.self, forKey: .command)
         attempted = try container.decodeIfPresent(Bool.self, forKey: .attempted) ?? false
-        delivery = try container.decodeIfPresent(Delivery.self, forKey: .delivery) ?? .queue
+        let delivery = try container.decodeIfPresent(String.self, forKey: .delivery)
+        sentAsQueue = command != nil && attempted && delivery != "steer"
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -268,9 +270,7 @@ public struct PendingSend: Identifiable, Hashable, Sendable, Codable {
         try container.encodeIfPresent(error, forKey: .error)
         try container.encodeIfPresent(command, forKey: .command)
         try container.encode(attempted, forKey: .attempted)
-        // Outbox entries always wait for the turn; omitting the default keeps
-        // the file identical to builds from before steering.
-        if delivery != .queue { try container.encode(delivery, forKey: .delivery) }
+        try container.encode(sentAsQueue ? "queue" : "steer", forKey: .delivery)
     }
 }
 

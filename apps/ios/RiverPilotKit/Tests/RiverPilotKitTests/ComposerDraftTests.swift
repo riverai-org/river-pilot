@@ -178,7 +178,6 @@ struct ComposerDraftTests {
         try #require(await eventually { store.transcript(key).items.contains { $0.id == "r-stream" } })
         let thread = try #require(store.host(Fixtures.mac)?.thread(Fixtures.ship))
         #expect(thread.isRunning)
-        #expect(thread.sendDelivery == .steer)
 
         var draft = ComposerDraft()
         let sessionBeforeSend = draft.generation
@@ -188,8 +187,7 @@ struct ComposerDraftTests {
         let rawPrompt = draft.takeForSend()
         let prompt = try #require(rawPrompt)
         let task = store.send(
-            host: Fixtures.mac, threadId: Fixtures.ship, prompt: prompt, request: "steer-midturn",
-            delivery: thread.sendDelivery)
+            host: Fixtures.mac, threadId: Fixtures.ship, prompt: prompt, request: "steer-midturn")
 
         // Interleave streaming deltas and stale UIKit textViewDidChange writebacks.
         socket.deliver(events[1])
@@ -221,7 +219,7 @@ struct ComposerDraftTests {
         #expect(store.host(Fixtures.mac)?.snapshot?.queued.contains { $0.id == "steer-midturn" && $0.isSteering } == true)
     }
 
-    @Test func idleQueuedAndFailedSendsPreserveExpectedDraftBehavior() async throws {
+    @Test func idleAndFailedSendsPreserveExpectedDraftBehavior() async throws {
         let outbox = Outbox(
             file: FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
@@ -236,8 +234,6 @@ struct ComposerDraftTests {
         let events = try Fixtures.json("events.json").arrayValue!
         socket.deliver(events[10])
         try #require(await eventually { store.host(Fixtures.mac)?.thread(Fixtures.ship)?.status == .idle })
-        let idleThread = try #require(store.host(Fixtures.mac)?.thread(Fixtures.ship))
-        #expect(idleThread.sendDelivery == .steer)
 
         var draft = ComposerDraft()
         let idleSession = draft.generation
@@ -246,8 +242,7 @@ struct ComposerDraftTests {
         let rawIdlePrompt = draft.takeForSend()
         let idlePrompt = try #require(rawIdlePrompt)
         await store.send(
-            host: Fixtures.mac, threadId: Fixtures.ship, prompt: idlePrompt, request: "idle-1",
-            delivery: idleThread.sendDelivery).value
+            host: Fixtures.mac, threadId: Fixtures.ship, prompt: idlePrompt, request: "idle-1").value
         let rejectedIdleStale = draft.update("idle message", from: idleSession)
         #expect(!rejectedIdleStale)
         #expect(draft.isEmpty)
@@ -260,33 +255,17 @@ struct ComposerDraftTests {
         ])
         #expect(await eventually { store.pending[key] == nil })
 
-        // 2. Queued (send-after-turn) delivery clears draft and delivers via outbox command.
-        let queueSession = draft.generation
-        let acceptedQueue = draft.update("after turn message", from: queueSession)
-        #expect(acceptedQueue)
-        let rawQueuePrompt = draft.takeForSend()
-        let queuePrompt = try #require(rawQueuePrompt)
-        await store.send(
-            host: Fixtures.mac, threadId: Fixtures.ship, prompt: queuePrompt, request: "queue-1",
-            delivery: .queue).value
-        let rejectedQueueStale = draft.update("after turn message", from: queueSession)
-        #expect(!rejectedQueueStale)
-        #expect(draft.isEmpty)
-        #expect(await eventually { store.pending[key] == nil })
-        #expect(socket.sentFrames.contains { $0["call"]?.stringValue == "command" && $0["args"]?["action"]?["request"] == .string("queue-1") })
-
-        // 3. Genuine send failure keeps error on PendingSend and Restore returns exact text.
-        socket.responder = FakeHost.responder(failing: ["act"])
+        // 2. Genuine send failure keeps error on PendingSend and Restore returns exact text.
+        socket.responder = FakeHost.responder(failing: ["act", "command"])
         let failSession = draft.generation
         let acceptedFail = draft.update("preserve on failure", from: failSession)
         #expect(acceptedFail)
         let rawFailPrompt = draft.takeForSend()
         let failPrompt = try #require(rawFailPrompt)
         await store.send(
-            host: Fixtures.mac, threadId: Fixtures.ship, prompt: failPrompt, request: "fail-1",
-            delivery: .steer).value
+            host: Fixtures.mac, threadId: Fixtures.ship, prompt: failPrompt, request: "fail-1").value
+        try #require(await eventually { store.pending[key]?.first { $0.id == "fail-1" }?.error != nil })
         let failed = try #require(store.pending[key]?.first { $0.id == "fail-1" })
-        #expect(failed.error != nil)
         #expect(draft.isEmpty)
 
         draft.restore(failed.item.text)

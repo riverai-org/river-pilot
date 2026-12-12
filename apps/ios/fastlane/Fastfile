@@ -8,7 +8,7 @@ opt_out_usage
 skip_docs
 default_platform(:ios)
 
-APP_IDENTIFIER = "ai.river.pilot"
+APP_IDENTIFIER = RiverPilotTestFlight.app_store_identifier
 TEAM_ID = ENV.fetch("APPLE_TEAM_ID") { UI.user_error!("Set APPLE_TEAM_ID to the Apple team that signs River Pilot (docs/releasing.md)") }.strip
 # The archive passes the team to xcodebuild as an argument, so it is a team ID
 # and nothing else.
@@ -44,9 +44,9 @@ platform :ios do
 
     if Spaceship::ConnectAPI::App.find(APP_IDENTIFIER).nil?
       UI.user_error!(
-        "The App Store profile for #{APP_IDENTIFIER} is in match, but App Store Connect has no app " \
-        "for it, so TestFlight uploads still fail. The API cannot create apps: in App Store Connect " \
-        "choose Apps -> New App -> iOS, bundle ID #{APP_IDENTIFIER}, SKU river-pilot-ios."
+        "The App Store profile for #{APP_IDENTIFIER} is in match, but App Store Connect has no visible " \
+        "app record for it on the API key's team, so TestFlight uploads will fail. Verify the API key's " \
+        "team and app access in App Store Connect before running TestFlight."
       )
     end
   end
@@ -358,9 +358,8 @@ def find_app!
   return app unless app.nil?
 
   UI.user_error!(
-    "App Store Connect has no app record for #{APP_IDENTIFIER} on the API key's team. " \
-    "The API cannot create apps: a maintainer must create it in App Store Connect " \
-    "(Apps -> New App -> iOS, bundle ID #{APP_IDENTIFIER}, SKU river-pilot-ios) before TestFlight can run."
+    "App Store Connect has no visible app record for #{APP_IDENTIFIER} on the API key's team. " \
+    "Verify the API key's team and app access in App Store Connect before TestFlight can run."
   )
 end
 

@@ -398,6 +398,34 @@ pub struct ShareRevoke {
     pub workspace_path: Option<PathBuf>,
 }
 
+/// Typed errors a [`ShareProvider`] may return from [`ShareProvider::update`]
+/// to signal terminal remote state transitions to core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareError {
+    /// The remote share identified by `req.remote_id` no longer exists at the
+    /// provider. Core marks the local row `revoked`, stops live sync, clears
+    /// its URL, and emits `river-pilot-shares-changed` so a subsequent explicit
+    /// publish creates a fresh share without silently re-publishing on update.
+    RemoteGone,
+}
+
+impl std::fmt::Display for ShareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RemoteGone => {
+                f.write_str("This link was removed; publish again to create a new one.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShareError {}
+
+fn is_remote_gone_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<ShareError>() == Some(&ShareError::RemoteGone))
+}
+
 /// Pluggable artifact sharing backend registered through [`crate::modules::ExtensionModule`].
 pub trait ShareProvider: Send + Sync + 'static {
     fn id(&self) -> &str;
@@ -4437,24 +4465,39 @@ fn persist_late_upload_revoke_conn(
 /// `revoke_generation` and triggers remote revocation; otherwise clears
 /// `upload_in_flight = 0`.
 /// Returns `Ok(true)` if the share was transitioned to `pending_revoke` (so
-/// callers do not schedule transient live-sync retries), or `Ok(false)` when
-/// the share remains active and clean after a transient upload failure.
-fn settle_uncertain_upload_error(
-    core: &Core,
-    base: &ShareRecord,
-    start_watermark: PrivacyWatermark,
+enum UploadErrorSettlement {
+    KeptActive,
+    PendingRevoke,
+    RemoteGone,
+}
+
+#[derive(Clone, Copy)]
+struct UploadErrorContext {
     is_new_publish: bool,
     audience_changed: bool,
     new_uncertain_upload: bool,
     had_prior_uncertain: bool,
+    remote_gone: bool,
+}
+
+/// Settles an error returned by `provider.publish` or `provider.update`.
+/// Returns `Ok(true)` if the share was transitioned to `pending_revoke` or
+/// `revoked` (so callers do not schedule transient live-sync retries), or
+/// `Ok(false)` when the share remains active after a transient upload failure.
+fn settle_uncertain_upload_error(
+    core: &Core,
+    base: &ShareRecord,
+    start_watermark: PrivacyWatermark,
+    ctx: UploadErrorContext,
 ) -> Result<bool> {
     let grace_ms = core.state.shares.uncertain_upload_grace_ms();
     let updated_at = crate::store::utc_now();
     let s = &core.state.shares;
-    if new_uncertain_upload {
+    let remote_gone = ctx.remote_gone && !ctx.is_new_publish;
+    if ctx.new_uncertain_upload || remote_gone {
         s.grace_deadline_for_generation(&base.id, base.revoke_generation, grace_ms, true);
     }
-    let (needs_revoke, committed_gen) = {
+    let (settlement, committed_gen) = {
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
             store.atomically("settle_uncertain_upload_error", |store| {
@@ -4473,25 +4516,47 @@ fn settle_uncertain_upload_error(
                     base.thread_id.as_deref(),
                 )?;
                 let watermark_moved = privacy_watermark_moved_since(core, store, start_watermark)?;
-                let uncertain_audience = audience_changed
+                let privacy_or_gone = thread_blocked
+                    || artifact_gone
+                    || watermark_moved
+                    || is_history_deletion_fenced(core);
+                if remote_gone
+                    && !ctx.had_prior_uncertain
+                    && !privacy_or_gone
+                    && current
+                        .as_ref()
+                        .is_some_and(|r| r.state == ShareState::Active)
+                {
+                    let revoked_at = monotonic_now_ms();
+                    store.conn.execute(
+                        "UPDATE artifact_shares
+                         SET state = 'revoked', live_sync = 0, remote_id = NULL, url = '',
+                             upload_in_flight = 0, audience_change_in_flight = 0,
+                             upload_uncertain = 0, revoked_at_ms = coalesce(revoked_at_ms, ?2),
+                             updated_at = max(updated_at, ?3)
+                         WHERE id = ?1 AND state = 'active'",
+                        params![base.id, revoked_at, updated_at],
+                    )?;
+                    crate::store::sync_flag_schema_version_conn(&store.conn)?;
+                    return Ok((UploadErrorSettlement::RemoteGone, base.revoke_generation));
+                }
+                let uncertain_audience = ctx.audience_changed
                     || base.audience_change_in_flight
                     || current
                         .as_ref()
                         .is_some_and(|r| r.audience_change_in_flight);
-                let row_unusable = is_new_publish
+                let row_unusable = ctx.is_new_publish
                     || uncertain_audience
                     || current
                         .as_ref()
                         .is_none_or(|r| r.state != ShareState::Active);
-                if row_unusable
-                    || thread_blocked
-                    || artifact_gone
-                    || watermark_moved
-                    || is_history_deletion_fenced(core)
-                {
+                if row_unusable || privacy_or_gone || remote_gone {
                     let tombstone =
                         persist_late_upload_revoke_conn(store, base, None, "", &updated_at)?;
-                    return Ok((true, tombstone.revoke_generation));
+                    return Ok((
+                        UploadErrorSettlement::PendingRevoke,
+                        tombstone.revoke_generation,
+                    ));
                 }
                 store.conn.execute(
                     "UPDATE artifact_shares
@@ -4503,28 +4568,47 @@ fn settle_uncertain_upload_error(
                     params![
                         base.id,
                         updated_at,
-                        i64::from(new_uncertain_upload),
-                        i64::from(had_prior_uncertain),
+                        i64::from(ctx.new_uncertain_upload),
+                        i64::from(ctx.had_prior_uncertain),
                     ],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
                 Ok((
-                    false,
+                    UploadErrorSettlement::KeptActive,
                     current.map_or(base.revoke_generation, |r| r.revoke_generation),
                 ))
             })
         })?
     };
-    if new_uncertain_upload || needs_revoke {
-        s.grace_deadline_for_generation(&base.id, committed_gen, grace_ms, true);
+    match settlement {
+        UploadErrorSettlement::RemoteGone => {
+            s.stop_watcher(&base.id);
+            s.grace_monotonic_deadlines.lock().remove(&base.id);
+            s.parked_revokes.lock().remove(&base.id);
+            emit_changed(core, base.thread_id.as_deref(), &base.id);
+            info!(
+                share_id = %base.id,
+                provider = %base.provider,
+                reason = "link removed at the provider",
+                "marked share revoked after provider reported remote gone"
+            );
+            Ok(true)
+        }
+        UploadErrorSettlement::PendingRevoke => {
+            s.grace_deadline_for_generation(&base.id, committed_gen, grace_ms, true);
+            s.stop_watcher(&base.id);
+            s.parked_revokes.lock().remove(&base.id);
+            emit_changed(core, base.thread_id.as_deref(), &base.id);
+            spawn_pending_revoke_worker(core, base.id.clone());
+            Ok(true)
+        }
+        UploadErrorSettlement::KeptActive => {
+            if ctx.new_uncertain_upload {
+                s.grace_deadline_for_generation(&base.id, committed_gen, grace_ms, true);
+            }
+            Ok(false)
+        }
     }
-    if needs_revoke {
-        core.state.shares.stop_watcher(&base.id);
-        core.state.shares.parked_revokes.lock().remove(&base.id);
-        emit_changed(core, base.thread_id.as_deref(), &base.id);
-        spawn_pending_revoke_worker(core, base.id.clone());
-    }
-    Ok(needs_revoke)
 }
 
 fn sanitize_live_sync_error(raw: &str) -> String {
@@ -4964,17 +5048,20 @@ async fn sync_live_share_attempt(
                         .map(|e| e.remaining);
                     let new_uncertain =
                         grace_remaining.is_none() && err.downcast_ref::<PreUploadError>().is_none();
-                    let revoked = settle_uncertain_upload_error(
+                    let settled_off = settle_uncertain_upload_error(
                         &task_core,
                         &row,
                         start_watermark,
-                        false,
-                        false,
-                        new_uncertain,
-                        had_prior_uncertain,
+                        UploadErrorContext {
+                            is_new_publish: false,
+                            audience_changed: false,
+                            new_uncertain_upload: new_uncertain,
+                            had_prior_uncertain,
+                            remote_gone: is_remote_gone_error(&err),
+                        },
                     )
                     .unwrap_or(true);
-                    if !revoked {
+                    if !settled_off {
                         let reason = format!("{err:#}");
                         schedule_live_sync_retry(
                             &task_core,
@@ -5799,10 +5886,13 @@ pub(crate) async fn share_create_workflow(
                         &task_core,
                         &base_record,
                         start_watermark,
-                        is_new_publish,
-                        audience_changed,
-                        new_uncertain,
-                        had_prior_uncertain,
+                        UploadErrorContext {
+                            is_new_publish,
+                            audience_changed,
+                            new_uncertain_upload: new_uncertain,
+                            had_prior_uncertain,
+                            remote_gone: existing_remote_id.is_some() && is_remote_gone_error(&err),
+                        },
                     );
                     return Err(err);
                 }
@@ -6118,10 +6208,13 @@ pub(crate) async fn share_update_workflow(
                         &task_core,
                         &row,
                         start_watermark,
-                        false,
-                        false,
-                        new_uncertain,
-                        had_prior_uncertain,
+                        UploadErrorContext {
+                            is_new_publish: false,
+                            audience_changed: false,
+                            new_uncertain_upload: new_uncertain,
+                            had_prior_uncertain,
+                            remote_gone: is_remote_gone_error(&err),
+                        },
                     );
                     return Err(err);
                 }

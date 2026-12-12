@@ -6793,6 +6793,54 @@ body,
   letter-spacing: 0.01em;
   color: var(--muted);
 }
+.provider-billing-card {
+  display: grid;
+  gap: 10px;
+}
+.billing-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.billing-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.billing-plan-name {
+  font-size: 13px;
+}
+.billing-sub {
+  font-size: 11.5px;
+}
+.billing-price-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.billing-credits-val {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.billing-paused-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn, #d97706);
+}
+.billing-upgrade-list {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
 .limit-meter {
   display: grid;
   gap: 5px;

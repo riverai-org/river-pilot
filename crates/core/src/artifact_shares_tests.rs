@@ -23,7 +23,7 @@ use crate::{
     action::{Action, Actor, dispatch},
     app::{Core, Events, Install, NoopPlatform, State},
     artifact_shares::{
-        ShareAudienceKind, ShareCapabilities, ShareProvider, ShareProviderStatus,
+        ShareAudienceKind, ShareCapabilities, ShareError, ShareProvider, ShareProviderStatus,
         ShareRemoteResult, ShareRevoke, ShareState, ShareTargetKind, ShareUpload, get_share,
         preflight_share, recover_pending_revokes, sync_live_share,
     },
@@ -8417,6 +8417,9 @@ struct GraceTestProvider {
     publishes: Mutex<Vec<ShareUpload>>,
     revokes: Mutex<Vec<ShareRevoke>>,
     fail_update: AtomicBool,
+    fail_update_gone: AtomicBool,
+    update_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    update_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     next_remote: AtomicUsize,
 }
 
@@ -8428,6 +8431,9 @@ impl GraceTestProvider {
             publishes: Mutex::new(Vec::new()),
             revokes: Mutex::new(Vec::new()),
             fail_update: AtomicBool::new(false),
+            fail_update_gone: AtomicBool::new(false),
+            update_entered: Mutex::new(None),
+            update_release: Mutex::new(None),
             next_remote: AtomicUsize::new(1),
         })
     }
@@ -8493,22 +8499,30 @@ impl ShareProvider for GraceTestProvider {
         _core: &'a Core,
         req: ShareUpload,
     ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
-        let fail = self.fail_update.load(Ordering::SeqCst);
-        let remote_id = req
-            .remote_id
-            .clone()
-            .unwrap_or_else(|| format!("{}-upd", self.id));
-        let url = format!("https://shares.example.test/{}/{remote_id}", self.id);
-        let rev = req.revision;
-        if !fail {
+        let entered = self.update_entered.lock().take();
+        let release = self.update_release.lock().take();
+        Box::pin(async move {
+            if let Some(tx) = entered {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release {
+                let _ = rx.await;
+            }
+            if self.fail_update_gone.load(Ordering::SeqCst) {
+                return Err(ShareError::RemoteGone.into());
+            }
+            if self.fail_update.load(Ordering::SeqCst) {
+                bail!("simulated upload timeout after server accepted request");
+            }
+            let remote_id = req
+                .remote_id
+                .clone()
+                .unwrap_or_else(|| format!("{}-upd", self.id));
+            let url = format!("https://shares.example.test/{}/{remote_id}", self.id);
+            let rev = req.revision;
             self.remote_objects
                 .lock()
                 .insert(req.source_key.clone(), req.bytes.clone());
-        }
-        Box::pin(async move {
-            if fail {
-                bail!("simulated upload timeout after server accepted request");
-            }
             Ok(ShareRemoteResult {
                 remote_id,
                 url,
@@ -9802,6 +9816,309 @@ async fn live_sync_grace_fence_reschedules_without_burning_retry_budget_or_pausi
         "live sync must preserve its retry budget across repeated grace windows and auto-recover"
     );
     assert_eq!(provider.real_update_calls.load(Ordering::SeqCst), 5);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+async fn create_file_share(
+    core: &Core,
+    tid: &str,
+    provider: &str,
+    target_ref: &str,
+    live_sync: bool,
+) -> Result<Value> {
+    handle(
+        core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.to_owned(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": provider,
+                "targetKind": "file",
+                "targetRef": target_ref,
+                "liveSync": live_sync,
+            })),
+        },
+    )
+    .await
+}
+
+async fn update_file_share(core: &Core, tid: &str, share_id: &str) -> Result<Value> {
+    handle(
+        core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.to_owned(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_gone_on_update_revokes_local_row_stops_live_sync_and_allows_fresh_republish()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("notes.md");
+    fs_err::write(&doc, "v1\n")?;
+
+    let (core, events) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("gone-prov");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Remote Gone Thread", ws.path())?;
+
+    // 1. Manual `share_update` gets `ShareError::RemoteGone` -> transitions active row straight
+    //    to `revoked`, clears `url`/`remote_id`/`live_sync`/`upload_uncertain`, drops `user_version`
+    //    to 2, emits shares-changed, and issues 0 remote revoke RPCs.
+    let created = create_file_share(&core, &tid, "gone-prov", "notes.md", false).await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    fs_err::write(&doc, "v2\n")?;
+    provider.fail_update_gone.store(true, Ordering::SeqCst);
+    let events_before = events.count(crate::artifact_shares::EVENT);
+    let err = update_file_share(&core, &tid, &share_id).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "This link was removed; publish again to create a new one."
+    );
+    let after = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(after.state, ShareState::Revoked);
+    assert!(!after.live_sync && after.url.is_empty() && after.remote_id.is_none());
+    assert!(!after.upload_in_flight && !after.upload_uncertain && after.revoked_at_ms.is_some());
+    assert_eq!(provider.revoke_count_for(&share_id), 0);
+    assert!(events.count(crate::artifact_shares::EVENT) > events_before);
+    let uv: i64 = core
+        .state
+        .store
+        .lock()
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(uv, 2);
+
+    // 2. Explicit publish again creates a fresh share; `share_create` on a gone active row
+    //    revokes it without re-publishing, and the next `share_create` mints a third share.
+    let s2 = create_file_share(&core, &tid, "gone-prov", "notes.md", false).await?;
+    let id2 = s2["share"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(id2, share_id);
+    assert_eq!(provider.publishes.lock().len(), 2);
+
+    fs_err::write(&doc, "v3\n")?;
+    let err2 = create_file_share(&core, &tid, "gone-prov", "notes.md", false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err2.to_string(),
+        "This link was removed; publish again to create a new one."
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &id2)?.unwrap().state,
+        ShareState::Revoked
+    );
+    assert_eq!(provider.publishes.lock().len(), 2);
+
+    // 3. Live-sync update returning `ShareError::RemoteGone` revokes locally & stops watcher.
+    let s3 = create_file_share(&core, &tid, "gone-prov", "notes.md", true).await?;
+    let id3 = s3["share"]["id"].as_str().unwrap().to_owned();
+    assert!(core.state.shares.is_watching(&id3));
+    fs_err::write(&doc, "v4-live\n")?;
+    if let Err(live_err) = sync_live_share(&core, &id3).await {
+        assert_eq!(
+            live_err.downcast_ref::<ShareError>(),
+            Some(&ShareError::RemoteGone)
+        );
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = get_share(&core.state.store.lock(), &id3)?.unwrap();
+        if row.state == ShareState::Revoked && !core.state.shares.is_watching(&id3) {
+            assert!(!row.live_sync && row.url.is_empty() && row.remote_id.is_none());
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(provider.revokes.lock().len(), 0);
+    let listed = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid,
+            operation: "share_list".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    assert!(listed["shares"].as_array().unwrap().is_empty());
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_gone_after_prior_uncertain_timeout_retains_grace_pending_revoke() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("timeout.md");
+    fs_err::write(&doc, "v1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("gone-grace-prov");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    core.state
+        .shares
+        .set_uncertain_upload_grace_ms_for_test(Some(5_000));
+    let tid = create_thread(&core, "Timeout Then Gone", ws.path())?;
+
+    let created = create_file_share(&core, &tid, "gone-grace-prov", "timeout.md", false).await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    let src_key = get_share(&core.state.store.lock(), &share_id)?
+        .unwrap()
+        .source_key;
+
+    // 1. Earlier update times out ambiguously -> `Active` with `upload_uncertain = true`.
+    fs_err::write(&doc, "v2-timeout\n")?;
+    provider.fail_update.store(true, Ordering::SeqCst);
+    assert!(update_file_share(&core, &tid, &share_id).await.is_err());
+    let after_timeout = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(after_timeout.state, ShareState::Active);
+    assert!(after_timeout.upload_uncertain);
+
+    // 2. Link is removed remotely and retry returns `RemoteGone`: because `had_prior_uncertain`
+    //    was true, core MUST retain `PendingRevoke` + `upload_uncertain = true` + `user_version = 5`
+    //    and run immediate revoke #1 + post-grace confirmation revoke #2 for delayed completion!
+    fs_err::write(&doc, "v3-gone\n")?;
+    provider.fail_update.store(false, Ordering::SeqCst);
+    provider.fail_update_gone.store(true, Ordering::SeqCst);
+    let err = update_file_share(&core, &tid, &share_id).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "This link was removed; publish again to create a new one."
+    );
+
+    assert!(
+        poll_paused_until(|| provider.revoke_count_for(&share_id) >= 1).await,
+        "RemoteGone with prior upload_uncertain must spawn pending_revoke worker for revoke #1"
+    );
+    let mid = get_share(&core.state.store.lock(), &share_id)?.unwrap();
+    assert_eq!(mid.state, ShareState::PendingRevoke);
+    assert!(mid.upload_uncertain);
+    let uv_mid: i64 = core
+        .state
+        .store
+        .lock()
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    assert_eq!(uv_mid, 5);
+
+    // Delayed completion of the earlier timed-out upload lands mid-grace and MUST be deleted
+    // by post-grace confirmation revoke #2 before settling `revoked` + `upload_uncertain = 0`.
+    provider
+        .remote_objects
+        .lock()
+        .insert(src_key.clone(), b"delayed-v2-timeout".to_vec());
+    advance_past_grace(Duration::from_secs(6)).await;
+    assert!(
+        poll_paused_until(|| {
+            get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| {
+                    r.state == ShareState::Revoked
+                        && !r.upload_uncertain
+                        && provider.revoke_count_for(&share_id) >= 2
+                        && !provider.remote_objects.lock().contains_key(&src_key)
+                })
+        })
+        .await,
+        "post-grace confirmation revoke must delete delayed remote completion and settle revoked"
+    );
+
+    // Dead row is no longer active so a fresh publish succeeds immediately.
+    let fresh = create_file_share(&core, &tid, "gone-grace-prov", "timeout.md", false).await?;
+    assert_ne!(fresh["share"]["id"].as_str().unwrap(), share_id);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_gone_during_mid_flight_privacy_change_still_runs_pending_revoke_tombstone()
+-> Result<()> {
+    ensure_test_flag_module();
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let doc = ws.path().join("secret.md");
+    fs_err::write(&doc, "v1\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = GraceTestProvider::new("gone-priv-prov");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Shared Thread", ws.path())?;
+    let unrelated_tid = create_thread(&core, "Unrelated Private Thread", ws.path())?;
+
+    let created = create_file_share(&core, &tid, "gone-priv-prov", "secret.md", false).await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    // Pause `provider.update`, flag an UNRELATED thread mid-flight (advancing the global
+    // privacy watermark while leaving `share_id` Active!), then return `ShareError::RemoteGone`:
+    // `!privacy_or_gone` MUST block the direct-Revoked shortcut and run `pending_revoke`!
+    fs_err::write(&doc, "v2\n")?;
+    provider.fail_update_gone.store(true, Ordering::SeqCst);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *provider.update_entered.lock() = Some(entered_tx);
+    *provider.update_release.lock() = Some(release_rx);
+
+    let update_core = core.clone();
+    let update_tid = tid.clone();
+    let update_id = share_id.clone();
+    let task =
+        tokio::spawn(async move { update_file_share(&update_core, &update_tid, &update_id).await });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("timed out waiting for update entry")
+        .expect("entered_rx dropped");
+
+    dispatch(
+        &core,
+        Actor::User,
+        Action::SetFlag {
+            id: unrelated_tid,
+            flag: TEST_ISOLATED_FLAG.into(),
+            enabled: true,
+        },
+    )
+    .await?;
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .state,
+        ShareState::Active,
+        "flagging an unrelated thread leaves the share Active so !privacy_or_gone is exercised directly"
+    );
+    let _ = release_tx.send(());
+
+    let err = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timed out waiting for update task")
+        .expect("update task panicked")
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "This link was removed; publish again to create a new one."
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while provider.revoke_count_for(&share_id) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mid-flight privacy watermark change must still trigger provider.revoke on RemoteGone"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     core.state.agent.shutdown();
     Ok(())

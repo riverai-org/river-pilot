@@ -114,7 +114,14 @@ class FixtureTest {
                     Fixtures.MAC,
                     4,
                     "act",
-                    act(Action.Send(ship, "5d1a9c2e-0000-4000-8000-000000000005", "Add a settings screen")),
+                    act(
+                        Action.Send(
+                            ship,
+                            "5d1a9c2e-0000-4000-8000-000000000005",
+                            "Add a settings screen",
+                            Delivery.Steer,
+                        ),
+                    ),
                 ),
                 ClientCall(Fixtures.MAC, 5, "act", act(Action.Stop(ship))),
                 ClientCall(Fixtures.MAC, 6, "act", act(Action.Approve(Fixtures.JANITOR, "req-ap1", allow = true))),

@@ -1,3 +1,5 @@
+use std::{sync::atomic::Ordering, time::Duration};
+
 use anyhow::{Context, Result};
 use serde_json::json;
 use uuid::Uuid;
@@ -5,6 +7,7 @@ use uuid::Uuid;
 use crate::{
     action::{Action, Actor, permitted},
     model::Workspace,
+    queue::{Delivery, RequestOrigin},
     remote_control::{
         ImportArgs, NewThreadArgs, PHONE_THREAD_FIELDS, Sender, SnapshotArgs, create_for_phone,
         first_message_sent, fits, fits_within, for_phone, labelled, labelled_instance,
@@ -1555,5 +1558,999 @@ fn live_only_snapshot_never_deserializes_retired_read_idle_bodies() -> Result<()
     );
     assert_eq!(live["threads"].as_array().map(Vec::len), Some(1));
     assert_eq!(live["threads"][0]["id"], json!(active));
+    Ok(())
+}
+
+/// Every `send` a phone app puts on the wire steers a running turn: the
+/// current iOS shape, an older build's `queue` (its offline outbox and its
+/// fallbacks) and one with no delivery, over `act` and over `command`, and a
+/// steer that reaches a thread whose queue a Stop paused. Each is recorded as
+/// a steer when the host takes it, before any delivery runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_phone_send_steers_a_running_turn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let mut store = Store::open(root.path())?;
+    let id = crate::stop_all_tests::create(&mut store, "Busy, then a phone's message")?;
+    drop(store);
+    let core = crate::stop_all_tests::core_with_model(root.path(), &model.url)?;
+    let (_, started) = crate::queue::submit(
+        &core,
+        &id,
+        "Work".into(),
+        Vec::new(),
+        Vec::new(),
+        Delivery::Now,
+        RequestOrigin::Send {
+            request: None,
+            from: None,
+        },
+        core.state.agent.epochs(&id),
+    )?;
+    tokio::time::timeout(Duration::from_secs(10), started).await???;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while requests.load(Ordering::SeqCst) < 1 {
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "the turn started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Held, so no delivery takes a message out of the queue before it is read.
+    let guard = core.state.agent.lock_delivery(&id).await?;
+    let send = |delivery: Option<&str>| {
+        let request = Uuid::new_v4().to_string();
+        let mut action = json!({
+            "action": "send", "id": id, "request": request, "prompt": "From the phone",
+            "skills": [], "attachments": [],
+        });
+        if let Some(delivery) = delivery {
+            action["delivery"] = json!(delivery);
+        }
+        (request, action)
+    };
+    let command =
+        || json!({"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()});
+    let mut cases = Vec::new();
+    for (label, delivery) in [
+        ("steer", Some("steer")),
+        ("queue", Some("queue")),
+        ("no delivery", None),
+    ] {
+        let (request, action) = send(delivery);
+        cases.push((
+            format!("act, {label}"),
+            false,
+            request,
+            "act",
+            json!({"action": action}),
+        ));
+        let (request, action) = send(delivery);
+        cases.push((
+            format!("command, {label}"),
+            false,
+            request,
+            "command",
+            json!({"command": command(), "action": action}),
+        ));
+    }
+    let (request, action) = send(Some("steer"));
+    cases.push((
+        "act, steer, queue paused".into(),
+        true,
+        request,
+        "act",
+        json!({"action": action}),
+    ));
+    for (label, paused, request, call, args) in cases {
+        if paused {
+            core.state.store.lock().pause_queue(&id)?;
+        }
+        let task = tokio::spawn({
+            let (core, call) = (core.clone(), call.to_owned());
+            async move { crate::remote_control::answer(&core, &call, args).await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let message = loop {
+            if let Ok(message) = core.state.store.lock().queued_message(&id, &request) {
+                break message;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: the host took the message"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(message.steer, "{label}: the phone's message steers");
+        task.abort();
+    }
+    drop(guard);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A command a phone sent as `queue` before an update, sent again by the
+/// updated app as `steer` (or by the old one as `queue`), is the same
+/// request: the receipt answers it, and the message the host took steers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_command_sent_again_with_another_delivery_is_answered_from_its_receipt()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let mut store = Store::open(root.path())?;
+    let id = crate::stop_all_tests::create(&mut store, "Busy, then a phone's command")?;
+    drop(store);
+    let core = crate::stop_all_tests::core_with_model(root.path(), &model.url)?;
+    let (_, started) = crate::queue::submit(
+        &core,
+        &id,
+        "Work".into(),
+        Vec::new(),
+        Vec::new(),
+        Delivery::Now,
+        RequestOrigin::Send {
+            request: None,
+            from: None,
+        },
+        core.state.agent.epochs(&id),
+    )?;
+    tokio::time::timeout(Duration::from_secs(10), started).await???;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while requests.load(Ordering::SeqCst) < 1 {
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "the turn started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let request = Uuid::new_v4().to_string();
+    let command =
+        json!({"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()});
+    let args = |delivery: &str| {
+        json!({"command": command, "action": {
+            "action": "send", "id": id, "request": request, "prompt": "From the outbox",
+            "skills": [], "attachments": [], "delivery": delivery,
+        }})
+    };
+    let guard = core.state.agent.lock_delivery(&id).await?;
+    let first = tokio::spawn({
+        let (core, args) = (core.clone(), args("queue"));
+        async move { crate::remote_control::answer(&core, "command", args).await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let message = loop {
+        if let Ok(message) = core.state.store.lock().queued_message(&id, &request) {
+            break message;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the host took the message"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(message.steer, "the command's message steers");
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(10), first).await???;
+    for delivery in ["steer", "queue"] {
+        let again = crate::remote_control::answer(&core, "command", args(delivery))
+            .await
+            .with_context(|| format!("the command sent again as {delivery}"))?;
+        assert_eq!(
+            again[crate::receipts::REPEATED],
+            true,
+            "{delivery}: {again}"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+struct TestPeerSession {
+    peer_core: crate::app::Core,
+    caller_host: String,
+    shared: bool,
+    state_shared: bool,
+    capabilities: Vec<String>,
+    connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    seen_deliveries: std::sync::Arc<parking_lot::Mutex<Vec<crate::queue::Delivery>>>,
+}
+
+impl crate::peers::Session for TestPeerSession {
+    fn request(
+        &self,
+        request: crate::session::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + '_>>
+    {
+        let peer_core = self.peer_core.clone();
+        let caller_host = self.caller_host.clone();
+        let calls = self.calls.clone();
+        let seen_deliveries = self.seen_deliveries.clone();
+        Box::pin(async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let record_delivery = |action: &crate::action::Action| {
+                if let crate::action::Action::Send { delivery, .. } = action {
+                    seen_deliveries.lock().push(*delivery);
+                }
+            };
+            match &request {
+                crate::session::Request::Act { action } => record_delivery(action),
+                crate::session::Request::Command { run, .. } => {
+                    if let crate::session::Request::Act { action } = run.as_ref() {
+                        record_delivery(action);
+                    }
+                }
+                _ => {}
+            }
+            crate::session::handle_in(
+                &peer_core,
+                crate::action::Actor::Peer(caller_host),
+                request,
+                None,
+            )
+            .await
+        })
+    }
+
+    fn connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn state(&self) -> serde_json::Value {
+        json!({
+            "state": if self.connected() { "connected" } else { "disconnected" },
+            "daemon": {
+                "shared": self.state_shared,
+                "capabilities": self.capabilities,
+            }
+        })
+    }
+
+    fn is_shared(&self) -> bool {
+        self.shared
+    }
+}
+
+#[tokio::test]
+async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_peers_and_shared_hub()
+-> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let personal_root = tempfile::tempdir()?;
+    let shared_root = tempfile::tempdir()?;
+    let state_shared_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let personal_core = crate::projector_tests::core(personal_root.path())?;
+    let shared_core = crate::projector_tests::core(shared_root.path())?;
+    let state_shared_core = crate::projector_tests::core(state_shared_root.path())?;
+    let personal_tid = crate::projector_tests::thread(&personal_core, "Personal work")?;
+    let _shared_tid = crate::projector_tests::thread(&shared_core, "Shared work")?;
+    let _state_shared_tid = crate::projector_tests::thread(&state_shared_core, "Hello shared")?;
+
+    let personal_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let personal_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let shared_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let state_shared_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let personal_peer = std::sync::Arc::new(crate::peers::Peer::new(
+        personal_core.state.host.clone(),
+        "build-vm".into(),
+        std::sync::Arc::new(TestPeerSession {
+            peer_core: personal_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: vec![crate::link::DISMISS_QUESTION.into()],
+            connected: personal_connected.clone(),
+            calls: personal_calls.clone(),
+            seen_deliveries: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    ));
+    let shared_peer = std::sync::Arc::new(crate::peers::Peer::new(
+        shared_core.state.host.clone(),
+        "team-box".into(),
+        std::sync::Arc::new(TestPeerSession {
+            peer_core: shared_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: true,
+            state_shared: false,
+            capabilities: Vec::new(),
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            calls: shared_calls.clone(),
+            seen_deliveries: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    ));
+    // Marked shared solely through `state()["daemon"]["shared"] == true` (session.is_shared() == false).
+    let state_shared_peer = std::sync::Arc::new(crate::peers::Peer::new(
+        state_shared_core.state.host.clone(),
+        "hello-shared-box".into(),
+        std::sync::Arc::new(TestPeerSession {
+            peer_core: state_shared_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: true,
+            capabilities: Vec::new(),
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            calls: state_shared_calls.clone(),
+            seen_deliveries: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    ));
+    hub.state.peers.register(personal_peer)?;
+    hub.state.peers.register(shared_peer)?;
+    hub.state.peers.register(state_shared_peer)?;
+
+    let own = river_pilot_relay_protocol::HostInfo {
+        id: hub.state.host.clone(),
+        name: "Laptop".into(),
+        protocol: river_pilot_relay_protocol::PROTOCOL,
+        version: hub.state.version.clone(),
+    };
+    let hosts = crate::remote_control::advertised_hosts(&hub, &own);
+    let ids: Vec<&str> = hosts.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![hub.state.host.as_str(), personal_core.state.host.as_str()],
+        "personal peer is advertised and both shared peers are excluded"
+    );
+    assert!(crate::remote_control::is_proxied_personal_peer(
+        &hub,
+        &personal_core.state.host
+    ));
+    assert!(!crate::remote_control::is_proxied_personal_peer(
+        &hub,
+        &shared_core.state.host
+    ));
+    assert!(!crate::remote_control::is_proxied_personal_peer(
+        &hub,
+        &state_shared_core.state.host
+    ));
+
+    // Shared peers (by trait OR hello daemon.shared) are refused before reaching the peer session.
+    for (host, calls) in [
+        (&shared_core.state.host, &shared_calls),
+        (&state_shared_core.state.host, &state_shared_calls),
+    ] {
+        let err = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            host,
+            "snapshot",
+            json!({"retired": false}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("shared host"),
+            "shared peer refusal must be explicit: {err:#}"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "shared peer session must never be invoked"
+        );
+    }
+
+    // Personal peer snapshot succeeds, uses strict key allowlist (no desktop-only keys or stale
+    // sidebarThreads), and derives capabilities from the peer's hello.
+    let snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &personal_core.state.host,
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(snap["threads"][0]["id"], json!(personal_tid));
+    let keys: std::collections::HashSet<&str> = snap
+        .as_object()
+        .context("snapshot object")?
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected: std::collections::HashSet<&str> = [
+        "threads",
+        "items",
+        "queued",
+        "alerts",
+        "inboxPending",
+        "outstandingRequests",
+        "repoUrls",
+        "warps",
+        "retired",
+        "retiredTitles",
+        "capabilities",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        keys, expected,
+        "proxied snapshot must expose only the explicit phone key allowlist (no config/home/notices/sidebarThreads)"
+    );
+    assert_eq!(snap["capabilities"]["sync"], json!(false));
+    assert_eq!(snap["capabilities"]["turns"], json!(false));
+    assert_eq!(snap["capabilities"]["steers"], json!(false));
+    assert_eq!(snap["capabilities"]["models"], json!(false));
+    assert_eq!(snap["capabilities"]["modelSettings"], json!(false));
+    assert_eq!(snap["capabilities"]["sidebarOrder"], json!(false));
+    assert_eq!(snap["capabilities"]["questionDismiss"], json!(true));
+    assert_eq!(snap["capabilities"]["attachments"], json!(false));
+    assert!(personal_calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+
+    // Disconnected personal peer is dropped from advertised_hosts and refused on proxy calls.
+    personal_connected.store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        crate::remote_control::advertised_hosts(&hub, &own).len(),
+        1,
+        "disconnected personal peer must not be advertised"
+    );
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &personal_core.state.host,
+            "snapshot",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+    personal_connected.store(true, std::sync::atomic::Ordering::Release);
+
+    // Shared hub itself never advertises or proxies any peer.
+    hub.state.peers.set_shared(true);
+    let shared_hub_hosts = crate::remote_control::advertised_hosts(&hub, &own);
+    assert_eq!(shared_hub_hosts.len(), 1);
+    assert_eq!(shared_hub_hosts[0].id, hub.state.host);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &personal_core.state.host,
+            "snapshot",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+    let public_tid = crate::projector_tests::thread(&peer_core, "Public thread")?;
+    let private_tid = crate::projector_tests::thread(&peer_core, "Private thread")?;
+    {
+        let mut store = peer_core.state.store.lock();
+        store.event(&json!({
+            "kind": "item",
+            "threadId": public_tid,
+            "item": {"id": "pub-1", "threadId": public_tid, "kind": "user", "state": "complete", "text": "hello public"}
+        }))?;
+        store.event(&json!({
+            "kind": "item",
+            "threadId": private_tid,
+            "item": {"id": "priv-1", "threadId": private_tid, "kind": "user", "state": "complete", "text": "top secret"}
+        }))?;
+        let mut priv_thread = store.thread(&private_tid)?;
+        priv_thread.flags.insert("isolated".into());
+        store.save_thread(&priv_thread)?;
+    }
+
+    let peer_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_deliveries = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let peer = std::sync::Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        std::sync::Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: vec![
+                crate::link::DISMISS_QUESTION.into(),
+                crate::link::ANSWER_ATTACHMENTS.into(),
+            ],
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            calls: peer_calls.clone(),
+            seen_deliveries: seen_deliveries.clone(),
+        }),
+    ));
+    *peer.needs_human.lock() = json!([
+        {
+            "id": "n-own",
+            "kind": "decision",
+            "title": "Approve release",
+            "url": "",
+            "threadId": public_tid,
+            "threadTitle": "Public thread",
+            "since": "2026-12-11T00:00:00Z",
+            "ownerHost": peer_core.state.host,
+        },
+        {
+            "id": "n-third",
+            "kind": "decision",
+            "title": "Third host leak",
+            "url": "",
+            "threadId": "other-thread",
+            "threadTitle": "Other",
+            "since": "2026-12-11T00:00:00Z",
+            "ownerHost": "third-host-id",
+        }
+    ]);
+    hub.state.peers.register(peer)?;
+
+    // Snapshot returns only the public thread; isolated/private thread is withheld by #30936.
+    let snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    let thread_ids: Vec<&str> = snap["threads"]
+        .as_array()
+        .context("threads")?
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(thread_ids, vec![public_tid.as_str()]);
+
+    // transcript_page succeeds on public thread and is refused by #30936 on isolated thread.
+    let page = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "transcript_page",
+        json!({"threadId": public_tid}),
+    )
+    .await?;
+    assert_eq!(page["items"][0]["text"], json!("hello public"));
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "transcript_page",
+            json!({"threadId": private_tid}),
+        )
+        .await
+        .is_err(),
+        "isolated thread transcript must be withheld by the central #30936 filter"
+    );
+
+    // Allowed phone action succeeds on public thread, refused on isolated thread.
+    crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "act",
+        json!({"action": {"action": "set_unread", "id": public_tid, "unread": true}}),
+    )
+    .await?;
+    assert!(peer_core.state.store.lock().thread(&public_tid)?.unread);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "act",
+            json!({"action": {"action": "set_unread", "id": private_tid, "unread": true}}),
+        )
+        .await
+        .is_err()
+    );
+
+    // Desktop-only action is refused on the hub before reaching the peer session.
+    let before_calls = peer_calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "act",
+            json!({"action": {"action": "delete_thread", "id": public_tid}}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        peer_calls.load(std::sync::atomic::Ordering::SeqCst),
+        before_calls,
+        "desktop-only action must be blocked on the hub before calling peer"
+    );
+
+    // Non-allowlisted calls (including `models`) are refused explicitly without touching the peer.
+    for blocked in [
+        "models",
+        "unpair",
+        "dashboard",
+        "sync",
+        "turns",
+        "create_thread",
+        "plans",
+        "unknown",
+    ] {
+        assert!(
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &peer_core.state.host,
+                blocked,
+                json!({}),
+            )
+            .await
+            .is_err(),
+            "call `{blocked}` must be rejected by the explicit allowlist"
+        );
+    }
+    assert_eq!(
+        peer_calls.load(std::sync::atomic::Ordering::SeqCst),
+        before_calls
+    );
+
+    // Proxied Steer via both `act` and `command` is unconditionally downgraded to Queue
+    // so a proxied phone can never bypass a Stop-paused queue on the remote peer.
+    let _ = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "act",
+        json!({"action": {"action": "send", "id": public_tid, "prompt": "queued via act", "skills": [], "attachments": [], "delivery": "steer"}}),
+    )
+    .await;
+    let _ = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "command",
+        json!({
+            "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
+            "action": {"action": "send", "id": public_tid, "prompt": "queued via command", "skills": [], "attachments": [], "delivery": "steer"}
+        }),
+    )
+    .await;
+    assert_eq!(
+        *seen_deliveries.lock(),
+        vec![crate::queue::Delivery::Queue, crate::queue::Delivery::Queue],
+        "proxied Steer must always downgrade to Queue before reaching peer"
+    );
+
+    // Proxied save_attachment & read_image forward cleanly over the host link.
+    let saved = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "save_attachment",
+        json!({"name": "note.txt", "mediaType": "text/plain", "bytesBase64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"proxied")}),
+    )
+    .await?;
+    assert_eq!(saved["name"], json!("note.txt"));
+    let img_root = tempfile::tempdir()?;
+    let img_dir = img_root.path().to_string_lossy().into_owned();
+    {
+        let store = peer_core.state.store.lock();
+        let mut row = store.thread(&public_tid)?;
+        row.cwd = img_dir.clone();
+        store.save_thread(&row)?;
+    }
+    let png_path = img_root.path().join("tiny.png");
+    fs_err::write(&png_path, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])?;
+    let image = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "read_image",
+        json!({"path": "tiny.png", "cwd": img_dir}),
+    )
+    .await?;
+    assert!(
+        image["url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+        "proxied read_image returns encoded data URL: {image}"
+    );
+
+    // Proxied needs returns only the peer's own needs (filtering on ownerHost).
+    let needs = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "needs",
+        json!({}),
+    )
+    .await?;
+    let need_ids: Vec<&str> = needs["needs"]
+        .as_array()
+        .context("needs array")?
+        .iter()
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    assert_eq!(need_ids, vec!["n-own"]);
+    Ok(())
+}
+
+/// Regression test for H -> P -> S transitive warp-edit isolation and proxied
+/// snapshot `sharedHost` warp stripping:
+/// - Hub `H` proxies personal peer `P`, while `P` is linked to shared daemon `S`.
+/// - `UpdateWarp` (via both `act` and `command`) and `MoveWarp` targeting either
+///   a shared warp known only to `P` or a shared warp replicated to both `H` and `P`
+///   are rejected on `H` and never forwarded by `P` to `S`.
+/// - `UpdateWarp` targeting a personal warp (`sharedHost == null`) succeeds.
+/// - Proxied `snapshot` includes the personal warp and strips shared-host warps.
+#[tokio::test]
+async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_from_snapshot()
+-> Result<()> {
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    struct SharedSpy {
+        forwarded: Arc<parking_lot::Mutex<Vec<crate::session::Request>>>,
+    }
+    impl crate::peers::Session for SharedSpy {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            self.forwarded.lock().push(request);
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected"})
+        }
+        fn is_shared(&self) -> bool {
+            true
+        }
+    }
+    struct PersonalPeerSession {
+        peer_core: crate::app::Core,
+        caller_host: String,
+    }
+    impl crate::peers::Session for PersonalPeerSession {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let peer_core = self.peer_core.clone();
+            let caller_host = self.caller_host.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &peer_core,
+                    crate::action::Actor::Peer(caller_host),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected"})
+        }
+    }
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+
+    // Link shared daemon S to P (and replicate one shared warp to P only, and a
+    // second shared warp to both H and P).
+    let spy_forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let shared_host = "shared-team-box";
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            shared_host.into(),
+            "Team Box".into(),
+            Arc::new(SharedSpy {
+                forwarded: spy_forwarded.clone(),
+            }),
+        )))?;
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        shared_host.into(),
+        "Team Box".into(),
+        Arc::new(SharedSpy {
+            forwarded: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+
+    let w_only_p = crate::warps::Warp {
+        id: "11111111-1111-4111-8111-111111111111".into(),
+        name: "Team Only P".into(),
+        color: 1,
+        style: Default::default(),
+        shared_host: None,
+    };
+    let w_both = crate::warps::Warp {
+        id: "22222222-2222-4222-8222-222222222222".into(),
+        name: "Team Both".into(),
+        color: 2,
+        style: Default::default(),
+        shared_host: None,
+    };
+    // Also replicate a shared-host thread onto P in "active" placement so a
+    // valid personal-warp MoveWarp shifts it during reorder_warp.
+    let shared_root = tempfile::tempdir()?;
+    let shared_core = crate::projector_tests::core(shared_root.path())?;
+    let shared_tid = crate::projector_tests::thread(&shared_core, "Secret team thread")?;
+    let mut shared_thread = shared_core.state.store.lock().thread(&shared_tid)?;
+    shared_thread.host = shared_host.into();
+    shared_thread.position = 1;
+    crate::replica::apply_snapshot(
+        &peer_core,
+        shared_host,
+        &json!({
+            "threads": [serde_json::to_value(&shared_thread)?],
+            "needsHuman": [],
+            "repoUrls": {},
+            "warps": [w_only_p, w_both],
+            "dissolvedWarps": [],
+        }),
+    )?;
+    crate::replica::apply_snapshot(
+        &hub,
+        shared_host,
+        &json!({
+            "threads": [],
+            "needsHuman": [],
+            "repoUrls": {},
+            "warps": [w_both],
+            "dissolvedWarps": [],
+        }),
+    )?;
+
+    // Create a shared personal warp (sharedHost == null) present on both H and P,
+    // with p_tid at position 0 (before shared_thread at position 1) and p_tid2 at
+    // position 2 so MoveWarp(before: None) shifts ALL THREE threads in "active".
+    let p_tid = crate::projector_tests::thread(&peer_core, "VM task")?;
+    let p_tid2 = crate::projector_tests::thread(&peer_core, "VM tail task")?;
+    {
+        let store = peer_core.state.store.lock();
+        let mut r1 = store.thread(&p_tid)?;
+        r1.position = 0;
+        store.save_thread(&r1)?;
+        let mut r2 = store.thread(&p_tid2)?;
+        r2.position = 2;
+        store.save_thread(&r2)?;
+    }
+    let w_personal = peer_core.state.store.lock().create_warp("Personal Dev")?;
+    peer_core
+        .state
+        .store
+        .lock()
+        .assign_warp(&p_tid, Some(&w_personal.id))?;
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        Arc::new(PersonalPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+        }),
+    )))?;
+    crate::replica::apply_snapshot(
+        &hub,
+        &peer_core.state.host,
+        &json!({
+            "threads": [],
+            "needsHuman": [],
+            "repoUrls": {},
+            "warps": [w_personal],
+            "dissolvedWarps": [],
+        }),
+    )?;
+
+    // 1. Proxied snapshot includes personal warp and strips shared-host warps.
+    let snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    let warp_ids: Vec<&str> = snap["warps"]
+        .as_array()
+        .context("warps array")?
+        .iter()
+        .filter_map(|w| w["id"].as_str())
+        .collect();
+    assert_eq!(
+        warp_ids,
+        vec![w_personal.id.as_str()],
+        "proxied snapshot must strip sharedHost warps: {snap}"
+    );
+
+    // 2. H -> P -> S UpdateWarp (act + command) and MoveWarp are rejected for
+    //    BOTH shared warps (known only to P and known to both H & P).
+    for shared_id in [&w_only_p.id, &w_both.id] {
+        let act_err = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "act",
+            json!({"action": {"action": "update_warp", "warp": shared_id, "name": "Hijacked"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{act_err:#}").contains("not a personal warp"),
+            "act UpdateWarp on shared warp must fail on hub: {act_err:#}"
+        );
+        let cmd_err = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "command",
+            json!({
+                "command": {"id": format!("cmd-{shared_id}"), "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "update_warp", "warp": shared_id, "name": "Hijacked"},
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{cmd_err:#}").contains("not a personal warp"),
+            "command UpdateWarp on shared warp must fail on hub: {cmd_err:#}"
+        );
+        let move_err = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "act",
+            json!({"action": {"action": "move_warp", "warp": shared_id, "placement": "active"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{move_err:#}").contains("not a personal warp"),
+            "MoveWarp on shared warp must fail on hub: {move_err:#}"
+        );
+    }
+    assert!(
+        spy_forwarded.lock().is_empty(),
+        "P must never forward rejected warp actions to shared daemon S: {:?}",
+        spy_forwarded.lock()
+    );
+
+    // 3. Personal warp UpdateWarp succeeds cleanly.
+    let updated = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "act",
+        json!({"action": {"action": "update_warp", "warp": w_personal.id, "name": "Personal Renamed"}}),
+    )
+    .await?;
+    assert_eq!(updated["name"], json!("Personal Renamed"));
+
+    // 4. Personal warp MoveWarp succeeds, shifts placement order on P, and
+    //    filters the returned thread rows so shared-host S's thread never leaks.
+    let moved = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "act",
+        json!({"action": {"action": "move_warp", "warp": w_personal.id, "placement": "active"}}),
+    )
+    .await?;
+    let moved_ids: Vec<&str> = moved
+        .as_array()
+        .context("MoveWarp returns thread array")?
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(
+        moved_ids.contains(&p_tid.as_str()),
+        "MoveWarp reply must keep peer's own moved thread: {moved}"
+    );
+    assert!(
+        !moved_ids.contains(&shared_tid.as_str()),
+        "MoveWarp reply must strip shifted shared-host threads: {moved}"
+    );
     Ok(())
 }

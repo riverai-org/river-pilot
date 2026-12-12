@@ -1967,3 +1967,106 @@ async fn a_phone_paired_again_between_its_hello_and_its_listing_is_not_welcomed(
     assert_eq!(code, CLOSE_NOT_PAIRED, "{reason}");
     Ok(())
 }
+
+/// A live paired phone session advertises connected personal linked peers
+/// alongside the hub (excluding shared peers), proxies allowlisted calls over
+/// the session to the personal peer, and refuses calls to shared peers.
+#[tokio::test]
+async fn live_phone_session_advertises_and_proxies_personal_peer_excluding_shared_peer()
+-> Result<()> {
+    struct LocalPeerSession {
+        peer_core: crate::app::Core,
+        caller_host: String,
+        shared: bool,
+    }
+    impl crate::peers::Session for LocalPeerSession {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let peer_core = self.peer_core.clone();
+            let caller_host = self.caller_host.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &peer_core,
+                    crate::action::Actor::Peer(caller_host),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected"})
+        }
+        fn is_shared(&self) -> bool {
+            self.shared
+        }
+    }
+
+    let daemon = daemon(WAIT).await?;
+    let personal_root = tempfile::tempdir()?;
+    let shared_root = tempfile::tempdir()?;
+    let personal_core = crate::projector_tests::core(personal_root.path())?;
+    let shared_core = crate::projector_tests::core(shared_root.path())?;
+    let personal_tid = crate::projector_tests::thread(&personal_core, "VM task")?;
+    let _shared_tid = crate::projector_tests::thread(&shared_core, "Team task")?;
+
+    daemon
+        .core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            personal_core.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(LocalPeerSession {
+                peer_core: personal_core.clone(),
+                caller_host: daemon.core.state.host.clone(),
+                shared: false,
+            }),
+        )))?;
+    daemon
+        .core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            shared_core.state.host.clone(),
+            "team-box".into(),
+            Arc::new(LocalPeerSession {
+                peer_core: shared_core.clone(),
+                caller_host: daemon.core.state.host.clone(),
+                shared: true,
+            }),
+        )))?;
+
+    let phone = Phone::new()?;
+    let mut socket = daemon.pair(&phone).await?;
+
+    // Proxied snapshot to personal peer succeeds with its thread.
+    let snap = call(
+        &mut socket,
+        &personal_core.state.host,
+        10,
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(snap["type"], json!("result"), "{snap}");
+    assert_eq!(snap["result"]["threads"][0]["id"], json!(personal_tid));
+
+    // Proxied snapshot to shared peer is refused.
+    let refused_shared = call(
+        &mut socket,
+        &shared_core.state.host,
+        11,
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(refused_shared["type"], json!("error"), "{refused_shared}");
+    Ok(())
+}

@@ -524,7 +524,12 @@ impl Core {
             self.state.phone_feed.forward_sidebar(name, &payload);
         }
         match from {
-            Some(host) => self.events.emit_from(&host, name, payload),
+            Some(host) => {
+                if forward_phones {
+                    self.forward_proxied_peer_event(&host, name, &payload);
+                }
+                self.events.emit_from(&host, name, payload)
+            }
             None => {
                 if name == "river-pilot-event"
                     && let Some(object) = payload.as_object_mut()
@@ -538,6 +543,23 @@ impl Core {
                 }
                 if forward_phones {
                     self.state.phone_feed.forward(name, &payload);
+                    if name == "river-pilot-hosts" {
+                        self.state.phone_feed.send_hosts(self);
+                    } else if name == "river-pilot-warps" && !self.state.peers.is_shared() {
+                        for peer in self.state.peers.all() {
+                            if peer.host != self.state.host
+                                && peer.session.connected()
+                                && !peer.is_shared()
+                            {
+                                self.state.phone_feed.forward_for_host(
+                                    &peer.host,
+                                    name,
+                                    &payload,
+                                    |_| false,
+                                );
+                            }
+                        }
+                    }
                 }
                 let result = self.events.emit(name, payload.clone());
                 crate::modules::on_event(self, name, &payload);
@@ -561,8 +583,71 @@ impl Core {
             if name == "river-pilot-warps" {
                 self.state.phone_feed.forward(name, &payload);
             }
+            self.forward_proxied_peer_event(from, name, &payload);
         }
         self.events.emit_from(from, name, payload)
+    }
+
+    fn forward_proxied_peer_event(&self, from: &str, name: &str, payload: &Value) {
+        if crate::remote_control::is_proxied_personal_peer(self, from)
+            && self.proxied_peer_event_allowed(from, name, payload)
+        {
+            let owned_by_peer = |tid: &str| {
+                self.state
+                    .replicas
+                    .lock()
+                    .get(tid)
+                    .is_some_and(|owner| owner == from)
+            };
+            self.state
+                .phone_feed
+                .forward_for_host(from, name, payload, owned_by_peer);
+        }
+    }
+
+    /// Checks that a `river-pilot-event` arriving via `emit_from(from, ...)`
+    /// refers to a thread actually owned by `from` so foreign or unknown
+    /// thread events are never forwarded under `from`'s host tag.
+    fn proxied_peer_event_allowed(&self, from: &str, name: &str, payload: &Value) -> bool {
+        if name != "river-pilot-event" {
+            return true;
+        }
+        if let Some(thread_host) = payload["thread"]["host"].as_str() {
+            return thread_host == from;
+        }
+        let Some(tid) = payload["threadId"].as_str() else {
+            return false;
+        };
+        if self
+            .state
+            .replicas
+            .lock()
+            .get(tid)
+            .is_some_and(|owner| owner == from)
+        {
+            return true;
+        }
+        // `replica_delete_thread` removes both the stored row and the `replicas`
+        // entry *before* emitting a non-tombstone `threadDeleted` (e.g. when a
+        // peer withdraws a thread whose flags became unsupported). Forward the
+        // removal under `from` unless `tid` is locally known to belong to a
+        // different host.
+        if payload["kind"] == "threadDeleted" {
+            if self
+                .state
+                .replicas
+                .lock()
+                .get(tid)
+                .is_some_and(|owner| owner != from)
+            {
+                return false;
+            }
+            if let Ok(Some(thread)) = self.state.reader.lock().find_thread(tid) {
+                return thread.host == from;
+            }
+            return true;
+        }
+        false
     }
 
     /// The runtime that runs the core's background tasks; `core.runtime().spawn(...)`.

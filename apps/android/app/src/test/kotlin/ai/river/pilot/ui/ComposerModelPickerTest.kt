@@ -173,7 +173,6 @@ class ComposerModelPickerTest {
         var attachClicks = 0
         var stopClicks = 0
         var sendClicks = 0
-        var afterTurnClicks = 0
         compose.setContent {
             RiverPilotTheme(dark = true) {
                 ConversationComposer(
@@ -188,7 +187,6 @@ class ComposerModelPickerTest {
                     onStop = { stopClicks += 1 },
                     onAttach = { attachClicks += 1 },
                     canAttach = true,
-                    onSendAfterTurn = { afterTurnClicks += 1 },
                     modelLabel = "claude-opus-5 · xhigh",
                     canChooseModel = true,
                     onChooseModel = { modelClicks += 1 },
@@ -234,10 +232,6 @@ class ComposerModelPickerTest {
         assertEquals(1, modelClicks)
         assertEquals(1, stopClicks)
         assertEquals(1, sendClicks)
-
-        compose.onNodeWithTag("send").performTouchInput { longClick() }
-        compose.onNodeWithTag("send-menu-after-turn").assertIsDisplayed().performClick()
-        assertEquals(1, afterTurnClicks)
     }
 
     @Test

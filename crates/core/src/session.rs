@@ -2956,8 +2956,11 @@ pub(crate) async fn handle_in_with_session_policy(
     if matches!(request, Request::NextMessageDebug { .. }) && !crate::next_message::debug_served() {
         bail!("Unknown request: {}", request.name());
     }
-    if let Some((host, request)) = routed_to(core, request.clone())? {
+    if let Some((host, mut request)) = routed_to(core, request.clone())? {
         forwardable(&request)?;
+        if let Request::Act { action } = &mut request {
+            crate::action::steer_from_phone(&actor, action);
+        }
         // Prevent transitive peer-to-third-host forwarding and stop non-user
         // actors (or shared-daemon clients) from bypassing backend/document
         // authorization by targeting a linked peer. Phones (`RemoteControl`)

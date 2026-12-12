@@ -308,7 +308,7 @@ final class RiverPilotUITests: XCTestCase {
         composer.tap()
         composer.typeText("hello from the phone")
         app.buttons["send"].firstMatch.tap()
-        let steerCall = try waitForCall("act") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "send" }
+        let steerCall = try waitForCall("command") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "send" }
         let steerAction = try XCTUnwrap((steerCall["args"] as? [String: Any])?["action"] as? [String: Any])
         XCTAssertEqual(steerAction["prompt"] as? String, "hello from the phone")
         XCTAssertEqual(steerAction["id"] as? String, Self.ship)
@@ -359,7 +359,7 @@ final class RiverPilotUITests: XCTestCase {
         try post("events/5")
         send.tap()
 
-        _ = try waitForCall("act") {
+        _ = try waitForCall("command") {
             let action = ($0["args"] as? [String: Any])?["action"] as? [String: Any]
             return action?["action"] as? String == "send"
                 && action?["prompt"] as? String == "first mid-turn steer"
@@ -392,7 +392,7 @@ final class RiverPilotUITests: XCTestCase {
         second.typeText("second mid-turn steer")
         send.tap()
 
-        _ = try waitForCall("act") {
+        _ = try waitForCall("command") {
             let action = ($0["args"] as? [String: Any])?["action"] as? [String: Any]
             return action?["action"] as? String == "send"
                 && action?["prompt"] as? String == "second mid-turn steer"

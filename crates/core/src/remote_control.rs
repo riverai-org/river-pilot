@@ -4,13 +4,16 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use river_pilot_relay_protocol::{HostInfo, PROTOCOL};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{error, warn};
 
 use crate::{
-    action::Actor,
+    action::{Action, Actor},
     app::Core,
+    peers::Peer,
+    queue::Delivery,
     session::Request,
     store::{Store, rows},
 };
@@ -68,13 +71,13 @@ pub(crate) struct TranscriptArgs {
 
 #[derive(Deserialize)]
 pub(crate) struct ActArgs {
-    pub(crate) action: crate::action::Action,
+    pub(crate) action: Action,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct CommandArgs {
     pub(crate) command: crate::receipts::Command,
-    pub(crate) action: crate::action::Action,
+    pub(crate) action: Action,
 }
 
 #[derive(Deserialize)]
@@ -443,6 +446,221 @@ fn phone_capabilities() -> Value {
     json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true})
 }
 
+/// Capabilities advertised for a linked personal peer reached through this
+/// hub's phone proxy fallback. Derived from the peer's advertised link
+/// capabilities where relevant, with `steers`, `models`/`modelSettings`,
+/// `sidebarOrder`, `sync`/`turns`/`items`, `dashboard`, `documents`, and
+/// `newThreads` disabled on the proxy route.
+fn proxied_phone_capabilities(peer: &Peer) -> Value {
+    json!({
+        "questionBatches": true,
+        "questionDismiss": peer.runs(crate::link::DISMISS_QUESTION),
+        "models": false,
+        "sidebarOrder": false,
+        "dashboard": false,
+        "sync": false,
+        "turns": false,
+        "items": false,
+        "syncHead": false,
+        "commands": true,
+        "warpEdits": true,
+        "newThreads": false,
+        "modelSettings": false,
+        "needs": true,
+        "attachments": peer.runs(crate::link::ANSWER_ATTACHMENTS),
+        "steers": false,
+        "documents": false,
+    })
+}
+
+/// Hosts this daemon advertises to a paired phone: itself plus every connected
+/// **personal** linked peer (`peer.session.connected() && !peer.is_shared()`).
+/// A shared daemon never proxies peers, and a shared peer is never advertised
+/// or proxied.
+pub(crate) fn advertised_hosts(core: &Core, own: &HostInfo) -> Vec<HostInfo> {
+    let mut hosts = vec![own.clone()];
+    if core.state.peers.is_shared() {
+        return hosts;
+    }
+    let mut peers: Vec<HostInfo> = core
+        .state
+        .peers
+        .all()
+        .into_iter()
+        .filter(|peer| peer.host != own.id && peer.session.connected() && !peer.is_shared())
+        .map(|peer| HostInfo {
+            id: peer.host.clone(),
+            name: peer.name.clone(),
+            protocol: PROTOCOL,
+            version: core.state.version.clone(),
+        })
+        .collect();
+    peers.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    hosts.extend(peers);
+    hosts
+}
+
+/// Whether `host` is a connected personal linked peer that this hub proxies
+/// for paired phones.
+pub(crate) fn is_proxied_personal_peer(core: &Core, host: &str) -> bool {
+    !core.state.peers.is_shared()
+        && host != core.state.host
+        && core
+            .state
+            .peers
+            .get(host)
+            .is_some_and(|peer| peer.session.connected() && !peer.is_shared())
+}
+
+/// Whether a thread-scoped row (`items`, `queued`, `outstandingRequests`, etc.)
+/// belongs to a thread matching `is_owned`. Shared between
+/// `phone_snapshot_from_peer` and live `phone_feed::forward_for_host` filtering.
+pub(crate) fn row_owned_by(row: &Value, is_owned: impl Fn(&str) -> bool) -> bool {
+    row["threadId"].as_str().is_some_and(is_owned)
+}
+
+/// Whether a warp JSON object represents a personal warp (`sharedHost` absent/null).
+pub(crate) fn is_personal_warp(warp: &Value) -> bool {
+    warp["sharedHost"].is_null()
+}
+
+/// Filters nested thread-scoped arrays (`outstandingRequests`, `items`,
+/// `queued`) inside a forwarded `river-pilot-event` payload so rows belonging
+/// to other hosts (such as replicated shared-host requests emitted by
+/// `queue.rs`) never leak through a personal peer's proxied feed.
+pub(crate) fn filter_proxied_event(
+    name: &str,
+    payload: &Value,
+    is_owned: impl Fn(&str) -> bool,
+) -> Value {
+    let mut filtered = payload.clone();
+    if name == "river-pilot-event" {
+        if let Some(requests) = filtered
+            .get_mut("outstandingRequests")
+            .and_then(Value::as_array_mut)
+        {
+            requests.retain(|req| row_owned_by(req, &is_owned));
+        }
+        if filtered["kind"] != "compaction"
+            && let Some(items) = filtered.get_mut("items").and_then(Value::as_array_mut)
+        {
+            items.retain(|item| row_owned_by(item, &is_owned));
+        }
+        if let Some(queued) = filtered.get_mut("queued").and_then(Value::as_array_mut) {
+            queued.retain(|entry| row_owned_by(entry, &is_owned));
+        }
+    }
+    filtered
+}
+
+/// Shapes a privacy-filtered `Request::Snapshot` reply from a linked personal
+/// peer into the wire shape a phone expects using an explicit field allowlist,
+/// keeping only threads owned by `peer_host` (never transitive third-host
+/// threads) and omitting `sidebarThreads` so phones read live-updated `threads`.
+pub(crate) fn phone_snapshot_from_peer(
+    mut snapshot: Value,
+    peer_host: &str,
+    capabilities: Value,
+    args: SnapshotArgs,
+) -> Value {
+    crate::client_view::snapshot(&mut snapshot);
+    let open: HashSet<String> = ["items", "queued"]
+        .into_iter()
+        .flat_map(|key| snapshot[key].as_array().into_iter().flatten())
+        .filter_map(|row| row["threadId"].as_str().map(str::to_owned))
+        .collect();
+    let open_refs: HashSet<&str> = open.iter().map(String::as_str).collect();
+    let live_only = args.retired == Some(false);
+    let mut owned = HashSet::new();
+    let mut retired_titles = serde_json::Map::new();
+    for thread in snapshot["threads"].as_array().into_iter().flatten() {
+        let Some(id) = thread["id"]
+            .as_str()
+            .filter(|_| thread["host"] == peer_host)
+        else {
+            continue;
+        };
+        if live_only && title_only(thread, id, &open_refs) {
+            retired_titles.insert(id.to_owned(), thread["title"].clone());
+        } else {
+            owned.insert(id.to_owned());
+        }
+    }
+    let mut threads: Vec<Value> = snapshot["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["id"].as_str().is_some_and(|id| owned.contains(id)))
+        .cloned()
+        .collect();
+    for thread in &mut threads {
+        phone_thread(thread);
+    }
+    let filter_items = |key: &str| -> Vec<Value> {
+        let mut rows: Vec<Value> = snapshot[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row_owned_by(row, |id| owned.contains(id)))
+            .cloned()
+            .collect();
+        for entry in &mut rows {
+            phone_item_answer_fallback(entry);
+        }
+        rows
+    };
+    let items = filter_items("items");
+    let queued = filter_items("queued");
+    let filter_map = |key: &str| -> serde_json::Map<String, Value> {
+        snapshot
+            .get(key)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| owned.contains(id.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let repo_urls = filter_map("repoUrls");
+    let alerts = filter_map("alerts");
+    let inbox_pending = filter_map("inboxPending");
+    let outstanding_requests: Vec<Value> = snapshot
+        .get("outstandingRequests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|req| row_owned_by(req, |id| owned.contains(id)))
+        .cloned()
+        .collect();
+    let warps: Vec<Value> = snapshot
+        .get("warps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|warp| is_personal_warp(warp))
+        .cloned()
+        .collect();
+
+    let mut out = serde_json::Map::new();
+    out.insert("threads".into(), Value::Array(threads));
+    out.insert("items".into(), Value::Array(items));
+    out.insert("queued".into(), Value::Array(queued));
+    out.insert("alerts".into(), Value::Object(alerts));
+    out.insert("inboxPending".into(), Value::Object(inbox_pending));
+    out.insert(
+        "outstandingRequests".into(),
+        Value::Array(outstanding_requests),
+    );
+    out.insert("repoUrls".into(), Value::Object(repo_urls));
+    out.insert("warps".into(), Value::Array(warps));
+    if live_only {
+        out.insert("retired".into(), json!(false));
+        out.insert("retiredTitles".into(), Value::Object(retired_titles));
+    }
+    out.insert("capabilities".into(), capabilities);
+    Value::Object(out)
+}
+
 /// Fast, dedicated read-only snapshot for phones asking for `retired: false`:
 /// avoids running `closable_ids` and avoids deserializing retired read idle
 /// threads' JSON bodies while matching `phone_snapshot_via_startup` identically.
@@ -641,6 +859,238 @@ pub struct Sender {
     pub name: String,
 }
 
+/// Routes a phone RPC to this daemon when `host == own`, or proxies an
+/// explicitly allowlisted subset of calls over the existing host link to a
+/// connected **personal** peer (`!peer.session.is_shared()`). Every proxied
+/// call runs on the peer as `Actor::Peer`, keeping the central privacy filter
+/// in front of every read and action, and enforces `Actor::RemoteControl`
+/// action authorization on the hub before forwarding.
+pub(crate) async fn answer_for_host(
+    core: &Core,
+    own: &str,
+    host: &str,
+    call: &str,
+    args: Value,
+) -> Result<Value> {
+    if host == own {
+        return answer(core, call, args).await;
+    }
+    if core.state.peers.is_shared() {
+        bail!("This River Pilot is {own}; it does not serve host {host}");
+    }
+    let Some(peer) = core.state.peers.get(host) else {
+        bail!("This River Pilot is {own}; it does not serve host {host}");
+    };
+    if peer.is_shared() {
+        bail!("This River Pilot does not proxy phone calls to shared host {host}");
+    }
+    if !peer.session.connected() {
+        bail!("Linked host {host} is not connected");
+    }
+    answer_peer(core, &peer, call, args).await
+}
+
+/// Authorizes a proxied phone action as `Actor::RemoteControl`, rejects any
+/// thread locally known to belong to another host, rejects warp-targeted
+/// actions (`UpdateWarp`, `MoveWarp`) unless the hub's own store confirms the
+/// warp is a personal warp (`sharedHost == null`) so `H -> P -> S` cannot
+/// bypass shared-host exclusion, and unconditionally downgrades
+/// `Delivery::Steer` to `Delivery::Queue` because the remote peer executes
+/// proxied calls as `Actor::Peer` (where `action::run` does not apply the
+/// `Actor::RemoteControl` Stop-pause guard atomically).
+fn prepare_proxied_action(core: &Core, peer: &Peer, action: &mut Action) -> Result<()> {
+    crate::action::authorize(&Actor::RemoteControl, action)?;
+    if let Some(thread_id) = action.thread_id() {
+        let reader = core.state.reader.lock();
+        if let Some(thread) = reader.find_thread(thread_id)?
+            && thread.host != peer.host
+        {
+            bail!("Thread {thread_id} does not belong to host {}", peer.host);
+        }
+    }
+    match action {
+        Action::UpdateWarp { warp, .. } | Action::MoveWarp { warp, .. } => {
+            let reader = core.state.reader.lock();
+            match reader.warp(warp) {
+                Ok(found) if found.shared_host.is_none() => {}
+                _ => bail!("Warp {warp} is not a personal warp on host {}", peer.host),
+            }
+            if let Action::MoveWarp {
+                before: Some(before_id),
+                ..
+            } = action
+                && let Some(thread) = reader.find_thread(before_id)?
+                && thread.host != peer.host
+            {
+                bail!("Thread {before_id} does not belong to host {}", peer.host);
+            }
+        }
+        Action::Send { delivery, .. } if *delivery == crate::queue::Delivery::Steer => {
+            *delivery = crate::queue::Delivery::Queue;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn filter_proxied_action_reply(peer_host: &str, action: &Action, mut reply: Value) -> Value {
+    if matches!(action, Action::MoveWarp { .. })
+        && let Some(rows) = reply.as_array_mut()
+    {
+        rows.retain(|row| row["host"].as_str() == Some(peer_host));
+        for row in rows {
+            phone_thread(row);
+        }
+    }
+    reply
+}
+
+async fn answer_peer(core: &Core, peer: &Peer, call: &str, args: Value) -> Result<Value> {
+    match call {
+        "snapshot" => {
+            let args = serde_json::from_value::<Option<SnapshotArgs>>(args)?.unwrap_or_default();
+            let snapshot = peer.call(Request::Snapshot).await?;
+            Ok(phone_snapshot_from_peer(
+                snapshot,
+                &peer.host,
+                proxied_phone_capabilities(peer),
+                args,
+            ))
+        }
+        "transcript_page" => {
+            let TranscriptArgs { thread_id, before } = serde_json::from_value(args)?;
+            let mut page = peer
+                .call(Request::TranscriptPage {
+                    thread_id,
+                    before,
+                    allow_stale: false,
+                })
+                .await?;
+            for key in ["items", "related"] {
+                for item in page
+                    .get_mut(key)
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    phone_item_answer_fallback(item);
+                }
+            }
+            Ok(page)
+        }
+        "act" => {
+            let ActArgs { mut action } = serde_json::from_value(args)?;
+            prepare_proxied_action(core, peer, &mut action)?;
+            let reply = peer
+                .call(Request::Act {
+                    action: action.clone(),
+                })
+                .await?;
+            Ok(filter_proxied_action_reply(&peer.host, &action, reply))
+        }
+        "command" => {
+            let CommandArgs {
+                command,
+                mut action,
+            } = serde_json::from_value(args)?;
+            prepare_proxied_action(core, peer, &mut action)?;
+            command.fresh()?;
+            let reply = peer
+                .call(
+                    Request::Act {
+                        action: action.clone(),
+                    }
+                    .once(Some(command)),
+                )
+                .await?;
+            Ok(filter_proxied_action_reply(&peer.host, &action, reply))
+        }
+        "answer_question" => {
+            let AnswerArgs {
+                thread_id,
+                id,
+                answers,
+                answer,
+            } = serde_json::from_value(args)?;
+            let single_answer_client = answer.is_some();
+            let answers = match (answers, answer) {
+                (Some(answers), None) => answers,
+                (None, Some(answer)) => json!({id.clone(): answer}),
+                _ => bail!("Supply either answer for one question or answers for a question batch"),
+            };
+            let result = peer
+                .call(Request::Workflow {
+                    thread_id,
+                    operation: "answer_question".to_owned(),
+                    input: Some(json!({"id": id, "answers": answers})),
+                })
+                .await;
+            if single_answer_client {
+                result.context("Could not submit a single answer. For a question batch, reload or update the mobile client, or answer on the desktop")
+            } else {
+                result
+            }
+        }
+        "dismiss_question" => {
+            let DismissArgs { thread_id, id } = serde_json::from_value(args)?;
+            peer.call(Request::Workflow {
+                thread_id,
+                operation: "dismiss_question".to_owned(),
+                input: Some(json!({"id": id})),
+            })
+            .await
+        }
+        "needs" => {
+            let raw = peer.needs_human.lock().clone();
+            let needs: Vec<crate::needs_human::NeedsHuman> = raw
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    item.get("ownerHost")
+                        .and_then(Value::as_str)
+                        .is_none_or(|host| host == peer.host)
+                        && item
+                            .get("host")
+                            .and_then(Value::as_str)
+                            .is_none_or(|host| host == peer.host)
+                })
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect();
+            Ok(crate::mobile_needs::format_rows(&needs))
+        }
+        "read_image" => {
+            let ImageArgs { path, cwd } = serde_json::from_value(args)?;
+            peer.call(Request::ReadImage {
+                path,
+                cwd,
+                host: None,
+                known: None,
+            })
+            .await
+        }
+        "save_attachment" => {
+            let AttachmentArgs {
+                name,
+                media_type,
+                bytes_base64,
+            } = serde_json::from_value(args)?;
+            peer.call(Request::SaveAttachment {
+                name,
+                media_type,
+                host: None,
+                bytes: Vec::new(),
+                bytes_base64: Some(bytes_base64),
+            })
+            .await
+        }
+        other => bail!(
+            "Proxied phone call `{other}` is not supported for linked host {}",
+            peer.host
+        ),
+    }
+}
+
 pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
     match call {
         "snapshot" => {
@@ -779,12 +1229,13 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
                 // past a paused queue, so neither this call nor a retry of it
                 // (with counts read later) undoes a Stop since the thread
                 // appeared.
-                crate::queue::advance(core, &args.id, None, crate::queue::Delivery::Queue, pressed);
+                crate::queue::advance(core, &args.id, None, Delivery::Queue, pressed);
             } else if !first_message_sent(&core.state.store.lock(), &args)? {
                 // A thread an earlier River Pilot created without its first
                 // message: the phone's retry sends it now, as a Send.
                 let action = serde_json::from_value(json!({
                     "action": "send", "id": args.id, "request": args.request, "prompt": args.prompt,
+                    "delivery": Delivery::Steer,
                 }))?;
                 crate::session::handle_in(
                     core,

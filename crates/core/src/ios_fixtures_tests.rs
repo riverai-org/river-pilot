@@ -566,7 +566,7 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
         call(
             4,
             "act",
-            json!({"action": {"action":"send","id":SHIP,"request":"5d1a9c2e-0000-4000-8000-000000000005","prompt":"Add a settings screen","skills":[],"attachments":[],"delivery":"queue"}})
+            json!({"action": {"action":"send","id":SHIP,"request":"5d1a9c2e-0000-4000-8000-000000000005","prompt":"Add a settings screen","skills":[],"attachments":[],"delivery":"steer"}})
         ),
         call(5, "act", json!({"action": {"action":"stop","id":SHIP}})),
         call(

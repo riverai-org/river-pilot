@@ -199,8 +199,8 @@ struct ThreadView: View {
         let steering = queued.filter(\.isSteering)
         let afterTurn = queued.filter { !$0.isSteering }
         let pending = store.pending[key] ?? []
-        let pendingSteers = pending.filter { $0.delivery == .steer && $0.command == nil }
-        let pendingQueued = pending.filter { !($0.delivery == .steer && $0.command == nil) }
+        let sendingNow = pending.filter { $0.command == nil }
+        let outboxed = pending.filter { $0.command != nil }
         let titles = snapshot.titles
         let queuedIds = Set(queued.map(\.id))
         let entries = queuedIds.isEmpty ? transcript.shown : ArraySlice(transcript.shown.filter { entry in
@@ -289,7 +289,7 @@ struct ThreadView: View {
                             .accessibilityHint("Joins this turn")
                             .accessibilityIdentifier("steering-\(message.id)")
                     }
-                    ForEach(pendingSteers) { send in
+                    ForEach(sendingNow) { send in
                         pendingRow(send, host: host)
                     }
                     ForEach(afterTurn) { message in
@@ -297,7 +297,7 @@ struct ThreadView: View {
                             .accessibilityHint(message.isEditing ? "Being edited on another device" : "Goes after this turn")
                             .accessibilityIdentifier("queued-\(message.id)")
                     }
-                    ForEach(pendingQueued) { send in
+                    ForEach(outboxed) { send in
                         pendingRow(send, host: host)
                     }
                     if thread.status == .failed || thread.status == .disconnected {
@@ -499,11 +499,9 @@ struct ThreadView: View {
             if send.error != nil {
                 HStack(spacing: 14) {
                     Text("Not sent").fontWeight(.semibold).foregroundStyle(Theme.Palette.error)
-                    if send.command != nil || send.delivery == .steer {
-                        Button("Retry") { store.retry(key, id: send.id) }
-                            .disabled(send.command == nil && !(host.online || store.queuesSends(key)))
-                            .accessibilityIdentifier("retry-send")
-                    }
+                    Button("Retry") { store.retry(key, id: send.id) }
+                        .disabled(send.command == nil && !(host.online || store.queuesSends(key)))
+                        .accessibilityIdentifier("retry-send")
                     if send.command == nil {
                         Button("Restore") {
                             restoreDraft(send.item.text)
@@ -519,12 +517,12 @@ struct ThreadView: View {
         }
     }
 
-    private func sendMessage(delivery: Delivery) {
+    private func sendMessage() {
         guard let text = draft.takeForSend() else { return }
         composerFocused = false
         atBottom = true
         keeper.cancel()
-        store.send(host: key.host, threadId: key.thread, prompt: text, delivery: delivery)
+        store.send(host: key.host, threadId: key.thread, prompt: text)
     }
 
     private func clearDraftIfUnchanged(matchingTrimmed text: String) {
@@ -596,7 +594,7 @@ struct ThreadView: View {
                     answer(docked, question: question, text: current)
                     return
                 }
-                sendMessage(delivery: thread.sendDelivery)
+                sendMessage()
             } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 16, weight: .bold))
@@ -608,7 +606,7 @@ struct ThreadView: View {
             .disabled(!sendable)
             .accessibilityIdentifier("send")
             .accessibilityLabel(question == nil ? "Send" : "Answer")
-            .accessibilityHint(store.canSteer(key) ? "Joins the running turn" : "")
+            .accessibilityHint(thread.isRunning ? "Joins the running turn" : "")
         }
         .padding(5)
         .riverPilotGlass(RoundedRectangle(cornerRadius: 25, style: .continuous), interactive: true)

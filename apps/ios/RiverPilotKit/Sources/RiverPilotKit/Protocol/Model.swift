@@ -66,23 +66,6 @@ public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var isRunning: Bool { status.isBusy }
-
-    /// How Send delivers a message the computer takes now: into the running turn,
-    /// as Enter does on the desktop, which on an idle thread starts a turn. A thread
-    /// waiting on a question keeps the message until the question is answered.
-    ///
-    /// The store sends a steer once, to a host that takes one safely
-    /// (`Capabilities.steers`), and never keeps one to send later; any other message
-    /// waits for the turn (`ThreadStore.send`).
-    public var sendDelivery: Delivery { status == .waiting ? .queue : .steer }
-}
-
-/// How a message reaches a thread that is working (`Delivery` in `core/src/queue.rs`).
-public enum Delivery: String, Codable, Hashable, Sendable {
-    /// Waits for the running turn to end, then starts the next one.
-    case queue
-    /// Joins the running turn at its next model call; on an idle thread it starts a turn.
-    case steer
 }
 
 /// Workspace setup, or a fork's history copy, still in progress.
@@ -334,12 +317,6 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var warpEdits: Bool?
     /// The host starts a thread the phone asks for (`create_thread`).
     public var newThreads: Bool?
-    /// The host takes a steer from a phone safely. One that reaches a thread a
-    /// Stop is still ending waits for the turn there and leaves that Stop's pause
-    /// alone, and one that reaches a thread with an open question leaves the
-    /// question open. A host without this may lift the pause or skip the question,
-    /// whatever the phone last saw of the thread, so the phone sends that host no steer.
-    public var steers: Bool?
     /// The host serves `plans`, `plan` and `read_brief`.
     public var documents: Bool?
 }
@@ -446,7 +423,9 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
 
 /// The `act` actions `Actor::RemoteControl` may run, as the host parses them.
 public enum Action: Sendable, Equatable {
-    case send(threadId: String, request: String, prompt: String, delivery: Delivery = .queue)
+    /// Always a steer: it joins the running turn at its next model call, and on an
+    /// idle thread it starts one. The app has no other delivery.
+    case send(threadId: String, request: String, prompt: String)
     case stop(threadId: String)
     case approve(threadId: String, request: String, allow: Bool)
     case setUnread(threadId: String, unread: Bool)
@@ -456,12 +435,21 @@ public enum Action: Sendable, Equatable {
     case moveWarp(warp: String, placement: Placement, before: String?)
     case renameWarp(warp: String, name: String)
 
+    /// An outbox command an earlier build sent as `queue`, sent again as it
+    /// went then (`PendingSend.sentAsQueue`). No new send is ever built this way.
+    static func legacyQueuedSend(threadId: String, request: String, prompt: String) -> JSONValue {
+        [
+            "action": "send", "id": .string(threadId), "request": .string(request), "prompt": .string(prompt),
+            "skills": [], "attachments": [], "delivery": "queue",
+        ]
+    }
+
     public var json: JSONValue {
         switch self {
-        case .send(let threadId, let request, let prompt, let delivery):
+        case .send(let threadId, let request, let prompt):
             return [
                 "action": "send", "id": .string(threadId), "request": .string(request), "prompt": .string(prompt),
-                "skills": [], "attachments": [], "delivery": .string(delivery.rawValue),
+                "skills": [], "attachments": [], "delivery": "steer",
             ]
         case .stop(let threadId):
             return ["action": "stop", "id": .string(threadId)]

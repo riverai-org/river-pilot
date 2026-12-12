@@ -13,7 +13,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::error;
 
-use crate::{action::Actor, app::Core, session::Request, store::Store};
+use crate::{
+    action::{Action, Actor},
+    app::Core,
+    queue::Delivery,
+    session::Request,
+    store::Store,
+};
 
 /// How long a receipt answers repeats.
 const KEPT_FOR: &str = "-7 days";
@@ -70,19 +76,47 @@ pub(crate) struct Named {
     name: String,
     /// The SHA-256 of the request, so an id answers for one request only.
     digest: String,
+    /// The digests of the same `send` with each other delivery. A phone app
+    /// that updates while a command waits in its outbox sends it again with
+    /// the delivery the new build writes, and it is still the same request.
+    other_deliveries: Vec<String>,
     /// `Request::replay_safe`: a command cut short may run again.
     replay_safe: bool,
 }
 
 impl Named {
     pub(crate) fn of(request: &Request) -> Result<Self> {
-        let written = serde_json::to_vec(&sorted(serde_json::to_value(request)?))?;
+        let mut other_deliveries = Vec::new();
+        if let Request::Act {
+            action: Action::Send { delivery, .. },
+        } = request
+        {
+            for other in [Delivery::Queue, Delivery::Steer, Delivery::Now] {
+                if other == *delivery {
+                    continue;
+                }
+                let mut request = request.clone();
+                if let Request::Act {
+                    action: Action::Send { delivery, .. },
+                } = &mut request
+                {
+                    *delivery = other;
+                }
+                other_deliveries.push(digest(&request)?);
+            }
+        }
         Ok(Self {
             name: request.label(),
-            digest: hex::encode(Sha256::digest(written)),
+            digest: digest(request)?,
+            other_deliveries,
             replay_safe: request.replay_safe(),
         })
     }
+}
+
+fn digest(request: &Request) -> Result<String> {
+    let written = serde_json::to_vec(&sorted(serde_json::to_value(request)?))?;
+    Ok(hex::encode(Sha256::digest(written)))
 }
 
 /// `value` with the keys of every object in order: a request holds maps
@@ -145,6 +179,7 @@ fn take(
     let Named {
         name,
         digest,
+        other_deliveries,
         replay_safe,
     } = named;
     ensure!(name.len() <= NAME, "a command names a known action");
@@ -165,7 +200,7 @@ fn take(
         [command],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if was != *digest {
+    if was != *digest && !other_deliveries.contains(&was) {
         bail!("command {command} already named another request");
     }
     Ok(Some(match state.as_str() {

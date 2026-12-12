@@ -3,6 +3,7 @@
 # ruby apps/ios/fastlane/test/testflight_groups_test.rb
 require "minitest/autorun"
 require "stringio"
+require "tempfile"
 require_relative "../lib/testflight_groups"
 
 class TestFlightGroupsTest < Minitest::Test
@@ -181,5 +182,24 @@ class TestFlightGroupsTest < Minitest::Test
     decoded = io.string.sub(/\A::add-mask::/, "").chomp.gsub("%0A", "\n").gsub("%0D", "\r").gsub("%25", "%")
     assert_equal "QA %25 cohort", decoded
     assert_equal "a%2525%0Db%0Ac", RiverPilotTestFlight.escape_workflow_command_data("a%25\rb\nc")
+  end
+
+  def test_app_store_identifier_reads_xcconfig_and_rejects_invalid_values
+    Tempfile.create(["AppStore", ".xcconfig"]) do |file|
+      file.write("// comment\nPRODUCT_BUNDLE_IDENTIFIER = com.example.store\n")
+      file.flush
+      assert_equal "com.example.store", RiverPilotTestFlight.app_store_identifier(file.path)
+    end
+    Tempfile.create(["Empty", ".xcconfig"]) do |file|
+      file.write("// no bundle id\n")
+      file.flush
+      assert_raises(RiverPilotTestFlight::Error) { RiverPilotTestFlight.app_store_identifier(file.path) }
+    end
+    Tempfile.create(["Invalid", ".xcconfig"]) do |file|
+      file.write("PRODUCT_BUNDLE_IDENTIFIER = bad id\n")
+      file.flush
+      assert_raises(RiverPilotTestFlight::Error) { RiverPilotTestFlight.app_store_identifier(file.path) }
+    end
+    assert_match(/\A[a-z0-9.-]+\z/, RiverPilotTestFlight.app_store_identifier)
   end
 end

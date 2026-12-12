@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
 # Checks the match repository's secrets without building, signing or
-# publishing: decrypts the App Store profile for ai.river.pilot and the
+# publishing: decrypts the App Store profile for the bundle ID in
+# AppStore.xcconfig and the
 # distribution certificates in a checkout of the match repository with the
 # match passphrase (MATCH_PASSWORD), in memory, with fastlane's own
 # decryption, and checks that each is what it should be. Prints file names,
@@ -14,8 +15,9 @@
 
 require "match"
 require "openssl"
+require_relative "../fastlane/lib/testflight_groups"
 
-APP_IDENTIFIER = "ai.river.pilot"
+APP_IDENTIFIER = RiverPilotTestFlight.app_store_identifier
 
 checkout = ARGV.fetch(0) { abort("usage: check-match-secrets.rb <match repository checkout>") }
 password = ENV.fetch("MATCH_PASSWORD", "")

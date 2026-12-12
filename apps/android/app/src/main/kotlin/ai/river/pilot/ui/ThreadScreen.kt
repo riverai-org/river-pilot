@@ -920,7 +920,6 @@ private fun ColumnScope.Conversation(
             )
         }
     }
-    val canSteerRunning = single == null && thread.isRunning && sendable && online && snapshot.capabilities?.steers == true && pending.none { it.commandId != null }
     val canShowModel = single == null && snapshot.capabilities?.modelSettings == true && host.hasRow(key.thread)
     val defaultModelLabel = stringResource(R.string.conversation_model_default)
     val modelLabel = remember(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel) {
@@ -948,7 +947,6 @@ private fun ColumnScope.Conversation(
         },
         // The file goes to the computer when it is picked, so there must be one to take it.
         onAttach = attacher.attach.takeIf { canAttach }, canAttach = draftState.ready && online && !attacher.busy,
-        onSendAfterTurn = { sendMessage(Delivery.Queue) }.takeIf { canSteerRunning },
         modelLabel = modelLabel.takeIf { canShowModel },
         canChooseModel = online,
         onChooseModel = {
@@ -957,20 +955,6 @@ private fun ColumnScope.Conversation(
         }.takeIf { canShowModel },
         keepExpanded = choosingModel,
     )
-    // Send joins a running turn, as Enter does on the desktop. The other choice is offered while it
-    // applies: a message for a computer out of reach or one that takes no steer from a phone, or behind
-    // a message still waiting to be confirmed, waits for the turn whichever is tapped.
-    if (canSteerRunning) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                stringResource(R.string.conversation_steer_hint),
-                Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            TextButton(modifier = Modifier.testTag("send-after-turn"), onClick = { sendMessage(Delivery.Queue) }) { Text(stringResource(R.string.conversation_queue_for_turn)) }
-        }
-    }
 }
 
 @Composable

@@ -64,7 +64,7 @@ import org.robolectric.shadows.ShadowLooper
 class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     @Test
     fun savedComposerSurvivesAnOutboxWriteFailureAndRetriesOnceAfterRecreation() {
-        connect(commands = true)
+        connect(commands = true, steers = false)
         val url = relay.url
         val app = RuntimeEnvironment.getApplication() as Application
         val key = ThreadKey(host.id, host.runningThread)
@@ -89,14 +89,14 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         folder.mkdirs()
         val blocked = File(folder, "outbox.json.tmp")
         assertTrue(blocked.mkdir())
-        compose.onNodeWithTag("send-after-turn").performClick()
+        compose.onNodeWithTag("send").performClick()
         compose.waitUntil(10_000) {
             ShadowLooper.idleMainLooper()
             model.store.error.value != null && model.store.pending.value[key].isNullOrEmpty()
         }
         field.assertTextContains(prompt)
         assertTrue(host.sends.isEmpty())
-        recreateModel(MobileFixtureHost(true, null, commands = true))
+        recreateModel(MobileFixtureHost(true, null, commands = true, steers = false))
         compose.waitUntil(10_000) {
             ShadowLooper.idleMainLooper()
             model.store.host(key.host)?.hasCurrentSnapshot == true && model.messageDraft(key).ready
@@ -104,7 +104,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         field.assertTextContains(prompt)
         assertEquals(request, model.messageDraft(key).requestId)
         assertTrue(blocked.delete())
-        compose.onNodeWithTag("send-after-turn").performClick()
+        compose.onNodeWithTag("send").performClick()
         compose.waitUntil(10_000) {
             ShadowLooper.idleMainLooper()
             host.sends.size == 1 &&
@@ -423,25 +423,13 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun sendJoinsTheRunningTurnAndCanWaitForItInstead() {
+    fun sendJoinsTheRunningTurn() {
         connect()
         open(host.runningThread)
-        compose.onNodeWithTag("send-after-turn").assertDoesNotExist()
         compose.onNodeWithTag("composer").performTextInput("Use the staging key")
-        compose.onNodeWithTag("send-after-turn").assertIsDisplayed()
         compose.onNodeWithTag("send").performClick()
         settled { host.sends.size == 1 }
         assertEquals("steer", text(host.actions.first { text(it, "action") == "send" }, "delivery"))
-
-        compose.onNodeWithTag("composer").performTextInput("Then open the PR")
-        compose.onNodeWithTag("send-after-turn").performClick()
-        settled { host.sends.size == 2 }
-        val later = host.actions.last { text(it, "action") == "send" }
-        assertEquals(
-            "queue" to "Then open the PR",
-            text(later, "delivery") to text(later, "prompt"),
-        )
-        compose.onNodeWithTag("send-after-turn").assertDoesNotExist()
     }
 
     @Test

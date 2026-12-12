@@ -741,6 +741,18 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
 }
 
 /// Refuses `action` when `actor` may not take it.
+/// A phone's `send` always steers: the phone apps have no queue, and a build
+/// that asks for `queue`, or names no delivery, steers as well. Applied after
+/// a command's receipt is matched, which holds the request as the phone sent
+/// it.
+pub(crate) fn steer_from_phone(actor: &Actor, action: &mut Action) {
+    if matches!(actor, Actor::RemoteControl)
+        && let Action::Send { delivery, .. } = action
+    {
+        *delivery = Delivery::Steer;
+    }
+}
+
 pub fn authorize(actor: &Actor, action: &Action) -> Result<()> {
     if permitted(actor, action) {
         return Ok(());
@@ -831,23 +843,7 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             }
             bail!("Thread {id} no longer exists");
         }
-        // A steer from a phone was sent before the phone could know of a
-        // Stop that has paused this thread and is still ending its turn. A
-        // steer typed here after that Stop is the user's word and lifts the
-        // pause (`queue::deliver`); this one is not, so it is taken as every
-        // phone send was before steering: it waits for the turn and leaves
-        // the pause alone. Decided in this hold of the lock: a Stop that
-        // comes after it raises the counts just read, and `queue::submit`
-        // then leaves that Stop's pause alone too.
-        if matches!(actor, Actor::RemoteControl)
-            && let Action::Send { id, delivery, .. } = &mut action
-            && *delivery == Delivery::Steer
-            && let Some(thread) = store.find_thread(id)?
-            && thread.status.busy()
-            && thread.queue_paused
-        {
-            *delivery = Delivery::Queue;
-        }
+        steer_from_phone(&actor, &mut action);
         // A memory operation's text is the memory store's, redacted and
         // purgeable there; the log keeps only what was done.
         let mut logged = match &action {

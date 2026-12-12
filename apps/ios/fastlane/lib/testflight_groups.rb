@@ -137,4 +137,16 @@ module RiverPilotTestFlight
     subject = subject.to_s.strip
     subject.empty? ? text : "#{text}: #{subject}"
   end
+
+  # Reads PRODUCT_BUNDLE_IDENTIFIER from AppStore.xcconfig, the single source of
+  # truth shared by the Release Xcode configuration and the release scripts.
+  def app_store_identifier(path = File.expand_path("../../AppStore.xcconfig", __dir__))
+    line = File.readlines(path, chomp: true).find { |entry| entry.match?(/\A\s*PRODUCT_BUNDLE_IDENTIFIER\s*=/) }
+    value = line&.split("=", 2)&.last&.strip
+    if value.nil? || value.empty? || !value.match?(/\A[A-Za-z0-9.-]+\z/)
+      raise Error, "Missing or invalid PRODUCT_BUNDLE_IDENTIFIER in #{path}"
+    end
+
+    value
+  end
 end

@@ -1094,6 +1094,53 @@ export interface ProviderLimitsList {
   transient?: Record<string, number>;
 }
 
+export interface BillingPlanView {
+  planId: string;
+  displayName: string;
+  priceKind: string;
+  unitAmountCents?: number | null;
+  billingInterval?: string | null;
+  products?: string[];
+  includedCreditsMicroUsd: number;
+  allowPaygOverage: boolean;
+  checkoutEnabled: boolean;
+}
+export interface BillingSubscriptionView {
+  id: string;
+  planId: string;
+  rail: string;
+  status: string;
+  currentPeriodEndMs?: number | null;
+  cancelAtPeriodEnd: boolean;
+}
+export interface BillingCreditSummary {
+  balanceMicroUsd: number;
+  overagePaused: boolean;
+}
+export interface ProviderBillingSnapshot {
+  account: string;
+  name: string;
+  signIn: number;
+  checkoutEnabled: boolean;
+  paygEligible: boolean;
+  minTopupUsd: number;
+  plan?: BillingPlanView | null;
+  subscription?: BillingSubscriptionView | null;
+  credits: BillingCreditSummary;
+  availablePlans?: BillingPlanView[];
+  canCheckoutSubscription: boolean;
+  canCheckoutTopup: boolean;
+  canOpenPortal: boolean;
+}
+export interface ProviderBillingList {
+  accounts: string[];
+  billing: ProviderBillingSnapshot[];
+  transient?: Record<string, number>;
+}
+export interface BillingRedirectView {
+  url: string;
+}
+
 /** Billing rail governing how a pay-as-you-go provider wallet is funded. */
 export type ProviderWalletBillingRail =
   'stripe' | 'aws_marketplace' | 'postpaid' | 'unconfigured' | 'unknown';
@@ -1341,6 +1388,15 @@ export interface ProviderPreset {
   limits?: { url: string };
   /** Pay-as-you-go wallet endpoints declared by a sign-in preset, when supported. */
   wallet?: { url: string; checkoutUrl?: string; savedCardUrl?: string };
+  /** Account plan and self-serve billing endpoints declared by a sign-in preset, when supported. */
+  billing?: {
+    accountUrl: string;
+    plansUrl?: string;
+    checkoutSubscriptionUrl?: string;
+    checkoutTopupUrl?: string;
+    portalUrl?: string;
+    product?: string;
+  };
   providers: ProviderConfig[];
 }
 

@@ -313,3 +313,323 @@ async fn sidebar_updates_attach_remembered_host_names_and_omit_raw_host_ids() ->
     assert!(by_id["t2"]["thread"].get("hostName").is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn direct_phone_feed_forwards_personal_peer_events_and_hosts_updates_without_leaking_to_subscribe()
+-> Result<()> {
+    struct NoopSession(bool);
+    impl crate::peers::Session for NoopSession {
+        fn request(
+            &self,
+            _request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected"})
+        }
+        fn is_shared(&self) -> bool {
+            self.0
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let feed = Arc::new(Feed::new());
+    let own = river_pilot_relay_protocol::HostInfo {
+        id: core.state.host.clone(),
+        name: "Laptop".into(),
+        protocol: river_pilot_relay_protocol::PROTOCOL,
+        version: core.state.version.clone(),
+    };
+
+    let (relay_tx, mut relay_rx) = mpsc::channel(16);
+    let relay_sub = feed.subscribe(&core.state.store.lock(), relay_tx, own.id.clone())?;
+    relay_sub.watch(true);
+
+    let (direct_tx, mut direct_rx) = mpsc::channel(16);
+    let initial = crate::remote_control::advertised_hosts(&core, &own);
+    let direct_sub =
+        feed.subscribe_with_peers(&core.state.store.lock(), direct_tx, own.clone(), initial)?;
+    direct_sub.watch(true);
+
+    // Register a personal peer and a shared peer, then notify hosts changed.
+    core.state.peers.register(Arc::new(crate::peers::Peer::new(
+        "peer-personal".into(),
+        "dev-vm".into(),
+        Arc::new(NoopSession(false)),
+    )))?;
+    core.state.peers.register(Arc::new(crate::peers::Peer::new(
+        "peer-shared".into(),
+        "team-vm".into(),
+        Arc::new(NoopSession(true)),
+    )))?;
+    feed.send_hosts(&core);
+    // Second identical send_hosts must be deduplicated.
+    feed.send_hosts(&core);
+
+    let sent = frames(&mut direct_rx)?;
+    assert_eq!(
+        sent.len(),
+        1,
+        "exactly one deduplicated Hosts update: {sent:?}"
+    );
+    assert_eq!(sent[0]["type"], json!("hosts"));
+    let host_ids: Vec<&str> = sent[0]["hosts"]
+        .as_array()
+        .context("hosts array")?
+        .iter()
+        .filter_map(|h| h["id"].as_str())
+        .collect();
+    assert_eq!(host_ids, vec![core.state.host.as_str(), "peer-personal"]);
+    assert!(
+        frames(&mut relay_rx)?.is_empty(),
+        "Feed::subscribe callers must never receive proxy Hosts frames"
+    );
+
+    // Forward a personal peer status event + a third-host thread event (which must be dropped).
+    feed.forward_for_host(
+        "peer-personal",
+        "river-pilot-event",
+        &json!({"kind": "status", "threadId": "t1", "status": "running"}),
+        |id| id == "t1",
+    );
+    feed.forward_for_host(
+        "peer-personal",
+        "river-pilot-event",
+        &json!({"kind": "thread", "threadId": "t-foreign", "thread": {"id": "t-foreign", "host": "third-host", "title": "Foreign"}}),
+        |id| id == "t1",
+    );
+    // Hub-merged river-pilot-warps forwards ONLY personal warps (stripping sharedHost entries).
+    feed.forward_for_host(
+        "peer-personal",
+        "river-pilot-warps",
+        &json!([
+            {"id": "w-personal", "name": "Personal", "color": 0},
+            {"id": "w-shared", "name": "Team", "color": 1, "sharedHost": "team-vm"}
+        ]),
+        |_| false,
+    );
+    feed.forward_for_host(
+        "peer-personal",
+        "river-pilot-needs-human",
+        &json!([]),
+        |_| false,
+    );
+
+    let events = frames(&mut direct_rx)?;
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0]["host"], json!("peer-personal"));
+    assert_eq!(events[0]["event"], json!("river-pilot-event"));
+    assert_eq!(events[1]["host"], json!("peer-personal"));
+    assert_eq!(events[1]["event"], json!("river-pilot-warps"));
+    assert_eq!(
+        events[1]["payload"],
+        json!([{"id": "w-personal", "name": "Personal", "color": 0}])
+    );
+    assert_eq!(events[2]["host"], json!("peer-personal"));
+    assert_eq!(events[2]["event"], json!(crate::phone_feed::NEEDS_CHANGED));
+    assert!(
+        frames(&mut relay_rx)?.is_empty(),
+        "Feed::subscribe callers must never receive foreign-host proxy events"
+    );
+    Ok(())
+}
+
+/// Proves the `app.rs` wiring for hub-proxied personal peers: `Core::emit`
+/// pushes dynamic `Hosts` and filtered personal `river-pilot-warps`;
+/// `Core::emit_from` forwards owned peer events (including retry state and
+/// post-deletion `threadDeleted` withdrawals) while dropping foreign-owned
+/// threads and shared-host warps.
+#[tokio::test]
+async fn app_emit_wiring_forwards_hosts_owned_events_warps_and_withdrawals() -> Result<()> {
+    struct NoopSession;
+    impl crate::peers::Session for NoopSession {
+        fn request(
+            &self,
+            _request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected"})
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    let hub_root = tempfile::tempdir()?;
+    let hub = core(hub_root.path())?;
+    crate::phones::own_core_for_test(&hub);
+    let peer_host = "peer-personal-vm".to_owned();
+    let tid = "vm-thread-1".to_owned();
+    let foreign_tid = "foreign-thread-1".to_owned();
+    hub.state
+        .replicas
+        .lock()
+        .insert(tid.clone(), peer_host.clone());
+    hub.state
+        .replicas
+        .lock()
+        .insert(foreign_tid.clone(), "other-host".into());
+
+    let own = river_pilot_relay_protocol::HostInfo {
+        id: hub.state.host.clone(),
+        name: "Laptop".into(),
+        protocol: river_pilot_relay_protocol::PROTOCOL,
+        version: hub.state.version.clone(),
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    let initial = crate::remote_control::advertised_hosts(&hub, &own);
+    let sub =
+        hub.state
+            .phone_feed
+            .subscribe_with_peers(&hub.state.store.lock(), tx, own, initial)?;
+    sub.watch(true);
+
+    // Register peer and emit `river-pilot-hosts` through `Core::emit` -> dynamic `Hosts`.
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_host.clone(),
+        "dev-vm".into(),
+        Arc::new(NoopSession),
+    )))?;
+    hub.emit("river-pilot-hosts", json!([]))?;
+    let host_frames = frames(&mut rx)?;
+    assert!(
+        host_frames.iter().any(|f| {
+            f["type"] == "hosts"
+                && f["hosts"]
+                    .as_array()
+                    .is_some_and(|hs| hs.iter().any(|h| h["id"] == peer_host))
+        }),
+        "Core::emit(\"river-pilot-hosts\") must push updated Hosts frame: {host_frames:?}"
+    );
+
+    // Core::emit("river-pilot-warps") forwards personal warps (stripping sharedHost) to personal peers.
+    hub.emit(
+        "river-pilot-warps",
+        json!([
+            {"id": "w-own", "name": "Dev", "color": 0},
+            {"id": "w-team", "name": "Team", "color": 2, "sharedHost": "team-box"}
+        ]),
+    )?;
+    let hub_routed = frames(&mut rx)?;
+    let peer_warps: Vec<&Value> = hub_routed
+        .iter()
+        .filter(|f| f["host"] == peer_host && f["event"] == "river-pilot-warps")
+        .collect();
+    assert_eq!(peer_warps.len(), 1, "{hub_routed:?}");
+    assert_eq!(
+        peer_warps[0]["payload"],
+        json!([{"id": "w-own", "name": "Dev", "color": 0}])
+    );
+
+    // Core::emit_from forwards owned thread status + retry transitions, drops foreign thread status.
+    hub.emit_from(
+        &peer_host,
+        "river-pilot-event",
+        json!({"kind": "status", "threadId": tid, "status": "running"}),
+    )?;
+    hub.emit_from(
+        &peer_host,
+        "river-pilot-event",
+        json!({"kind": "retry", "threadId": tid, "retry": {"attempt": 1}, "discarded": []}),
+    )?;
+    // Queue event carrying nested `outstandingRequests`, `queued`, and `items`
+    // with foreign/shared-host entries must strip all non-peer rows before
+    // reaching phones.
+    hub.emit_from(
+        &peer_host,
+        "river-pilot-event",
+        json!({
+            "kind": "queue",
+            "threadId": tid,
+            "queued": [
+                {"id": "q-own", "threadId": tid, "prompt": "own queued"},
+                {"id": "q-foreign", "threadId": foreign_tid, "prompt": "secret queued"},
+            ],
+            "outstandingRequests": [
+                {"id": "req-own", "callerId": tid, "threadId": tid, "state": "active", "summary": "own req"},
+                {"id": "req-shared", "callerId": foreign_tid, "threadId": foreign_tid, "state": "active", "summary": "secret team prompt"},
+            ],
+        }),
+    )?;
+    hub.emit_from(
+        &peer_host,
+        "river-pilot-event",
+        json!({
+            "kind": "status",
+            "threadId": tid,
+            "status": "idle",
+            "items": [
+                {"id": "i-own", "threadId": tid, "kind": "assistant", "state": "complete", "text": "done"},
+                {"id": "i-foreign", "threadId": foreign_tid, "kind": "assistant", "state": "complete", "text": "secret item"},
+            ],
+        }),
+    )?;
+    hub.emit_from(
+        &peer_host,
+        "river-pilot-event",
+        json!({"kind": "status", "threadId": foreign_tid, "status": "running"}),
+    )?;
+    let routed = frames(&mut rx)?;
+    let peer_events: Vec<&Value> = routed.iter().filter(|f| f["host"] == peer_host).collect();
+    assert_eq!(peer_events.len(), 4, "{peer_events:?}");
+    assert_eq!(peer_events[0]["payload"]["kind"], json!("status"));
+    assert_eq!(peer_events[1]["payload"]["kind"], json!("retry"));
+    assert_eq!(peer_events[1]["payload"]["retry"]["attempt"], json!(1));
+    assert_eq!(peer_events[2]["payload"]["kind"], json!("queue"));
+    assert_eq!(
+        peer_events[2]["payload"]["outstandingRequests"],
+        json!([{"id": "req-own", "callerId": tid, "threadId": tid, "state": "active", "summary": "own req"}]),
+        "foreign outstandingRequests must be stripped from proxied queue events"
+    );
+    assert_eq!(
+        peer_events[2]["payload"]["queued"],
+        json!([{"id": "q-own", "threadId": tid, "prompt": "own queued"}]),
+        "foreign queued rows must be stripped from proxied queue events"
+    );
+    assert_eq!(
+        peer_events[3]["payload"]["items"],
+        json!([{"id": "i-own", "threadId": tid, "kind": "assistant", "state": "complete", "text": "done"}]),
+        "foreign nested items must be stripped from proxied status events"
+    );
+
+    // Withdrawal (`replica_delete_thread` removes BOTH stored row and `replicas`
+    // entry before emitting non-tombstone `threadDeleted`) still reaches the
+    // phone under `peer_host`, while foreign `threadDeleted` stays blocked.
+    hub.state.replicas.lock().remove(&tid);
+    hub.emit_from(
+        &peer_host,
+        "river-pilot-event",
+        json!({"kind": "threadDeleted", "threadId": tid, "deleted": true}),
+    )?;
+    hub.emit_from(
+        &peer_host,
+        "river-pilot-event",
+        json!({"kind": "threadDeleted", "threadId": foreign_tid, "deleted": true}),
+    )?;
+    let deletion_frames = frames(&mut rx)?;
+    assert!(
+        deletion_frames.iter().any(|v| {
+            v["host"] == peer_host
+                && v["payload"]["kind"] == "threadDeleted"
+                && v["payload"]["threadId"] == tid
+        }),
+        "withdrawn threadDeleted must reach phone after replicas removal: {deletion_frames:?}"
+    );
+    assert!(
+        deletion_frames
+            .iter()
+            .all(|v| v["payload"]["threadId"] != foreign_tid),
+        "foreign threadDeleted must remain blocked"
+    );
+    Ok(())
+}

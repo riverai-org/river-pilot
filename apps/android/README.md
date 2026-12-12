@@ -30,21 +30,11 @@ appears above the composer. When that request has a single question, the compose
 ## What a thread offers
 
 - **Send joins the running turn.** A message sent while the thread works
-  reaches the agent at its next model call, as Enter does on the desktop.
-  **Send after the turn**, under the message box while a turn runs, holds the
-  message until the turn ends. Send joins the turn only on a computer that
-  takes a steer from a phone safely; on an older one every message waits for
-  the turn, as before. A message that joins the turn is sent once: if the
-  computer does not confirm it, it shows as not sent with Retry, and the phone
-  never sends it again on its own. A message the phone keeps to deliver later
-  always waits for the turn: one for a computer it cannot reach, and one sent
-  behind a message the computer has not confirmed yet. It may arrive hours
-  later, after a Stop the phone never saw, and joining the turn would undo that
-  Stop. Like any message, it still starts an idle thread when it arrives. One
-  sent to a thread that waits on a question also waits: on an older computer,
-  joining the turn would skip the question. And if a message that joins the
-  turn crosses a Stop on its way, reaching the computer while the stopped turn
-  is still ending, the computer keeps it queued behind that Stop.
+  reaches the agent at its next model call, as Enter does on the desktop, and
+  on an idle thread it starts a turn. The computer steers every message a phone
+  sends, whatever delivery the phone asks for, including one the phone kept to
+  deliver later. A message sent in one call that the computer does not confirm
+  shows as not sent with Retry, and the phone never sends it again on its own.
 - **A message that waits can be changed.** Under each queued message, **Edit**
   opens its text, **Send now** sends it without waiting, and **Delete** drops
   it. The computer holds the message back while the editor is on screen.

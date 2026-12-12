@@ -24,17 +24,13 @@ Brief connection gaps leave the page in place. A sustained outage turns the
 dot on the computer's mark red, and the computer's name then opens what to check;
 Settings holds the connection details under Advanced.
 
-Send joins a running turn on a computer that advertises `steers`, matching
-Enter on the desktop; **Send after the turn** (below the message box or from a
-long press on Send) holds the message until the turn ends. A steer is sent
-once and is never kept to replay on reconnect: if the computer does not confirm
-it, it shows "Not sent" with Retry, Restore and Delete. On an older computer
-without `steers`, offline, or behind an unconfirmed outbox message, Send waits
-for the turn as before. A message that waits for the turn on a host that lists
-`commands` goes through an outbox on disk: with no connection it shows in the
-thread at once and is sent when the connection returns, as the same command
-each time. One not delivered within 24 hours shows "Not sent" with Retry and
-Delete. Stop is sent only while connected.
+Every message the app sends steers (`delivery: "steer"`): it joins a running
+turn, as Enter does on the desktop, and on an idle thread it starts one. The app
+has no other delivery, and the computer steers every phone `send` whatever it
+asks for. On a host that lists `commands`, a message goes through an outbox on
+disk: with no connection it shows in the thread at once and is sent when the
+connection returns, as the same command each time. One not delivered within 24
+hours shows "Not sent" with Retry and Delete. Stop is sent only while connected.
 
 New message starts a thread on the computer shown, on a host that advertises
 `newThreads` (`create_thread`): its first message names it, and in a chosen
@@ -232,7 +228,8 @@ separate advisory check and uploads the result bundle when it fails.
 Only `river-pilot-ios.yml` on `workflow_dispatch`
 (`gh workflow run river-pilot-ios.yml --ref main`), never on push, also runs
 `bundle exec fastlane ios testflight` from this directory. The lane installs
-the `match AppStore ai.river.pilot` profile read-only from the match
+the App Store profile (`match AppStore <bundle ID>` for the bundle ID in
+`AppStore.xcconfig`) read-only from the match
 repository `IOS_MATCH_GIT_URL` names, sets the build number to
 the latest TestFlight build plus one, writes `RiverPilot/THIRD-PARTY-NOTICES.txt`
 (`scripts/third-party-notices.py --app ios`; docs/building.md#third-party-notices),
@@ -275,16 +272,18 @@ secrets and variables in `docs/releasing.md` are set:
 gh workflow run river-pilot-ios-profiles.yml --ref main -f force=true
 ```
 
-The `sync_profile` lane registers the App ID `ai.river.pilot` if it is missing,
-creates the `match AppStore ai.river.pilot` profile, and pushes it to the
-match repository. It fails at the end if App Store Connect has no
-app for the bundle ID.
+The `sync_profile` lane registers the App ID in `AppStore.xcconfig` if it is
+missing, creates its `match AppStore …` profile, and pushes it to the match
+repository. It fails at the end if App Store Connect has no visible app for
+the bundle ID.
 
 The App Store Connect API cannot create apps, so someone with the Admin or App
 Manager role on your Apple team does these steps by hand:
 
-1. App Store Connect → Apps → New App: iOS, bundle ID `ai.river.pilot`, SKU
-   `river-pilot-ios`.
+1. App Store Connect → Apps: ensure the iOS app for the bundle ID in
+   `AppStore.xcconfig` exists and is visible to the API key's team (Apple does
+   not allow renaming an existing app's bundle ID; the app displays as
+   **River Pilot**).
 2. TestFlight: create the groups the builds go to, and add their testers.
    Internal testers must be users of your App Store Connect team; an
    external group takes anyone's email address, except a team user's, so

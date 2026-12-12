@@ -163,7 +163,8 @@ before, including a `.env.local` beside an existing `.env`, run
 
 ### Apple setup
 
-- Register the App ID `ai.river.pilot` for iOS, and create the App Store Connect app
+- Ensure the iOS App ID in `apps/ios/AppStore.xcconfig`, its App Store match
+  profile, and its App Store Connect app record are configured
   (`apps/ios/README.md`, "One-time Apple setup").
 - The Android release key is this repository's own: create it as
   `apps/android/README.md` ("The signing key") says. Phones with an APK

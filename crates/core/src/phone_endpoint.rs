@@ -2249,12 +2249,21 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
     let quic = connection.connection().clone();
     let sender = session.sender();
     let (tx, mut rx) = mpsc::channel::<String>(crate::phone_server::QUEUE);
+    let initial_hosts = crate::remote_control::advertised_hosts(&core, &host);
     let subscription = {
-        let (core, feed, tx, host) = (core.clone(), feed.clone(), tx.clone(), host.id.clone());
-        tokio::task::spawn_blocking(move || feed.subscribe(&core.state.store.lock(), tx, host))
-            .await
-            .map_err(|error| anyhow!(error))
-            .and_then(|subscribed| subscribed)
+        let (core, feed, tx, own, initial) = (
+            core.clone(),
+            feed.clone(),
+            tx.clone(),
+            host.clone(),
+            initial_hosts.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            feed.subscribe_with_peers(&core.state.store.lock(), tx, own, initial)
+        })
+        .await
+        .map_err(|error| anyhow!(error))
+        .and_then(|subscribed| subscribed)
     };
     let subscription = match subscription {
         Ok(subscription) => subscription,
@@ -2265,9 +2274,10 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
         }
     };
     subscription.watch(true);
+    subscription.sync_hosts(&core);
     crate::phones::changed(&core);
     let hosts = RelayToClient::Hosts {
-        hosts: vec![host.clone()],
+        hosts: initial_hosts,
     };
     let sent = match serde_json::to_string(&hosts) {
         Ok(text) => sender.send(&text).await,
@@ -2390,11 +2400,7 @@ fn call(
         }
         #[cfg(test)]
         CALLS_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let answered = if host != own {
-            Err(anyhow!(
-                "This River Pilot is {own}; it does not serve host {host}"
-            ))
-        } else if call == "unpair" {
+        let answered = if host == own && call == "unpair" {
             match unpairer.unpair().await {
                 Ok(unpaired) => {
                     if unpaired {
@@ -2405,7 +2411,7 @@ fn call(
                 Err(error) => Err(error),
             }
         } else {
-            crate::remote_control::answer(&core, &call, args).await
+            crate::remote_control::answer_for_host(&core, &own, &host, &call, args).await
         };
         let frame = match answered {
             Ok(result) => RelayToClient::Result { host, id, result },

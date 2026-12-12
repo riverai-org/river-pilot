@@ -282,7 +282,7 @@ struct ThreadStoreTests {
         store.ensureTranscript(key)
         #expect(await eventually { store.transcript(key).loaded })
 
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "hello", request: "send-1", delivery: .queue)
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "hello", request: "send-1")
         #expect(store.pending[key]?.map(\.item.text) == ["hello"])
         let echoed: JSONValue = [
             "type": "event", "host": .string(Fixtures.mac), "event": "river-pilot-event",
@@ -296,7 +296,7 @@ struct ThreadStoreTests {
         #expect(store.transcript(key).items.last?.id == "send-1")
 
         socket.responder = FakeHost.responder(failing: ["act"])
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "again", request: "send-2", delivery: .queue)
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "again", request: "send-2")
         #expect(await eventually { store.pending[key]?.first?.error != nil })
         #expect(store.pending[key]?.first?.error?.contains("failed on purpose") == true)
         store.discardPending(key, id: "send-2")
@@ -304,18 +304,16 @@ struct ThreadStoreTests {
         store.stop()
     }
 
-    @Test func steerSendsWithSteerDeliveryAndClearsWhenEchoedInQueue() async throws {
+    @Test func aSendSteersAndClearsWhenEchoedInQueue() async throws {
         let (store, socket, _) = try await connectedStore()
         defer { store.stop() }
         #expect(await eventually { store.host(Fixtures.mac)?.snapshot != nil })
         let key = ThreadKey(host: Fixtures.mac, thread: Fixtures.ship)
-        #expect(store.canSteer(key))
 
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "join now", request: "steer-live", delivery: .steer).value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "join now", request: "steer-live").value
         let sent = socket.sentFrames.last { $0["call"]?.stringValue == "act" }?["args"]?["action"]
         #expect(sent?["request"] == .string("steer-live"))
         #expect(sent?["delivery"] == .string("steer"))
-        #expect(store.pending[key]?.first?.delivery == .steer)
 
         socket.deliver([
             "type": "event", "host": .string(Fixtures.mac), "event": "river-pilot-event",
@@ -1460,7 +1458,7 @@ struct ThreadStoreTests {
             #expect(await eventually { held.frame != nil })
             #expect(store.transcript(key).loading)
         }
-        store.send(host: key.host, threadId: key.thread, prompt: "draft", request: "pending-cache-test", delivery: .queue)
+        store.send(host: key.host, threadId: key.thread, prompt: "draft", request: "pending-cache-test")
         #expect(store.transcript(key).loaded)
         store.releaseTranscript(key)
         #expect(!store.transcript(key).loaded)
@@ -1857,7 +1855,7 @@ struct ThreadStoreTests {
         store.ensureTranscript(replicaKey)
         #expect(await eventually { store.transcript(key).loaded && store.transcript(replicaKey).loaded })
         #expect(QuestionInbox.rows(hosts: store.hosts).contains { $0.threadKey == key })
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "Pending request", request: "deletion-send", delivery: .queue).value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "Pending request", request: "deletion-send").value
         #expect(store.pending[key]?.count == 1)
 
         let earlierPage = Held()
@@ -1953,7 +1951,7 @@ struct ThreadStoreTests {
         let key = ThreadKey(host: row.hostId, thread: row.thread.id)
         store.ensureTranscript(key)
         #expect(await eventually { store.transcript(key).loaded })
-        await store.send(host: row.hostId, threadId: row.thread.id, prompt: "A new request", request: "sidebar-send", delivery: .queue).value
+        await store.send(host: row.hostId, threadId: row.thread.id, prompt: "A new request", request: "sidebar-send").value
         #expect(store.pending[key]?.count == 1)
         let echo = Item(id: "sidebar-send", seq: 50, threadId: Fixtures.ship, kind: .user, text: "A new request", state: .complete)
         let reply = Item(id: "sidebar-reply", seq: 51, threadId: Fixtures.ship, kind: .assistant, text: "Response", state: .complete)

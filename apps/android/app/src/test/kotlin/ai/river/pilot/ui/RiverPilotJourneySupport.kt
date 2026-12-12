@@ -74,8 +74,9 @@ abstract class RiverPilotJourneyBase {
         followUpQuestion: String? = null,
         owner: LifecycleOwner? = null,
         commands: Boolean = false,
+        steers: Boolean = true,
     ) {
-        host = MobileFixtureHost(newThreads, followUpQuestion, commands)
+        host = MobileFixtureHost(newThreads, followUpQuestion, commands, steers)
         val url = "wss://127.0.0.1/client"
         relay =
             RelayClient(url, { host }, Dispatchers.Default.limitedParallelism(1))
@@ -250,6 +251,7 @@ class MobileFixtureHost(
     private val newThreads: Boolean,
     followUpQuestion: String?,
     private val commands: Boolean = false,
+    private val steers: Boolean = true,
 ) : WebSocketConnection {
     private fun fixture(name: String): JsonObject =
         RiverPilotJson.parseToJsonElement(
@@ -645,7 +647,7 @@ class MobileFixtureHost(
 
     private fun snapshotResult(): JsonObject {
         val supported = snapshot.getValue("capabilities").jsonObject - "turns" - "items"
-        val capabilities = if (commands) supported else supported - "commands"
+        val capabilities = (if (commands) supported else supported - "commands").let { if (steers) it else it - "steers" }
         val titles =
             retiredTitle
                 ?.let { (id, title) ->

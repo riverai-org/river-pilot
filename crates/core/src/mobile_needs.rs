@@ -18,6 +18,12 @@ const BODY_LIMIT: usize = 8000;
 /// while the question is pending.
 pub fn read(store: &Store) -> Result<Value> {
     let needs = store.listed_needs(None)?;
+    Ok(format_rows(&needs))
+}
+
+/// Formats `needs` for a phone: open items first, then dismissed items, clipped
+/// to `ROW_LIMIT` and redacted.
+pub(crate) fn format_rows(needs: &[NeedsHuman]) -> Value {
     let total = needs.len();
     let (open, dismissed): (Vec<_>, Vec<_>) = needs.iter().partition(|need| !need.dismissed);
     let rows: Vec<Value> = open
@@ -28,7 +34,7 @@ pub fn read(store: &Store) -> Result<Value> {
         .collect();
     let mut result = json!({"needs": rows, "total": total});
     redact::value(&mut result);
-    Ok(result)
+    result
 }
 
 fn row(need: &NeedsHuman) -> Value {

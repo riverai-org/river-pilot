@@ -23,6 +23,8 @@ import { isLocal } from './hosts';
 import { imeKey } from './keys';
 import { modelCount, problemLabel, problemText } from './providerCheck';
 import { providerGroups } from './providerGroups';
+import { ProviderBillingCard } from './ProviderBillingCard';
+import { refreshProviderBilling, useAccountBilling } from './providerBilling';
 import { ProviderLimitsCard, ProviderLimitsInline } from './UsageLimits';
 import { refreshProviderLimits, useAccountLimits } from './providerLimits';
 import { ProviderWalletCard, ProviderWalletInline } from './ProviderWallet';
@@ -428,6 +430,7 @@ export function ProviderSettings({
   const presets = usePresets(fail);
   const { addable, leftOut, chatgptOffered } = useAddable(presets);
   useEffect(() => {
+    void refreshProviderBilling();
     void refreshProviderLimits();
     void refreshProviderWallets();
   }, []);
@@ -732,6 +735,7 @@ function AccountRow({
 }) {
   const { status, act } = account;
   const signedIn = !unavailable && !!status?.signedIn && status.ready;
+  const billing = useAccountBilling(signedIn ? accountId : undefined);
   const limits = useAccountLimits(signedIn ? accountId : undefined);
   const wallet = useAccountWallet(signedIn ? accountId : undefined);
   const supportsWallet = !!row.preset?.wallet;
@@ -795,6 +799,9 @@ function AccountRow({
               }
               savingOverflow={row.saving}
             />
+          )}
+          {signedIn && billing && (
+            <ProviderBillingCard key={`${billing.account}:${billing.signIn}`} billing={billing} />
           )}
           {signedIn && limits && <ProviderLimitsCard limits={limits} />}
         </>

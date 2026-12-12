@@ -90,7 +90,6 @@ struct FixtureDecodingTests {
         #expect(snapshot.warps?.map(\.name) == ["River Pilot"])
         #expect(snapshot.capabilities?.questionBatches == true)
         #expect(snapshot.capabilities?.warpEdits == true, "the host lets the phone reorder and rename warps")
-        #expect(snapshot.capabilities?.steers == true, "the host takes a steer from a phone safely")
         #expect(snapshot.alerts[Fixtures.janitor] == 1)
         #expect(snapshot.queued.map(\.prompt) == ["Also add a settings screen."])
         let kinds = snapshot.items.map(\.kind)
@@ -157,16 +156,9 @@ struct FixtureDecodingTests {
         }
     }
 
-    @Test func sendDeliveryAndQueuedSteerStatesDecodeAndEncode() throws {
-        let steerAction = Action.send(threadId: Fixtures.ship, request: "r1", prompt: "Now", delivery: .steer).json
-        #expect(steerAction["delivery"] == .string("steer"))
-        let queueAction = Action.send(threadId: Fixtures.ship, request: "r2", prompt: "Later").json
-        #expect(queueAction["delivery"] == .string("queue"))
-
-        #expect(RiverPilotThread(id: "t", title: "T", status: .running).sendDelivery == .steer)
-        #expect(RiverPilotThread(id: "t", title: "T", status: .delegating).sendDelivery == .steer)
-        #expect(RiverPilotThread(id: "t", title: "T", status: .idle).sendDelivery == .steer)
-        #expect(RiverPilotThread(id: "t", title: "T", status: .waiting).sendDelivery == .queue)
+    @Test func everySendSteersAndQueuedSteerStatesDecode() throws {
+        let send = Action.send(threadId: Fixtures.ship, request: "r1", prompt: "Now").json
+        #expect(send["delivery"] == .string("steer"))
 
         let steering: QueuedMessage = try JSONValue.object([
             "id": "q1", "threadId": "t", "prompt": "Now", "state": "queued", "steer": true,

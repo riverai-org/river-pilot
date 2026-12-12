@@ -73,8 +73,6 @@
     <string name="conversation_dismiss">Dismiss</string>
     <string name="conversation_dismissing">Dismissing…</string>
     <string name="conversation_attaching">Attaching…</string>
-    <string name="conversation_steer_hint">Send joins the running turn.</string>
-    <string name="conversation_queue_for_turn">Send after the turn</string>
     <string name="conversation_edit_queued">Queued message</string>
     <string name="conversation_edit_refused">Not saved. The computer did not confirm the change.</string>
     <string name="conversation_save">Save</string>

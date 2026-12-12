@@ -3149,24 +3149,41 @@ fn receipt(command: &str, author: &Actor, name: &str, state: &str) -> Receipt {
 /// command on: it refuses one for a thread another host owns.
 #[tokio::test]
 async fn a_command_runs_once_on_the_host_that_owns_its_thread() -> Result<()> {
+    const R1: &str = "c4000000-0000-4000-8000-0000000000b1";
+    const R2: &str = "c4000000-0000-4000-8000-0000000000b2";
+    const R3: &str = "c4000000-0000-4000-8000-0000000000b3";
+    const R4: &str = "c4000000-0000-4000-8000-0000000000b4";
     let (mac_root, vm_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let (mac, vm) = (core_at(mac_root.path())?, core_at(vm_root.path())?);
     let thread = "c4000000-0000-4000-8000-000000000001";
     running_thread(&vm, thread)?;
     link(&mac, &vm)?;
     catch_up(&mac, &vm).await?;
-    let action = serde_json::to_value(queue_a_prompt(thread, None))?["action"].clone();
-    let phone = |id: &str| {
-        let args = json!({"command": command(id), "action": action});
-        crate::remote_control::answer(&vm, "command", args)
+    let phone = |id: &str, request: &str| {
+        let action = serde_json::to_value(queue_a_prompt(thread, Some(request)))
+            .map(|request| request["action"].clone());
+        let vm = vm.clone();
+        let id = id.to_owned();
+        async move {
+            let args = json!({"command": command(&id), "action": action?});
+            crate::remote_control::answer(&vm, "command", args).await
+        }
     };
-    let queued = || -> Result<usize> { Ok(vm.state.store.lock().queued(Some(thread))?.len()) };
+    let known = |requests: &[&str]| -> Result<usize> {
+        let store = vm.state.store.lock();
+        let mut known = 0;
+        for request in requests {
+            known += usize::from(store.request_known(thread, request)?);
+        }
+        Ok(known)
+    };
+    let all = [R1, R2, R3, R4];
 
-    assert!(phone("c1").await?["request"].is_string());
-    assert!(repeated(&phone("c1").await?), "a repeat is told so");
-    assert_eq!(queued()?, 1, "and runs nothing");
-    phone("c2").await?;
-    assert_eq!(queued()?, 2, "another command is another prompt");
+    assert!(phone("c1", R1).await?["request"].is_string());
+    assert!(repeated(&phone("c1", R1).await?), "a repeat is told so");
+    assert_eq!(known(&all)?, 1, "and runs nothing");
+    phone("c2", R2).await?;
+    assert_eq!(known(&all)?, 2, "another command is another prompt");
     assert_eq!(
         receipts(&vm)?,
         [
@@ -3176,13 +3193,13 @@ async fn a_command_runs_once_on_the_host_that_owns_its_thread() -> Result<()> {
         "the owner keeps the receipt, with who sent the command"
     );
 
-    let through_hub = queue_a_prompt(thread, None).once(command("c3"));
+    let through_hub = queue_a_prompt(thread, Some(R3)).once(command("c3"));
     let refused = handle(&mac, Actor::User, through_hub).await;
     assert!(format!("{:#}", refused.unwrap_err()).contains("the host that owns its thread"));
-    assert_eq!(queued()?, 2, "a hub sends no command on");
+    assert_eq!(known(&all)?, 2, "a hub sends no command on");
     assert!(receipts(&mac)?.is_empty());
-    handle(&mac, Actor::User, queue_a_prompt(thread, None)).await?;
-    assert_eq!(queued()?, 3, "and sends a bare action on as before");
+    handle(&mac, Actor::User, queue_a_prompt(thread, Some(R4))).await?;
+    assert_eq!(known(&all)?, 3, "and sends a bare action on as before");
     for core in [mac, vm] {
         core.state.agent.shutdown();
     }

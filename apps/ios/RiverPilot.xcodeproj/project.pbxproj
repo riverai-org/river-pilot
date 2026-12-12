@@ -32,6 +32,7 @@
 		B05C00000000000000000004 /* RiverPilot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RiverPilot.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B05C00000000000000000005 /* RiverPilotTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RiverPilotTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B05C00000000000000000008 /* RiverPilot.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = RiverPilot.entitlements; sourceTree = "<group>"; };
+		B05C0000000000000000000B /* AppStore.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = AppStore.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -81,6 +82,7 @@
 		B05C00000000000000000002 = {
 			isa = PBXGroup;
 			children = (
+				B05C0000000000000000000B /* AppStore.xcconfig */,
 				B05C00000000000000000008 /* RiverPilot.entitlements */,
 				B05C00000000000000000006 /* RiverPilot */,
 				B05C00000000000000000007 /* RiverPilotTests */,
@@ -294,7 +296,7 @@
 				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.6;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
@@ -322,7 +324,7 @@
 				GCC_TREAT_WARNINGS_AS_ERRORS = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.6;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.0.3;
 				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
@@ -360,6 +362,7 @@
 		};
 		B05C00000000000000000042 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = B05C0000000000000000000B /* AppStore.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
@@ -378,9 +381,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = ai.river.pilot;
 				PRODUCT_NAME = RiverPilot;
-				PROVISIONING_PROFILE_SPECIFIER = "match AppStore ai.river.pilot";
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 			};

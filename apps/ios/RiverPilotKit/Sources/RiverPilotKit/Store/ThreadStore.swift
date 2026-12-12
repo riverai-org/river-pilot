@@ -804,80 +804,35 @@ public final class ThreadStore {
     }
 
     /// Sends `prompt` to the thread and shows it as pending until the host
-    /// echoes it back as a transcript item or a queued message. `delivery` says
-    /// what a working thread does with it: join the running turn, or wait until
-    /// the turn ends.
-    ///
-    /// A message that joins the turn is the user's word now, and is sent once
-    /// (`joinsNow`). Every other message waits for the turn: a host that lists
-    /// `commands` gets it through the outbox, with or without a connection, and
-    /// so does a host this connection has no live snapshot of, whatever a saved
-    /// list says: the outbox holds it, in order, until a live snapshot says
-    /// which way it goes.
+    /// echoes it back as a transcript item or a steering message. Every send
+    /// steers (`Action.send`): it joins a running turn, and on an idle thread
+    /// it starts one. A host that lists `commands` gets it through the
+    /// outbox, with or without a connection, and so does a host this
+    /// connection has no live snapshot of, whatever a saved list says: the
+    /// outbox holds it, in order, until the host takes it.
     @discardableResult
     public func send(
-        host: String, threadId: String, prompt: String, request: String = UUID().uuidString.lowercased(),
-        delivery: Delivery = .steer
+        host: String, threadId: String, prompt: String, request: String = UUID().uuidString.lowercased()
     ) -> Task<Void, Never> {
         let key = ThreadKey(host: host, thread: threadId)
         let item = Item(
             id: request, threadId: threadId, kind: .user, text: prompt, state: .complete,
             at: ISO8601DateFormatter().string(from: now()))
-        let current = pending[key] ?? []
-        if joinsNow(key, delivery: delivery, others: current) {
-            pending[key, default: []].append(PendingSend(item: item, delivery: .steer))
-            return sendBare(key, request: request, prompt: prompt, delivery: .steer)
-        }
         if outbox != nil && (syncs[host]?.ready != true || queuesSends(key)) {
             let command = SendCommand(id: UUID().uuidString.lowercased(), at: now())
             pending[key, default: []].append(PendingSend(item: item, command: command))
             return drainOnceSaved(key, command: command)
         }
         pending[key, default: []].append(PendingSend(item: item))
-        return sendBare(key, request: request, prompt: prompt, delivery: .queue)
+        return sendBare(key, request: request, prompt: prompt)
     }
 
-    /// Whether a message sent now to this thread can join a running turn: the
-    /// host is online, its snapshot is current, it takes a steer from a phone
-    /// safely (`Capabilities.steers`), and no earlier outbox message waits ahead
-    /// of it.
-    public func canSteer(_ key: ThreadKey) -> Bool {
-        joinsNow(key, delivery: .steer, others: pending[key] ?? [])
-    }
-
-    /// Whether a message sent now with `delivery` joins the thread's turn. One
-    /// that does releases a queue a Stop paused, as the user's own word does, so
-    /// it must be the user's word now: it goes to a host the phone sees, in one
-    /// call, and is never kept to send again on its own. A send the phone keeps
-    /// in the outbox to deliver later is not that: it may first reach the host
-    /// hours on, after a Stop the phone never saw, so it waits for the turn, as
-    /// every phone send did before steering, and so does a message sent behind
-    /// one, to arrive in order.
-    ///
-    /// Even the one call can cross a Stop on its way. A host with
-    /// `Capabilities.steers` makes such a steer wait behind that Stop's pause;
-    /// one without would lift the pause, and is sent none.
-    private func joinsNow(_ key: ThreadKey, delivery: Delivery, others: [PendingSend]) -> Bool {
-        delivery == .steer
-            && others.allSatisfy { $0.command == nil }
-            && connectionState(for: key.host) == .open
-            && syncs[key.host]?.ready == true
-            && host(key.host)?.online == true
-            && host(key.host)?.snapshot?.capabilities?.steers == true
-    }
-
-    private func sendBare(
-        _ key: ThreadKey, request: String, prompt: String, delivery: Delivery = .queue, clearOnAck: Bool = false
-    ) -> Task<Void, Never> {
+    private func sendBare(_ key: ThreadKey, request: String, prompt: String) -> Task<Void, Never> {
         Task {
             do {
                 _ = try await relay.call(
                     host: key.host, "act",
-                    args: ["action": Action.send(threadId: key.thread, request: request, prompt: prompt, delivery: delivery).json])
-                if clearOnAck {
-                    pending[key]?.removeAll { $0.id == request }
-                    if pending[key]?.isEmpty == true { pending[key] = nil }
-                }
+                    args: ["action": Action.send(threadId: key.thread, request: request, prompt: prompt).json])
             } catch {
                 guard let index = pending[key]?.firstIndex(where: { $0.item.id == request }) else { return }
                 pending[key]?[index].error = error.localizedDescription
@@ -933,29 +888,18 @@ public final class ThreadStore {
         return outbox != nil && host.snapshot?.capabilities?.commands == true && host.owns(key.thread)
     }
 
-    /// Sends an undelivered send again, which only the user may ask for: the
-    /// old attempt's outcome may be unknown. A message that was to join the
-    /// turn is sent once more as a steer while the host still takes one safely;
-    /// otherwise it waits for the turn as a new command (or bare action on a
-    /// host without `commands`), keeping its request id, which the host runs
-    /// once whatever the command.
+    /// Sends an undelivered send again as a new command, which only the
+    /// user may ask for: the old one's outcome may be unknown. It keeps its
+    /// request id, which the host runs once whatever the command. A host
+    /// that no longer lists `commands` gets the bare action, and the send
+    /// stays in the outbox until that is answered.
     @discardableResult
     public func retry(_ key: ThreadKey, id: String) -> Task<Void, Never> {
-        guard let current = pending[key], let send = current.first(where: { $0.id == id && $0.error != nil }) else {
-            return Task {}
-        }
-        // Retry is the user's word again: a message that was to join the turn is sent once more.
-        if send.command == nil, joinsNow(key, delivery: send.delivery, others: current.filter { $0.id != id }) {
-            if let index = pending[key]?.firstIndex(where: { $0.id == id }) {
-                pending[key]?[index].error = nil
-            }
-            return sendBare(key, request: id, prompt: send.item.text, delivery: .steer, clearOnAck: true)
-        }
         guard outbox != nil && (syncs[key.host]?.ready != true || queuesSends(key)) else { return retryBare(key, id: id) }
         let command = SendCommand(id: UUID().uuidString.lowercased(), at: now())
         change(key, id) {
             $0.command = command
-            $0.delivery = .queue
+            $0.sentAsQueue = false
             $0.error = nil
         }
         return drainOnceSaved(key, command: command)
@@ -964,11 +908,7 @@ public final class ThreadStore {
     private func retryBare(_ key: ThreadKey, id: String) -> Task<Void, Never> {
         guard delivering[key] == nil, let send = pending[key]?.first(where: { $0.id == id }) else { return Task {} }
         delivering[key] = id
-        let delivery: Delivery = host(key.host)?.snapshot?.capabilities?.steers == true ? .steer : .queue
-        change(key, id) {
-            $0.delivery = delivery
-            $0.error = nil
-        }
+        change(key, id) { $0.error = nil }
         return Task {
             do {
                 _ = try await relay.call(host: key.host, "act", args: ["action": Action.send(threadId: key.thread, request: id, prompt: send.item.text).json])
@@ -1040,9 +980,12 @@ public final class ThreadStore {
             marked = saveOutbox()
         }
         let generation = host(key.host)?.syncGeneration
+        let action = send.sentAsQueue
+            ? Action.legacyQueuedSend(threadId: key.thread, request: send.id, prompt: send.item.text)
+            : Action.send(threadId: key.thread, request: send.id, prompt: send.item.text).json
         let args: JSONValue = [
             "command": ["id": .string(command.id), "at": .number((command.at.timeIntervalSince1970 * 1000).rounded())],
-            "action": Action.send(threadId: key.thread, request: send.id, prompt: send.item.text).json,
+            "action": action,
         ]
         return Task {
             if let marked, await marked.value != nil {
