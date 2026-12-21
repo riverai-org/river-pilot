@@ -437,49 +437,26 @@ pub(crate) fn stale_forks_in_batch(
         }
     };
     if batch.through > after {
-        let has_cleared: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance_cleared')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_cleared {
-            let mut stmt = conn.prepare_cached(
-                "SELECT thread_id FROM fork_inheritance_cleared
-                 WHERE cleared_seq>?1 AND cleared_seq<=?2
-                 ORDER BY cleared_seq, thread_id",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![after.0, batch.through.0], |row| {
-                row.get::<_, String>(0)
-            })?;
-            for row in rows {
-                push_inherited(row?);
-            }
-        }
-    }
-    let mut seeds: Vec<String> = Vec::new();
-    let mut thread_changed: Vec<String> = Vec::new();
-    for entry in &batch.entries {
-        match entry.tbl.as_str() {
-            "threads" => {
-                seeds.push(entry.key.clone());
-                thread_changed.push(entry.key.clone());
-            }
-            "items" => {
-                if let Some(tid) = &entry.thread {
-                    seeds.push(tid.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    if !seeds.is_empty() {
-        for dep_id in crate::fork::dependent_forks_conn(conn, seeds)? {
-            push_inherited(dep_id);
-        }
-    }
-    for tid in thread_changed {
-        if crate::fork::has_inheritance_conn(conn, &tid)? {
+        for tid in crate::fork::inheritance_cleared_in_range_conn(conn, after.0, batch.through.0)? {
             push_inherited(tid);
+        }
+    }
+    let mut item_seeds: Vec<String> = Vec::new();
+    for entry in &batch.entries {
+        if entry.tbl == "items"
+            && let Some(tid) = &entry.thread
+        {
+            item_seeds.push(tid.clone());
+        }
+    }
+    if !item_seeds.is_empty() && batch.through > after {
+        for dep_id in crate::fork::affected_forks_for_ancestor_items_conn(
+            conn,
+            item_seeds,
+            after.0,
+            batch.through.0,
+        )? {
+            push_inherited(dep_id);
         }
     }
     Ok(StaleForks {

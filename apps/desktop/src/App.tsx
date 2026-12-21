@@ -261,6 +261,7 @@ import {
   KeyConfig,
   chords,
   hasCustomHeader,
+  hasOpenDialog,
   imeKey,
   isDisplacedMenuShortcut,
   isSentAction,
@@ -1119,12 +1120,26 @@ export function App() {
    * place of its own in history, so it is still in front after a reload or a change of thread.
    */
   const showChat = useCallback(() => {
+    const active = document.activeElement;
+    const focusInPane =
+      !!active?.closest('.document-pane') || (chatCovered && (!active || active === document.body));
     setSurface('chat');
     setChatFront(true);
     const current = navigation.getState().current.location;
     if (current.destination || current.document)
       navigation.navigate({ ...current, destination: undefined, document: undefined });
-  }, [navigation, setSurface]);
+    if (focusInPane) {
+      requestAnimationFrame(() => {
+        if (hasOpenDialog()) return;
+        const now = document.activeElement;
+        if (!now || now === document.body || now.closest('.document-pane')) {
+          const composer = focusedComposer();
+          if (composer) composer.focus();
+          else if (now instanceof HTMLElement && now.closest('.document-pane')) now.blur();
+        }
+      });
+    }
+  }, [navigation, setSurface, chatCovered]);
   const rightVisible = rightColumn || sheet === 'workspace' || chatCovered;
   /** How many tabs the open thread's pane has. */
   const [paneTabs, setPaneTabs] = useState(0);
@@ -1174,7 +1189,7 @@ export function App() {
   );
   /** Shows `threadId`'s workspace pane: its column, or its sheet in a narrower window. */
   const revealWorkspace = useCallback(
-    (threadId: string) => {
+    (threadId: string, keyboard = false) => {
       if (
         !document.activeElement?.closest(
           '.conversation textarea, .conversation input, .conversation [contenteditable]:not([contenteditable="false"])',
@@ -1182,13 +1197,39 @@ export function App() {
       )
         setSurface('workspace');
       if (paneStored) {
-        workspacePanes.set(threadId, true);
-        // A document opened in the thread on screen comes in front of the chat.
-        if (threadId === selected) setChatFront(false);
-      } else showSheet('workspace', threadId, false);
+        const open = () => {
+          workspacePanes.set(threadId, true);
+          // A document opened in the thread on screen comes in front of the chat.
+          if (threadId === selected) setChatFront(false);
+        };
+        if (keyboard && !takeover) moving(open);
+        else open();
+      } else showSheet('workspace', threadId, keyboard);
     },
-    [paneStored, showSheet, workspacePanes, selected, setSurface],
+    [paneStored, showSheet, workspacePanes, selected, setSurface, takeover],
   );
+  /** Collapses the current thread's workspace pane (column or sheet) and restores focus if it was inside. */
+  const hideWorkspace = useCallback(() => {
+    const active = document.activeElement;
+    const focusInPane = !!active?.closest('.document-pane') || !active || active === document.body;
+    setSurface('chat');
+    if (paneStored) {
+      moving(() => workspacePanes.set(selected, false));
+    } else if (sheet === 'workspace') {
+      closeSheet('workspace');
+    }
+    if (paneStored && focusInPane) {
+      requestAnimationFrame(() => {
+        if (hasOpenDialog()) return;
+        const now = document.activeElement;
+        if (!now || now === document.body || now.closest('.document-pane')) {
+          const composer = focusedComposer();
+          if (composer) composer.focus();
+          else if (now instanceof HTMLElement && now.closest('.document-pane')) now.blur();
+        }
+      });
+    }
+  }, [paneStored, workspacePanes, selected, sheet, closeSheet, setSurface]);
   const activeNeeds = openNeeds(state.needsHuman ?? []).length;
   const roots = useMemo(
     () =>
@@ -1329,6 +1370,7 @@ export function App() {
   // A key pressed in an HTML preview or built-in browser tab, which the host hears (`frame_keys.rs`).
   const forwardFrameKey = useEffectEvent(
     (event: KeyboardEvent, context?: { fromBrowser: boolean }) =>
+      pressed(config, 'go_to_tab', event) ||
       pressed(config, 'previous_tab', event) ||
       pressed(config, 'next_tab', event) ||
       pressed(config, 'focus_left_pane', event) ||
@@ -6439,7 +6481,8 @@ export function App() {
                             statusEvent?.recordThreadId === thread?.id ? statusEvent : undefined
                           }
                           openStatusEvent={openStatusEvent}
-                          reveal={() => revealWorkspace(selected)}
+                          reveal={(keyboard) => revealWorkspace(selected, keyboard)}
+                          hide={hideWorkspace}
                           thread={thread}
                           details={details}
                           openPalette={() => {

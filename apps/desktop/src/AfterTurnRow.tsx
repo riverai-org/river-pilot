@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { act } from './api';
-import { imeKey } from './keys';
+import { KeyConfig, imeKey, insertNewline } from './keys';
 import { MentionTextarea } from './MentionTextarea';
+import { resolveMessageKey, sendMessageMode } from './sendMessage';
 import { plainText } from './threadMentions';
 import {
   canonicalLinks,
@@ -54,6 +55,8 @@ export function AfterTurnRow({
   /** Whether an opening editor takes the keyboard: not in a split's unfocused pane. */
   takeFocus?: boolean;
 }) {
+  const keys = useContext(KeyConfig);
+  const sendMode = sendMessageMode.use();
   const [editing, setEditing] = useState<boolean>();
   const [draft, setDraft] = useState(message.item.text);
   // A save on its way, which may yet be refused: its text and the files it leaves.
@@ -215,10 +218,21 @@ export function AfterTurnRow({
                 event.preventDefault();
                 event.stopPropagation();
                 cancel();
+                return;
               }
-              if (event.key === 'Enter' && !event.shiftKey) {
+              const action = resolveMessageKey(
+                keys,
+                sendMode,
+                event.currentTarget.value,
+                event.nativeEvent,
+              );
+              if (action === 'send') {
                 event.preventDefault();
+                event.stopPropagation();
                 save();
+              } else if (action === 'newline') {
+                event.stopPropagation();
+                insertNewline(event);
               }
             }}
           />

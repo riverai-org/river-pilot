@@ -31,6 +31,9 @@ pub(crate) fn snapshot() -> Snapshot {
         review_decision: "REVIEW_REQUIRED".into(),
         merged_at: None,
         closed_at: None,
+        additions: None,
+        deletions: None,
+        changed_files: None,
         checks: vec![
             Check {
                 name: "lint".into(),
@@ -1368,6 +1371,9 @@ fn same_observation_ignores_only_last_checked_at() {
         ("checks", json!("failed")),
         ("reviewDecision", json!("APPROVED")),
         ("mergeable", json!("CONFLICTING")),
+        ("additions", json!(42)),
+        ("deletions", json!(7)),
+        ("changedFiles", json!(3)),
         ("error", json!("rate limited")),
         ("unknownSince", json!("2026-12-20T00:05:00Z")),
     ] {
@@ -1378,4 +1384,81 @@ fn same_observation_ignores_only_last_checked_at() {
             "changing {field} must be detected as a semantic change"
         );
     }
+}
+
+#[test]
+fn from_responses_parses_diffstat_fields_and_distinguishes_zero_from_absent() {
+    let url = "https://github.com/river-pilot/repo/pull/7";
+    let populated = from_responses(
+        url,
+        7,
+        &json!({
+            "state": "OPEN",
+            "title": "Line counts",
+            "headRefOid": HEAD,
+            "additions": 123,
+            "deletions": 45,
+            "changedFiles": 8,
+        }),
+        &[],
+        &[],
+    );
+    assert_eq!(populated.additions, Some(123));
+    assert_eq!(populated.deletions, Some(45));
+    assert_eq!(populated.changed_files, Some(8));
+    let record = populated.record();
+    assert_eq!(record["additions"], 123);
+    assert_eq!(record["deletions"], 45);
+    assert_eq!(record["changedFiles"], 8);
+    let lean_with_body = crate::pr::lean_with_body(record.clone());
+    assert_eq!(lean_with_body["additions"], 123);
+    assert_eq!(lean_with_body["deletions"], 45);
+    assert_eq!(lean_with_body["changedFiles"], 8);
+    let lean = crate::pr::lean(record);
+    assert_eq!(lean["additions"], 123);
+    assert_eq!(lean["deletions"], 45);
+    assert_eq!(lean["changedFiles"], 8);
+
+    // Binary/rename-only PR: explicit 0/0 is preserved as Some(0), distinct from absent.
+    let binary = from_responses(
+        url,
+        7,
+        &json!({
+            "state": "OPEN",
+            "title": "Add PNG assets",
+            "headRefOid": HEAD,
+            "additions": 0,
+            "deletions": 0,
+            "changedFiles": 3,
+        }),
+        &[],
+        &[],
+    );
+    assert_eq!(binary.additions, Some(0));
+    assert_eq!(binary.deletions, Some(0));
+    assert_eq!(binary.changed_files, Some(3));
+    let binary_record = binary.record();
+    assert_eq!(binary_record["additions"], 0);
+    assert_eq!(binary_record["deletions"], 0);
+    assert_eq!(binary_record["changedFiles"], 3);
+
+    // Legacy / minimal response without diffstat fields omits them from Snapshot and record().
+    let legacy = from_responses(
+        url,
+        7,
+        &json!({"state": "OPEN", "title": "Legacy", "headRefOid": HEAD}),
+        &[],
+        &[],
+    );
+    assert_eq!(legacy.additions, None);
+    assert_eq!(legacy.deletions, None);
+    assert_eq!(legacy.changed_files, None);
+    let legacy_record = legacy.record();
+    assert!(legacy_record.get("additions").is_none());
+    assert!(legacy_record.get("deletions").is_none());
+    assert!(legacy_record.get("changedFiles").is_none());
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("additions").is_none());
+    assert!(serialized.get("deletions").is_none());
+    assert!(serialized.get("changedFiles").is_none());
 }

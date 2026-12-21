@@ -727,79 +727,81 @@ impl Store {
     }
 
     fn copy_staged_history(&mut self, id: &str) -> Result<Duration> {
-        let mut longest = Duration::ZERO;
-        let mut prev_elapsed: Option<Duration> = None;
-        let mut last_long_yield = Instant::now();
-        let mut yield_between_chunks = |prev: Option<Duration>| {
-            if let Some(elapsed) = prev {
-                let pause = chunk_pause(elapsed, last_long_yield.elapsed());
-                std::thread::sleep(pause);
-                if pause >= CHUNK_PAUSE_BUSY {
-                    last_long_yield = Instant::now();
+        with_chunk_busy_handler(&mut self.conn, |conn| {
+            let mut longest = Duration::ZERO;
+            let mut prev_elapsed: Option<Duration> = None;
+            let mut last_long_yield = Instant::now();
+            let mut yield_between_chunks = |prev: Option<Duration>| {
+                if let Some(elapsed) = prev {
+                    let pause = chunk_pause(elapsed, last_long_yield.elapsed());
+                    std::thread::sleep(pause);
+                    if pause >= CHUNK_PAUSE_BUSY {
+                        last_long_yield = Instant::now();
+                    }
                 }
+            };
+            for (start, end) in chunks(&rows_and_sizes(conn, "fork_events")?) {
+                yield_between_chunks(prev_elapsed);
+                let expected: i64 = conn.query_row(
+                    "SELECT count(*) FROM temp.fork_events WHERE n BETWEEN ?1 AND ?2",
+                    params![start, end],
+                    |row| row.get(0),
+                )?;
+                let wait_started = Instant::now();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let hold_started = Instant::now();
+                let inserted = i64::try_from(tx.execute(
+                    "INSERT INTO events(at,thread_id,body)
+                     SELECT at,?1,body FROM temp.fork_events WHERE n BETWEEN ?2 AND ?3 ORDER BY n",
+                    params![id, start, end],
+                )?)?;
+                let first = tx.last_insert_rowid() - inserted + 1;
+                let stored: i64 = tx.query_row(
+                    "SELECT count(*) FROM events WHERE thread_id=?1 AND seq BETWEEN ?2 AND ?3",
+                    params![id, first, first + inserted - 1],
+                    |row| row.get(0),
+                )?;
+                if inserted != expected || stored != inserted {
+                    bail!(
+                        "Fork events {start}..={end} were written out of order: {stored} of {inserted} (expected {expected}) at seq {first}"
+                    );
+                }
+                tx.commit()?;
+                let hold_elapsed = hold_started.elapsed();
+                let total_elapsed = wait_started.elapsed();
+                conn.execute(
+                    "WITH numbered AS (
+                        SELECT n, ?1 + row_number() OVER (ORDER BY n) - 1 AS new_seq
+                        FROM temp.fork_events WHERE n BETWEEN ?2 AND ?3
+                     )
+                     UPDATE temp.fork_events
+                     SET seq=(SELECT new_seq FROM numbered WHERE numbered.n=temp.fork_events.n)
+                     WHERE n BETWEEN ?2 AND ?3",
+                    params![first, start, end],
+                )?;
+                longest = longest.max(hold_elapsed);
+                prev_elapsed = Some(total_elapsed);
             }
-        };
-        for (start, end) in chunks(&rows_and_sizes(&self.conn, "fork_events")?) {
-            yield_between_chunks(prev_elapsed);
-            let started = Instant::now();
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let expected: i64 = tx.query_row(
-                "SELECT count(*) FROM temp.fork_events WHERE n BETWEEN ?1 AND ?2",
-                params![start, end],
-                |row| row.get(0),
-            )?;
-            let inserted = i64::try_from(tx.execute(
-                "INSERT INTO events(at,thread_id,body)
-                 SELECT at,?1,body FROM temp.fork_events WHERE n BETWEEN ?2 AND ?3 ORDER BY n",
-                params![id, start, end],
-            )?)?;
-            let first = tx.last_insert_rowid() - inserted + 1;
-            let stored: i64 = tx.query_row(
-                "SELECT count(*) FROM events WHERE thread_id=?1 AND seq BETWEEN ?2 AND ?3",
-                params![id, first, first + inserted - 1],
-                |row| row.get(0),
-            )?;
-            if inserted != expected || stored != inserted {
-                bail!(
-                    "Fork events {start}..={end} were written out of order: {stored} of {inserted} (expected {expected}) at seq {first}"
-                );
+            for (start, end) in chunks(&rows_and_sizes(conn, "fork_items")?) {
+                yield_between_chunks(prev_elapsed);
+                let wait_started = Instant::now();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let hold_started = Instant::now();
+                tx.execute(
+                    "INSERT INTO items(thread_id,id,body,seq)
+                     SELECT ?1,item.id,item.body,event.seq FROM temp.fork_items AS item
+                     JOIN temp.fork_events AS event ON event.n=item.n
+                     WHERE item.n BETWEEN ?2 AND ?3 ORDER BY item.n",
+                    params![id, start, end],
+                )?;
+                tx.commit()?;
+                let hold_elapsed = hold_started.elapsed();
+                let total_elapsed = wait_started.elapsed();
+                longest = longest.max(hold_elapsed);
+                prev_elapsed = Some(total_elapsed);
             }
-            tx.execute(
-                "WITH numbered AS (
-                    SELECT n, ?1 + row_number() OVER (ORDER BY n) - 1 AS new_seq
-                    FROM temp.fork_events WHERE n BETWEEN ?2 AND ?3
-                 )
-                 UPDATE temp.fork_events
-                 SET seq=(SELECT new_seq FROM numbered WHERE numbered.n=temp.fork_events.n)
-                 WHERE n BETWEEN ?2 AND ?3",
-                params![first, start, end],
-            )?;
-            tx.commit()?;
-            let elapsed = started.elapsed();
-            longest = longest.max(elapsed);
-            prev_elapsed = Some(elapsed);
-        }
-        for (start, end) in chunks(&rows_and_sizes(&self.conn, "fork_items")?) {
-            yield_between_chunks(prev_elapsed);
-            let started = Instant::now();
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "INSERT INTO items(thread_id,id,body,seq)
-                 SELECT ?1,item.id,item.body,event.seq FROM temp.fork_items AS item
-                 JOIN temp.fork_events AS event ON event.n=item.n
-                 WHERE item.n BETWEEN ?2 AND ?3 ORDER BY item.n",
-                params![id, start, end],
-            )?;
-            tx.commit()?;
-            let elapsed = started.elapsed();
-            longest = longest.max(elapsed);
-            prev_elapsed = Some(elapsed);
-        }
-        Ok(longest)
+            Ok(longest)
+        })
     }
 }
 
@@ -828,6 +830,59 @@ const CHUNK_PAUSE_IDLE: Duration = Duration::from_millis(5);
 const CHUNK_PAUSE_BUSY: Duration = Duration::from_millis(120);
 const CHUNK_CONTENDED: Duration = Duration::from_millis(50);
 const CHUNK_LONG_YIELD_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Short, varied busy-retry sleeps (in ms) used by fork chunk copy instead of
+/// SQLite's default `busy_timeout` callback, which escalates to 100 ms sleeps
+/// (~109 ms on Windows' 15.625 ms `Sleep` tick) after 228 ms and can miss brief
+/// gaps between back-to-back competing commits for the full 5 s timeout. Uses
+/// Rust's high-resolution `std::thread::sleep` and varies the stride to avoid
+/// phase-locking with periodic writers.
+const CHUNK_BUSY_DELAYS_MS: &[u64] = &[1, 1, 2, 1, 2, 3, 1, 2];
+
+/// Runs `work` with a fine-grained SQLite busy handler matching the
+/// connection's configured `PRAGMA busy_timeout`, restoring the timeout on
+/// return or panic. Connections with `busy_timeout == 0` (explicitly disabled
+/// or using a caller-installed custom busy handler) are left untouched.
+fn with_chunk_busy_handler<T>(
+    conn: &mut Connection,
+    work: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    let timeout_ms: i64 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    let Ok(ms) = u64::try_from(timeout_ms) else {
+        return work(conn);
+    };
+    if ms == 0 {
+        return work(conn);
+    }
+    let timeout = Duration::from_millis(ms);
+    struct RestoreBusyTimeout<'a> {
+        conn: &'a mut Connection,
+        timeout: Duration,
+    }
+    impl Drop for RestoreBusyTimeout<'_> {
+        fn drop(&mut self) {
+            let _ = self.conn.busy_timeout(self.timeout);
+        }
+    }
+    let mut started = Instant::now();
+    conn.busy_handler(Some(move |retries: i32| {
+        if retries == 0 {
+            started = Instant::now();
+        }
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let idx = usize::try_from(retries).unwrap_or(0) % CHUNK_BUSY_DELAYS_MS.len();
+        let delay = Duration::from_millis(CHUNK_BUSY_DELAYS_MS[idx]).min(remaining);
+        std::thread::sleep(delay);
+        true
+    }))?;
+    let guard = RestoreBusyTimeout { conn, timeout };
+    work(guard.conn)
+}
 
 pub(crate) fn chunk_pause(previous_chunk: Duration, since_long_yield: Duration) -> Duration {
     if previous_chunk >= CHUNK_CONTENDED || since_long_yield >= CHUNK_LONG_YIELD_INTERVAL {
@@ -971,38 +1026,6 @@ pub(crate) fn inherited_chain_conn(conn: &Connection, id: &str) -> Result<Vec<In
     Ok(chain)
 }
 
-/// Returns all raw `source_thread_id` links reachable from `id` in
-/// `fork_inheritance`, even if an ancestor was later deleted or restricted,
-/// so replica delta tracking detects ancestor invalidations.
-pub(crate) fn raw_inherited_ancestors_conn(conn: &Connection, id: &str) -> Result<Vec<String>> {
-    let has_table: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_table {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut cur = id.to_owned();
-    let mut visited = std::collections::HashSet::from([cur.clone()]);
-    while let Some(source_id) = conn
-        .query_row(
-            "SELECT source_thread_id FROM fork_inheritance WHERE thread_id=?1",
-            [&cur],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        if !visited.insert(source_id.clone()) {
-            break;
-        }
-        out.push(source_id.clone());
-        cur = source_id;
-    }
-    Ok(out)
-}
-
 /// Returns every local fork (direct or transitive) that inherits from any
 /// thread in `seeds`, so ancestor item or visibility changes propagate to
 /// dependent forks' turn caches, replica change signals, and archives.
@@ -1114,7 +1137,7 @@ pub(crate) fn finalize_materialized_inheritance_conn(conn: &Connection, id: &str
     Ok(())
 }
 
-/// Whether `id` had an inheritance link cleared after log seq `after`.
+/// Whether `id` had an inheritance link cleared or invalidated after log seq `after`.
 pub(crate) fn inheritance_cleared_after_conn(
     conn: &Connection,
     id: &str,
@@ -1135,26 +1158,302 @@ pub(crate) fn inheritance_cleared_after_conn(
     )?)
 }
 
-/// Transactionally purges cached `turns` and `turns_through` and bumps
-/// `items_moved.moves` for `id` (when `id` has a `fork_inheritance` row) and
-/// every transitive dependent fork of `id`. Called inside `save_thread` (on
-/// flag/delete changes) and `delete_thread` so no stale restricted turns can
-/// survive a crash or restart before the projector refolds them.
+/// Returns every thread whose `fork_inheritance_cleared` watermark falls in
+/// `(after, through]`, ordered by `(cleared_seq, thread_id)`.
+pub(crate) fn inheritance_cleared_in_range_conn(
+    conn: &Connection,
+    after: i64,
+    through: i64,
+) -> Result<Vec<String>> {
+    if through <= after {
+        return Ok(Vec::new());
+    }
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance_cleared')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT thread_id FROM fork_inheritance_cleared
+         WHERE cleared_seq>?1 AND cleared_seq<=?2
+         ORDER BY cleared_seq, thread_id",
+    )?;
+    let rows = stmt.query_map(params![after, through], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Returns every thread owned by `host` whose `fork_inheritance_cleared`
+/// watermark falls in `(after, through]`, paired with its `cleared_seq`,
+/// ordered by `(cleared_seq, thread_id)`.
+pub(crate) fn owned_inheritance_cleared_in_range_conn(
+    conn: &Connection,
+    host: &str,
+    after: i64,
+    through: i64,
+) -> Result<Vec<(String, i64)>> {
+    if through <= after {
+        return Ok(Vec::new());
+    }
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance_cleared')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.thread_id, c.cleared_seq
+         FROM fork_inheritance_cleared c
+         JOIN threads t ON t.id=c.thread_id
+         WHERE c.cleared_seq>?1 AND c.cleared_seq<=?2
+           AND iif(json_valid(t.body), json_extract(t.body,'$.host'), NULL)=?3
+         ORDER BY c.cleared_seq, c.thread_id",
+    )?;
+    let rows = stmt.query_map(params![after, through, host], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Returns the earliest `log.seq` in `(after, through]` at which `ancestor_id`
+/// edited or deleted an item in the inherited prefix (`items.seq IS NULL OR
+/// items.seq < cutoff`). Normal post-cutoff items written to an active parent
+/// (`items.seq >= cutoff`) return `Ok(None)`.
+pub(crate) fn ancestor_inherited_item_min_seq_conn(
+    conn: &Connection,
+    ancestor_id: &str,
+    after: i64,
+    through: i64,
+    cutoff: i64,
+) -> Result<Option<i64>> {
+    if through <= after {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT MIN(log.seq) FROM log INDEXED BY log_thread
+         LEFT JOIN items ON items.thread_id=?1 AND items.id=json_extract(log.key,'$[1]')
+         WHERE log.thread_id=?1 AND log.seq>?2 AND log.seq<=?3 AND log.tbl='items'
+           AND (items.seq IS NULL OR items.seq<?4)",
+    )?;
+    Ok(
+        stmt.query_row(params![ancestor_id, after, through, cutoff], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// Returns whether `ancestor_id` had any item edited or deleted in the
+/// inherited prefix (`items.seq IS NULL OR items.seq < cutoff`) in log range
+/// `(after, through]`.
+pub(crate) fn ancestor_inherited_item_changed_conn(
+    conn: &Connection,
+    ancestor_id: &str,
+    after: i64,
+    through: i64,
+    cutoff: i64,
+) -> Result<bool> {
+    Ok(ancestor_inherited_item_min_seq_conn(conn, ancestor_id, after, through, cutoff)?.is_some())
+}
+
+/// Returns every local dependent fork (optionally filtered to `owner_host`)
+/// whose authorized inherited prefix was affected by an ancestor item edit or
+/// deletion in `(after, through]`, paired with the exact `MIN(log.seq)` of the
+/// triggering ancestor item write. Inspects `fork_inheritance` directly so
+/// `log_items_latest` coalescing cannot hide an earlier pre-cutoff edit behind
+/// a later post-cutoff write across paginated sync boundaries.
+pub(crate) fn affected_forks_in_range_conn(
+    conn: &Connection,
+    owner_host: Option<&str>,
+    after: i64,
+    through: i64,
+) -> Result<Vec<(String, i64)>> {
+    if through <= after {
+        return Ok(Vec::new());
+    }
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let forks: Vec<String> = if let Some(host) = owner_host {
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.thread_id
+             FROM fork_inheritance f
+             JOIN threads t ON t.id=f.thread_id
+             WHERE iif(json_valid(t.body), json_extract(t.body,'$.host'), NULL)=?1
+             ORDER BY f.thread_id",
+        )?;
+        let rows = stmt.query_map([host], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        let mut stmt =
+            conn.prepare_cached("SELECT thread_id FROM fork_inheritance ORDER BY thread_id")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if forks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cache: std::collections::HashMap<(String, i64), Option<i64>> =
+        std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for dep_id in forks {
+        let mut earliest: Option<i64> = None;
+        for (ancestor_id, cutoff, _) in inherited_chain_conn(conn, &dep_id)? {
+            let key = (ancestor_id.clone(), cutoff);
+            let min_seq = match cache.get(&key) {
+                Some(&cached) => cached,
+                None => {
+                    let hit = ancestor_inherited_item_min_seq_conn(
+                        conn,
+                        &ancestor_id,
+                        after,
+                        through,
+                        cutoff,
+                    )?;
+                    cache.insert(key, hit);
+                    hit
+                }
+            };
+            if let Some(seq) = min_seq {
+                earliest = Some(earliest.map_or(seq, |prev| prev.min(seq)));
+            }
+        }
+        if let Some(seq) = earliest {
+            out.push((dep_id, seq));
+        }
+    }
+    Ok(out)
+}
+
+/// Returns every dependent fork whose authorized inherited prefix was affected
+/// by an item edit or deletion on any ancestor in `ancestor_seeds` within log
+/// range `(after, through]`. Post-cutoff writes on active parents are ignored.
+pub(crate) fn affected_forks_for_ancestor_items_conn(
+    conn: &Connection,
+    ancestor_seeds: impl IntoIterator<Item = String>,
+    after: i64,
+    through: i64,
+) -> Result<Vec<String>> {
+    if through <= after {
+        return Ok(Vec::new());
+    }
+    let seed_set: std::collections::HashSet<String> = ancestor_seeds.into_iter().collect();
+    if seed_set.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dependents = dependent_forks_conn(conn, seed_set.iter().cloned())?;
+    if dependents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cache: std::collections::HashMap<(String, i64), bool> =
+        std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for dep_id in dependents {
+        let mut hit_any = false;
+        for (ancestor_id, cutoff, _) in inherited_chain_conn(conn, &dep_id)? {
+            if !seed_set.contains(&ancestor_id) {
+                continue;
+            }
+            let key = (ancestor_id.clone(), cutoff);
+            let changed = match cache.get(&key) {
+                Some(&cached) => cached,
+                None => {
+                    let hit = ancestor_inherited_item_changed_conn(
+                        conn,
+                        &ancestor_id,
+                        after,
+                        through,
+                        cutoff,
+                    )?;
+                    cache.insert(key, hit);
+                    hit
+                }
+            };
+            if changed {
+                hit_any = true;
+                break;
+            }
+        }
+        if hit_any {
+            out.push(dep_id);
+        }
+    }
+    Ok(out)
+}
+
+fn invalidate_inherited_threads_conn(conn: &Connection, affected: &[String]) -> Result<()> {
+    for tid in affected {
+        conn.execute("DELETE FROM turns WHERE thread_id=?1", [tid])?;
+        conn.execute("DELETE FROM turns_through WHERE thread_id=?1", [tid])?;
+        conn.execute(
+            "INSERT INTO items_moved(thread_id, moves, folded) VALUES(?1, 1, 0)
+             ON CONFLICT(thread_id) DO UPDATE SET moves = moves + 1",
+            [tid],
+        )?;
+        conn.execute(
+            "INSERT INTO items_changes(thread_id, changes) VALUES(?1, 1)
+             ON CONFLICT(thread_id) DO UPDATE SET changes = changes + 1",
+            [tid],
+        )?;
+        record_inheritance_cleared_conn(conn, tid)?;
+    }
+    Ok(())
+}
+
+/// Transactionally purges cached `turns` and `turns_through`, bumps
+/// `items_moved.moves` / `items_changes`, and records a durable
+/// `fork_inheritance_cleared` watermark + `log` entry for `id` (when `id` has a
+/// `fork_inheritance` row) and every transitive dependent fork of `id`. Called
+/// inside `save_thread` (on `flags`/`deleted`/`host` changes) and `mark_deleted`
+/// so visibility transitions invalidate folds, desktop windows, and replicas
+/// without causing ordinary parent/child metadata updates to refold.
 pub(crate) fn invalidate_inherited_turns_conn(conn: &Connection, id: &str) -> Result<()> {
     let mut affected = dependent_forks_conn(conn, [id.to_owned()])?;
     if has_inheritance_conn(conn, id)? {
         affected.push(id.to_owned());
     }
-    for tid in affected {
-        conn.execute("DELETE FROM turns WHERE thread_id=?1", [&tid])?;
-        conn.execute("DELETE FROM turns_through WHERE thread_id=?1", [&tid])?;
-        conn.execute(
-            "INSERT INTO items_moved(thread_id, moves, folded) VALUES(?1, 1, 0)
-             ON CONFLICT(thread_id) DO UPDATE SET moves = moves + 1",
-            [&tid],
-        )?;
+    invalidate_inherited_threads_conn(conn, &affected)
+}
+
+/// Invalidates only transitive dependent forks of `id` (not `id` itself), used
+/// before hard-deleting `id`'s `threads` row.
+pub(crate) fn invalidate_dependent_forks_conn(conn: &Connection, id: &str) -> Result<()> {
+    let affected = dependent_forks_conn(conn, [id.to_owned()])?;
+    invalidate_inherited_threads_conn(conn, &affected)
+}
+
+/// Reconciles every thread in `fork_inheritance` when `log::schema` detects a
+/// schema-fingerprint transition (first upgrade from an older inheritance-aware
+/// build or re-upgrade after a rollback to one). Older builds did not write
+/// `fork_inheritance_cleared` markers on `flags`/`deleted`/`host` changes, so
+/// recording one durable invalidation watermark per inheriting fork here ensures
+/// any peer or window holding a pre-transition cursor reconciles restricted or
+/// restored prefixes without affecting post-transition cursors or normal restarts.
+pub(crate) fn reconcile_inherited_forks_on_upgrade_conn(conn: &Connection) -> Result<()> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(());
     }
-    Ok(())
+    let mut stmt = conn.prepare("SELECT thread_id FROM fork_inheritance ORDER BY thread_id")?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    invalidate_inherited_threads_conn(conn, &ids)
 }
 
 /// Snapshots the complete real pre-compaction events (including `modelItem`,

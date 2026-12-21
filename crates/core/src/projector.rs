@@ -277,16 +277,13 @@ pub(crate) fn tail(core: &Core, after: log::Seq) -> Result<(log::Seq, bool, BTre
         return Ok((after, false, BTreeSet::new()));
     };
     let more = entries.len() == BATCH;
-    let (mut threads, mut written, mut ancestor_seeds) =
+    let (mut threads, mut written, mut item_ancestor_seeds) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for (_, tbl, key, thread, owned) in entries {
         match (tbl.as_str(), thread) {
-            ("threads", _) => {
-                ancestor_seeds.insert(key.clone());
-                threads.insert(key)
-            }
+            ("threads", _) => threads.insert(key),
             ("items", Some(thread)) if owned => {
-                ancestor_seeds.insert(thread.clone());
+                item_ancestor_seeds.insert(thread.clone());
                 written.insert(thread)
             }
             // A turns row anyone wrote, such as a first read's fold, changes what its directory row shows.
@@ -297,21 +294,17 @@ pub(crate) fn tail(core: &Core, after: log::Seq) -> Result<(log::Seq, bool, BTre
             _ => false,
         };
     }
-    if !ancestor_seeds.is_empty() {
-        let (dependents, self_inherited) = {
+    if !item_ancestor_seeds.is_empty() {
+        let dependents = {
             let reader = core.state.reader.lock();
-            let mut self_inherited = Vec::new();
-            for tid in &threads {
-                if crate::fork::has_inheritance_conn(&reader.conn, tid)? {
-                    self_inherited.push(tid.clone());
-                }
-            }
-            (
-                crate::fork::dependent_forks_conn(&reader.conn, ancestor_seeds)?,
-                self_inherited,
-            )
+            crate::fork::affected_forks_for_ancestor_items_conn(
+                &reader.conn,
+                item_ancestor_seeds,
+                after.0,
+                through.0,
+            )?
         };
-        for fork_id in dependents.into_iter().chain(self_inherited) {
+        for fork_id in dependents {
             written.insert(fork_id);
         }
     }

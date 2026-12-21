@@ -72,6 +72,7 @@ export const KEPT_STORAGE = [
   'river-pilot-plan-hidden-columns-widths',
   'river-pilot-brief-hidden-columns',
   'river-pilot-brief-hidden-columns-widths',
+  'river-pilot-send-message',
   SETTLED_KEY,
   OPENED_KEY,
 ];

@@ -426,6 +426,9 @@ fn trim_pr_row_to_budget(pr: &mut Value, budget: usize) -> Result<()> {
                     | "lastCheckedAt"
                     | "mergedAt"
                     | "closedAt"
+                    | "additions"
+                    | "deletions"
+                    | "changedFiles"
                     | "isDraft"
                     | "readyToMerge"
             )
@@ -5023,6 +5026,7 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
                 [id],
                 |row| row.get(0),
             )?;
+            crate::fork::invalidate_dependent_forks_conn(conn, id)?;
             for sql in [
                 "DELETE FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1)",
                 "DELETE FROM milestone_revisions WHERE id IN (SELECT id FROM milestones WHERE thread_id=?1)",

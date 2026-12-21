@@ -168,7 +168,15 @@ import type {
   ThreadDetails,
   Warp,
 } from './types';
-import { imeKey, label as keyLabel, openPlace, pressed, resolve } from './keys';
+import {
+  hasOpenDialog,
+  imeKey,
+  label as keyLabel,
+  numberedLabel,
+  openPlace,
+  pressed,
+  resolve,
+} from './keys';
 import riverPilotIcon from '../icon.png';
 import { useSimulatorAvailable } from './simulatorAvailable';
 
@@ -511,6 +519,7 @@ export function RecordPane({
   warps,
   threads,
   reveal,
+  hide,
   thread,
   details,
   openPalette,
@@ -549,7 +558,8 @@ export function RecordPane({
   config: Config;
   warps: Warp[];
   threads: Thread[];
-  reveal(): void;
+  reveal(keyboard?: boolean): void;
+  hide?(): void;
   thread?: Thread;
   details?: ThreadDetails;
   openPalette(): void;
@@ -2384,30 +2394,56 @@ export function RecordPane({
     window.addEventListener(OPEN_WORKSPACE_VIEW, opened);
     return () => window.removeEventListener(OPEN_WORKSPACE_VIEW, opened);
   }, [views]);
-  /** Selects the n-th tab (1–9) in `.workspace-header`, counting the leading chat tab in takeover mode. */
+  /** Toggles the n-th tab (1–9) in `.workspace-header`, counting the leading chat tab in takeover mode. */
   const goToTab = useEffectEvent((n: number, event: KeyboardEvent) => {
+    if (hasOpenDialog()) return;
     const onDestination = !!destination?.location.destination;
     const open = orderedTabs.filter((tab) => !(tab.id in closingTabs));
     if (takeover) {
       if (n === 1) {
         if (!showChat) return;
-        openPlace(event, !visible && !onDestination, () => showChat());
+        if (event.repeat) {
+          event.preventDefault();
+          return;
+        }
+        openPlace(event, !visible && !onDestination, () => {
+          editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
+          showChat();
+        });
         return;
       }
       const tab = open[n - 2];
       if (!tab) return;
-      openPlace(event, visible && !onDestination && workspace.active === tab.id, () => {
-        if (!visible || onDestination) reveal();
-        change((state) => ({ ...state, active: tab.id }));
-      });
+      if (event.repeat) {
+        event.preventDefault();
+        return;
+      }
+      if (visible && !onDestination && workspace.active === tab.id) {
+        event.preventDefault();
+        editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
+        showChat?.();
+        return;
+      }
+      event.preventDefault();
+      if (!visible || onDestination) reveal(true);
+      change((state) => ({ ...state, active: tab.id }));
       return;
     }
     const tab = open[n - 1];
     if (!tab) return;
-    openPlace(event, visible && !onDestination && workspace.active === tab.id, () => {
-      if (!visible || onDestination) reveal();
-      change((state) => ({ ...state, active: tab.id }));
-    });
+    if (event.repeat) {
+      event.preventDefault();
+      return;
+    }
+    if (visible && !onDestination && workspace.active === tab.id) {
+      event.preventDefault();
+      editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
+      hide?.();
+      return;
+    }
+    event.preventDefault();
+    if (!visible || onDestination) reveal(true);
+    change((state) => ({ ...state, active: tab.id }));
   });
   /** Switches to the previous or next tab in `.workspace-header`, wrapping around and counting the leading chat tab in takeover mode. */
   const stepTab = useEffectEvent((delta: -1 | 1, event: KeyboardEvent) => {
@@ -2986,6 +3022,15 @@ export function RecordPane({
         .then((paths) => copyText(paths[property]))
         .catch(fail);
   };
+  const openTabSlots = new Map<string, number>();
+  orderedTabs
+    .filter((tab) => !(tab.id in closingTabs))
+    .forEach((tab, index) => {
+      const slot = takeover ? index + 2 : index + 1;
+      if (slot <= 9) openTabSlots.set(tab.id, slot);
+    });
+  const chatTabLabel = thread ? thread.title || 'New thread' : 'Chat';
+  const chatTabShortcut = takeover ? numberedLabel(config, 'go_to_tab', 1) : '';
   const renderTab = (tab: WorkspaceTab) => {
     // A view's tab leads with its icon, and a web page's with a globe.
     const icon =
@@ -3003,6 +3048,10 @@ export function RecordPane({
             : 'plan-tab'
           : '';
     const tabDirty = tabIsDirty(tab);
+    const baseTitle = tab.kind === 'file' ? tab.path : title(tab);
+    const slot = openTabSlots.get(tab.id);
+    const tabShortcut = slot ? numberedLabel(config, 'go_to_tab', slot) : '';
+    const tabTitle = tabShortcut ? `${baseTitle} (${tabShortcut})` : baseTitle;
     return (
       <div
         className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${tab.pinned ? 'pinned' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
@@ -3062,7 +3111,7 @@ export function RecordPane({
               : undefined
           }
           tabIndex={workspace.active === tab.id ? 0 : -1}
-          title={tab.kind === 'file' ? tab.path : title(tab)}
+          title={tabTitle}
           onClick={() => {
             if (tabMoved.current) return;
             // In the chat's place, choosing a tab brings the pane in front of the chat.
@@ -3343,6 +3392,7 @@ export function RecordPane({
             <button
               className={`chat-tab ${visible ? '' : 'active'}`}
               aria-pressed={!visible}
+              title={chatTabShortcut ? `${chatTabLabel} (${chatTabShortcut})` : chatTabLabel}
               onClick={() => {
                 showChat?.();
               }}
@@ -3351,7 +3401,7 @@ export function RecordPane({
                 <path d="M4 4h12v9H9l-4 3v-3H4z" />
               </svg>
               {/* The conversation, under its thread's name. */}
-              <span>{thread ? thread.title || 'New thread' : 'Chat'}</span>
+              <span>{chatTabLabel}</span>
             </button>
           )}
           <div className="workspace-tab-area">

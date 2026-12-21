@@ -262,6 +262,15 @@
   min-width: 160px;
   max-width: 320px;
 }
+.settings-body .settings-label-stack {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.settings-body .settings-label-stack .muted {
+  font-size: 12px;
+  line-height: 1.4;
+}
 .settings-body label > input[type='number'] {
   width: 88px;
 }

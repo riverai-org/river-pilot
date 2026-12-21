@@ -457,6 +457,9 @@ fn overflow_and_utf8_truncation_guards_never_panic() -> Result<()> {
         review_decision: String::new(),
         merged_at: None,
         closed_at: None,
+        additions: None,
+        deletions: None,
+        changed_files: None,
         checks: Vec::new(),
         expected_checks: Vec::new(),
         reviews: vec![Review {

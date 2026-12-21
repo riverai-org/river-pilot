@@ -113,14 +113,19 @@ fn a_freed_chord_can_move_and_scoped_actions_share_chords_across_scopes() {
     assert_eq!(keybindings.bindings["stop"], ["cmd+n"]);
     assert_eq!(keybindings.bindings["build_plan"], ["enter"]);
 
-    let (_dir, path, keybindings) = with_file("open_daily = \"mod+3\"\n");
+    // An explicit numbered override still clashes with a single-digit override on the same chord.
+    let (_dir, path, keybindings) =
+        with_file("select_thread = \"mod+shift+{n}\"\nopen_daily = \"mod+shift+3\"\n");
     assert_eq!(
         keybindings.errors,
         [format!(
-            "{}:1: open_daily uses \"cmd+3\", the default for select_thread; open_daily keeps its default. Set select_thread = \"\" to free the chord",
+            "{}:2: open_daily and select_thread (at {}:1) both use \"cmd+shift+3\"; both keep their defaults",
+            path.display(),
             path.display()
         )]
     );
+    assert!(keybindings.bindings["select_thread"].is_empty());
+    assert!(keybindings.bindings["open_daily"].is_empty());
 }
 
 /// Clients treat a shifted key's two spellings as one chord, but bindings
@@ -429,13 +434,16 @@ fn the_command_palette_default_gives_way_to_a_chord_already_bound() {
     assert_eq!(keybindings.bindings["command_palette"], ["cmd+shift+p"]);
 }
 
+/// ⌘1–9 moved from `select_thread` to `go_to_tab` with `yields: true`, so existing
+/// user overrides on `select_thread` or individual digits keep working without errors.
 #[test]
-fn go_to_tab_and_open_briefs_rebind_without_changing_other_defaults() {
+fn go_to_tab_defaults_to_cmd_n_and_yields_to_existing_overrides() {
     let defaults = Keybindings::default().bindings;
-    assert!(defaults["go_to_tab"].is_empty());
+    assert_eq!(defaults["go_to_tab"], ["cmd+{n}"]);
     assert!(defaults["open_briefs"].is_empty());
-    assert_eq!(defaults["select_thread"], ["cmd+{n}"]);
+    assert!(defaults["select_thread"].is_empty());
 
+    // Users who already swapped go_to_tab and select_thread keep working cleanly.
     let (_dir, _path, keybindings) =
         with_file("go_to_tab = \"mod+{n}\"\nselect_thread = \"\"\nopen_briefs = \"ctrl+b\"\n");
     assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
@@ -443,6 +451,68 @@ fn go_to_tab_and_open_briefs_rebind_without_changing_other_defaults() {
     assert!(keybindings.bindings["select_thread"].is_empty());
     assert_eq!(keybindings.bindings["open_briefs"], ["ctrl+b"]);
 
+    // An existing explicit select_thread = "mod+{n}" override keeps winning while go_to_tab yields.
+    let (_dir, _path, keybindings) = with_file("select_thread = \"mod+{n}\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["select_thread"], ["cmd+{n}"]);
+    assert!(keybindings.bindings["go_to_tab"].is_empty());
+
+    // A single-digit override like open_daily = "mod+3" also makes go_to_tab yield cleanly.
+    let (_dir, _path, keybindings) = with_file("open_daily = \"mod+3\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["open_daily"], ["cmd+3"]);
+    assert!(keybindings.bindings["go_to_tab"].is_empty());
+
+    // go_to_tab is chords-only so legacy_bindings() stays empty and preserves older clients' ctrl+1 overrides.
+    // Wire `chords` also defers untouched `go_to_tab` when an explicit `ctrl` override collides on
+    // Linux/Windows (`cmd` == `ctrl`), so older chords-capable clients without `go_to_tab.yields`
+    // fall back to their unbound default instead of stealing `ctrl+1` / `ctrl+3`.
+    let (_dir, _path, keybindings) = with_file("select_thread = \"\"\nopen_daily = \"ctrl+3\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["go_to_tab"], ["cmd+{n}"]);
+    assert_eq!(keybindings.bindings["open_daily"], ["ctrl+3"]);
+    assert!(keybindings.bindings["select_thread"].is_empty());
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert!(
+        wire["chords"].get("go_to_tab").is_none(),
+        "untouched go_to_tab must be omitted from wire chords when a ctrl+digit override exists: {wire}"
+    );
+    assert_eq!(wire["chords"]["open_daily"], serde_json::json!(["ctrl+3"]));
+    assert_eq!(wire["chords"]["select_thread"], serde_json::json!([]));
+    let legacy = keybindings.legacy_bindings();
+    assert!(legacy["go_to_tab"].is_empty());
+    assert_eq!(legacy["open_daily"], ["mod+3"]);
+
+    // Numbered ctrl+{n} overrides on select_thread also defer untouched go_to_tab in wire chords.
+    let (_dir, _path, keybindings) = with_file("select_thread = \"ctrl+{n}\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert!(wire["chords"].get("go_to_tab").is_none());
+    assert_eq!(
+        wire["chords"]["select_thread"],
+        serde_json::json!(["ctrl+{n}"])
+    );
+
+    // Without a conflicting ctrl+digit override, wire chords publishes go_to_tab = ["cmd+{n}"].
+    let (_dir, _path, keybindings) = with_file("open_daily = \"ctrl+d\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert_eq!(wire["chords"]["go_to_tab"], serde_json::json!(["cmd+{n}"]));
+
+    // An explicit go_to_tab = "cmd+{n}" override is never omitted from wire chords.
+    let (_dir, _path, keybindings) =
+        with_file("go_to_tab = \"cmd+{n}\"\nopen_daily = \"ctrl+3\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert_eq!(wire["chords"]["go_to_tab"], serde_json::json!(["cmd+{n}"]));
+
+    // A same-modifier cmd+3 override yields go_to_tab to explicit [] in wire chords.
+    let (_dir, _path, keybindings) = with_file("open_daily = \"cmd+3\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert_eq!(wire["chords"]["go_to_tab"], serde_json::json!([]));
+
+    // Invalid non-{n} override on go_to_tab keeps its default (cmd+{n}) and reports the error.
     let (_dir, path, rejected) = with_file("go_to_tab = \"mod+1\"\n");
     assert_eq!(
         rejected.errors,
@@ -451,7 +521,7 @@ fn go_to_tab_and_open_briefs_rebind_without_changing_other_defaults() {
             path.display()
         )]
     );
-    assert!(rejected.bindings["go_to_tab"].is_empty());
+    assert_eq!(rejected.bindings["go_to_tab"], ["cmd+{n}"]);
 }
 
 /// ⇧⌘A arrived after people could bind it themselves, so their binding wins.
@@ -473,13 +543,29 @@ fn search_tabs_default_yields_and_close_other_tabs_rebinds() {
 
     // An existing ctrl+shift+a override keeps its legacy mod+shift+a binding for
     // older clients that do not know search_tabs, while newer clients keep both.
+    // Wire `chords` MUST still include search_tabs (and toggle_unread beside ctrl+u)
+    // so older macOS chords-capable clients do not fall back against lossy Config::keys.
     let (_dir, _path, keybindings) = with_file("open_daily = \"ctrl+shift+a\"\n");
     assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
     assert_eq!(keybindings.bindings["open_daily"], ["ctrl+shift+a"]);
     assert_eq!(keybindings.bindings["search_tabs"], ["cmd+shift+a"]);
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert_eq!(
+        wire["chords"]["search_tabs"],
+        serde_json::json!(["cmd+shift+a"])
+    );
     let legacy = keybindings.legacy_bindings();
     assert_eq!(legacy["open_daily"], ["mod+shift+a"]);
     assert!(legacy["search_tabs"].is_empty());
+
+    let (_dir, _path, keybindings) = with_file("open_daily = \"ctrl+u\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["toggle_unread"], ["cmd+u"]);
+    let wire = serde_json::to_value(&keybindings).unwrap();
+    assert_eq!(
+        wire["chords"]["toggle_unread"],
+        serde_json::json!(["cmd+u"])
+    );
 }
 
 #[test]

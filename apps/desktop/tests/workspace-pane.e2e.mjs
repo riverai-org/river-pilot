@@ -179,4 +179,62 @@ describe('Workspace pane', () => {
     await select(alpha, 'Alpha');
     await expectPane('shown', 'Alpha reopens after visiting Beta after a restart');
   });
+
+  it('toggles right-panel tabs with Cmd/Ctrl+1..9 by default (switch, collapse, reopen)', async () => {
+    await $('.status-bar').waitForExist();
+    const threadId = await create('Tab hotkeys');
+    await select(threadId, 'Tab hotkeys');
+
+    await plan(threadId, 'Alpha plan');
+    await $('.workspace-panel:not([hidden]) .plan-preview').waitForDisplayed();
+    await expectPane('shown', 'first plan opens right panel');
+
+    await plan(threadId, 'Beta plan');
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () =>
+            document.querySelector('.document-pane .editor-tab.active [role="tab"]')?.textContent,
+        )) === 'Beta plan',
+      { timeoutMsg: 'second plan never became active tab' },
+    );
+
+    const pressTabShortcut = (n) =>
+      browser.execute((digit) => {
+        const mac = navigator.platform.toLowerCase().includes('mac');
+        window.dispatchEvent(
+          new window.KeyboardEvent('keydown', {
+            key: String(digit),
+            code: `Digit${digit}`,
+            metaKey: mac,
+            ctrlKey: !mac,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }, n);
+
+    const activeTabTitle = () =>
+      browser.execute(
+        () => document.querySelector('.document-pane .editor-tab.active [role="tab"]')?.textContent,
+      );
+
+    // Cmd/Ctrl+1 switches from Beta plan (tab 2) to Alpha plan (tab 1).
+    await pressTabShortcut(1);
+    await browser.waitUntil(async () => (await activeTabTitle()) === 'Alpha plan', {
+      timeoutMsg: 'Cmd/Ctrl+1 never switched to tab 1',
+    });
+    assert.equal(await pane(), 'shown', 'switching tabs keeps the right panel open');
+
+    // Pressing Cmd/Ctrl+1 again while tab 1 is active collapses the right panel.
+    await pressTabShortcut(1);
+    await expectPane('hidden', 'pressing active tab shortcut collapses right panel');
+
+    // Pressing Cmd/Ctrl+2 while collapsed reopens the right panel directly on tab 2.
+    await pressTabShortcut(2);
+    await expectPane('shown', 'pressing tab 2 shortcut reopens right panel');
+    await browser.waitUntil(async () => (await activeTabTitle()) === 'Beta plan', {
+      timeoutMsg: 'Cmd/Ctrl+2 never switched to tab 2 on reopen',
+    });
+  });
 });

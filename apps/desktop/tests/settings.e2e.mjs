@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { browser, $ } from '@wdio/globals';
+import { browser, $, $$ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 
 async function invoke(command, args = {}) {
@@ -559,5 +559,122 @@ describe('Settings persistence', () => {
     await browser.refresh();
     await $('.status-bar').waitForExist();
     assert.equal((await snapshot()).config.keys.cycle_context, 'mod+k');
+  });
+
+  it('persists Send message mode and controls when Enter inserts a new line vs sends', async () => {
+    await $('.status-bar').waitForExist();
+    const id = randomUUID();
+    await invoke('workflow', {
+      threadId: id,
+      operation: 'create',
+      input: { title: 'Send message fixture', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+    });
+    await $(`[data-thread="${id}"] .thread-select`).click();
+    const composer = $('[aria-label="Message"]');
+    await composer.waitForDisplayed();
+    await $('.messages[data-history-loaded="true"]').waitForExist();
+
+    const setSendMode = async (mode) => {
+      await openSettings();
+      await $('.settings-nav').$('button=Agent').click();
+      await $('[aria-label="Send message"]').waitForDisplayed();
+      await browser.execute((value) => {
+        const select = document.querySelector('[aria-label="Send message"]');
+        select.value = value;
+        if (select.value !== value) throw new Error(`Send mode not offered: ${value}`);
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }, mode);
+      await $('[aria-label="Close settings"]').click();
+      await $('.settings-window').waitForExist({ reverse: true });
+    };
+
+    const setDraft = async (value) => {
+      await browser.execute((text) => {
+        const input = document.querySelector('[aria-label="Message"]');
+        input.focus();
+        Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(
+          input,
+          text,
+        );
+        input.setSelectionRange(text.length, text.length);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.setSelectionRange(text.length, text.length);
+      }, value);
+    };
+
+    // The embedded WebDriver (tauri-plugin-wdio-webdriver 1.4.0) dispatches
+    // Enter synthetically without modifier flags or default textarea edits, so
+    // exercise Enter and Cmd/Ctrl+Enter through a cancelable keydown event and
+    // apply the browser's text edit only when the handler allows a new line.
+    const pressComposerEnter = async ({ meta = false, ctrl = false } = {}) =>
+      browser.execute(
+        ({ meta, ctrl }) => {
+          const input = document.querySelector('[aria-label="Message"]');
+          input.focus();
+          const event = new window.KeyboardEvent('keydown', {
+            key: 'Enter',
+            metaKey: meta,
+            ctrlKey: ctrl,
+            bubbles: true,
+            cancelable: true,
+          });
+          input.dispatchEvent(event);
+          if (!event.defaultPrevented) {
+            document.execCommand('insertText', false, '\n');
+          }
+          return { prevented: event.defaultPrevented, value: input.value };
+        },
+        { meta, ctrl },
+      );
+
+    const modKey =
+      process.platform === 'darwin' ? { meta: true, ctrl: false } : { meta: false, ctrl: true };
+
+    // Default is Enter; switching to mod_enter persists across reload.
+    await openSettings();
+    await $('.settings-nav').$('button=Agent').click();
+    assert.equal(await $('[aria-label="Send message"]').getValue(), 'enter');
+    await $('[aria-label="Close settings"]').click();
+    await $('.settings-window').waitForExist({ reverse: true });
+
+    await setSendMode('mod_enter');
+    await browser.refresh();
+    await $(`[data-thread="${id}"] .thread-select`).click();
+    await composer.waitForDisplayed();
+    await $('.messages[data-history-loaded="true"]').waitForExist();
+    assert.equal(
+      await browser.execute(() => window.localStorage.getItem('river-pilot-send-message')),
+      'mod_enter',
+    );
+
+    // In mod_enter mode: simulated Enter allows a new line and Cmd/Ctrl+Enter sends.
+    await setDraft('first line');
+    const afterModEnterNewline = await pressComposerEnter();
+    assert.equal(afterModEnterNewline.prevented, false);
+    assert.equal(afterModEnterNewline.value, 'first line\n');
+    assert.equal(await $('.message.user').isExisting(), false);
+    const modSend = await pressComposerEnter(modKey);
+    assert.equal(modSend.prevented, true);
+    await $('.message.user .user-text').waitForDisplayed();
+    await browser.waitUntil(async () => {
+      const thread = (await snapshot()).threads.find((thread) => thread.id === id);
+      return thread.status === 'idle' && !thread.activeTurn;
+    });
+
+    // In multiline mode: multiline Enter allows a new line; single-line Enter sends.
+    await setSendMode('multiline');
+    await setDraft('alpha\nbeta');
+    const afterMultiNewline = await pressComposerEnter();
+    assert.equal(afterMultiNewline.prevented, false);
+    assert.equal(afterMultiNewline.value, 'alpha\nbeta\n');
+    assert.equal((await $$('.message.user')).length, 1);
+
+    await setDraft('single line');
+    const singleSend = await pressComposerEnter();
+    assert.equal(singleSend.prevented, true);
+    await browser.waitUntil(async () => (await $$('.message.user')).length === 2);
+
+    // Restore default so later checks start clean.
+    await setSendMode('enter');
   });
 });

@@ -84,7 +84,12 @@ export function useSheets(
       ? sheet.kind
       : undefined;
 
-  const opened = useRef<{ from: HTMLElement | null; keyboard: boolean }>({
+  const opened = useRef<{
+    kind?: Sheet;
+    target?: string;
+    from: HTMLElement | null;
+    keyboard: boolean;
+  }>({
     from: null,
     keyboard: false,
   });
@@ -92,9 +97,31 @@ export function useSheets(
   const show = useCallback(
     (kind: Sheet, target: string, keyboard: boolean) => {
       const active = document.activeElement;
-      // Opening it again from inside keeps the control that first opened it.
-      if (!paneOf(app.current, kind)?.contains(active))
-        opened.current = { from: active instanceof HTMLElement ? active : null, keyboard };
+      const samePending = opened.current.kind === kind && opened.current.target === target;
+      const otherKind: Sheet = kind === 'threads' ? 'workspace' : 'threads';
+      const fromOtherSheet = !!paneOf(app.current, otherKind)?.contains(active);
+      // Opening it again from inside keeps the control that first opened it, a direct
+      // switch from the other sheet keeps the underlying opener, and a follow-up reveal
+      // for the same sheet (such as navigation's subscriber) updates the existing record
+      // in place so its pending keyboard-open request and close-time identity both survive.
+      if (!paneOf(app.current, kind)?.contains(active)) {
+        if (samePending) {
+          opened.current.from ??= active instanceof HTMLElement ? active : null;
+          opened.current.keyboard ||= keyboard;
+        } else {
+          opened.current = {
+            kind,
+            target,
+            from:
+              fromOtherSheet && opened.current.from
+                ? opened.current.from
+                : active instanceof HTMLElement
+                  ? active
+                  : null,
+            keyboard,
+          };
+        }
+      }
       setSheet({ kind, mode, thread: target });
     },
     [app, mode],
@@ -108,14 +135,24 @@ export function useSheets(
   const dismiss = useCallback(() => close(), [close]);
   useEscapeBeneath(!!open, dismiss);
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      opened.current = { from: null, keyboard: false };
+      return;
+    }
+    const entry = opened.current;
     const pane = paneOf(app.current, open);
-    if (opened.current.keyboard) pane?.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+    if (entry.keyboard) {
+      entry.keyboard = false;
+      pane?.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+    }
     return () => {
+      // Another sheet taking over already replaced `opened.current`; leave its pending request intact.
+      if (opened.current !== entry) return;
       // Focus goes back to the opener unless the user has put it somewhere else.
       const active = document.activeElement;
       const left = !active || active === document.body || !!pane?.contains(active);
-      if (left && opened.current.from?.isConnected) opened.current.from.focus();
+      if (left && entry.from?.isConnected) entry.from.focus();
+      opened.current = { from: null, keyboard: false };
     };
   }, [open, app]);
 

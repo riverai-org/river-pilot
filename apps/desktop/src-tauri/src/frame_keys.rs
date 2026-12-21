@@ -42,9 +42,10 @@ use tracing::error;
 pub const EVENT: &str = "river-pilot-frame-key";
 
 /// Actions whose chords a key press must match to reach the window while a preview iframe has focus.
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 7] = [
     "quote_selection",
     "find_in_chat",
+    "go_to_tab",
     "previous_tab",
     "next_tab",
     "focus_left_pane",

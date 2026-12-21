@@ -1,6 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chordLabel, chords, label, pressed, recordedChord, resolve } from '../src/keys';
+import {
+  chordLabel,
+  chords,
+  hasOpenDialog,
+  label,
+  numberedLabel,
+  pressed,
+  recordedChord,
+  resolve,
+} from '../src/keys';
 import { defaultConfig, type KeyAction } from '../src/types';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -717,5 +726,218 @@ describe('Control elsewhere', () => {
     expect(chords(withHostChords, 'search_tabs')).toEqual(['cmd+shift+a']);
     expect(resolve(withHostChords, cmdShiftA)).toEqual({ action: 'search_tabs', n: 0 });
     expect(resolve(withHostChords, ctrlShiftA)).toEqual({ action: 'open_daily', n: 0 });
+  });
+
+  it('defaults Cmd+1..9 to go_to_tab, unbinds select_thread, and formats numbered tab labels', () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    expect(chords(defaultConfig, 'go_to_tab')).toEqual(['cmd+{n}']);
+    expect(chords(defaultConfig, 'select_thread')).toEqual([]);
+    expect(
+      resolve(defaultConfig, key({ key: '2', code: 'Digit2', metaKey: true, altKey: false })),
+    ).toEqual({ action: 'go_to_tab', n: 2 });
+    expect(numberedLabel(defaultConfig, 'go_to_tab', 1)).toBe('⌘1');
+    expect(numberedLabel(defaultConfig, 'go_to_tab', 9)).toBe('⌘9');
+    expect(numberedLabel(defaultConfig, 'go_to_tab', 0)).toBe('');
+    expect(numberedLabel(defaultConfig, 'go_to_tab', 10)).toBe('');
+    expect(numberedLabel(defaultConfig, 'select_thread', 1)).toBe('');
+
+    vi.stubGlobal('navigator', { platform: 'Linux x86_64' });
+    expect(numberedLabel(defaultConfig, 'go_to_tab', 3)).toBe('Ctrl+3');
+    const custom = {
+      ...defaultConfig,
+      keybindings: {
+        chords: { go_to_tab: ['ctrl+shift+{n}'] },
+        bindings: {},
+        errors: [],
+      },
+    };
+    expect(numberedLabel(custom, 'go_to_tab', 4)).toBe('Ctrl+⇧+4');
+  });
+
+  it.each(['Linux x86_64', 'Win32'])(
+    'yields go_to_tab cmd+{n} to single-digit and numbered ctrl overrides on %s',
+    (platform) => {
+      vi.stubGlobal('navigator', { platform });
+      const withSingleDigit = {
+        ...defaultConfig,
+        keybindings: {
+          bindings: {},
+          chords: {
+            go_to_tab: ['cmd+{n}'],
+            open_daily: ['ctrl+3'],
+          },
+          errors: [],
+        },
+      };
+      const ctrl3 = key({
+        key: '3',
+        code: 'Digit3',
+        metaKey: false,
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+      });
+      expect(chords(withSingleDigit, 'go_to_tab')).toEqual([]);
+      expect(resolve(withSingleDigit, ctrl3)).toEqual({ action: 'open_daily', n: 0 });
+
+      const withNumberedSelect = {
+        ...defaultConfig,
+        keybindings: {
+          bindings: {},
+          chords: {
+            go_to_tab: ['cmd+{n}'],
+            select_thread: ['ctrl+{n}'],
+          },
+          errors: [],
+        },
+      };
+      expect(chords(withNumberedSelect, 'go_to_tab')).toEqual([]);
+      expect(resolve(withNumberedSelect, ctrl3)).toEqual({ action: 'select_thread', n: 3 });
+
+      // Older daemon that does not know go_to_tab keeps its select_thread binding without clash.
+      const olderDaemon = {
+        ...defaultConfig,
+        keybindings: {
+          bindings: { select_thread: ['mod+{n}'] },
+          errors: [],
+        },
+      };
+      expect(chords(olderDaemon, 'go_to_tab')).toEqual([]);
+      expect(resolve(olderDaemon, ctrl3)).toEqual({ action: 'select_thread', n: 3 });
+
+      // New daemon omits untouched go_to_tab from wire chords when open_daily = "ctrl+3" exists:
+      // on Linux/Windows the fallback yields to open_daily; older pre-yields clients fall back to [].
+      const deferredNewDaemon = {
+        ...defaultConfig,
+        keys: { open_daily: 'mod+3' },
+        keybindings: {
+          chords: { select_thread: [], open_daily: ['ctrl+3'] },
+          bindings: { select_thread: [], go_to_tab: [], open_daily: ['mod+3'] },
+          errors: [],
+        },
+      };
+      expect(chords(deferredNewDaemon, 'go_to_tab')).toEqual([]);
+      expect(resolve(deferredNewDaemon, ctrl3)).toEqual({ action: 'open_daily', n: 0 });
+    },
+  );
+
+  it('keeps go_to_tab on Cmd+1..9 on macOS when wire chords defers it beside a ctrl+3 override', () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    // Even though legacy `config.keys` flattens `ctrl+3` to `mod+3`, `table` (`chords`) is
+    // authoritative so macOS keeps `⌘1–9` for go_to_tab and `⌃3` for open_daily.
+    const deferredNewDaemon = {
+      ...defaultConfig,
+      keys: { open_daily: 'mod+3' },
+      keybindings: {
+        chords: { select_thread: [], open_daily: ['ctrl+3'] },
+        bindings: { select_thread: [], go_to_tab: [], open_daily: ['mod+3'] },
+        errors: [],
+      },
+    };
+    const cmd3 = key({
+      key: '3',
+      code: 'Digit3',
+      metaKey: true,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+    });
+    const ctrl3 = key({
+      key: '3',
+      code: 'Digit3',
+      metaKey: false,
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+    });
+    expect(chords(deferredNewDaemon, 'go_to_tab')).toEqual(['cmd+{n}']);
+    expect(resolve(deferredNewDaemon, cmd3)).toEqual({ action: 'go_to_tab', n: 3 });
+    expect(resolve(deferredNewDaemon, ctrl3)).toEqual({ action: 'open_daily', n: 0 });
+
+    // Existing yielding actions (search_tabs, toggle_unread) stay present in wire chords so
+    // older macOS chords-capable clients (whose fallback reads lossy config.keys) keep ⌘⇧A / ⌘U.
+    const olderMacWithExistingYields = {
+      ...defaultConfig,
+      keys: { open_daily: 'mod+shift+a', open_plans: 'mod+u' },
+      keybindings: {
+        chords: {
+          search_tabs: ['cmd+shift+a'],
+          toggle_unread: ['cmd+u'],
+          open_daily: ['ctrl+shift+a'],
+          open_plans: ['ctrl+u'],
+        },
+        bindings: {},
+        errors: [],
+      },
+    };
+    expect(chords(olderMacWithExistingYields, 'search_tabs')).toEqual(['cmd+shift+a']);
+    expect(chords(olderMacWithExistingYields, 'toggle_unread')).toEqual(['cmd+u']);
+  });
+
+  it('resolves and records macOS Option+digit chords via physical Digit code', () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    const optDigit1 = key({
+      key: '¡',
+      code: 'Digit1',
+      metaKey: true,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: true,
+    });
+    expect(recordedChord(optDigit1, 'select_thread')).toBe('cmd+alt+{n}');
+    const custom = {
+      ...defaultConfig,
+      keybindings: {
+        chords: { select_thread: ['cmd+alt+{n}'], go_to_tab: ['cmd+{n}'] },
+        bindings: {},
+        errors: [],
+      },
+    };
+    expect(resolve(custom, optDigit1)).toEqual({ action: 'select_thread', n: 1 });
+  });
+
+  it('detects visible open dialogs while ignoring closed popovers and hidden elements', () => {
+    const root = document.createElement('div');
+    document.body.append(root);
+    try {
+      expect(hasOpenDialog()).toBe(false);
+
+      // Permanently mounted closed PR/status popover (`popover="auto" role="dialog"`).
+      const trigger = document.createElement('button');
+      trigger.setAttribute('popovertarget', 'pr-pop');
+      trigger.setAttribute('aria-expanded', 'false');
+      const popover = document.createElement('div');
+      popover.id = 'pr-pop';
+      popover.setAttribute('popover', 'auto');
+      popover.setAttribute('role', 'dialog');
+      root.append(trigger, popover);
+      expect(hasOpenDialog()).toBe(false);
+
+      // Opening the popover makes it an active dialog.
+      trigger.setAttribute('aria-expanded', 'true');
+      expect(hasOpenDialog()).toBe(true);
+      trigger.setAttribute('aria-expanded', 'false');
+      expect(hasOpenDialog()).toBe(false);
+
+      // Hidden dialogs and dialogs inside display:none containers are ignored.
+      const hiddenDialog = document.createElement('div');
+      hiddenDialog.setAttribute('role', 'dialog');
+      hiddenDialog.hidden = true;
+      const hiddenParent = document.createElement('div');
+      hiddenParent.style.display = 'none';
+      const nestedDialog = document.createElement('div');
+      nestedDialog.setAttribute('role', 'dialog');
+      hiddenParent.append(nestedDialog);
+      root.append(hiddenDialog, hiddenParent);
+      expect(hasOpenDialog()).toBe(false);
+
+      // A visible modal dialog is detected.
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      root.append(modal);
+      expect(hasOpenDialog()).toBe(true);
+    } finally {
+      root.remove();
+    }
   });
 });

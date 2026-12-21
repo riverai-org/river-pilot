@@ -181,6 +181,7 @@ import { HostSegment } from './HostSegment';
 import { InlineRecovery, type RecoverySource, RoutePrivacyIndicator } from './ProviderWallet';
 import { act, backend as call, isLinkError, type ThreadPatch } from './api';
 import { imeKey, insertNewline, label, pressed } from './keys';
+import { effectiveSendKeyLabel, resolveMessageKey, sendMessageMode } from './sendMessage';
 import { modelWindow, OfferChip, retainedWindow, windowLabel, windowProviders } from './Palette';
 import { modelEffort, modelLabel, threadContextWindow } from './models';
 import { listsNoModels, useLoadedModels, useModelCatalog, useOwnModels } from './model-catalog';
@@ -663,7 +664,8 @@ export function ThreadChat({
   );
   const chatFontSize = config.chat?.fontSize ?? 14;
   useGrowWithText(composer, draft, chatFontSize);
-  const sendKey = label(config, 'send');
+  const sendMode = sendMessageMode.use();
+  const sendKey = effectiveSendKeyLabel(config, sendMode, draft);
   const afterTurnKey = label(config, 'send_after_turn');
   const filePicker = useRef<HTMLInputElement>(null);
   const setupState = thread.setup?.state;
@@ -2308,13 +2310,23 @@ export function ThreadChat({
                   void send('queue').catch(fail);
                   return;
                 }
-                if (pressed(config, 'send', e.nativeEvent)) {
+                const action = resolveMessageKey(
+                  config,
+                  sendMode,
+                  e.currentTarget.value,
+                  e.nativeEvent,
+                );
+                if (action === 'send') {
                   e.preventDefault();
+                  e.stopPropagation();
                   // A suggestion shown over an empty message is not sent by
                   // the send key: Tab inserts it first.
                   if (suggestion.text && !contents.attachments.length) return;
                   void send('steer').catch(fail);
-                } else if (pressed(config, 'newline', e.nativeEvent)) insertNewline(e);
+                } else if (action === 'newline') {
+                  e.stopPropagation();
+                  insertNewline(e);
+                }
               }}
             />
             {suggestion.text && (

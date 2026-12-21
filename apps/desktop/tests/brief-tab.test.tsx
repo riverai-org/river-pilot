@@ -241,38 +241,38 @@ it('opens Briefs via open_briefs (⌘K and Go → Briefs) and switches tabs 1–
   });
   vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
 
-  const tabShortcuts: Config = {
-    ...defaultConfig,
-    keybindings: {
-      chords: { select_thread: [], go_to_tab: ['cmd+{n}'] },
-      bindings: { select_thread: [], go_to_tab: ['mod+{n}'] },
-      errors: [],
-    },
-  };
+  // Default config already binds Cmd+1..9 to go_to_tab (no keybindings override needed).
+  const tabShortcuts: Config = defaultConfig;
   let visible = false;
   let chatShown = 0;
+  let hiddenCount = 0;
   const reveal = vi.fn(() => {
     visible = true;
+  });
+  const hide = vi.fn(() => {
+    visible = false;
+    hiddenCount += 1;
   });
   const showChat = vi.fn(() => {
     visible = false;
     chatShown += 1;
   });
 
-  const renderWith = async (takeover: boolean) => {
+  const renderWith = async (takeover: boolean, cfg: Config = tabShortcuts) => {
     await act(async () =>
       root.render(
         <RecordPane
           save={vi.fn()}
           finish={vi.fn()}
           actionsTarget={document.body as HTMLDivElement}
-          config={tabShortcuts}
+          config={cfg}
           warps={[]}
           threads={[thread]}
           visible={visible}
           takeover={takeover}
           showChat={showChat}
           reveal={reveal}
+          hide={hide}
           thread={thread}
           openPalette={() => {}}
           fail={() => {}}
@@ -304,6 +304,41 @@ it('opens Briefs via open_briefs (⌘K and Go → Briefs) and switches tabs 1–
   expect(document.getElementById('tab-briefs')?.getAttribute('aria-selected')).toBe('true');
 
   // In takeover mode, tab 1 is the chat tab, tab 2 is Plans, tab 3 is Briefs.
+  expect(container.querySelector('.chat-tab')?.getAttribute('title')).toBe('Owner (⌘1)');
+  expect(document.getElementById('tab-plans')?.getAttribute('title')).toBe('Plans (⌘2)');
+  expect(document.getElementById('tab-briefs')?.getAttribute('title')).toBe('Briefs (⌘3)');
+
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '2',
+        code: 'Digit2',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await renderWith(true);
+  expect(document.getElementById('tab-plans')?.getAttribute('aria-selected')).toBe('true');
+
+  // Pressing the active workspace tab's number again in takeover mode toggles back to Chat.
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '2',
+        code: 'Digit2',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  expect(chatShown).toBe(1);
+  await renderWith(true);
+  expect(container.querySelector('.chat-tab')?.classList.contains('active')).toBe(true);
+
+  // Re-open Plans via Cmd+2, then jump explicitly to Chat via Cmd+1.
   await act(async () => {
     window.dispatchEvent(
       new KeyboardEvent('keydown', {
@@ -329,7 +364,7 @@ it('opens Briefs via open_briefs (⌘K and Go → Briefs) and switches tabs 1–
       }),
     );
   });
-  expect(chatShown).toBe(1);
+  expect(chatShown).toBe(2);
   await renderWith(true);
   expect(container.querySelector('.chat-tab')?.classList.contains('active')).toBe(true);
 
@@ -337,12 +372,14 @@ it('opens Briefs via open_briefs (⌘K and Go → Briefs) and switches tabs 1–
   await act(async () => {
     for (const fn of fileListeners) fn({ payload: 'open_briefs' });
   });
-  expect(reveal).toHaveBeenCalledTimes(2);
+  expect(reveal).toHaveBeenCalledTimes(3);
   await renderWith(true);
   expect(document.getElementById('tab-briefs')?.getAttribute('aria-selected')).toBe('true');
 
   // In beside (sidebar) mode, there is no chat tab: tab 1 is Plans and tab 2 is Briefs.
   await renderWith(false);
+  expect(document.getElementById('tab-plans')?.getAttribute('title')).toBe('Plans (⌘1)');
+  expect(document.getElementById('tab-briefs')?.getAttribute('title')).toBe('Briefs (⌘2)');
   await act(async () => {
     window.dispatchEvent(
       new KeyboardEvent('keydown', {
@@ -355,6 +392,96 @@ it('opens Briefs via open_briefs (⌘K and Go → Briefs) and switches tabs 1–
     );
   });
   expect(document.getElementById('tab-plans')?.getAttribute('aria-selected')).toBe('true');
+
+  // Key repeat does not toggle/flicker the panel.
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '1',
+        code: 'Digit1',
+        metaKey: true,
+        repeat: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  expect(hiddenCount).toBe(0);
+
+  // Pressing the active tab's number again collapses the side panel; pressing again reopens it.
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '1',
+        code: 'Digit1',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  expect(hiddenCount).toBe(1);
+  await renderWith(false);
+  expect(visible).toBe(false);
+
+  // Out-of-range digit is a no-op and does not reopen the collapsed pane.
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '5',
+        code: 'Digit5',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  expect(visible).toBe(false);
+
+  // Pressing Cmd+1 while collapsed reopens the pane on Plans.
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: '1',
+        code: 'Digit1',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await renderWith(false);
+  expect(visible).toBe(true);
+  expect(document.getElementById('tab-plans')?.getAttribute('aria-selected')).toBe('true');
+
+  // A role="dialog" overlay (e.g. Settings or Command Palette) blocks Cmd+1..9 tab toggling.
+  const modal = document.createElement('div');
+  modal.setAttribute('role', 'dialog');
+  document.body.append(modal);
+  try {
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: '1',
+          code: 'Digit1',
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(hiddenCount).toBe(1);
+  } finally {
+    modal.remove();
+  }
+
+  // Unbinding go_to_tab omits the shortcut hint from tab tooltips.
+  await renderWith(false, {
+    ...defaultConfig,
+    keybindings: { chords: { go_to_tab: [] }, bindings: {}, errors: [] },
+  });
+  expect(document.getElementById('tab-plans')?.getAttribute('title')).toBe('Plans');
+  await renderWith(false);
 
   // From a destination page (e.g. Pull Requests), opening Briefs or jumping to a tab
   // pushes a single history entry so one Back returns directly to the destination.

@@ -1766,6 +1766,9 @@ fn pr_index_page_trims_oversized_single_pr_row_to_budget() -> Result<()> {
             "title": "P".repeat(70 * 1024),
             "state": "MERGED",
             "checks": "passed",
+            "additions": 412,
+            "deletions": 89,
+            "changedFiles": 11,
             "extraBlob": "X".repeat(70 * 1024),
             "lastCheckedAt": "2026-12-10T01:00:00.000Z",
         }),
@@ -1783,6 +1786,9 @@ fn pr_index_page_trims_oversized_single_pr_row_to_budget() -> Result<()> {
     );
     assert_eq!(huge_page["prs"].as_array().unwrap().len(), 1);
     assert_eq!(huge_page["prs"][0]["url"], huge_title_url);
+    assert_eq!(huge_page["prs"][0]["additions"], 412);
+    assert_eq!(huge_page["prs"][0]["deletions"], 89);
+    assert_eq!(huge_page["prs"][0]["changedFiles"], 11);
     assert!(
         huge_page["threads"][0]["title"].as_str().unwrap().len() <= 256,
         "thread title clipped in bounded pr_index page"

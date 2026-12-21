@@ -32,7 +32,13 @@ import { Markdown } from './Markdown';
 import { copyRichSelection } from './richCopy';
 import { MarkdownLabel } from './MarkdownLabel';
 import { MessageAttachments } from './MessageAttachments';
-import { KeyConfig, imeKey, label, pressed } from './keys';
+import { KeyConfig, imeKey, pressed } from './keys';
+import {
+  isModEnter,
+  questionKeyHintParts,
+  resolveMessageKey,
+  sendMessageMode,
+} from './sendMessage';
 import { answerRefused, dismissAnswer, settleAnswer, useAnswerState } from './outbox';
 import { focusElsewhereInPane } from './splitView';
 import type { Answer, Attachment, Item, Question } from './types';
@@ -154,6 +160,7 @@ export const QuestionCard = memo(function QuestionCard({
   const form = useRef<HTMLFormElement>(null);
   const submitting = useRef(false);
   const keys = useContext(KeyConfig);
+  const sendMode = sendMessageMode.use();
   const outgoing = useAnswerState(item.threadId, item.id);
   const [submitted, setSubmitted] = useState<Record<string, Answer>>();
   const refused = outgoing?.state === 'refused' ? outgoing : undefined;
@@ -350,7 +357,12 @@ export const QuestionCard = memo(function QuestionCard({
           }
           return;
         }
-        if (pressed(keys, 'send', event.nativeEvent)) {
+        const textarea = event.target instanceof HTMLTextAreaElement ? event.target : null;
+        const shouldSend = textarea
+          ? resolveMessageKey(keys, sendMode, textarea.value, event.nativeEvent) === 'send'
+          : pressed(keys, 'send', event.nativeEvent) ||
+            (sendMode !== 'enter' && isModEnter(event.nativeEvent));
+        if (shouldSend) {
           event.preventDefault();
           event.stopPropagation();
           if (event.repeat) return;
@@ -439,14 +451,7 @@ export const QuestionCard = memo(function QuestionCard({
           {explained ? 'Asked' : 'Explain'}
         </button>
       </div>
-      <p className="question-key-hint">
-        {[
-          label(keys, 'send') && `${label(keys, 'send')} to send`,
-          label(keys, 'newline') && `${label(keys, 'newline')} for a new line`,
-        ]
-          .filter(Boolean)
-          .join(' · ')}
-      </p>
+      <p className="question-key-hint">{questionKeyHintParts(keys, sendMode).join(' · ')}</p>
     </form>
   );
   return (
@@ -613,6 +618,7 @@ function QuestionFields({
   fail(error: unknown): void;
 }) {
   const keys = useContext(KeyConfig);
+  const sendMode = sendMessageMode.use();
   const fontSize = useContext(ChatFontSize);
   const references = useContext(ThreadRepositories);
   const contextRecommended = useContext(Recommendation);
@@ -710,9 +716,7 @@ function QuestionFields({
               <span className="markdown">
                 <MarkdownLabel text={withoutCitationMarkers(option)} />
               </span>
-              {isRecommended && (
-                <span className="question-option-recommended">Recommended</span>
-              )}
+              {isRecommended && <span className="question-option-recommended">Recommended</span>}
               <kbd className="question-option-key">
                 {'ABCDEFGHIJKLMNOPQRSTUVWXYZ'[index] ?? index + 1}
               </kbd>
@@ -752,7 +756,10 @@ function QuestionFields({
           }}
           onKeyDown={(event) => {
             if (imeKey(event.nativeEvent)) return;
-            if (pressed(keys, 'newline', event.nativeEvent)) {
+            if (
+              resolveMessageKey(keys, sendMode, event.currentTarget.value, event.nativeEvent) ===
+              'newline'
+            ) {
               event.stopPropagation();
               if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey)
                 return;

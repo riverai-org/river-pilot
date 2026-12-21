@@ -588,6 +588,16 @@ it.each([
   async (pick, source) => {
     const split = { left: 'selected', right: 'other', ratio: 0.4, focus: 'left' };
     localStorage.setItem('river-pilot-split', JSON.stringify(split));
+    if (pick === 'number shortcut') {
+      config = {
+        ...config,
+        keybindings: {
+          chords: { select_thread: ['cmd+{n}'], go_to_tab: [] },
+          bindings: { select_thread: ['mod+{n}'], go_to_tab: [] },
+          errors: [],
+        },
+      };
+    }
     await start();
     await link(connected(1, ['placement_undo']));
     actReply = ({ action, id }) => ({ id, rev: action === 'undo_placement' ? 3 : 2 });

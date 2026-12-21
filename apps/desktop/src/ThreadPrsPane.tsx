@@ -34,6 +34,7 @@ import {
 } from './mentionedPrs';
 import { openLink } from './openLink';
 import { PrDescription } from './PrDescription';
+import { hasPrDiffstat, PrDiffstat } from './PrDiffstat';
 import { followPrIndex, type PrIndex } from './prIndex';
 import { pullRequestUrl, usePrPreview } from './prPreviews';
 import { CopyValue, refreshDetailsNow } from './ThreadHeader';
@@ -921,6 +922,21 @@ export function ThreadPrsPane({
                 </span>
               )}
               {!entry.owned && mentionedAgo && <span>mentioned {mentionedAgo}</span>}
+              {entry.pr && hasPrDiffstat(entry.pr) && (
+                <>
+                  <span className="thread-prs-meta-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <PrDiffstat
+                    additions={entry.pr.additions}
+                    deletions={entry.pr.deletions}
+                    changedFiles={entry.pr.changedFiles}
+                    compact
+                    shortFiles
+                    className="thread-prs-diffstat"
+                  />
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -1022,11 +1038,24 @@ export function ThreadPrsPane({
             </p>
           )}
 
-          {selectedPr?.headRefName && (
+          {(selectedPr?.headRefName || hasPrDiffstat(selectedPr)) && (
             <div className="thread-prs-branch-line">
-              <BranchIcon />
-              <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
-              {selectedPr.baseRefName && <span>→ {selectedPr.baseRefName}</span>}
+              {selectedPr?.headRefName && (
+                <span className="thread-prs-branch-ref">
+                  <BranchIcon />
+                  <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
+                  {selectedPr.baseRefName && <span>→ {selectedPr.baseRefName}</span>}
+                </span>
+              )}
+              {selectedPr && (
+                <PrDiffstat
+                  additions={selectedPr.additions}
+                  deletions={selectedPr.deletions}
+                  changedFiles={selectedPr.changedFiles}
+                  showFiles
+                  className="thread-prs-insp-diffstat"
+                />
+              )}
             </div>
           )}
 

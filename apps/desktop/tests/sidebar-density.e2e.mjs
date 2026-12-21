@@ -267,9 +267,39 @@ describe('Sidebar density', () => {
         theme,
       );
     }
-    await invoke('act', {
-      action: { action: 'set_config', patch: { keys: { select_thread: 'mod+{n}' } } },
+    // Wait for the updated config event to reach the window and commit before firing shortcuts.
+    await browser.executeAsync((done) => {
+      window.__selectThreadReady = false;
+      window.__TAURI__.event
+        .listen('river-pilot-config', ({ payload }) => {
+          if (payload?.keybindings?.chords?.select_thread?.includes('cmd+{n}')) {
+            window.requestAnimationFrame(() =>
+              window.requestAnimationFrame(() => {
+                window.__selectThreadReady = true;
+              }),
+            );
+          }
+        })
+        .then((stop) => {
+          window.__stopSelectThreadReady = stop;
+          done(null);
+        })
+        .catch((error) => done(String(error)));
     });
+    try {
+      await invoke('act', {
+        action: { action: 'set_config', patch: { keys: { select_thread: 'mod+{n}' } } },
+      });
+      await browser.waitUntil(() => browser.execute(() => Boolean(window.__selectThreadReady)), {
+        timeoutMsg: 'updated select_thread keybinding never reached the window',
+      });
+    } finally {
+      await browser.execute(() => {
+        window.__stopSelectThreadReady?.();
+        delete window.__stopSelectThreadReady;
+        delete window.__selectThreadReady;
+      });
+    }
     const shortcut = (n) =>
       browser.execute(
         (n) =>

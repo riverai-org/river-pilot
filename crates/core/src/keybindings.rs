@@ -90,12 +90,24 @@ const LEGACY_ACTIONS: &[&str] = &[
 /// `legacy_bindings()` ensures they never reserve a `mod` slot and displace an
 /// older client's existing `ctrl` override.
 const CHORDS_ONLY_ACTIONS: &[&str] = &[
+    "go_to_tab",
     "search_tabs",
     "close_other_tabs",
     "toggle_unread",
     "previous_tab",
     "next_tab",
 ];
+
+/// Yielding defaults added after clients started reading `chords` (so pre-change
+/// `chords`-capable clients lack `yields: true` for them). When untouched and an
+/// explicit `ctrl` override collides on Linux/Windows (`cmd` == `ctrl`), omitting
+/// them from wire `chords` lets older clients fall back to their unbound default
+/// instead of stealing the override, while newer clients resolve locally per
+/// platform. Actions that older `chords` clients already mark `yields: true`
+/// (`search_tabs`, `toggle_unread`) stay in wire `chords` so older macOS clients
+/// do not fall back against lossy `Config::keys`. Drop once no supported desktop
+/// client predates `go_to_tab.yields`.
+const DEFERRED_YIELDING_ACTIONS: &[&str] = &["go_to_tab"];
 
 const NAMED_KEYS: &[&str] = &[
     "enter",
@@ -121,6 +133,14 @@ const NAMED_KEYS: &[&str] = &[
 pub struct Keybindings {
     pub bindings: BTreeMap<String, Vec<String>>,
     pub errors: Vec<String>,
+    /// Untouched yielding defaults in [`DEFERRED_YIELDING_ACTIONS`] whose chords
+    /// share a Linux/Windows platform chord (`cmd` == `ctrl`) with an explicit
+    /// `ctrl` override. Omitted from wire `chords` so older `chords`-capable
+    /// clients lacking `yields` on the action fall back to their own unbound
+    /// default instead of stealing the override, while newer clients resolve
+    /// locally per platform (keeping Command on macOS and yielding on
+    /// Linux/Windows).
+    deferred_chords: BTreeSet<String>,
 }
 
 /// Clients get the table as `chords`, and as `bindings` in the spelling of
@@ -131,12 +151,17 @@ impl Serialize for Keybindings {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Wire<'a> {
-            chords: &'a BTreeMap<String, Vec<String>>,
+            chords: BTreeMap<&'a String, &'a Vec<String>>,
             bindings: BTreeMap<String, Vec<String>>,
             errors: &'a [String],
         }
+        let chords = self
+            .bindings
+            .iter()
+            .filter(|(action, _)| !self.deferred_chords.contains(action.as_str()))
+            .collect();
         Wire {
-            chords: &self.bindings,
+            chords,
             bindings: self.legacy_bindings(),
             errors: &self.errors,
         }
@@ -149,6 +174,7 @@ impl Default for Keybindings {
         Self {
             bindings: defaults(),
             errors: Vec::new(),
+            deferred_chords: BTreeSet::new(),
         }
     }
 }
@@ -356,11 +382,15 @@ pub fn load(config_path: &Path, legacy: &BTreeMap<String, String>) -> Keybinding
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => errors.push(format!("{error:#}")),
     }
-    let bindings = resolve(overrides, &mut errors);
+    let (bindings, deferred_chords) = resolve(overrides, &mut errors);
     for error in &errors {
         warn!(%error, "keybinding not applied");
     }
-    Keybindings { bindings, errors }
+    Keybindings {
+        bindings,
+        errors,
+        deferred_chords,
+    }
 }
 
 fn parse(
@@ -533,7 +563,7 @@ pub fn chord(text: &str) -> Result<String> {
 fn resolve(
     mut overrides: BTreeMap<String, Override>,
     errors: &mut Vec<String>,
-) -> BTreeMap<String, Vec<String>> {
+) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
     let mut bindings = defaults();
     for (action, entry) in &overrides {
         bindings.insert(action.clone(), entry.keys.clone());
@@ -575,7 +605,37 @@ fn resolve(
             }
         }
     }
-    bindings
+    let mut deferred_chords = BTreeSet::new();
+    for (name, action) in ACTIONS.iter() {
+        if !action.yields
+            || overrides.contains_key(name)
+            || !DEFERRED_YIELDING_ACTIONS.contains(&name.as_str())
+        {
+            continue;
+        }
+        let Some(effective) = bindings.get(name) else {
+            continue;
+        };
+        if effective.is_empty() {
+            continue;
+        }
+        let default_platform: BTreeSet<String> = effective
+            .iter()
+            .flat_map(|chord| spellings(&legacy_spelling(chord)))
+            .collect();
+        let collides_on_non_mac = overrides.iter().any(|(other, entry)| {
+            overlap(action.scope, ACTIONS[other].scope)
+                && entry.keys.iter().any(|chord| {
+                    spellings(&legacy_spelling(chord))
+                        .iter()
+                        .any(|each| default_platform.contains(each))
+                })
+        });
+        if collides_on_non_mac {
+            deferred_chords.insert(name.clone());
+        }
+    }
+    (bindings, deferred_chords)
 }
 
 fn conflict(

@@ -79,8 +79,8 @@ host leaves out a Control chord whose Command form another action uses.
 | `command_palette`      | app     | `cmd+k`                         | Command palette                                      |
 | `open_search`          | app     | `cmd+shift+f`                   | Search threads                                       |
 | `find_in_chat`         | app     | `cmd+f`                         | Find in the conversation                             |
-| `select_thread`        | app     | `cmd+{n}`                       | Select thread by number (1–9)                        |
-| `go_to_tab`            | app     | unbound                         | Go to tab 1–9                                        |
+| `select_thread`        | app     | unbound                         | Select thread by number (1–9)                        |
+| `go_to_tab`            | app     | `cmd+{n}`                       | Toggle workspace tab 1–9 (collapses the side panel or returns to chat on repeat) |
 | `previous_tab`         | app     | unbound                         | Switch to the previous workspace tab                 |
 | `next_tab`             | app     | unbound                         | Switch to the next workspace tab                     |
 | `search_tabs`          | app     | `cmd+shift+a`                   | Search tabs                                          |

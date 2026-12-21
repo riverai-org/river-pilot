@@ -428,6 +428,12 @@ pub fn schema(conn: &Connection, host: &str) -> Result<()> {
             triggers(conn, table, &shapes[table.name])
                 .with_context(|| format!("creating log triggers on {}", table.name))?;
         }
+        // Any upgrade from (or re-upgrade after rolling back to) an older
+        // inheritance-aware build changes `log_self.schema`; record durable
+        // reconciliation watermarks for existing `fork_inheritance` rows so
+        // pre-transition peer cursors cannot miss visibility changes that the
+        // older build logged without writing `fork_inheritance_cleared`.
+        crate::fork::reconcile_inherited_forks_on_upgrade_conn(conn)?;
         conn.execute("UPDATE log_self SET schema=?1", [fingerprint(conn, host)?])?;
         Ok(())
     })

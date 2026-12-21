@@ -2912,6 +2912,7 @@ impl Store {
             for table in ["items", "events", "journal", "workspaces"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
             }
+            crate::fork::invalidate_dependent_forks_conn(&tx, id)?;
             tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
             let marked = crate::artifact_shares::mark_thread_shares_pending_revoke_conn(&tx, id)?;
             if marked > 0 {
@@ -3641,30 +3642,21 @@ impl Store {
                 .query_map([after], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        // Propagate ancestor item or visibility/deletion changes into dependent
+        // Propagate pre-cutoff ancestor item edits/deletions and durable
+        // inheritance invalidations (`fork_inheritance_cleared`) into dependent
         // forks so complete replicas re-fetch `items_since` before advancing
-        // their cursors.
-        let seeds: Vec<String> = changed
-            .iter()
-            .map(|(id, _)| id.clone())
-            .chain(item_changed.iter().cloned())
-            .collect();
-        if !seeds.is_empty() {
-            let mut seen: std::collections::HashSet<String> =
-                item_changed.iter().cloned().collect();
-            for fork_id in crate::fork::dependent_forks_conn(snapshot, seeds)? {
-                if seen.insert(fork_id.clone()) {
-                    item_changed.push(fork_id);
-                }
+        // their cursors, without marking forks dirty on routine parent activity.
+        let head = crate::log::head(snapshot)?.0;
+        let mut seen: std::collections::HashSet<String> = item_changed.iter().cloned().collect();
+        for (fork_id, _) in crate::fork::affected_forks_in_range_conn(snapshot, None, after, head)?
+        {
+            if seen.insert(fork_id.clone()) {
+                item_changed.push(fork_id);
             }
-            // A thread metadata change (e.g. clearing/setting flags) on a fork
-            // with inheritance can change which ancestors it is authorized to
-            // read, so include it in `item_changed` too.
-            for (tid, _) in &changed {
-                if !seen.contains(tid) && crate::fork::has_inheritance_conn(snapshot, tid)? {
-                    seen.insert(tid.clone());
-                    item_changed.push(tid.clone());
-                }
+        }
+        for fork_id in crate::fork::inheritance_cleared_in_range_conn(snapshot, after, head)? {
+            if seen.insert(fork_id.clone()) {
+                item_changed.push(fork_id);
             }
         }
         Ok(ThreadsSinceChanges {
@@ -3800,38 +3792,20 @@ impl Store {
             .transpose()?;
         self.thread(id)?;
         let through = crate::log::head(&self.conn)?.0;
-        let raw_ancestors = crate::fork::raw_inherited_ancestors_conn(&self.conn, id)?;
-        let authorized_chain = if raw_ancestors.is_empty() {
-            Vec::new()
-        } else {
-            crate::fork::inherited_chain_conn(&self.conn, id)?
-        };
+        let authorized_chain = crate::fork::inherited_chain_conn(&self.conn, id)?;
         let mut gone = None;
         if let Some((generation, after)) = gone_after
             && confirm.len() <= GONE
             && crate::log::holds(&self.conn, generation, *after, through)?
             && through - after <= GONE_BEHIND
         {
-            // If `id` itself or any raw inherited ancestor had a thread-row
-            // change since `after`, OR `id`'s inheritance link was cleared after
-            // `after` (including zero-row materialization), force full
-            // reconciliation (`gone = None` / `rebase: true`) so replicas never
-            // retain revoked prefixes or stay truncated after access is restored.
-            let mut ancestor_invalidated =
+            // If `id`'s inheritance link was cleared or invalidated after
+            // `after` (ancestor/self `flags`/`deleted`/`host` change, deletion,
+            // replacement, or materialization), force full reconciliation
+            // (`gone = None` / `rebase: true`) so replicas never retain revoked
+            // prefixes or stay truncated after access is restored.
+            let ancestor_invalidated =
                 crate::fork::inheritance_cleared_after_conn(&self.conn, id, *after)?;
-            if !ancestor_invalidated && !raw_ancestors.is_empty() {
-                for tid in std::iter::once(id).chain(raw_ancestors.iter().map(String::as_str)) {
-                    let touched: bool = self.conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM log INDEXED BY log_thread WHERE thread_id=?1 AND seq>?2 AND tbl='threads')",
-                        params![tid, after],
-                        |row| row.get(0),
-                    )?;
-                    if touched {
-                        ancestor_invalidated = true;
-                        break;
-                    }
-                }
-            }
             if !ancestor_invalidated {
                 let mut deleted = rows(
                     &self.conn,
@@ -4555,6 +4529,7 @@ impl Store {
         let mark_tx = |store: &mut Self| -> Result<usize> {
             atomically_conn(&store.conn, "mark_deleted", |conn| {
                 conn.execute("UPDATE threads SET body=?2 WHERE id=?1", params![id, body])?;
+                crate::fork::invalidate_inherited_turns_conn(conn, id)?;
                 crate::placement_undo::invalidate_conn(conn, id)?;
                 crate::delegation::relog_owned_requests_for_flag_change(conn, id, &store.host)?;
                 let marked =
@@ -4656,7 +4631,6 @@ impl Store {
                 }
                 let effects = crate::placement_undo::settle_before_delete(store, &thread)?;
                 let deleted = store.mark_deleted(id)?;
-                crate::fork::invalidate_inherited_turns_conn(&store.conn, id)?;
                 Ok((deleted, effects))
             })
         })
@@ -5213,6 +5187,7 @@ impl Store {
                 tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
             }
             crate::placement_undo::invalidate_conn(&tx, id)?;
+            crate::fork::invalidate_dependent_forks_conn(&tx, id)?;
             tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
             let marked = crate::artifact_shares::mark_thread_shares_pending_revoke_conn(&tx, id)?;
             if marked > 0 {

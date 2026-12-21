@@ -57,16 +57,17 @@
   "select_thread": {
     "scope": "app",
     "label": "Select thread by number (1–9)",
-    "keys": ["cmd+{n}"],
+    "keys": [],
     "numbered": true,
     "opens": true
   },
   "go_to_tab": {
     "scope": "app",
-    "label": "Go to tab 1–9",
-    "keys": [],
+    "label": "Toggle tab 1–9",
+    "keys": ["cmd+{n}"],
+    "yields": true,
     "numbered": true,
-    "opens": true
+    "opens": false
   },
   "previous_tab": {
     "scope": "app",

@@ -7,7 +7,7 @@ import { RecordPane } from '../src/RecordPane';
 import { act as appAction, backend, workflow } from '../src/api';
 import { FRAME_PRESS_EVENT, onFrameKey } from '../src/frameKeys';
 import { runAction, send } from '../src/keys';
-import { defaultConfig, type Config, type Thread } from '../src/types';
+import { defaultConfig, type Config, type PullRequest, type Thread } from '../src/types';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -169,6 +169,7 @@ async function mountApp(
   threads: Thread[],
   configPatch?: Partial<Config>,
   split?: { left: string; right: string; ratio: number; focus: 'left' | 'right' },
+  prs: PullRequest[] = [],
 ) {
   const config: Config = {
     ...defaultConfig,
@@ -192,7 +193,9 @@ async function mountApp(
   vi.mocked(appAction).mockResolvedValue({});
   vi.mocked(workflow).mockImplementation(async (_threadId, operation) => {
     if (operation === 'plans') return { plans: [] };
-    if (operation === 'prs') return { prs: [] };
+    if (operation === 'prs') return { prs };
+    if (operation === 'pr_index')
+      return { prs, threads: threads.map((t) => ({ id: t.id, title: t.title })) };
     return {};
   });
   vi.mocked(backend).mockImplementation(async (method: string) => {
@@ -252,7 +255,8 @@ async function mountApp(
     )
       return [];
     if (command === 'attach_host') return '';
-    if (command === 'pr_index') return { prs: [] };
+    if (command === 'pr_index')
+      return { prs, threads: threads.map((t) => ({ id: t.id, title: t.title })) };
     if (command === 'local_history_state') return { record: { state: 'none' } };
     return undefined;
   });
@@ -698,5 +702,540 @@ describe('tab switching shortcuts', () => {
       }
     });
     expect(selectedTab()).toBe('plans');
+
+    // Cmd+2 from a native browser tab window switches to tab 2; pressing Cmd+2 again collapses the pane.
+    await act(async () => {
+      for (const listener of listeners ?? []) {
+        listener({
+          payload: {
+            key: '2',
+            code: 'Digit2',
+            metaKey: true,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            repeat: false,
+            fromBrowser: true,
+          },
+        });
+      }
+    });
+    expect(selectedTab()).toBe('briefs');
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.right).toBe('shown');
+
+    await act(async () => {
+      for (const listener of listeners ?? []) {
+        listener({
+          payload: {
+            key: '2',
+            code: 'Digit2',
+            metaKey: true,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            repeat: false,
+            fromBrowser: true,
+          },
+        });
+      }
+    });
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.right).toBe('hidden');
+  });
+
+  it('toggles right-panel tabs with Cmd+1..9 by default in beside mode, skipping hidden views and restoring focus on collapse', async () => {
+    const t1 = makeThread('t1', 0);
+    // Include a saved `daily` tab while `config.daily` is off: it stays hidden and must not shift numbering.
+    storage.set(
+      `river-pilot-workspace-${t1.id}`,
+      JSON.stringify({
+        tabs: [
+          { id: 'daily', kind: 'daily' },
+          { id: 'plans', kind: 'plans' },
+          { id: 'briefs', kind: 'briefs' },
+        ],
+        active: 'plans',
+        document: '',
+      }),
+    );
+    storage.set('river-pilot-workspace-panes', JSON.stringify({ [t1.id]: true }));
+
+    await mountApp([t1], { daily: false });
+
+    const appEl = () => container.querySelector<HTMLElement>('.app')!;
+    const selectedTab = () =>
+      container
+        .querySelector<HTMLElement>('.editor-tab[data-tab] [role="tab"][aria-selected="true"]')
+        ?.closest<HTMLElement>('.editor-tab')?.dataset.tab;
+    const pressCmdDigit = (digit: number) => {
+      const event = new KeyboardEvent('keydown', {
+        key: String(digit),
+        code: `Digit${digit}`,
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      return event;
+    };
+
+    expect(appEl().dataset.right).toBe('shown');
+    expect(selectedTab()).toBe('plans');
+
+    // Cmd+2 selects Briefs (hidden Daily tab is skipped).
+    await act(async () => {
+      expect(pressCmdDigit(2).defaultPrevented).toBe(true);
+    });
+    expect(selectedTab()).toBe('briefs');
+    expect(appEl().dataset.right).toBe('shown');
+
+    // Focus inside .document-pane, then press Cmd+2 again -> collapses pane and moves focus to composer.
+    const briefsTab = container.querySelector<HTMLButtonElement>('#tab-briefs')!;
+    briefsTab.focus();
+    expect(document.activeElement).toBe(briefsTab);
+
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    await act(async () => {
+      expect(pressCmdDigit(2).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('hidden');
+    await act(async () => {
+      while (rafCallbacks.length) rafCallbacks.shift()!(0);
+    });
+    const composer = container.querySelector<HTMLTextAreaElement>('.conversation textarea');
+    expect(composer).not.toBeNull();
+    expect(document.activeElement).toBe(composer);
+
+    // Pressing Cmd+1 while typing in the composer opens the pane to Plans without stealing composer focus.
+    await act(async () => {
+      expect(pressCmdDigit(1).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('shown');
+    expect(selectedTab()).toBe('plans');
+    expect(document.activeElement).toBe(composer);
+
+    // Pressing Cmd+1 again collapses the pane while leaving composer focus undisturbed.
+    await act(async () => {
+      expect(pressCmdDigit(1).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('hidden');
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it('toggles full-width takeover tabs with Cmd+2..9 and returns focus to composer on toggle back to Chat', async () => {
+    const t1 = makeThread('t1', 0);
+    storage.set(
+      `river-pilot-workspace-${t1.id}`,
+      JSON.stringify({
+        tabs: [
+          { id: 'plans', kind: 'plans' },
+          { id: 'briefs', kind: 'briefs' },
+        ],
+        active: 'plans',
+        document: '',
+      }),
+    );
+
+    await mountApp([t1]);
+    // Switch to takeover mode (tabs above the chat).
+    await act(async () => {
+      const expand = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Show tabs above the chat"]',
+      );
+      expand?.click();
+    });
+    const appEl = () => container.querySelector<HTMLElement>('.app')!;
+    expect(appEl().dataset.pane).toBe('takeover');
+
+    const pressCmdDigit = (digit: number) => {
+      const event = new KeyboardEvent('keydown', {
+        key: String(digit),
+        code: `Digit${digit}`,
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      return event;
+    };
+
+    // Plans was already the active tab when switching to takeover mode, so it starts in front.
+    expect(appEl().dataset.right).toBe('shown');
+    expect(document.getElementById('tab-plans')?.getAttribute('aria-selected')).toBe('true');
+
+    // Focus inside the tab strip, then press Cmd+2 -> toggles back to Chat and restores composer focus.
+    const plansTab = container.querySelector<HTMLButtonElement>('#tab-plans')!;
+    plansTab.focus();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    await act(async () => {
+      expect(pressCmdDigit(2).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('hidden');
+    expect(container.querySelector('.chat-tab')?.classList.contains('active')).toBe(true);
+    await act(async () => {
+      while (rafCallbacks.length) rafCallbacks.shift()!(0);
+    });
+    const composer = container.querySelector<HTMLTextAreaElement>('.conversation textarea');
+    expect(composer).not.toBeNull();
+    expect(document.activeElement).toBe(composer);
+
+    // Pressing Cmd+2 from Chat reopens Plans in front; Cmd+3 switches to Briefs; Cmd+3 toggles back to Chat.
+    await act(async () => {
+      expect(pressCmdDigit(2).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('shown');
+    expect(document.getElementById('tab-plans')?.getAttribute('aria-selected')).toBe('true');
+
+    await act(async () => {
+      expect(pressCmdDigit(3).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('shown');
+    expect(document.getElementById('tab-briefs')?.getAttribute('aria-selected')).toBe('true');
+
+    await act(async () => {
+      expect(pressCmdDigit(3).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('hidden');
+    expect(container.querySelector('.chat-tab')?.classList.contains('active')).toBe(true);
+    await act(async () => {
+      while (rafCallbacks.length) rafCallbacks.shift()!(0);
+    });
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it('opens and closes the workspace sheet on Cmd+1..9 in narrow/medium windows', async () => {
+    const prevWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 900 });
+    try {
+      const t1 = makeThread('t1', 0);
+      storage.set(
+        `river-pilot-workspace-${t1.id}`,
+        JSON.stringify({
+          tabs: [
+            { id: 'plans', kind: 'plans' },
+            { id: 'briefs', kind: 'briefs' },
+          ],
+          active: 'plans',
+          document: '',
+        }),
+      );
+      await mountApp([t1]);
+
+      const appEl = () => container.querySelector<HTMLElement>('.app')!;
+      const pressCmdDigit = (digit: number) =>
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: String(digit),
+            code: `Digit${digit}`,
+            metaKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+
+      expect(appEl().dataset.right).toBe('hidden');
+      expect(appEl().dataset.sheet).toBeUndefined();
+
+      // Focus the composer before opening a different tab via Cmd+2: focus must enter the sheet
+      // despite navigation's subscriber re-revealing, and return to the composer when collapsed.
+      const composer = container.querySelector<HTMLTextAreaElement>('.conversation textarea');
+      expect(composer).not.toBeNull();
+      composer!.focus();
+      expect(document.activeElement).toBe(composer);
+
+      // Cmd+2 opens the workspace sheet on Briefs and moves focus into the sheet.
+      await act(async () => {
+        pressCmdDigit(2);
+      });
+      expect(appEl().dataset.right).toBe('shown');
+      expect(appEl().dataset.sheet).toBe('workspace');
+      expect(document.getElementById('tab-briefs')?.getAttribute('aria-selected')).toBe('true');
+      expect(document.activeElement?.closest('.document-pane')).not.toBeNull();
+
+      // Cmd+2 again closes the workspace sheet and restores focus to the composer.
+      await act(async () => {
+        pressCmdDigit(2);
+      });
+      expect(appEl().dataset.right).toBe('hidden');
+      expect(appEl().dataset.sheet).toBeUndefined();
+      expect(document.activeElement).toBe(composer);
+
+      // Repeated same-sheet reveal after focusing the composer keeps close-time focus restoration.
+      await act(async () => {
+        pressCmdDigit(2);
+      });
+      expect(appEl().dataset.sheet).toBe('workspace');
+      await act(async () => {
+        expect(runAction('focus_composer')).toBe(true);
+      });
+      expect(document.activeElement).toBe(composer);
+      await act(async () => {
+        pressCmdDigit(1);
+      });
+      expect(document.getElementById('tab-plans')?.getAttribute('aria-selected')).toBe('true');
+      const plansTab = document.getElementById('tab-plans') as HTMLButtonElement;
+      plansTab.focus();
+      expect(document.activeElement).toBe(plansTab);
+      await act(async () => {
+        pressCmdDigit(1);
+      });
+      expect(appEl().dataset.sheet).toBeUndefined();
+      expect(document.activeElement).toBe(composer);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth });
+    }
+  });
+
+  it('preserves keyboard focus across direct sheet-to-sheet switches below 720px', async () => {
+    const prevWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 600 });
+    try {
+      const t1 = makeThread('t1', 0);
+      storage.set(
+        `river-pilot-workspace-${t1.id}`,
+        JSON.stringify({
+          tabs: [
+            { id: 'plans', kind: 'plans' },
+            { id: 'briefs', kind: 'briefs' },
+          ],
+          active: 'plans',
+          document: '',
+        }),
+      );
+      await mountApp([t1]);
+
+      const appEl = () => container.querySelector<HTMLElement>('.app')!;
+      const composer = container.querySelector<HTMLTextAreaElement>('.conversation textarea')!;
+      const pressCmdDigit = (digit: number) =>
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: String(digit),
+            code: `Digit${digit}`,
+            metaKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+
+      // Direction 1: composer -> toggle_sidebar (threads sheet) -> Cmd+2 (workspace sheet) -> Cmd+2 close.
+      composer.focus();
+      await act(async () => {
+        expect(runAction('toggle_sidebar')).toBe(true);
+      });
+      expect(appEl().dataset.sheet).toBe('threads');
+      expect(document.activeElement?.closest('.sidebar')).not.toBeNull();
+
+      await act(async () => {
+        pressCmdDigit(2);
+      });
+      expect(appEl().dataset.sheet).toBe('workspace');
+      expect(document.getElementById('tab-briefs')?.getAttribute('aria-selected')).toBe('true');
+      expect(document.activeElement?.closest('.document-pane')).not.toBeNull();
+
+      await act(async () => {
+        pressCmdDigit(2);
+      });
+      expect(appEl().dataset.sheet).toBeUndefined();
+      expect(document.activeElement).toBe(composer);
+
+      // Direction 2: composer -> Cmd+2 (workspace sheet) -> toggle_sidebar (threads sheet) -> toggle_sidebar close.
+      await act(async () => {
+        pressCmdDigit(2);
+      });
+      expect(appEl().dataset.sheet).toBe('workspace');
+      expect(document.activeElement?.closest('.document-pane')).not.toBeNull();
+
+      await act(async () => {
+        expect(runAction('toggle_sidebar')).toBe(true);
+      });
+      expect(appEl().dataset.sheet).toBe('threads');
+      expect(document.activeElement?.closest('.sidebar')).not.toBeNull();
+
+      await act(async () => {
+        expect(runAction('toggle_sidebar')).toBe(true);
+      });
+      expect(appEl().dataset.sheet).toBeUndefined();
+      expect(document.activeElement).toBe(composer);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth });
+    }
+  });
+
+  it('keeps Cmd+1..9 working and restoring focus when a closed sidebar PR popover is mounted', async () => {
+    const t1 = makeThread('t1', 0);
+    storage.set(
+      `river-pilot-workspace-${t1.id}`,
+      JSON.stringify({
+        tabs: [
+          { id: 'plans', kind: 'plans' },
+          { id: 'briefs', kind: 'briefs' },
+        ],
+        active: 'plans',
+        document: '',
+      }),
+    );
+    storage.set('river-pilot-workspace-panes', JSON.stringify({ [t1.id]: true }));
+
+    const attachedPr: PullRequest = {
+      id: 'pr-42',
+      threadId: t1.id,
+      url: 'https://github.com/acme/river-pilot/pull/42',
+      title: 'Fix shortcuts',
+      number: 42,
+      state: 'OPEN',
+      isDraft: false,
+      headRefName: 'fix-shortcuts',
+      headRefOid: 'abc123',
+      baseRefName: 'main',
+      reviewDecision: '',
+      checks: 'passed',
+      mergeable: 'MERGEABLE',
+      mergedAt: null,
+      error: null,
+      lastCheckedAt: '2026-12-21T00:00:00Z',
+    };
+    await mountApp([t1], undefined, undefined, [attachedPr]);
+
+    // Confirm the real ThreadPullRequests popover is mounted in the DOM while closed.
+    const prPopover = container.querySelector<HTMLElement>('.thread-pr-popover[role="dialog"]');
+    expect(prPopover).not.toBeNull();
+    const prTrigger = container.querySelector<HTMLButtonElement>(
+      `button[popovertarget="${prPopover!.id}"]`,
+    );
+    expect(prTrigger?.getAttribute('aria-expanded')).toBe('false');
+
+    const appEl = () => container.querySelector<HTMLElement>('.app')!;
+    const selectedTab = () =>
+      container
+        .querySelector<HTMLElement>('.editor-tab[data-tab] [role="tab"][aria-selected="true"]')
+        ?.closest<HTMLElement>('.editor-tab')?.dataset.tab;
+    const pressCmdDigit = (digit: number) => {
+      const event = new KeyboardEvent('keydown', {
+        key: String(digit),
+        code: `Digit${digit}`,
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(event);
+      return event;
+    };
+
+    // Closed PR popover must not block Cmd+2 switching from Plans to Briefs.
+    expect(selectedTab()).toBe('plans');
+    await act(async () => {
+      expect(pressCmdDigit(2).defaultPrevented).toBe(true);
+    });
+    expect(selectedTab()).toBe('briefs');
+
+    // Closed PR popover must not block collapsing or restoring focus to the composer.
+    const briefsTab = container.querySelector<HTMLButtonElement>('#tab-briefs')!;
+    briefsTab.focus();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    await act(async () => {
+      expect(pressCmdDigit(2).defaultPrevented).toBe(true);
+    });
+    expect(appEl().dataset.right).toBe('hidden');
+    await act(async () => {
+      while (rafCallbacks.length) rafCallbacks.shift()!(0);
+    });
+    const composer = container.querySelector<HTMLTextAreaElement>('.conversation textarea');
+    expect(document.activeElement).toBe(composer);
+
+    // An actually open modal overlay still blocks Cmd+1..9.
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    document.body.append(modal);
+    try {
+      await act(async () => {
+        expect(pressCmdDigit(2).defaultPrevented).toBe(false);
+      });
+      expect(appEl().dataset.right).toBe('hidden');
+    } finally {
+      modal.remove();
+    }
+  });
+
+  it('forwards Cmd+1..9 from a focused HTML preview iframe to switch and collapse right-panel tabs', async () => {
+    const t1 = makeThread('t1', 0);
+    storage.set(
+      `river-pilot-workspace-${t1.id}`,
+      JSON.stringify({
+        tabs: [
+          { id: 'plans', kind: 'plans' },
+          { id: 'briefs', kind: 'briefs' },
+        ],
+        active: 'plans',
+        document: '',
+      }),
+    );
+    storage.set('river-pilot-workspace-panes', JSON.stringify({ [t1.id]: true }));
+
+    await mountApp([t1]);
+
+    const appEl = () => container.querySelector<HTMLElement>('.app')!;
+    const selectedTab = () =>
+      container
+        .querySelector<HTMLElement>('.editor-tab[data-tab] [role="tab"][aria-selected="true"]')
+        ?.closest<HTMLElement>('.editor-tab')?.dataset.tab;
+    expect(selectedTab()).toBe('plans');
+
+    const iframe = document.createElement('iframe');
+    iframe.tabIndex = 0;
+    container.append(iframe);
+    const stop = onFrameKey(iframe, () => {});
+    try {
+      iframe.focus();
+      const listeners = native.listeners.get(FRAME_PRESS_EVENT);
+      expect(listeners && listeners.size > 0).toBe(true);
+
+      await act(async () => {
+        for (const listener of listeners ?? []) {
+          listener({
+            payload: {
+              key: '2',
+              code: 'Digit2',
+              metaKey: true,
+              ctrlKey: false,
+              shiftKey: false,
+              altKey: false,
+              repeat: false,
+            },
+          });
+        }
+      });
+      expect(selectedTab()).toBe('briefs');
+
+      await act(async () => {
+        for (const listener of listeners ?? []) {
+          listener({
+            payload: {
+              key: '2',
+              code: 'Digit2',
+              metaKey: true,
+              ctrlKey: false,
+              shiftKey: false,
+              altKey: false,
+              repeat: false,
+            },
+          });
+        }
+      });
+      expect(appEl().dataset.right).toBe('hidden');
+    } finally {
+      stop();
+      iframe.remove();
+    }
   });
 });

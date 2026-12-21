@@ -897,34 +897,53 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
             }
         }
     }
-    // Propagate ancestor item/visibility changes and own-flag changes on
-    // inherited forks into live peer sync (`sync::replica`) so connected peers
-    // invalidate cached transcripts before advancing their cursors.
+    // Propagate pre-cutoff ancestor item edits/deletions and durable
+    // inheritance invalidations (`fork_inheritance_cleared`) into live peer
+    // sync (`sync::replica`). Inspect `fork_inheritance` and
+    // `fork_inheritance_cleared` directly over `(after, through]` and move any
+    // already-present fork entry in `first` back to `min(existing_seq,
+    // trigger_seq)` so neither `log_items_latest` coalescing nor a later
+    // metadata write on the fork can let a page cut advance `through` past an
+    // undelivered invalidation.
     let mut inherited_stale: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if !changes.is_empty() {
-        let mut extra: Vec<(i64, String)> = Vec::new();
-        for (seq, _, id, _) in &changes {
-            for dep_id in crate::fork::dependent_forks_conn(&tx, [id.clone()])? {
-                inherited_stale.insert(dep_id.clone());
-                match wanted.get_mut(&dep_id) {
-                    Some(changed) => *changed = true,
-                    None => {
-                        wanted.insert(dep_id.clone(), true);
-                        extra.push((*seq, dep_id));
+    if through > after {
+        let mut need_sort = false;
+        let mut trigger_fork = |dep_id: String, trigger_seq: i64| {
+            inherited_stale.insert(dep_id.clone());
+            match wanted.get_mut(&dep_id) {
+                Some(changed) => {
+                    *changed = true;
+                    if let Some((existing_seq, _)) = first.iter_mut().find(|(_, id)| id == &dep_id)
+                        && trigger_seq < *existing_seq
+                    {
+                        *existing_seq = trigger_seq;
+                        need_sort = true;
                     }
                 }
+                None => {
+                    wanted.insert(dep_id.clone(), true);
+                    first.push((trigger_seq, dep_id));
+                    need_sort = true;
+                }
             }
+        };
+        for (dep_id, ancestor_seq) in
+            crate::fork::affected_forks_in_range_conn(&tx, Some(&store.host), after, through)?
+        {
+            trigger_fork(dep_id, ancestor_seq);
+        }
+        for (dep_id, cleared_seq) in
+            crate::fork::owned_inheritance_cleared_in_range_conn(&tx, &store.host, after, through)?
+        {
+            trigger_fork(dep_id, cleared_seq);
         }
         for (id, changed) in &mut wanted {
-            if crate::fork::has_inheritance_conn(&tx, id)?
-                || crate::fork::inheritance_cleared_after_conn(&tx, id, after)?
-            {
+            if crate::fork::inheritance_cleared_after_conn(&tx, id, after)? {
                 *changed = true;
                 inherited_stale.insert(id.clone());
             }
         }
-        if !extra.is_empty() {
-            first.extend(extra);
+        if need_sort {
             first.sort_by_key(|(seq, _)| *seq);
         }
     }

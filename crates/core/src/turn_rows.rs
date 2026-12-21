@@ -151,54 +151,24 @@ pub(crate) fn stale(
     let Some(position) = position(conn, thread)?.filter(|_| in_place) else {
         return Ok(Some((i64::MIN, moves)));
     };
-    // Check ancestor and self authorization changes BEFORE deciding on a
-    // partial child-only fold so parent restrictions/deletions, child flag
-    // changes, or inherited-item edits always refold from `i64::MIN` and
-    // purge restricted or deleted ancestor turns.
-    let raw_ancestors = crate::fork::raw_inherited_ancestors_conn(conn, thread)?;
-    if !raw_ancestors.is_empty() {
-        let self_thread_changed: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM log INDEXED BY log_thread
-             WHERE thread_id=?1 AND seq>?2 AND seq<=?3 AND tbl='threads')",
-            params![thread, position, through.0],
-            |row| row.get(0),
-        )?;
-        if self_thread_changed {
+    // Visibility/deletion/host changes and materializations invalidate turns
+    // transactionally via `invalidate_inherited_turns_conn` (clearing
+    // `turns_through`, bumping `items_moved.moves`, and recording
+    // `fork_inheritance_cleared`). Only check durable invalidation watermarks
+    // and pre-cutoff ancestor item edits/deletions here so routine parent
+    // activity never triggers full inherited refolds.
+    if crate::fork::inheritance_cleared_after_conn(conn, thread, position)? {
+        return Ok(Some((i64::MIN, moves)));
+    }
+    for (ancestor_id, cutoff, _) in crate::fork::inherited_chain_conn(conn, thread)? {
+        if crate::fork::ancestor_inherited_item_changed_conn(
+            conn,
+            &ancestor_id,
+            position,
+            through.0,
+            cutoff,
+        )? {
             return Ok(Some((i64::MIN, moves)));
-        }
-        let authorized_cutoffs: std::collections::HashMap<String, i64> =
-            crate::fork::inherited_chain_conn(conn, thread)?
-                .into_iter()
-                .map(|(ancestor_id, upper, _)| (ancestor_id, upper))
-                .collect();
-        for ancestor_id in raw_ancestors {
-            let thread_changed: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM log INDEXED BY log_thread
-                 WHERE thread_id=?1 AND seq>?2 AND seq<=?3 AND tbl='threads')",
-                params![&ancestor_id, position, through.0],
-                |row| row.get(0),
-            )?;
-            if thread_changed {
-                return Ok(Some((i64::MIN, moves)));
-            }
-            if let Some(&cutoff) = authorized_cutoffs.get(&ancestor_id) {
-                // Only refold when an item in the inherited range (`seq < cutoff`)
-                // changed or was deleted on the ancestor; post-cutoff activity on
-                // the parent cannot affect this fork's turns.
-                let inherited_item_changed: bool = conn.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM log INDEXED BY log_thread
-                        LEFT JOIN items ON items.thread_id=?1 AND items.id=json_extract(log.key,'$[1]')
-                        WHERE log.thread_id=?1 AND log.seq>?2 AND log.seq<=?3 AND log.tbl='items'
-                          AND (items.seq IS NULL OR items.seq<?4)
-                     )",
-                    params![&ancestor_id, position, through.0, cutoff],
-                    |row| row.get(0),
-                )?;
-                if inherited_item_changed {
-                    return Ok(Some((i64::MIN, moves)));
-                }
-            }
         }
     }
     let (changed, found, first): (i64, i64, Option<i64>) = conn.query_row(
@@ -503,31 +473,28 @@ pub(crate) fn behind(conn: &Connection, host: &str) -> Result<Vec<String>> {
             ))?
             .query_map([host], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let head = log::head(conn)?.0;
         for (tid, through) in candidates {
             if seen.contains(&tid) {
                 continue;
             }
-            let self_changed: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM log INDEXED BY log_thread
-                 WHERE thread_id=?1 AND seq>?2 AND tbl='threads')",
-                params![&tid, through],
-                |row| row.get(0),
-            )?;
-            let mut ancestor_changed = false;
-            if !self_changed {
-                for ancestor_id in crate::fork::raw_inherited_ancestors_conn(conn, &tid)? {
-                    if conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM log INDEXED BY log_thread
-                         WHERE thread_id=?1 AND seq>?2 AND tbl IN ('items','threads'))",
-                        params![&ancestor_id, through],
-                        |row| row.get(0),
+            let mut needs_refold =
+                crate::fork::inheritance_cleared_after_conn(conn, &tid, through)?;
+            if !needs_refold {
+                for (ancestor_id, cutoff, _) in crate::fork::inherited_chain_conn(conn, &tid)? {
+                    if crate::fork::ancestor_inherited_item_changed_conn(
+                        conn,
+                        &ancestor_id,
+                        through,
+                        head,
+                        cutoff,
                     )? {
-                        ancestor_changed = true;
+                        needs_refold = true;
                         break;
                     }
                 }
             }
-            if (self_changed || ancestor_changed) && seen.insert(tid.clone()) {
+            if needs_refold && seen.insert(tid.clone()) {
                 out.push(tid);
             }
         }

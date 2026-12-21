@@ -1884,6 +1884,172 @@ fn competing_writer_in_backoff_completes_under_fast_fork_chunks() -> Result<()> 
 }
 
 #[test]
+fn fork_copy_completes_under_high_duty_cycle_competing_writer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = create(&mut store, root.path().to_str().unwrap())?;
+    let pad = "x".repeat(4000);
+    store.conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1999)
+         INSERT INTO events(thread_id,body)
+         SELECT ?1, json_object('kind','modelItem','threadId',?1,'item',
+            json_object('type','message','id','m'||i,'role','user','content',
+                json_array(json_object('type','input_text','text',?2))))
+         FROM n",
+        rusqlite::params![&source, &pad],
+    )?;
+    let mut prepared = store.prepare_fork(&source, None)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
+
+    let mut writer = rusqlite::Connection::open(root.path().join("threads.sqlite"))?;
+    writer.busy_timeout(Duration::from_secs(5))?;
+    writer.pragma_update(None, "synchronous", "NORMAL")?;
+    writer.pragma_update(None, "wal_autocheckpoint", 0)?;
+    let started = Arc::new(std::sync::Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let writing = {
+        let started = started.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let (mut ok, mut failed) = (0u64, 0u64);
+            let mut signaled = false;
+            while !done.load(Ordering::Relaxed) {
+                match writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                    Ok(tx) => {
+                        let inserted = tx.execute(
+                            "INSERT INTO journal(kind,text,data) VALUES('test','heavy','{}')",
+                            [],
+                        );
+                        if !signaled {
+                            started.wait();
+                            signaled = true;
+                        }
+                        // Hold the WAL write lock for 90 ms with only a 1 ms release gap
+                        // (~99% lock duty cycle), reproducing slow NTFS fsyncs or bursty
+                        // daemon batches that starve SQLite's 100 ms default busy backoff.
+                        std::thread::sleep(Duration::from_millis(90));
+                        match inserted.and_then(|_| tx.commit()) {
+                            Ok(()) => ok += 1,
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    Err(_) => {
+                        if !signaled {
+                            started.wait();
+                            signaled = true;
+                        }
+                        failed += 1;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if !signaled {
+                started.wait();
+            }
+            (ok, failed)
+        })
+    };
+
+    started.wait();
+    let filled = store.fill_fork(&prepared);
+    done.store(true, Ordering::Relaxed);
+    let (ok, failed) = writing
+        .join()
+        .map_err(|_| anyhow::anyhow!("competing writer panicked"))?;
+    filled?;
+    assert_eq!(failed, 0, "no competing write may fail with SQLITE_BUSY");
+    assert!(ok > 0, "competing writer must make progress during copy");
+    let copied: i64 = store.conn.query_row(
+        "SELECT count(*) FROM events WHERE thread_id=?1",
+        [&prepared.thread.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        copied, 2001,
+        "all 2000 source events plus idle status copied"
+    );
+    let timeout_ms: i64 = store
+        .conn
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    assert_eq!(
+        timeout_ms, 5_000,
+        "chunk copy must restore the connection's busy_timeout"
+    );
+    Ok(())
+}
+
+#[test]
+fn fork_copy_busy_handler_restores_timeout_and_preserves_custom_handlers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = create(&mut store, root.path().to_str().unwrap())?;
+    message(&mut store, &source, "hello")?;
+    let mut prepared = store.prepare_fork(&source, None)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
+    let db_path = root.path().join("threads.sqlite");
+
+    // 1. Failing with SQLITE_BUSY still restores the prior PRAGMA busy_timeout.
+    let other = rusqlite::Connection::open(&db_path)?;
+    other.execute_batch("BEGIN IMMEDIATE")?;
+    store.conn.busy_timeout(Duration::from_millis(40))?;
+    let err = store.fill_fork(&prepared).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    let restored: i64 = store
+        .conn
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    assert_eq!(restored, 40, "busy_timeout restored after SQLITE_BUSY");
+
+    // 2. An explicit zero busy_timeout stays non-blocking and stays zero.
+    store.conn.busy_timeout(Duration::ZERO)?;
+    let err = store.fill_fork(&prepared).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    let zero: i64 = store
+        .conn
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    assert_eq!(zero, 0, "zero busy_timeout left untouched");
+    other.execute_batch("COMMIT")?;
+
+    // 3. A caller-installed custom busy_handler (where PRAGMA busy_timeout == 0)
+    //    is preserved rather than overwritten.
+    other.execute_batch("BEGIN IMMEDIATE")?;
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_guard = release_tx.clone();
+    let waited = Arc::new(AtomicBool::new(false));
+    let waited_in_handler = waited.clone();
+    store.conn.busy_handler(Some(move |retries| {
+        waited_in_handler.store(true, Ordering::SeqCst);
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(5));
+        retries < 1_000
+    }))?;
+    let release = std::thread::spawn(move || -> rusqlite::Result<()> {
+        let _ = release_rx.recv();
+        other.execute_batch("COMMIT")
+    });
+    let outcome = store.fill_fork(&prepared);
+    let _ = release_guard.send(());
+    let joined = release.join().expect("release thread joined");
+    store.conn.busy_timeout(Duration::from_secs(5))?;
+    joined?;
+    outcome?;
+    assert!(
+        waited.load(Ordering::SeqCst),
+        "caller-installed custom busy_handler must remain active during copy"
+    );
+    Ok(())
+}
+
+#[test]
 fn copying_fork_transcript_page_serves_latest_source_messages_immediately() -> Result<()> {
     use anyhow::Context as _;
     let root = tempfile::tempdir()?;
@@ -3765,7 +3931,19 @@ async fn fork_inheritance_invalidates_turns_on_zero_row_materialization_and_noti
         let d3 = store.fork(&p, None)?;
         let cursor_before = crate::log::head(&store.conn)?.0;
         let gen3 = crate::log::generation(&store.conn)?;
-        message(&mut store, &p, "p-new-trigger")?;
+        // Edit a pre-compaction inherited item on `p` so `d1`, `d2`, and `d3`
+        // all share `p`'s log seq as an inherited invalidation trigger.
+        store.event(&json!({
+            "kind": "item",
+            "threadId": p,
+            "item": {
+                "id": "p-pre",
+                "threadId": p,
+                "kind": "user",
+                "state": "complete",
+                "text": "p-pre-edited"
+            }
+        }))?;
         let tight = crate::sync::replica(
             &store,
             &crate::sync::ReplicaArgs {
@@ -4483,6 +4661,653 @@ fn fork_materialization_defers_while_copying_and_keeps_carry_input_when_oldest_a
     assert_eq!(
         after_mat_order, before_mat_order,
         "materializing nested fork with shadowed ancestor item must preserve exact transcript order"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_parent_routine_activity_does_not_refold_or_stale_forks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open(root.path())?;
+    let state = State::new(
+        Install {
+            root: root.path().to_owned(),
+            resource_dir: root.path().to_owned(),
+            system_config_dir: root.path().to_owned(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?;
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(Recorder::default()),
+        Arc::new(NoopPlatform),
+    );
+    let cwd = root.path().to_str().unwrap();
+
+    let (parent, fork_id) = {
+        let mut store = core.state.store.lock();
+        let parent = create(&mut store, cwd)?;
+        message(&mut store, &parent, "pre-1")?;
+        message(&mut store, &parent, "pre-2")?;
+        store.event(&json!({
+            "kind": "compaction",
+            "threadId": parent,
+            "items": [river_pilot_harness::Item::user_text("summary")]
+        }))?;
+        message(&mut store, &parent, "post-1")?;
+        let fork = store.fork(&parent, None)?;
+        (parent, fork.id)
+    };
+
+    // Initial fold and directory backfill so the fork is completely caught up.
+    let mut proj_cursor = crate::projector::backfill(&core)?;
+    crate::turn_rows::catch_up(&core, &fork_id)?;
+    let (cursor_before, gen_before, last_item_seq) = {
+        let store = core.state.store.lock();
+        let last_seq: i64 = store.conn.query_row(
+            "SELECT coalesce(max(seq), 0) FROM items WHERE thread_id=?1",
+            [&fork_id],
+            |row| row.get(0),
+        )?;
+        (
+            crate::log::head(&store.conn)?,
+            crate::log::generation(&store.conn)?,
+            last_seq,
+        )
+    };
+
+    // Routine activity on the active parent (status/title updates + post-cutoff
+    // messages) and routine metadata update on the fork itself must NOT trigger
+    // full refolds, stale desktop notices, or peer rebases.
+    {
+        let mut store = core.state.store.lock();
+        let mut p_row = store.thread(&parent)?;
+        p_row.title = "Active parent renamed".into();
+        p_row.last_used_at = "2026-12-21T19:30:00Z".into();
+        store.save_thread(&p_row)?;
+        message(&mut store, &parent, "post-2-after-fork")?;
+        message(&mut store, &parent, "post-3-after-fork")?;
+        let mut f_row = store.thread(&fork_id)?;
+        f_row.title = "Fork renamed".into();
+        store.save_thread(&f_row)?;
+    }
+
+    // 1. Projector tail must not wake `turn_rows` for the fork.
+    let (next_cursor, _, written) = crate::projector::tail(&core, proj_cursor)?;
+    proj_cursor = next_cursor;
+    assert!(
+        !written.contains(&fork_id),
+        "routine parent/child updates must not schedule turn refolds for {fork_id}: {written:?}"
+    );
+
+    {
+        let store = core.state.store.lock();
+        let head = crate::log::head(&store.conn)?;
+
+        // 2. `turn_rows::stale` and `turn_rows::behind` must both consider the fork current.
+        assert_eq!(
+            crate::turn_rows::stale(&store.conn, &fork_id, head)?,
+            None,
+            "routine parent activity must not make fork turns stale"
+        );
+        assert!(
+            !crate::turn_rows::behind(&store.conn, &store.host)?.contains(&fork_id),
+            "routine parent activity must not mark fork behind at startup"
+        );
+
+        // 3. Desktop `link::tail` must not emit `TRANSCRIPT_STALE` for the fork.
+        let batch = crate::link::tail::app_batch(&store.conn, cursor_before, false)?;
+        let stale =
+            crate::link::tail::stale_forks_in_batch(&store.conn, &batch, cursor_before, true)?;
+        assert!(
+            !stale.inherited.contains(&fork_id),
+            "routine parent activity must not emit desktop TRANSCRIPT_STALE: {:?}",
+            stale.inherited
+        );
+
+        // 4. `sync::replica` must stay quiet for both upgraded and legacy hubs.
+        for inherited_invalidation in [true, false] {
+            let delta = crate::sync::replica(
+                &store,
+                &crate::sync::ReplicaArgs {
+                    after: Some(cursor_before.0),
+                    generation: gen_before.clone(),
+                    inherited_invalidation,
+                    ..Default::default()
+                },
+            )?;
+            assert!(
+                delta.get("rebase").is_none(),
+                "routine parent activity must not force legacy rebase (cap={inherited_invalidation}): {delta}"
+            );
+            let fork_entry = delta["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["tbl"] == "thread" && e["row"]["thread"]["id"] == fork_id);
+            if let Some(entry) = fork_entry {
+                assert!(
+                    entry["row"].get("inheritedChanged").is_none(),
+                    "routine parent/child metadata update must not set inheritedChanged: {entry}"
+                );
+            }
+        }
+
+        // 5. `threads_since_changes` and `items_since` must not flag the fork as item-changed or rebase.
+        let since = Store::threads_since_changes(&store.conn, cursor_before.0, true)?;
+        assert!(
+            !since.item_changed.contains(&fork_id),
+            "routine parent activity must not mark fork item_changed: {:?}",
+            since.item_changed
+        );
+        let cursor_pair = (gen_before.clone(), cursor_before.0);
+        let delta_items =
+            store.items_since(&fork_id, last_item_seq, &[], Some(&cursor_pair), &[], true)?;
+        assert!(
+            delta_items.get("rebase").is_none(),
+            "routine parent/child metadata update must not rebase items_since: {delta_items}"
+        );
+    }
+
+    // 6. A new message on the fork itself must fold incrementally (from > i64::MIN),
+    //    NOT refold all inherited parent items from i64::MIN.
+    {
+        let mut store = core.state.store.lock();
+        message(&mut store, &fork_id, "fork-own-reply")?;
+        let head = crate::log::head(&store.conn)?;
+        let (from, _) = crate::turn_rows::stale(&store.conn, &fork_id, head)?
+            .expect("fork's own new message should be stale");
+        assert!(
+            from > i64::MIN,
+            "new message on fork must fold incrementally instead of full i64::MIN refold (got {from})"
+        );
+    }
+    crate::turn_rows::catch_up(&core, &fork_id)?;
+
+    // 7. A real pre-cutoff item edit on the parent MUST still propagate across all paths.
+    let before_edit = {
+        let store = core.state.store.lock();
+        crate::log::head(&store.conn)?
+    };
+    {
+        let mut store = core.state.store.lock();
+        store.event(&json!({
+            "kind": "item",
+            "threadId": parent,
+            "item": {
+                "id": "pre-1",
+                "threadId": parent,
+                "kind": "user",
+                "state": "complete",
+                "text": "pre-1-updated"
+            }
+        }))?;
+    }
+    let (next_cursor, _, written_edit) = crate::projector::tail(&core, proj_cursor)?;
+    proj_cursor = next_cursor;
+    assert!(
+        written_edit.contains(&fork_id),
+        "pre-cutoff ancestor item edit must wake projector for fork"
+    );
+    {
+        let store = core.state.store.lock();
+        let head = crate::log::head(&store.conn)?;
+        assert_eq!(
+            crate::turn_rows::stale(&store.conn, &fork_id, head)?.map(|(from, _)| from),
+            Some(i64::MIN),
+            "pre-cutoff ancestor item edit must refold fork from i64::MIN"
+        );
+        let batch = crate::link::tail::app_batch(&store.conn, before_edit, false)?;
+        let stale =
+            crate::link::tail::stale_forks_in_batch(&store.conn, &batch, before_edit, true)?;
+        assert!(
+            stale.inherited.contains(&fork_id),
+            "pre-cutoff ancestor item edit must emit desktop TRANSCRIPT_STALE"
+        );
+        let legacy = crate::sync::replica(
+            &store,
+            &crate::sync::ReplicaArgs {
+                after: Some(before_edit.0),
+                generation: gen_before.clone(),
+                inherited_invalidation: false,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            legacy["rebase"], true,
+            "pre-cutoff ancestor item edit must rebase legacy hubs"
+        );
+    }
+    crate::turn_rows::catch_up(&core, &fork_id)?;
+
+    // 8. A real visibility change (`flags`) on the parent MUST still invalidate
+    //    turns, desktop tail, live peer sync, and `items_since`.
+    let before_flag = {
+        let store = core.state.store.lock();
+        crate::log::head(&store.conn)?
+    };
+    {
+        let mut store = core.state.store.lock();
+        store.set_flag(&parent, "private", true)?;
+    }
+    let (_, _, written_flag) = crate::projector::tail(&core, proj_cursor)?;
+    assert!(
+        written_flag.contains(&fork_id),
+        "parent flag change must wake projector for fork"
+    );
+    {
+        let store = core.state.store.lock();
+        let batch = crate::link::tail::app_batch(&store.conn, before_flag, false)?;
+        let stale =
+            crate::link::tail::stale_forks_in_batch(&store.conn, &batch, before_flag, true)?;
+        assert!(
+            stale.inherited.contains(&fork_id),
+            "parent flag change must emit desktop TRANSCRIPT_STALE"
+        );
+        let upgraded = crate::sync::replica(
+            &store,
+            &crate::sync::ReplicaArgs {
+                after: Some(before_flag.0),
+                generation: gen_before.clone(),
+                inherited_invalidation: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            upgraded["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["tbl"] == "thread"
+                    && e["row"]["thread"]["id"] == fork_id
+                    && e["row"]["inheritedChanged"] == true),
+            "parent flag change must set inheritedChanged=true: {upgraded}"
+        );
+        let flag_pair = (gen_before.clone(), before_flag.0);
+        let items_rebase =
+            store.items_since(&fork_id, last_item_seq, &[], Some(&flag_pair), &[], true)?;
+        assert_eq!(
+            items_rebase["rebase"], true,
+            "parent flag change must rebase items_since"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn fork_inheritance_upgrade_and_rollback_reconciles_pre_transition_visibility_changes() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().to_str().unwrap();
+
+    // Seed parent A (with pre-compaction item `old-pre`) and fork B.
+    let (fork_id, peer_cursor_before_restrict, log_gen, fork_last_item_seq) = {
+        let mut store = Store::open(root.path())?;
+        let parent = create(&mut store, cwd)?;
+        message(&mut store, &parent, "old-pre")?;
+        store.event(&json!({
+            "kind": "compaction",
+            "threadId": parent,
+            "items": [river_pilot_harness::Item::user_text("summary")]
+        }))?;
+        message(&mut store, &parent, "old-post")?;
+        let fork = store.fork(&parent, None)?;
+        let last_seq: i64 = store.conn.query_row(
+            "SELECT coalesce(max(seq), 0) FROM items WHERE thread_id=?1",
+            [&fork.id],
+            |row| row.get(0),
+        )?;
+        let cursor = crate::log::head(&store.conn)?.0;
+        let generation = crate::log::generation(&store.conn)?;
+
+        // Simulate an older inheritance-aware build (e.g. `4b161b5a`):
+        // - Its `log_self.schema` fingerprint differs from this build's.
+        // - When parent A becomes `private`, it updates `threads` and clears
+        //   B's turns WITHOUT writing a `fork_inheritance_cleared` watermark.
+        store
+            .conn
+            .execute("UPDATE log_self SET schema='old-inheritance-build-v11'", [])?;
+        let mut p_row = store.thread(&parent)?;
+        p_row.flags.insert("private".into());
+        store.conn.execute(
+            "UPDATE threads SET body=?2 WHERE id=?1",
+            rusqlite::params![&parent, serde_json::to_string(&p_row)?],
+        )?;
+        store
+            .conn
+            .execute("DELETE FROM turns WHERE thread_id=?1", [&fork.id])?;
+        store
+            .conn
+            .execute("DELETE FROM turns_through WHERE thread_id=?1", [&fork.id])?;
+        assert!(
+            !crate::fork::inheritance_cleared_after_conn(&store.conn, &fork.id, cursor)?,
+            "old writer leaves no fork_inheritance_cleared row"
+        );
+        (fork.id, cursor, generation, last_seq)
+    };
+
+    // 1. Upgrade: reopening with this build must detect the schema transition
+    //    and force reconciliation for pre-upgrade peer cursors (both upgraded
+    //    and legacy hubs, plus direct `items_since` callers).
+    let cursor_after_upgrade = {
+        let store = Store::open(root.path())?;
+        assert_eq!(
+            crate::log::generation(&store.conn)?,
+            log_gen,
+            "normal upgrade keeps log generation intact"
+        );
+        let upgraded = crate::sync::replica(
+            &store,
+            &crate::sync::ReplicaArgs {
+                after: Some(peer_cursor_before_restrict),
+                generation: log_gen.clone(),
+                inherited_invalidation: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            upgraded["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["tbl"] == "thread"
+                    && e["row"]["thread"]["id"] == fork_id
+                    && e["row"]["inheritedChanged"] == true),
+            "upgraded peer must receive inheritedChanged for pre-upgrade restriction: {upgraded}"
+        );
+        let legacy = crate::sync::replica(
+            &store,
+            &crate::sync::ReplicaArgs {
+                after: Some(peer_cursor_before_restrict),
+                generation: log_gen.clone(),
+                inherited_invalidation: false,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            legacy["rebase"], true,
+            "legacy peer must receive rebase for pre-upgrade restriction: {legacy}"
+        );
+        let cursor_pair = (log_gen.clone(), peer_cursor_before_restrict);
+        let rebase_items = store.items_since(
+            &fork_id,
+            fork_last_item_seq,
+            &[],
+            Some(&cursor_pair),
+            &[],
+            true,
+        )?;
+        assert_eq!(
+            rebase_items["rebase"], true,
+            "items_since(changed=true) must rebase for pre-upgrade restriction: {rebase_items}"
+        );
+        let legacy_items = store.items_since(
+            &fork_id,
+            fork_last_item_seq,
+            &[],
+            Some(&cursor_pair),
+            &[],
+            false,
+        )?;
+        assert!(
+            !legacy_items["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "old-pre"),
+            "legacy items_since(changed=false) must omit revoked ancestor prefix: {legacy_items}"
+        );
+        let cur = crate::log::head(&store.conn)?.0;
+
+        // 2. Rollback to the old build and restore access (`B` also becomes
+        //    `private`, again without writing `fork_inheritance_cleared`).
+        store
+            .conn
+            .execute("UPDATE log_self SET schema='old-inheritance-build-v11'", [])?;
+        let mut f_row = store.thread(&fork_id)?;
+        f_row.flags.insert("private".into());
+        store.conn.execute(
+            "UPDATE threads SET body=?2 WHERE id=?1",
+            rusqlite::params![&fork_id, serde_json::to_string(&f_row)?],
+        )?;
+        assert!(
+            !crate::fork::inheritance_cleared_after_conn(&store.conn, &fork_id, cur)?,
+            "old writer during rollback leaves no newer watermark"
+        );
+        cur
+    };
+
+    // 3. Re-upgrade: reopening with this build must reconcile the restored
+    //    prefix across upgraded peers, legacy peers, and `items_since`.
+    let cursor_after_reupgrade = {
+        let store = Store::open(root.path())?;
+        let upgraded = crate::sync::replica(
+            &store,
+            &crate::sync::ReplicaArgs {
+                after: Some(cursor_after_upgrade),
+                generation: log_gen.clone(),
+                inherited_invalidation: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            upgraded["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["tbl"] == "thread"
+                    && e["row"]["thread"]["id"] == fork_id
+                    && e["row"]["inheritedChanged"] == true),
+            "re-upgrade must emit inheritedChanged after rollback access restoration: {upgraded}"
+        );
+        let legacy = crate::sync::replica(
+            &store,
+            &crate::sync::ReplicaArgs {
+                after: Some(cursor_after_upgrade),
+                generation: log_gen.clone(),
+                inherited_invalidation: false,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            legacy["rebase"], true,
+            "re-upgrade must rebase legacy peer after rollback access restoration: {legacy}"
+        );
+        let cursor_pair = (log_gen.clone(), cursor_after_upgrade);
+        let restored_legacy = store.items_since(
+            &fork_id,
+            fork_last_item_seq,
+            &[],
+            Some(&cursor_pair),
+            &[],
+            false,
+        )?;
+        assert!(
+            restored_legacy["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "old-pre"),
+            "legacy items_since(changed=false) must restore ancestor prefix body after re-upgrade: {restored_legacy}"
+        );
+        crate::log::head(&store.conn)?.0
+    };
+
+    // 4. Normal restart of this build must NOT bump `fork_inheritance_cleared`
+    //    or trigger spurious invalidations.
+    let store = Store::open(root.path())?;
+    assert!(
+        !crate::fork::inheritance_cleared_after_conn(
+            &store.conn,
+            &fork_id,
+            cursor_after_reupgrade
+        )?,
+        "normal restart on same schema must not bump fork_inheritance_cleared"
+    );
+    let steady = crate::sync::replica(
+        &store,
+        &crate::sync::ReplicaArgs {
+            after: Some(cursor_after_reupgrade),
+            generation: log_gen,
+            inherited_invalidation: false,
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        steady.get("rebase").is_none(),
+        "normal restart must not force peer rebase: {steady}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sync_replica_preserves_inherited_item_invalidations_across_paginated_boundaries() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let cwd = root.path().to_str().unwrap();
+
+    // Ensure `log_items_latest` / `log_threads_latest` fast path is active,
+    // since latest-write coalescing happens on those materialized tables.
+    store.conn.execute(
+        "INSERT OR REPLACE INTO maintenance(task, through, done) VALUES(?1, 0, 1)",
+        [crate::log::LOG_LATEST_BACKFILL],
+    )?;
+
+    // Helper: drain every page of `sync::replica` under a tight byte limit and
+    // return `(saw_inherited_changed, total_pages)` for `target_fork`.
+    let drain_pages = |store: &Store,
+                       mut after: i64,
+                       generation: &str,
+                       limit_bytes: usize,
+                       target_fork: &str|
+     -> Result<(bool, usize)> {
+        let mut saw_inherited = false;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 20, "paginated sync::replica failed to terminate");
+            let page = crate::sync::replica(
+                store,
+                &crate::sync::ReplicaArgs {
+                    after: Some(after),
+                    generation: generation.to_owned(),
+                    limit_bytes: Some(limit_bytes),
+                    inherited_invalidation: true,
+                    ..Default::default()
+                },
+            )?;
+            let through = page["through"].as_i64().unwrap();
+            assert!(
+                through > after || page["more"] != true,
+                "each page must advance through: after={after}, page={page}"
+            );
+            for entry in page["entries"].as_array().unwrap() {
+                if entry["tbl"] == "thread"
+                    && entry["row"]["thread"]["id"] == target_fork
+                    && entry["row"]["inheritedChanged"] == true
+                {
+                    saw_inherited = true;
+                }
+            }
+            after = through;
+            if page["more"] != true {
+                break;
+            }
+        }
+        Ok((saw_inherited, pages))
+    };
+
+    // 1. Latest-write coalescing across a byte-limited page boundary:
+    //    parent A edits a pre-cutoff item (`pre-edit`), an unrelated thread T
+    //    writes a large title, and parent A then writes a post-cutoff message
+    //    (coalescing `log_items_latest(A)` past T). Paginated `sync::replica`
+    //    must still deliver `inheritedChanged: true` for fork B.
+    let parent1 = create(&mut store, cwd)?;
+    message(&mut store, &parent1, "p1-pre")?;
+    store.event(&json!({
+        "kind": "compaction",
+        "threadId": parent1,
+        "items": [river_pilot_harness::Item::user_text("summary-1")]
+    }))?;
+    message(&mut store, &parent1, "p1-post")?;
+    let fork1 = store.fork(&parent1, None)?;
+    let filler1 = create(&mut store, cwd)?;
+    let gen1 = crate::log::generation(&store.conn)?;
+    let after1 = crate::log::head(&store.conn)?.0;
+
+    store.event(&json!({
+        "kind": "item",
+        "threadId": parent1,
+        "item": {
+            "id": "p1-pre",
+            "threadId": parent1,
+            "kind": "user",
+            "state": "complete",
+            "text": "p1-pre-edited"
+        }
+    }))?;
+    let mut f1 = store.thread(&filler1)?;
+    f1.title = "F".repeat(1200);
+    store.save_thread(&f1)?;
+    message(&mut store, &parent1, "p1-post-after-edit")?;
+
+    let (saw1, pages1) = drain_pages(&store, after1, &gen1, 1400, &fork1.id)?;
+    assert!(
+        pages1 >= 2,
+        "expected multi-page replica sync for coalescing test, got {pages1} page(s)"
+    );
+    assert!(
+        saw1,
+        "paginated sync::replica must not lose fork1 inheritedChanged when log_items_latest coalesces parent1 past a page boundary"
+    );
+
+    // 2. Fork with a later metadata entry across a page boundary:
+    //    parent A edits a pre-cutoff item, unrelated thread T writes, and fork
+    //    B then gets a metadata rename. Moving B back to the ancestor edit's
+    //    seq guarantees the byte limit cannot advance past A's edit without
+    //    delivering B's `inheritedChanged: true`.
+    let parent2 = create(&mut store, cwd)?;
+    message(&mut store, &parent2, "p2-pre")?;
+    store.event(&json!({
+        "kind": "compaction",
+        "threadId": parent2,
+        "items": [river_pilot_harness::Item::user_text("summary-2")]
+    }))?;
+    message(&mut store, &parent2, "p2-post")?;
+    let fork2 = store.fork(&parent2, None)?;
+    let filler2 = create(&mut store, cwd)?;
+    let after2 = crate::log::head(&store.conn)?.0;
+
+    store.event(&json!({
+        "kind": "item",
+        "threadId": parent2,
+        "item": {
+            "id": "p2-pre",
+            "threadId": parent2,
+            "kind": "user",
+            "state": "complete",
+            "text": "p2-pre-edited"
+        }
+    }))?;
+    let mut f2 = store.thread(&filler2)?;
+    f2.title = "G".repeat(1200);
+    store.save_thread(&f2)?;
+    let mut b2 = store.thread(&fork2.id)?;
+    b2.title = "Fork2 renamed after parent edit".into();
+    store.save_thread(&b2)?;
+
+    let (saw2, pages2) = drain_pages(&store, after2, &gen1, 1400, &fork2.id)?;
+    assert!(
+        pages2 >= 2,
+        "expected multi-page replica sync for later-metadata test, got {pages2} page(s)"
+    );
+    assert!(
+        saw2,
+        "paginated sync::replica must not lose fork2 inheritedChanged when fork2 has a later metadata entry"
     );
     Ok(())
 }

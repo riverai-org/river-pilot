@@ -47,6 +47,9 @@ describe('Thread PRs side panel', () => {
         mergeable: 'MERGEABLE',
         mergeStateStatus: 'CLEAN',
         isMergeQueueEnabled: false,
+        additions: 1482,
+        deletions: 319,
+        changedFiles: 24,
         statusCheckRollup: [
           {
             __typename: 'CheckRun',
@@ -72,6 +75,9 @@ describe('Thread PRs side panel', () => {
         mergeStateStatus: 'UNKNOWN',
         isMergeQueueEnabled: false,
         mergedAt: now,
+        additions: 84,
+        deletions: 0,
+        changedFiles: 4,
         statusCheckRollup: [],
       },
       'https://github.com/acme/app/pull/405': {
@@ -180,10 +186,42 @@ describe('Thread PRs side panel', () => {
       (await $('.thread-prs-unavailable').getText()).includes('1 unavailable right now'),
       'transient 503 mention should collapse quietly into unavailable footer',
     );
-    // Hero inspector auto-selects verified OPEN PR #418 (never the unavailable mention).
+    // Hero inspector auto-selects verified OPEN PR #418 (never the unavailable mention)
+    // and shows full diffstat counts alongside compact row diffstats.
     const initialInspector = await $('.thread-prs-inspector').getText();
     assert.ok(initialInspector.includes('Set WAL synchronous=NORMAL on store init'));
+    assert.ok(initialInspector.includes('24 files'), initialInspector);
     assert.equal(initialInspector.includes('Status unavailable'), false);
+    const diffstats = await browser.execute(() => ({
+      inspAdd: document.querySelector('.thread-prs-inspector .pr-diffstat-add')?.textContent,
+      inspDel: document.querySelector('.thread-prs-inspector .pr-diffstat-del')?.textContent,
+      row418Add: document.querySelector(
+        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/418"] .pr-diffstat-add',
+      )?.textContent,
+      row418Del: document.querySelector(
+        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/418"] .pr-diffstat-del',
+      )?.textContent,
+      row92Add: document.querySelector(
+        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/infra/pull/92"] .pr-diffstat-add',
+      )?.textContent,
+      row92HasDel: Boolean(
+        document.querySelector(
+          '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/infra/pull/92"] .pr-diffstat-del',
+        ),
+      ),
+      row405HasDiff: Boolean(
+        document.querySelector(
+          '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/405"] .pr-diffstat',
+        ),
+      ),
+    }));
+    assert.equal(diffstats.row418Add, '+1.5k');
+    assert.equal(diffstats.row418Del, '\u2212319');
+    assert.ok(diffstats.inspAdd?.startsWith('+1') && diffstats.inspAdd.endsWith('482'));
+    assert.equal(diffstats.inspDel, '\u2212319');
+    assert.equal(diffstats.row92Add, '+84');
+    assert.equal(diffstats.row92HasDel, false);
+    assert.equal(diffstats.row405HasDiff, false);
 
     // Strict ownership rule: mentioned PRs are NEVER attached to details.prs.
     const details = await invoke('workflow', { threadId: id, operation: 'details', input: {} });

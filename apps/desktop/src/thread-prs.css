@@ -177,7 +177,7 @@ button.thread-prs-other-thread:hover {
 .thread-prs-branch-line {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 5px 10px;
   flex-wrap: wrap;
   font-family: var(--mono);
   font-size: 11px;
@@ -185,9 +185,60 @@ button.thread-prs-other-thread:hover {
   margin-top: -3px;
 }
 
+.thread-prs-branch-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .thread-prs-branch-line .property {
   font-family: var(--mono);
   margin-left: -3px;
+}
+
+.pr-diffstat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex: none;
+}
+
+.pr-diffstat-add {
+  color: var(--success);
+}
+
+.pr-diffstat-del {
+  color: var(--error);
+}
+
+.pr-diffstat-zero {
+  color: var(--subtle);
+  font-weight: 400;
+}
+
+.pr-diffstat-files {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--subtle);
+}
+
+.thread-prs-insp-diffstat {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+
+.thread-prs-meta-sep {
+  color: var(--control);
+  font-size: 10px;
+  user-select: none;
 }
 
 /* Unified Review + collapsible Checks card */
@@ -877,7 +928,7 @@ button.thread-prs-other-thread:hover {
 
 .thread-prs-row-wrap {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
   margin-inline: -9px;
   padding: 6.5px 8px;
@@ -1056,7 +1107,6 @@ button.thread-prs-other-thread:hover {
   align-items: center;
   gap: 2px;
   flex: none;
-  margin-top: 1px;
   opacity: 0.65;
   transition: opacity 0.12s ease;
 }

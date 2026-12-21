@@ -661,6 +661,12 @@ export interface PullRequest {
   autoMerge?: { enabledAt: string; enabledBy: string; mergeMethod: string } | null;
   readyToMerge?: boolean;
   unresolvedReviews?: number;
+  /** Line additions in the PR diff; absent when returned by an older daemon or pre-upgrade cache. */
+  additions?: number;
+  /** Line deletions in the PR diff; absent when returned by an older daemon or pre-upgrade cache. */
+  deletions?: number;
+  /** Number of files changed in the PR diff; absent when returned by an older daemon or pre-upgrade cache. */
+  changedFiles?: number;
   mergedAt: string | null;
   lastCheckedAt: string;
   error: string | null;

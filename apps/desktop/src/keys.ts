@@ -103,7 +103,10 @@ export function externalBrowserClickLabel(): string {
 }
 
 function eventKey(event: KeyboardEvent): string {
-  if (event.altKey && /^Key[A-Z]$/.test(event.code)) return event.code.slice(3).toLowerCase();
+  if (event.altKey) {
+    if (/^Key[A-Z]$/.test(event.code)) return event.code.slice(3).toLowerCase();
+    if (/^Digit[0-9]$/.test(event.code)) return event.code.slice(5);
+  }
   return event.key === ' ' ? 'space' : event.key.toLowerCase();
 }
 
@@ -237,7 +240,7 @@ export function chords(config: Config, action: KeyAction): string[] {
     return known;
   }
   const taken = new Set(
-    [...Object.values(table ?? {}).flat(), ...Object.values(config.keys)]
+    (table ? Object.values(table).flat() : Object.values(config.keys))
       .filter(Boolean)
       .flatMap(spellings),
   );
@@ -246,15 +249,21 @@ export function chords(config: Config, action: KeyAction): string[] {
   );
 }
 
+const NUMBERED_DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
 /**
  * Every way `text` can be pressed on this platform. On macOS Command and Control
- * are distinct; on Linux and Windows both mean Control.
+ * are distinct; on Linux and Windows both mean Control. Expands `{n}` to `1`–`9`
+ * so numbered defaults yield to single-digit overrides cleanly.
  */
 function spellings(text: string): string[] {
   const { cmd, ctrl, shift, alt, key } = parseChord(text);
   const mod = separateControl() ? `${cmd}|${ctrl}` : `${cmd || ctrl}`;
-  const other = shift ? shiftedCounterpart(key) : undefined;
-  return [key, ...(other ? [other] : [])].map((each) => `${mod}|${shift}|${alt}|${each}`);
+  const keys = key === '{n}' ? NUMBERED_DIGITS : [key];
+  return keys.flatMap((each) => {
+    const other = shift ? shiftedCounterpart(each) : undefined;
+    return [each, ...(other ? [other] : [])].map((k) => `${mod}|${shift}|${alt}|${k}`);
+  });
 }
 
 /**
@@ -462,6 +471,14 @@ export function label(config: Config, action: KeyAction): string {
   return chordLabel(chords(config, action)[0] ?? '');
 }
 
+/** Formats the concrete `n`-th chord (1–9) for a numbered action (`⌘1`, `Ctrl+1`, etc.), or `""` if unbound. */
+export function numberedLabel(config: Config, action: KeyAction, n: number): string {
+  if (n < 1 || n > 9) return '';
+  const first = chords(config, action)[0];
+  if (!first || !first.includes('{n}')) return '';
+  return chordLabel(first.replace('{n}', String(n)));
+}
+
 export function chordLabel(text: string): string {
   if (!text) return '';
   const mac = separateControl();
@@ -508,6 +525,45 @@ export function chordLabel(text: string): string {
       }
     })
     .join(mac ? '' : '+');
+}
+
+const OPEN_DIALOG_SELECTOR = 'dialog[open], [aria-modal="true"], [role="dialog"]';
+
+function isDialogVisible(el: Element): boolean {
+  if (el.hasAttribute('hidden')) return false;
+  if (typeof el.checkVisibility === 'function')
+    return el.checkVisibility({ visibilityProperty: true });
+  // Fallback for environments without `checkVisibility` (macOS 14.0 WebKit and jsdom).
+  // In jsdom, `[popover]:not(:popover-open)` forces `display: none` even when a test
+  // simulates opening a popover via its trigger's `aria-expanded="true"`.
+  const simulatedOpenPopover =
+    el.hasAttribute('popover') &&
+    typeof (el as HTMLElement).showPopover !== 'function' &&
+    Boolean(el.id) &&
+    [...el.ownerDocument.querySelectorAll('[popovertarget]')].some(
+      (node) =>
+        node.getAttribute('popovertarget') === el.id &&
+        node.getAttribute('aria-expanded') === 'true',
+    );
+  const start = simulatedOpenPopover ? el.parentElement : el;
+  for (let part: Element | null = start; part; part = part.parentElement) {
+    const style = getComputedStyle(part);
+    if (part.hasAttribute('hidden') || style.display === 'none' || style.visibility === 'hidden')
+      return false;
+  }
+  return true;
+}
+
+/**
+ * Whether an open, visible dialog or modal overlay is currently on screen.
+ * Excludes closed HTML `[popover]` elements (such as permanently mounted
+ * sidebar PR or status-bar popovers) and hidden elements/ancestors.
+ */
+export function hasOpenDialog(doc: Document = window.document): boolean {
+  for (const el of doc.querySelectorAll(OPEN_DIALOG_SELECTOR)) {
+    if (isDialogVisible(el)) return true;
+  }
+  return false;
 }
 
 /**

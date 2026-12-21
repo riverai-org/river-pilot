@@ -1996,4 +1996,202 @@ describe('ThreadPrsPane', () => {
     expect(expandedNames.slice(0, 2)).toEqual(['late-failed-check', 'late-running-check']);
     expect(expandedNames[2]).toBe('passed-check-1');
   });
+
+  it('shows inline diffstats in rows and inspector, hides zero sides, and omits legacy rows', async () => {
+    const now = new Date().toISOString();
+    const reply: ThreadPrsReply = {
+      repoUrl: 'https://github.com/acme/app',
+      owned: [
+        {
+          url: 'https://github.com/acme/app/pull/501',
+          owner: 'acme',
+          repo: 'app',
+          number: 501,
+          owned: true,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [],
+          pr: {
+            id: 'https://github.com/acme/app/pull/501',
+            threadId: 't-storage',
+            url: 'https://github.com/acme/app/pull/501',
+            number: 501,
+            title: 'Large refactor PR',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/refactor',
+            headRefOid: 'aaa111',
+            baseRefName: 'main',
+            checks: 'passed',
+            reviewDecision: 'APPROVED',
+            mergeable: 'MERGEABLE',
+            additions: 1_482,
+            deletions: 319,
+            changedFiles: 24,
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+        {
+          url: 'https://github.com/acme/app/pull/502',
+          owner: 'acme',
+          repo: 'app',
+          number: 502,
+          owned: true,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [],
+          pr: {
+            id: 'https://github.com/acme/app/pull/502',
+            threadId: 't-storage',
+            url: 'https://github.com/acme/app/pull/502',
+            number: 502,
+            title: 'Pure addition PR',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/add-only',
+            headRefOid: 'bbb222',
+            baseRefName: 'main',
+            checks: 'passed',
+            reviewDecision: 'APPROVED',
+            mergeable: 'MERGEABLE',
+            additions: 84,
+            deletions: 0,
+            changedFiles: 4,
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+        {
+          url: 'https://github.com/acme/app/pull/503',
+          owner: 'acme',
+          repo: 'app',
+          number: 503,
+          owned: true,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [],
+          pr: {
+            id: 'https://github.com/acme/app/pull/503',
+            threadId: 't-storage',
+            url: 'https://github.com/acme/app/pull/503',
+            number: 503,
+            title: 'Binary screenshot update',
+            state: 'OPEN',
+            isDraft: true,
+            headRefName: 'feat/assets',
+            headRefOid: 'ccc333',
+            baseRefName: 'main',
+            checks: 'none',
+            reviewDecision: '',
+            mergeable: 'MERGEABLE',
+            additions: 0,
+            deletions: 0,
+            changedFiles: 3,
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+      ],
+      mentioned: [
+        {
+          url: 'https://github.com/acme/app/pull/504',
+          owner: 'acme',
+          repo: 'app',
+          number: 504,
+          owned: false,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [],
+          pr: {
+            id: 'https://github.com/acme/app/pull/504',
+            threadId: 't-storage',
+            url: 'https://github.com/acme/app/pull/504',
+            number: 504,
+            title: 'Legacy cached PR without diffstat',
+            state: 'MERGED',
+            isDraft: false,
+            headRefName: 'feat/legacy',
+            headRefOid: 'ddd444',
+            baseRefName: 'main',
+            checks: 'passed',
+            reviewDecision: 'APPROVED',
+            mergeable: 'UNKNOWN',
+            mergedAt: now,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+      ],
+      totalMentioned: 1,
+      hasMore: false,
+    };
+
+    mockedWorkflow.mockImplementation(async (_tid, operation) => {
+      if (operation === 'thread_prs') return reply;
+      return {};
+    });
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    // Selected PR (#501) inspector shows exact comma-formatted counts and file count.
+    const inspDiff = container.querySelector('.thread-prs-inspector .thread-prs-insp-diffstat')!;
+    expect(inspDiff).not.toBeNull();
+    expect(inspDiff.querySelector('.pr-diffstat-add')?.textContent).toBe(
+      `+${(1_482).toLocaleString()}`,
+    );
+    expect(inspDiff.querySelector('.pr-diffstat-del')?.textContent).toBe('\u2212319');
+    expect(inspDiff.querySelector('.pr-diffstat-files')?.textContent).toBe('· 24 files');
+
+    // List row #501 shows compact +1.5k −319 with exact tooltip.
+    const row501 = container.querySelector(
+      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/501"] .thread-prs-diffstat',
+    )!;
+    expect(row501.querySelector('.pr-diffstat-add')?.textContent).toBe('+1.5k');
+    expect(row501.querySelector('.pr-diffstat-del')?.textContent).toBe('\u2212319');
+    expect(row501.getAttribute('title')).toContain('319 deletions across 24 files');
+
+    // Pure-addition row #502 hides the zero side.
+    const row502 = container.querySelector(
+      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/502"] .thread-prs-diffstat',
+    )!;
+    expect(row502.querySelector('.pr-diffstat-add')?.textContent).toBe('+84');
+    expect(row502.querySelector('.pr-diffstat-del')).toBeNull();
+
+    // Binary/rename row #503 shows muted +0 −0 3f.
+    const row503 = container.querySelector(
+      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/503"] .thread-prs-diffstat',
+    )!;
+    expect(row503.textContent).toBe('+0\u221203f');
+
+    // Legacy row #504 without diffstat renders neither diffstat nor separator dot.
+    const row504Wrap = container.querySelector(
+      '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/504"]',
+    )!;
+    expect(row504Wrap.querySelector('.thread-prs-diffstat')).toBeNull();
+    expect(row504Wrap.querySelector('.thread-prs-meta-sep')).toBeNull();
+    expect(
+      container.querySelector(
+        '.thread-prs-row-wrap[data-pr-url="https://github.com/acme/app/pull/501"] .thread-prs-meta-sep',
+      ),
+    ).not.toBeNull();
+  });
 });

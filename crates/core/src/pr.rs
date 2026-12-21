@@ -16,7 +16,7 @@ use crate::{credentials::Operation, machine::Machine, workflow::gh_on};
 /// Every field River Pilot reads from a pull request. `reviewThreads` pages by 10
 /// because GitHub charges one request per thread for its nested comments,
 /// which keeps a batch of six PRs within one point.
-const PR_FIELDS: &str = "fragment pr on PullRequest{id url title body number state isDraft headRefName headRefOid baseRefName reviewDecision mergeable mergeStateStatus isMergeQueueEnabled mergedAt closedAt commits(last:1) @include(if:$includeChecks){nodes{commit{statusCheckRollup{contexts(first:100,after:$checksAfter){pageInfo{hasNextPage endCursor} nodes{__typename ... on StatusContext{context state targetUrl createdAt description} ... on CheckRun{name checkSuite{workflowRun{workflow{name}}} status conclusion startedAt completedAt detailsUrl}}}}}}} autoMergeRequest{enabledAt enabledBy{login} mergeMethod} mergeQueueEntry{state position enqueuedAt} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on RemovedFromMergeQueueEvent{reason createdAt}}} reviews(last:50){nodes{author{login} state submittedAt commit{oid}}} comments(first:100,after:$commentsAfter) @include(if:$includeComments){pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt lastEditedAt url}} reviewThreads(first:10,after:$after) @include(if:$includeThreads){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated path line comments(last:50){nodes{author{login} body createdAt lastEditedAt url}}}}}";
+const PR_FIELDS: &str = "fragment pr on PullRequest{id url title body number state isDraft headRefName headRefOid baseRefName reviewDecision mergeable mergeStateStatus isMergeQueueEnabled mergedAt closedAt additions deletions changedFiles commits(last:1) @include(if:$includeChecks){nodes{commit{statusCheckRollup{contexts(first:100,after:$checksAfter){pageInfo{hasNextPage endCursor} nodes{__typename ... on StatusContext{context state targetUrl createdAt description} ... on CheckRun{name checkSuite{workflowRun{workflow{name}}} status conclusion startedAt completedAt detailsUrl}}}}}}} autoMergeRequest{enabledAt enabledBy{login} mergeMethod} mergeQueueEntry{state position enqueuedAt} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on RemovedFromMergeQueueEvent{reason createdAt}}} reviews(last:50){nodes{author{login} state submittedAt commit{oid}}} comments(first:100,after:$commentsAfter) @include(if:$includeComments){pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt lastEditedAt url}} reviewThreads(first:10,after:$after) @include(if:$includeThreads){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated path line comments(last:50){nodes{author{login} body createdAt lastEditedAt url}}}}}";
 
 const PR_VARIABLES: &str = "$after:String,$commentsAfter:String,$checksAfter:String,$includeThreads:Boolean!,$includeComments:Boolean!,$includeChecks:Boolean!";
 
@@ -314,6 +314,15 @@ pub struct Snapshot {
     pub review_decision: String,
     pub merged_at: Option<String>,
     pub closed_at: Option<String>,
+    /// Line additions in the PR diff; absent from responses predating diffstat fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    /// Line deletions in the PR diff; absent from responses predating diffstat fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    /// Number of files changed in the PR diff; absent from responses predating diffstat fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u64>,
     pub checks: Vec<Check>,
     /// Required checks that have not reported on the head commit yet.
     pub expected_checks: Vec<String>,
@@ -898,6 +907,9 @@ pub fn from_responses(
             .as_str()
             .filter(|at| !at.is_empty())
             .map(str::to_owned),
+        additions: view["additions"].as_u64(),
+        deletions: view["deletions"].as_u64(),
+        changed_files: view["changedFiles"].as_u64(),
         checks: rollup
             .iter()
             .map(|check| Check {
@@ -1101,10 +1113,19 @@ impl Snapshot {
             "checkDetails": self.checks,
             "unresolvedReviews": self.threads.iter().filter(|thread| !thread.resolved).count(),
         });
-        if let Some(body) = &self.body
-            && let Some(object) = row.as_object_mut()
-        {
-            object.insert("body".to_owned(), Value::String(body.clone()));
+        if let Some(object) = row.as_object_mut() {
+            if let Some(body) = &self.body {
+                object.insert("body".to_owned(), Value::String(body.clone()));
+            }
+            if let Some(additions) = self.additions {
+                object.insert("additions".to_owned(), json!(additions));
+            }
+            if let Some(deletions) = self.deletions {
+                object.insert("deletions".to_owned(), json!(deletions));
+            }
+            if let Some(changed_files) = self.changed_files {
+                object.insert("changedFiles".to_owned(), json!(changed_files));
+            }
         }
         row
     }
