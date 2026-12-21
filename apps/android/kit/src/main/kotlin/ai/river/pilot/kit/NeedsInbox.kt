@@ -18,6 +18,16 @@ enum class NeedPriority {
     P3,
 }
 
+private fun Need.category(): NeedFilter =
+    when {
+        kind == "approval" -> NeedFilter.Approvals
+        kind == "question" -> NeedFilter.Questions
+        isPullRequest || (kind != "decision" && (declaredKind == "pr_approval" || pr != null)) ->
+            NeedFilter.PullRequests
+        isAction || !action.isNullOrBlank() -> NeedFilter.Actions
+        else -> NeedFilter.Questions
+    }
+
 /** One request. A decision can supply context for a question, not another way to answer it. */
 class InboxNeed internal constructor(val question: InboxQuestion?, val card: NeedCard?) {
     val id = question?.id ?: checkNotNull(card).id
@@ -39,12 +49,7 @@ class InboxNeed internal constructor(val question: InboxQuestion?, val card: Nee
         when {
             item?.kind == ItemKind.Approval -> NeedFilter.Approvals
             item != null -> NeedFilter.Questions
-            need?.isPullRequest == true ||
-                (need?.kind != "decision" &&
-                    (need?.declaredKind == "pr_approval" || need?.pr != null)) ->
-                NeedFilter.PullRequests
-            need?.isAction == true || !need?.action.isNullOrBlank() -> NeedFilter.Actions
-            else -> NeedFilter.Questions
+            else -> checkNotNull(need).category()
         }
     val priority =
         when (need?.priority) {
@@ -79,6 +84,10 @@ private constructor(
 
     fun filtered(filter: NeedFilter) =
         if (filter == NeedFilter.All) requests else requests.filter { it.filter == filter }
+
+    fun dismissedFor(filter: NeedFilter) =
+        if (filter == NeedFilter.All) dismissed
+        else dismissed.filter { it.need.category() == filter }
 
     companion object {
         /** The shell uses the same join without parsing dates or sorting the results. */
@@ -192,7 +201,7 @@ private constructor(
                     val card = NeedCard(host.id, host.name, need)
                     when {
                         need.dismissed -> {
-                            if (!need.isRequest) dismissed(card)
+                            if (!need.legacy) dismissed(card)
                             if (row != null) hidden.add(row.id)
                         }
                         row != null -> {

@@ -459,7 +459,7 @@ internal fun DocsContent(
 
 /** Badge the last known lists without subscribing the dock to each preview. */
 @Composable
-internal fun unreadBriefCount(model: AppModel, hosts: List<HostState>): Int {
+internal fun unreadBriefCount(model: AppModel, hosts: List<HostState>, owner: String?): Int {
     // Fill the badge before the first visit. Docs and Search refresh their own lists.
     if (model.selectedTab != AppTab.Docs && model.selectedTab != AppTab.Search) {
         for (host in hosts) key(host.id) {
@@ -491,7 +491,9 @@ internal fun unreadBriefCount(model: AppModel, hosts: List<HostState>): Int {
             }
             .mapTo(mutableSetOf()) { it.id }
     val briefs = remember(lists, live) { lists.listedDocs(ids, DocSegment.Briefs, live) }
-    return remember(briefs, marks) { briefs.count { marks.shows(BriefFilter.Unread, it) } }
+    return remember(briefs, marks, owner) {
+        briefs.count { (owner == null || it.owner == owner) && marks.shows(BriefFilter.Unread, it) }
+    }
 }
 
 @Composable

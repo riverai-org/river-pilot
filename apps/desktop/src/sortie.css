@@ -431,6 +431,13 @@
   transform: scaleX(var(--sortie-read-squeeze));
   transform-origin: left center;
 }
+/* In an RTL .markdown block, widened children anchor on the right edge, so scale back from the right. */
+:root[data-palette='sortie']
+  .messages-content
+  .markdown[dir='rtl']
+  > :is(p, ul, ol, blockquote, h4, h5, h6) {
+  transform-origin: right center;
+}
 /*
  * The layer of marks over the message box's text is as wide as that text's own
  * box by its edges, not by a width: its right edge is set out past the box by
@@ -531,7 +538,7 @@
   border-color: var(--sortie-rule);
 }
 :root[data-palette='sortie'] .markdown blockquote {
-  border-left-color: var(--accent);
+  border-inline-start-color: var(--accent);
 }
 
 /* A count on Overview is a gauge, in the label face; its size and colour are with the pages' type (sortie/pages.css). */

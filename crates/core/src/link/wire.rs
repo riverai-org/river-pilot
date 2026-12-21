@@ -408,6 +408,10 @@ pub const MODEL_AVAILABILITY: &str = "model_availability";
 /// rather than its own.
 pub const HOST_MODELS: &str = "host_models";
 
+/// `create` and `import` take `pinnedProvider`: keep the exact reference
+/// or refuse it if this host lacks that provider.
+pub const PINNED_PROVIDER: &str = "pinned_provider";
+
 /// A daemon capability: it answers `check_provider`, the models a provider
 /// not yet saved lists with the key typed for it, so Settings checks a
 /// provider before adding it.

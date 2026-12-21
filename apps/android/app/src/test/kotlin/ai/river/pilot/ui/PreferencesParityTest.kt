@@ -11,6 +11,8 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -182,6 +184,31 @@ class PreferencesParityTest {
         compose.runOnIdle { systemScale.floatValue = 1f }
         assertEquals(1.2f, sampleScale(), 0.001f)
         assertEquals(1.2f, fontScale, 0.001f)
+    }
+
+    @Test
+    fun publisherPagesOpenOnlyOnTapAndMissingLinksAreOmitted() {
+        val opened = mutableListOf<String>()
+        val handler =
+            object : UriHandler {
+                override fun openUri(uri: String) {
+                    opened.add(uri)
+                }
+            }
+        compose.setContent {
+            CompositionLocalProvider(LocalUriHandler provides handler) {
+                RiverPilotTheme {
+                    SettingsSection {
+                        PublisherPage("Privacy", "", "privacy-policy")
+                        PublisherPage("Support", "https://example.org/support", "support")
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("privacy-policy").assertDoesNotExist()
+        assertTrue(opened.isEmpty())
+        compose.onNodeWithTag("support").performClick()
+        assertEquals(listOf("https://example.org/support"), opened)
     }
 
     @Test

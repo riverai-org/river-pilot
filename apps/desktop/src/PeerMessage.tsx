@@ -20,6 +20,7 @@ import { shouldOfferReader } from './readerStore';
 import { ThreadReference } from './ThreadReference';
 import { RIVER_PILOT_SENDER } from './report';
 import { CutText } from './transcriptView';
+import { ChatTextDirection, chatDir } from './chatTypography';
 import type { Item } from './types';
 import {
   isLocalAbsolutePath,
@@ -59,6 +60,7 @@ export const PeerMessage = memo(function PeerMessage({
   const isReply = row.exchange === 'reply';
   const expanded = isReply ? (userExpanded ?? defaultExpanded) : (userExpanded ?? false);
   const cut = useContext(CutText);
+  const dir = chatDir(useContext(ChatTextDirection));
 
   const prStatus = row.items.findLast((item) => item.peer?.prStatus)?.peer?.prStatus;
   const senderLabel =
@@ -144,7 +146,7 @@ export const PeerMessage = memo(function PeerMessage({
         </div>
         {expanded && (
           <>
-            <div className="markdown">
+            <div className="markdown" dir={dir}>
               <PeerText row={row} cwd={cwd} openDocument={openDocument} breaks={false} />
             </div>
             {prStatus && <PrStatus text={prStatus} />}
@@ -182,7 +184,7 @@ export const PeerMessage = memo(function PeerMessage({
         {expanded && (
           <>
             <div className="bubble expanded">
-              <div className="user-text markdown">
+              <div className="user-text markdown" dir={dir}>
                 <PeerText row={row} cwd={cwd} openDocument={openDocument} breaks />
               </div>
               {prStatus && <PrStatus text={prStatus} />}

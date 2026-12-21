@@ -30,7 +30,7 @@ after a rollback.
 | `phones.toml` | Whether phones may connect, and where ([Phones](phones.md)) |
 | `updates.toml` | Automatic update checks ([Privacy](privacy.md)) |
 | `send-after-turn.toml` | Send after the turn ([Using River Pilot](using-river-pilot.md#send-after-the-turn)) |
-| `chat.toml`, `chat-tables.toml`, `title-bar.toml`, `sidebar.toml`, `sidebar-tabs.toml` | Chat text size, full-width tables, the warp in the title bar, folding idle threads in the thread list, the Needs you tab ([Appearance](appearance.md#folding-idle-threads), [Split view](using-river-pilot.md#split-view)) |
+| `chat.toml`, `chat-direction.toml`, `chat-tables.toml`, `title-bar.toml`, `sidebar.toml`, `sidebar-tabs.toml` | Chat text size, chat text direction, full-width tables, the warp in the title bar, folding idle threads in the thread list, the Needs you tab ([Appearance](appearance.md#chat-text-direction), [Split view](using-river-pilot.md#split-view)) |
 | `status-bar.toml` | Which widgets the status bar shows, and where ([Appearance](appearance.md#status-bar-widgets)) |
 | `web-links.toml` | Whether a web link you open goes to your default browser instead of a browser tab ([Web links](#web-links)) |
 | `review-effort.toml` | The reasoning effort of reviewer threads ([Reviewer threads](agents.md#the-reviewer-model)) |

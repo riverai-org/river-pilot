@@ -4,7 +4,7 @@
 # no code special-cases this preset.
 id = "river"
 name = "River"
-description = "Connect to use the latest open source models, including Kimi 3.1 Pro."
+description = "Use Kimi 3.1 Pro and DeepSeek V4.1 Flash 1214 on River."
 connect = "sign-in"
 signIn = "river"
 firstRun = true
@@ -40,24 +40,25 @@ gateway = true
 # the downloads on River Pilot's page, for the iPhone, Android and computers.
 iosAppUrl = "https://www.river.ai/pilot#download"
 
-# What setup promotes beside signing in: free Kimi 3.1 Pro, within the offer's
-# usage limits. Setup shows it only while `url` reports the offer is active
-# (checked without signing in).
+# The service names the free models and tells setup when to show the offer.
 [offer]
 url = "https://services.river.ai/river-pilot/v1/offer"
 badge = "Launch offer"
-title = "Free Kimi 3.1 Pro"
-text = "Sign up for River and use Kimi 3.1 Pro at no cost. More models coming soon. Terms & limits apply."
+title = "Free model access"
+text = "Sign up for River to get started. Terms and limits apply."
+# Feature the first model only while the service includes it in the offer.
+modelNames = [
+  { id = "moonshotai/Kimi-K3.1-Pro", name = "Kimi 3.1 Pro" },
+  { id = "deepseek-ai/DeepSeek-V4.1-Flash-1214", name = "DeepSeek V4.1 Flash 1214" },
+]
 # What setup's line says River connects to.
 serves = "open source models"
 # The card's button.
 cta = "Continue with River"
 # The slide's heading, under a picture that already says the title.
-tagline = "Use the latest open source models, on River"
+tagline = "Open models on River"
 # Its picture: River's navy opening into a strong blue, in either theme,
-# with white marks, its monogram filling a corner. The headline is the
-# picture's display type.
-headline = ["Free Kimi 3.1 Pro"]
+# with white marks, its monogram filling a corner.
 ground = ["#0a1433", "#183584", "#1f4196"]
 mark = ["#ffffff", "#f0f4ff", "#e3ebff"]
 # River's logo, its mark and wordmark as River's own site draws them in its

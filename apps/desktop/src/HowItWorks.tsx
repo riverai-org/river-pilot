@@ -21,6 +21,8 @@ interface Slide {
   title: string;
   text: string;
   picture: ReactNode;
+  /** Words in a picture that the caption doesn't repeat. */
+  description?: string;
   /** What is behind the picture's subject, where that is not the conversation's own ground. */
   ground?: 'sidebar' | 'sheet' | 'promo';
 }
@@ -103,6 +105,7 @@ function offerSlide(preset: ProviderPreset, offer: Offer): Slide {
     title: offer.tagline || offer.title,
     text: offer.text,
     picture: <OfferPicture preset={preset} offer={offer} />,
+    description: offer.headline?.join(' '),
     ground: 'promo',
   };
 }
@@ -327,12 +330,13 @@ export function HowItWorks() {
       </button>
       <section className="how-carousel" aria-roledescription="carousel" aria-label="How it works">
         <div className="how-slides">
-          {slides.map(({ title, text, picture, ground }, index) => (
+          {slides.map(({ title, text, picture, description, ground }, index) => (
             <figure
               key={title}
               className="how-slide"
               aria-roledescription="slide"
               aria-label={`${index + 1} of ${count}`}
+              aria-description={description}
               aria-hidden={index !== at}
               inert={index !== at}
               data-on={index === at || undefined}

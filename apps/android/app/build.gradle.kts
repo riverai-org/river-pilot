@@ -1,4 +1,5 @@
 import groovy.json.JsonOutput
+import java.net.URI
 import java.time.Duration
 import javax.inject.Inject
 import javax.xml.parsers.DocumentBuilderFactory
@@ -33,6 +34,21 @@ val releaseKeystore: String? = providers.environmentVariable("RIVER_PILOT_ANDROI
 fun signingValue(name: String): String =
     providers.environmentVariable(name).orNull ?: error("$name is not set; scripts/android-release.sh names what a release needs")
 
+// Use the same optional publisher pages as iOS. Independent builds need not ship either link.
+fun publisherPage(setting: String, filename: String): String {
+    val listing = rootProject.layout.projectDirectory.file("../../internal/app-store/metadata/en-US/$filename")
+    val url = providers.environmentVariable(setting).orNull?.trim().orEmpty().ifEmpty {
+        providers.fileContents(listing).asText.orNull?.trim().orEmpty()
+    }
+    if (url.isNotEmpty()) {
+        val page = runCatching { URI(url) }.getOrNull()
+        require(page?.scheme == "https" && !page.host.isNullOrEmpty() && page.userInfo == null) {
+            "$setting must be an HTTPS page without credentials"
+        }
+    }
+    return JsonOutput.toJson(url)
+}
+
 android {
     namespace = "ai.river.pilot"
     compileSdk = 37
@@ -44,6 +60,8 @@ android {
         targetSdk = 36
         versionCode = releaseVersionCode ?: 1
         versionName = releaseVersionCode?.toString() ?: "dev"
+        buildConfigField("String", "PRIVACY_URL", publisherPage("RIVER_PILOT_PRIVACY_URL", "privacy_url.txt"))
+        buildConfigField("String", "SUPPORT_URL", publisherPage("RIVER_PILOT_SUPPORT_URL", "support_url.txt"))
 
         // The ABIs the app's native library is built for: 64-bit and 32-bit ARM phones, and x86_64
         // for emulators and Chromebooks. Native code a library brings for any other is left out,

@@ -15,6 +15,7 @@ import {
   withSettledUploads,
 } from './attachmentReferences';
 import { findLinkedFile } from './linkedFiles';
+import { ChatTextDirection, chatDir } from './chatTypography';
 import type { PendingSend } from './outbox';
 import type { Action, Attachment, QueuedMessage, Thread } from './types';
 
@@ -56,6 +57,7 @@ export function AfterTurnRow({
   takeFocus?: boolean;
 }) {
   const keys = useContext(KeyConfig);
+  const direction = useContext(ChatTextDirection);
   const sendMode = sendMessageMode.use();
   const [editing, setEditing] = useState<boolean>();
   const [draft, setDraft] = useState(message.item.text);
@@ -67,6 +69,7 @@ export function AfterTurnRow({
   if (saved !== undefined && saved.prompt === message.item.text) setSaved(undefined);
   const open = editing ?? hostEditing;
   const text = saved?.prompt ?? message.item.text;
+  const summary = plainText(text);
   const hostFiles = held?.attachments ?? message.item.attachments ?? [];
   const files = saved?.attachments ?? hostFiles;
   const request = message.item.id;
@@ -249,8 +252,8 @@ export function AfterTurnRow({
         </>
       ) : (
         <>
-          <span className="after-turn-text">
-            {plainText(text) || files.map((file) => file.name).join(', ')}
+          <span className="after-turn-text" dir={summary ? chatDir(direction) : undefined}>
+            {summary || files.map((file) => file.name).join(', ')}
           </span>
           {actionable && (
             <>

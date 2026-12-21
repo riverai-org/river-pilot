@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
-import type { ThreadPatch } from './api';
+import { backend, type ThreadPatch } from './api';
+import type { ModelRoute } from './StatusBar';
 import type { Attachment, Thread } from './types';
 import { knownHostIds, subscribeHosts } from './hosts';
 import { confirmed } from './provisional';
@@ -18,6 +19,8 @@ export interface ComposerDraft {
   attachments: Attachment[];
   /** In memory only: the window already tried to send this new thread's draft. */
   firstSend?: { model: string; delivery: 'steer' };
+  /** In memory until the first send or an explicit model change. */
+  firstRoute?: { pin: string; host?: string; model?: string; held?: boolean };
 }
 
 /** A draft as the compose store keeps it. */
@@ -208,10 +211,7 @@ export function updateComposerDraft(
   const current = drafts.get(id);
   if (!current) throw new Error(`Composer draft for thread ${id} was edited before it was read`);
   const next = change(current);
-  if (next === current) return;
-  setDraft(id, next);
-  schedule(id, next, fail);
-  changed();
+  if (next !== current) seedComposerDraft(id, next, fail);
 }
 
 function schedule(id: string, draft: ComposerDraft, fail: (error: unknown) => void) {
@@ -337,10 +337,49 @@ export function clearSent(id: string, sent: ComposerDraft, rev: number) {
   changed();
 }
 
-/** Seeds a thread's composer, as when carrying a draft into a new thread. */
-export function seedComposerDraft(id: string, draft: ComposerDraft) {
-  setDraft(id, draft);
-  schedule(id, draft, reportSaveFailure);
+/** Keep the desktop's choice separate from the owner's row or create reply. */
+export function pinFirstRoute(id: string, pin: string) {
+  setDraft(id, { ...composerDraft({ id, draft: '' }), firstRoute: { pin } });
+}
+
+export function confirmFirstRoute({ id, host, model }: Thread) {
+  const draft = drafts.get(id);
+  const route = draft?.firstRoute;
+  if (!draft || !route || (route.host === host && route.model === model)) return;
+  setDraft(id, { ...draft, firstRoute: { ...route, host, model } });
+}
+
+export function clearFirstRoute(id: string, replacement?: string) {
+  const draft = drafts.get(id);
+  if (!draft?.firstRoute || draft.firstRoute.pin === replacement) return;
+  setDraft(id, { ...draft, firstRoute: undefined });
+  changed();
+}
+
+/** A legacy owner can keep the pin as a bare ID at a different provider. */
+export async function confirmsModelRoute(host: string, model: string) {
+  const actual = await backend<ModelRoute>('model_route', { host, model }).catch(() => undefined);
+  return actual && `${actual.provider}/${actual.model}` === model;
+}
+
+export async function checkFirstRoute(id: string) {
+  const route = drafts.get(id)?.firstRoute;
+  if (!route) return true;
+  const { pin, host, model } = route;
+  const confirmed = host && model === pin && (await confirmsModelRoute(host, model));
+  const draft = drafts.get(id);
+  if (!draft?.firstRoute) return false;
+  if (draft.firstRoute === route && confirmed) return true;
+  setDraft(id, { ...draft, firstRoute: { ...draft.firstRoute, held: true } });
+  changed();
+  return false;
+}
+
+/** Edits and recovered contents keep the destination thread's first route. */
+export function seedComposerDraft(id: string, draft: ComposerDraft, fail = reportSaveFailure) {
+  const firstRoute = drafts.get(id)?.firstRoute;
+  setDraft(id, draft.firstRoute === firstRoute ? draft : { ...draft, firstRoute });
+  schedule(id, draft, fail);
   changed();
 }
 

@@ -268,6 +268,11 @@ it('clamps NewThread effort against the dialog’s currently selected host catal
   const localProject = { root: '/Users/ada/code/app', name: 'app' };
   const remoteProject = { root: '/home/ada/code/app', name: 'app' };
   const modelId = 'hosted/host-scoped-effort-test';
+  vi.mocked(backend).mockImplementation(async (method) =>
+    method === 'model_route'
+      ? { provider: 'hosted', model: 'host-scoped-effort-test' }
+      : { models: [{ id: modelId }], errors: [] },
+  );
 
   setHostsForTest({
     self: { id: 'host-local', name: 'ada-mbp' },
@@ -298,6 +303,7 @@ it('clamps NewThread effort against the dialog’s currently selected host catal
       return {
         id,
         title: String(payload.title ?? 'Test'),
+        host: host ? 'host-remote' : 'host-local',
         cwd: String(payload.cwd ?? ''),
         model: String(payload.model ?? modelId),
         effort: String(payload.effort ?? ''),

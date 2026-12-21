@@ -279,6 +279,14 @@ it('marks the models a sign-in’s offer is for as free, shared or not', async (
   expect(free('gpt-5.5')).toBeUndefined();
 });
 
+it('lists the free models in the order the offer names them, not alphabetically', async () => {
+  host([offer({ promotion: { ...offer().promotion!, models: ['other', 'kimi'] } })]);
+  await act(async () => refreshSharing());
+  await openMenu();
+  const free = [...container.querySelectorAll('[role="option"]:has(.model-free) strong')];
+  expect(free.map((item) => item.textContent)).toEqual(['hosted/other', 'hosted/kimi']);
+});
+
 const chip = () => container.querySelector<HTMLButtonElement>('.composer-offer .model-offer-pill');
 
 /** The composer's chip, with the model menu open on its model when `menu`. */
@@ -597,6 +605,20 @@ it('does not duplicate promoted rows when the catalog already includes the model
     option.textContent?.includes('kimi'),
   );
   expect(kimiRows).toHaveLength(1);
+});
+
+it.each([
+  { models: [], current: 'hosted/other', shown: false },
+  { models: ['kimi'], current: 'hosted/kimi', shown: false },
+  { models: ['kimi', 'maker/next'], current: 'hosted/maker/next', shown: false },
+  { models: ['kimi', 'maker/next'], current: 'elsewhere/maker/next', shown: true },
+])('offers $models only outside the promotion ($current)', async ({ models, current, shown }) => {
+  host([offer({ promotion: { ...offer().promotion!, models } })]);
+  await act(async () => refreshSharing());
+  await act(async () => {
+    root.render(<OfferChip config={config} current={current} linked={false} open={vi.fn()} />);
+  });
+  expect(!!container.querySelector('.composer-offer')).toBe(shown);
 });
 
 it('dismisses the composer chip only once a promoted row has actually been shown', async () => {

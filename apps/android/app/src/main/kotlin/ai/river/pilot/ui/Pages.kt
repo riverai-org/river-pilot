@@ -155,7 +155,6 @@ internal fun QuestionsContent(
     val cut = remember(hosts, needs) {
         hosts.mapNotNull { host -> needs[host.id]?.takeIf { it.total > it.needs.size }?.let { host to it } }
     }
-    var showDismissed by rememberSaveable { mutableStateOf(initiallyShowDismissed) }
     var showSnoozed by rememberSaveable { mutableStateOf(false) }
     val missing = remember(hosts, currentNeeds, connection) {
         hosts.filter { host ->
@@ -168,6 +167,8 @@ internal fun QuestionsContent(
     var peek by remember { mutableStateOf(initialPeek) }
     val chipScroll = rememberScrollState(initialChipOffset)
     val rows = remember(inbox, filter) { inbox.filtered(filter) }
+    val history = remember(inbox, filter) { inbox.dismissedFor(filter) }
+    var showDismissed by rememberSaveable(filter, history.isNotEmpty()) { mutableStateOf(initiallyShowDismissed) }
     val ids = remember(rows) { rows.map { it.id } }
     var previous by remember { mutableStateOf(ids) }
     val focus = selected?.let { NeedsInbox.advance(it, previous, ids) }
@@ -197,7 +198,6 @@ internal fun QuestionsContent(
             val current = focused.threadKey.host !in unavailable
             RequestReview(
                 byHost[focused.threadKey.host], connected, onOpen, focused, index, ids.size, current,
-                onList = { select(null) },
                 onStep = { offset -> ids.getOrNull(index + offset)?.let(select) },
                 onPeek = { peek = focused },
             ) { review(focused, current) }
@@ -208,7 +208,7 @@ internal fun QuestionsContent(
         LazyColumn(
             Modifier.fillMaxSize().testTag("needs-list"),
             state = list,
-            contentPadding = pagePadding,
+            contentPadding = PaddingValues(horizontal = RiverPilotMetrics.pageMargin, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (hosts.isEmpty()) item {
@@ -234,8 +234,7 @@ internal fun QuestionsContent(
                 }
             }
             if (rows.isEmpty() && cut.isEmpty() && hosts.isNotEmpty() && missing.isEmpty()) item {
-                if (filter != NeedFilter.All) Caption(stringResource(R.string.review_none))
-                else if (inbox.isEmpty) Unavailable(stringResource(R.string.inbox_empty), Modifier.fillParentMaxSize().testTag("inbox-empty"), stringResource(R.string.inbox_empty_detail))
+                if (filter != NeedFilter.All || inbox.snoozed.isEmpty()) InboxClear(filter)
             }
             items(rows, key = { it.id }) { row ->
                 InboxRow(
@@ -278,14 +277,12 @@ internal fun QuestionsContent(
                     }
                 }
             }
-            if (filter == NeedFilter.All && inbox.dismissed.isNotEmpty()) {
+            if (history.isNotEmpty()) {
                 item(key = "dismissed") {
-                    TextButton(onClick = { showDismissed = !showDismissed }, modifier = Modifier.testTag("needs-dismissed")) {
-                        Text(if (showDismissed) stringResource(R.string.needs_hide_dismissed) else pluralStringResource(R.plurals.needs_dismissed, inbox.dismissed.size, inbox.dismissed.size))
-                    }
+                    DismissedHeading(history.size, showDismissed) { showDismissed = !showDismissed }
                 }
                 if (showDismissed) {
-                    items(inbox.dismissed, key = { it.id }) { card -> dismissed(card, card.hostId !in unavailable) }
+                    items(history, key = { it.id }) { card -> dismissed(card, card.hostId !in unavailable) }
                 }
             }
             // A computer sends what still waits first and stops at a limit; say so rather than look complete.
@@ -363,19 +360,12 @@ internal fun NeedCardContent(
     val need = card.need
     var linkFailed by remember(card.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().testTag("need-${need.id}"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (need.dismissed) Column(Modifier.fillMaxWidth().clickable(onClickLabel = stringResource(R.string.needs_open_thread), onClick = onOpen)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(need.threadTitle.ifEmpty { stringResource(R.string.conversation_title) }, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                messageAge(need.since, sidebar = true)?.let { Caption(it) }
-            }
-            if (showHost) Caption(card.hostName)
-        }
         // Only dismissed cards lack the review header. Keep the PR status paired with its label.
         val kind =
             when {
                 need.isPullRequest && !need.action.isNullOrBlank() -> R.string.needs_kind_pr
                 !need.dismissed -> null
-                need.isPullRequest -> R.string.needs_kind_pr
+                need.isPullRequest -> R.string.review_pull_request
                 need.isAction -> R.string.needs_kind_action
                 need.kind == "question" -> R.string.needs_kind_question
                 need.kind == "approval" -> R.string.needs_kind_approval
@@ -387,12 +377,14 @@ internal fun NeedCardContent(
                 need.action?.takeIf { it.isNotBlank() },
                 need.due?.let { dueLabel(it) },
             )
-        if (detail.isNotEmpty()) Caption(detail.joinToString(" · "))
-        Text(need.title, style = MaterialTheme.typography.titleMedium)
         if (need.dismissed) {
-            HostActionButton(stringResource(R.string.needs_restore), stringResource(R.string.needs_restoring), "restore-need-${need.id}", reachable) { onAction(need.dismissal(false)) }
+            DismissedRequest(card, detail.joinToString(" · "), showHost, reachable, onOpen) {
+                onAction(need.dismissal(false))
+            }
             return@Column
         }
+        if (detail.isNotEmpty()) Caption(detail.joinToString(" · "))
+        Text(need.title, style = MaterialTheme.typography.titleMedium)
         if (need.isPullRequest) pullRequest()
         details()
         if (need.memory) Caption(stringResource(R.string.needs_memory))

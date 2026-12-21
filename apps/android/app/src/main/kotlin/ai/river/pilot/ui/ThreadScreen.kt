@@ -1017,9 +1017,6 @@ private fun ColumnScope.Conversation(
         .collectAsStateWithLifecycle(emptyMap())
     val connection by store.connection.collectAsStateWithLifecycle()
     val online = host.online && connection == ConnectionState.Open && !host.syncing && host.error == null
-    val working =
-        thread.isRunning && request == null &&
-            entries.none { (it is TranscriptEntry.Work && it.running) || (it is TranscriptEntry.Message && it.item.isPendingRequest) }
     val recovery = when (thread.status) {
         ThreadStatus.Failed -> stringResource(R.string.conversation_turn_stopped)
         ThreadStatus.Disconnected -> stringResource(R.string.conversation_turn_disconnected)
@@ -1049,7 +1046,7 @@ private fun ColumnScope.Conversation(
         if (follow && !readingWork && transcript.floor != null) store.pinTranscriptToNewest(key)
     }
     val tail = transcript.items.lastOrNull()?.let { it.id to it.text.length }
-    LaunchedEffect(tail, entries.size, queued.size, pending.size, transcript.loaded, working, recovery, showTimes) {
+    LaunchedEffect(tail, entries.size, queued.size, pending.size, transcript.loaded, recovery, showTimes) {
         // A new local send shows its bubble. An acknowledgement can arrive after the reader scrolled away.
         if (pending.size > scroll.pendingCount.intValue) follow = true
         scroll.pendingCount.intValue = pending.size
@@ -1338,16 +1335,6 @@ private fun ColumnScope.Conversation(
                             }
                         TranscriptWorkRow(entry.id, activity, entry.running && thread.isRunning, store, key, scroll, list, openWork)
                     }
-                }
-            }
-            if (working) {
-                item(key = "working") {
-                    Text(
-                        stringResource(R.string.conversation_working),
-                        Modifier.testTag("working"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
             items(steering, key = { "steering-${it.id}" }) { message ->

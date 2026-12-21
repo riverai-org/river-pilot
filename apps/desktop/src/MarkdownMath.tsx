@@ -1,6 +1,7 @@
 import katex from 'katex';
-import { memo, useLayoutEffect, useRef } from 'react';
+import { memo, useContext, useLayoutEffect, useRef } from 'react';
 import type { ExtraProps } from 'react-markdown';
+import { ChatTextDirection } from './chatTypography';
 
 /** The source of a `pre` whose code is tagged `language-<language>`. */
 export function fencedSource(node: ExtraProps['node'], language: string): string | undefined {
@@ -21,6 +22,7 @@ export function fencedSource(node: ExtraProps['node'], language: string): string
  */
 export const Tex = memo(function Tex({ tex, display }: { tex: string; display: boolean }) {
   const target = useRef<HTMLSpanElement>(null);
+  const direction = useContext(ChatTextDirection);
   useLayoutEffect(() => {
     const element = target.current;
     if (!element) return;
@@ -39,5 +41,11 @@ export const Tex = memo(function Tex({ tex, display }: { tex: string; display: b
       element.textContent = tex;
     }
   }, [tex, display]);
-  return <span ref={target} className={display ? 'markdown-math-block' : 'markdown-math'} />;
+  return (
+    <span
+      ref={target}
+      dir={direction !== 'ltr' ? 'ltr' : undefined}
+      className={display ? 'markdown-math-block' : 'markdown-math'}
+    />
+  );
 });

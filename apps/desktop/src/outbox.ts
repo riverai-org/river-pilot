@@ -3,8 +3,13 @@ import { listen } from '@tauri-apps/api/event';
 import { useMemo, useSyncExternalStore } from 'react';
 import { backend } from './api';
 import { launchCommitted } from './compose';
-import { confirmed, hostInvoke } from './provisional';
-import { currentComposeHosts, showsComposeHost } from './composerDrafts';
+import { Cancelled, confirmed, hostInvoke } from './provisional';
+import {
+  checkFirstRoute,
+  clearFirstRoute,
+  currentComposeHosts,
+  showsComposeHost,
+} from './composerDrafts';
 import { subscribeHosts } from './hosts';
 import { report } from './report';
 import {
@@ -993,7 +998,9 @@ export async function submit(submission: Submission, clearedRev: number | null) 
     // and waits for any pending `set_flag` intent to confirm before sending.
     await confirmed(threadId, owner.signal);
     await flagsSettled(threadId, owner.signal);
+    if (!(await checkFirstRoute(threadId)) || owner.signal.aborted) throw new Cancelled(threadId);
     await hostInvoke('compose_send', { message: submission, clearedRev });
+    clearFirstRoute(threadId);
   } catch (error) {
     local.delete(id);
     changed();

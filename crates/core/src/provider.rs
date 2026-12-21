@@ -512,6 +512,9 @@ pub struct Offer {
     /// `free` marks those the offer gives at no cost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<OfferModel>,
+    /// Display names for IDs in the service's answer. Feature the first if offered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_names: Vec<OfferModelName>,
     /// Its service's logo, its mark with its name, for the picture's top:
     /// one SVG path in the text's colour. Unset, the preset's icon and name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +538,14 @@ pub struct Offer {
 pub struct OfferOff {
     pub title: String,
     pub text: String,
+}
+
+/// A display name, not a promise of free access.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OfferModelName {
+    pub id: String,
+    pub name: String,
 }
 
 /// A model an offer names.

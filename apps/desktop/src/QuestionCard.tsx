@@ -25,7 +25,7 @@ import {
 } from './hooks';
 import { useOwnerSupports } from './HostChip';
 import { ThreadRepositories } from './githubRepositories';
-import { ChatFontSize } from './chatTypography';
+import { ChatFontSize, ChatTextDirection, chatDir } from './chatTypography';
 import { fitTextHeight } from './composerAssist';
 import { withoutCitationMarkers } from './citationMarkers';
 import { Markdown } from './Markdown';
@@ -520,6 +520,7 @@ function AnsweredQuestion({
   fail(error: unknown): void;
 }) {
   const references = useContext(ThreadRepositories);
+  const dir = chatDir(useContext(ChatTextDirection));
   const questions = item.request?.questions ?? noQuestions;
   const answerOf = (question: Question) => answers?.[question.id] ?? question.answer;
   const skipped = questions.every((question) => answerOf(question)?.skipped);
@@ -542,7 +543,11 @@ function AnsweredQuestion({
               .join(' · ');
         return (
           <div key={question.id} className="question-answered-row">
-            <div className="markdown question-answered-question" onCopy={copyRichSelection}>
+            <div
+              className="markdown question-answered-question"
+              dir={dir}
+              onCopy={copyRichSelection}
+            >
               <Markdown
                 text={withoutCitationMarkers(question.question)}
                 at={item.at}
@@ -551,7 +556,11 @@ function AnsweredQuestion({
                 openDocument={openDocument}
               />
             </div>
-            {value && <p className="question-answered-value">{value}</p>}
+            {value && (
+              <p className="question-answered-value" dir={dir}>
+                {value}
+              </p>
+            )}
             <MessageAttachments attachments={answer?.attachments ?? []} fail={fail} />
           </div>
         );
@@ -620,6 +629,7 @@ function QuestionFields({
   const keys = useContext(KeyConfig);
   const sendMode = sendMessageMode.use();
   const fontSize = useContext(ChatFontSize);
+  const dir = chatDir(useContext(ChatTextDirection));
   const references = useContext(ThreadRepositories);
   const contextRecommended = useContext(Recommendation);
   const recommended = new Set(
@@ -677,7 +687,7 @@ function QuestionFields({
         fieldset.current?.querySelectorAll<HTMLButtonElement>('.question-option')[index]?.focus();
       }}
     >
-      <div id={promptId} className="question-prompt markdown" onCopy={copyRichSelection}>
+      <div id={promptId} className="question-prompt markdown" dir={dir} onCopy={copyRichSelection}>
         <Markdown
           text={withoutCitationMarkers(question.question)}
           at={at}
@@ -713,7 +723,7 @@ function QuestionFields({
               }}
             >
               <ChoiceMark multiple={!!question.multiple} checked={checked} />
-              <span className="markdown">
+              <span className="markdown" dir={dir}>
                 <MarkdownLabel text={withoutCitationMarkers(option)} />
               </span>
               {isRecommended && <span className="question-option-recommended">Recommended</span>}
@@ -743,6 +753,7 @@ function QuestionFields({
       <div className="question-reply">
         <textarea
           ref={input}
+          dir={dir}
           aria-label="Your answer"
           placeholder={question.options?.length ? 'Answer or details…' : 'Your answer…'}
           value={answer.text}

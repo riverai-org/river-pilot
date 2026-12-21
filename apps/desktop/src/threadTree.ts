@@ -14,9 +14,15 @@ export interface ThreadBranch {
  * supports; otherwise the configured effort is preserved until the catalog loads.
  */
 export function defaultThreadModel(
-  defaults: { model: string; effort: string },
+  defaults: { model: string; effort: string; explicit?: boolean },
   host?: string,
-): { model: string; effort: string } {
+): { model: string; effort: string } | undefined {
+  // Older snapshots omit the flag. Match config.rs: only the two bare
+  // installer defaults are automatic, not a bare ID saved in config.toml.
+  const explicit =
+    defaults.explicit ??
+    (defaults.model.trim() !== '' && !['gpt-5.5', 'claude-opus-5-5'].includes(defaults.model));
+  if (host && !explicit) return;
   return {
     model: defaults.model,
     effort: hasListedEfforts(defaults.model, host)

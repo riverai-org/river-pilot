@@ -738,6 +738,7 @@ class RemoteActionsTest {
                     need("pr", kind = "pr_approval", since = "2026-10-19T18:00:00.000Z", declared = "pr_approval"),
                     need("action", kind = "decision", since = "2026-10-19T16:00:00.000Z", declared = "action"),
                     need("gone", dismissed = true),
+                    need("legacy", dismissed = true).copy(legacy = true),
                 ),
             )
         val inbox = NeedsInbox.of(listOf(host), mapOf(Fixtures.MAC to list))

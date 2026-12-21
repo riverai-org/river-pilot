@@ -911,6 +911,33 @@ export function Settings({
                         <p className="muted">
                           Messages and the message box only; the rest of the window keeps its size.
                         </p>
+                        {config.chatDirection && (
+                          <>
+                            <label>
+                              <span>Chat text direction</span>
+                              <select
+                                aria-label="Chat text direction"
+                                data-search="chatDirection.mode auto ltr rtl right-to-left left-to-right bidirectional bidi"
+                                value={String(
+                                  edits.get('chatDirection.mode')?.value ??
+                                    config.chatDirection.mode,
+                                )}
+                                onChange={(event) => {
+                                  void set(['chatDirection', 'mode'], event.target.value);
+                                }}
+                              >
+                                <option value="ltr">Left to right</option>
+                                <option value="auto">Automatic</option>
+                                <option value="rtl">Right to left</option>
+                              </select>
+                            </label>
+                            <p className="muted">
+                              Messages and the message box only; Automatic follows each paragraph
+                              and input. Code, tables, and the rest of the window stay left to
+                              right.
+                            </p>
+                          </>
+                        )}
                         {config.chatTables && (
                           <ChoiceTiles
                             label="Tables in a reply"

@@ -6,11 +6,15 @@
     <string name="review_prs">PRs</string>
     <string name="review_actions">Actions</string>
     <string name="review_count">%1$s %2$d</string>
-    <string name="review_none">No requests in this category.</string>
+    <string name="review_empty_questions">No questions are waiting on you.</string>
+    <string name="review_empty_approvals">Nothing is waiting for your approval.</string>
+    <string name="review_empty_prs">No pull requests are waiting on you.</string>
+    <string name="review_empty_actions">There is nothing for you to do by hand.</string>
+    <string name="review_peek_tail">Peek chat tail</string>
     <string name="review_priority">Priority %1$s</string>
     <string name="review_approval">Needs your approval</string>
     <string name="review_open">Review request</string>
-    <string name="review_all_requests">All requests</string>
+    <string name="review_pull_request">Pull request</string>
     <string name="review_previous">Previous request</string>
     <string name="review_next">Next request</string>
     <string name="review_position">%1$d of %2$d</string>

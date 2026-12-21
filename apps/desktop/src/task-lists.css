@@ -1,17 +1,17 @@
 /* A task list in a message: no bullets, a mark per task in the bullet's place. */
 .markdown .contains-task-list {
-  padding-left: 0;
+  padding-inline-start: 0;
   list-style: none;
 }
 .markdown .task-list-item {
   position: relative;
-  padding-left: 1.6em;
+  padding-inline-start: 1.6em;
 }
 .markdown .task-list-item > .task-mark,
 .markdown .task-list-item > p:first-child > .task-mark {
   position: absolute;
   top: 0.35em;
-  left: 0.1em;
+  inset-inline-start: 0.1em;
 }
 .task-mark {
   display: inline-flex;

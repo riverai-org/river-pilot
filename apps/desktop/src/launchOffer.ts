@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from 'react';
 import { backend } from './api';
 import { DaemonCapabilities } from './hooks';
+import { modelParts } from './models';
 import type { Offer, ProviderPreset } from './types';
 
 /**
@@ -11,19 +12,19 @@ import type { Offer, ProviderPreset } from './types';
  * asked or when the asking fails. A daemon without the `provider_offer` capability shows none:
  * its presets predate `url`, so an offer its service has turned off would show from it.
  */
-const said = new Map<string, boolean>();
+type Answer = { shown: boolean; models?: string[] };
+const said = new Map<string, Answer>();
 const asking = new Map<string, Promise<void>>();
 
 function ask(preset: string): Promise<void> {
   let asked = asking.get(preset);
   if (!asked) {
-    asked = backend<{ shown?: unknown }>('provider_offer', { preset })
-      .then((answer) => answer?.shown === true)
+    asked = backend<Answer>('provider_offer', { preset })
       .catch((error: unknown) => {
         console.debug('provider_offer failed:', error);
-        return false;
+        return { shown: false };
       })
-      .then((shown) => void said.set(preset, shown));
+      .then((answer) => void said.set(preset, answer));
     asking.set(preset, asked);
   }
   return asked;
@@ -32,8 +33,23 @@ function ask(preset: string): Promise<void> {
 /** `preset`'s launch offer while it shows; undefined while it does not, or is not known yet. */
 function shownOffer(preset: ProviderPreset): Offer | undefined {
   const offer = preset.offer;
-  if (!offer) return undefined;
-  return !offer.url || said.get(preset.id) ? offer : undefined;
+  if (!offer?.url) return offer;
+  const answer = said.get(preset.id);
+  if (answer?.shown !== true) return undefined;
+  if (!answer.models?.length) return offer;
+  // The service decides which models are free. The preset only supplies display names.
+  const ids = [...new Set(answer.models)];
+  const names = ids.map(
+    (id) =>
+      offer.modelNames?.find((model) => model.id === id)?.name || modelParts(undefined, id).name,
+  );
+  const labels = new Set(names).size === names.length ? names : ids;
+  const models = labels.map((name) => ({ name, free: true }));
+  const [lead, second] = offer.modelNames ?? [];
+  if (!lead || !ids.includes(lead.id)) return { ...offer, models };
+  const title = `Free ${lead.name}`;
+  const headline = second && ids.includes(second.id) ? [title, `+ ${second.name}`] : [title];
+  return { ...offer, title, headline, models };
 }
 
 /**

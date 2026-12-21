@@ -305,6 +305,7 @@ private fun RowScope.ThreadControls(
             onQuestions = { open("inbox") },
             showRequestPill = showPill,
             onRequestPill = setPill,
+            onComputer = { samples.selected = it },
             preferredHost = { "studio" },
             runScope = samples::runScope,
             moveOptions = { close ->

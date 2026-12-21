@@ -10,6 +10,8 @@ import {
   type Ref,
 } from 'react';
 import {
+  CHIP_PAD,
+  THUMBNAIL_ROOM,
   applyShownEdit,
   composerText,
   shownOffset,
@@ -20,7 +22,7 @@ import {
 import { isUploading, withSettledUploads } from './attachmentReferences';
 import { PictureThumbnail } from './PictureThumbnail';
 
-import { ChatFontSize } from './chatTypography';
+import { ChatFontSize, ChatTextDirection, chatDir } from './chatTypography';
 
 type Props = Omit<
   ComponentProps<'textarea'>,
@@ -84,6 +86,8 @@ function settledEdit(edit: WrittenEdit): WrittenEdit {
   return { ...edit, text, caret, shown: view.shown, shownCaret: shownOffset(view, caret) };
 }
 
+const THUMBNAIL_PREFIX = `${CHIP_PAD}${THUMBNAIL_ROOM}`;
+
 /** A textarea whose `value` is the written message and whose thread links
  * show as `@Title` chips. Edits, selection, copy, cut, undo and redo work on
  * whole chips; `onChange` reports the written text and caret. */
@@ -99,6 +103,8 @@ export function MentionTextarea({
   ...props
 }: Props) {
   const fontSize = useContext(ChatFontSize);
+  const direction = useContext(ChatTextDirection);
+  const dir = chatDir(direction);
   const view = useMemo(() => composerText(value), [value]);
   const input = useRef<HTMLTextAreaElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
@@ -109,7 +115,26 @@ export function MentionTextarea({
   const history = useRef<History>({ undo: [], redo: [], value });
   useImperativeHandle(ref, () => input.current!, []);
 
-  const lastGutter = useRef(-1);
+  const lastGutter = useRef<[number, number]>([-1, -1]);
+  const syncGutter = (
+    element: HTMLTextAreaElement,
+    mirror: HTMLDivElement,
+    style?: CSSStyleDeclaration,
+  ) => {
+    const computed = style ?? getComputedStyle(element);
+    const borderLeft = parseFloat(computed.borderLeftWidth) || 0;
+    const borderRight = parseFloat(computed.borderRightWidth) || 0;
+    const left = Math.max(0, element.clientLeft - borderLeft);
+    const right = Math.max(
+      0,
+      element.offsetWidth - element.clientWidth - element.clientLeft - borderRight,
+    );
+    if (left !== lastGutter.current[0] || right !== lastGutter.current[1]) {
+      lastGutter.current = [left, right];
+      mirror.style.marginLeft = `${left}px`;
+      mirror.style.marginRight = `${right}px`;
+    }
+  };
   useLayoutEffect(() => {
     const element = input.current;
     const mirror = overlay.current;
@@ -119,19 +144,14 @@ export function MentionTextarea({
       for (const property of MIRRORED) mirror.style[property] = style[property];
       mirror.style.borderStyle = 'solid';
       mirror.style.borderColor = 'transparent';
-      const gutter = Math.max(
-        0,
-        element.offsetWidth - element.clientWidth - element.clientLeft * 2,
-      );
-      lastGutter.current = gutter;
-      mirror.style.marginRight = `${gutter}px`;
+      syncGutter(element, mirror, style);
       mirror.scrollTop = element.scrollTop;
     };
     sync();
     const observer = new ResizeObserver(sync);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [fontSize]);
+  }, [fontSize, direction]);
 
   // The written text the box last showed. When an upload that landed
   // renames chips outside the box, the browser puts the caret at the end of
@@ -166,11 +186,7 @@ export function MentionTextarea({
     }
     const mirror = overlay.current;
     if (!mirror || view.mentions.length === 0) return;
-    const gutter = Math.max(0, element.offsetWidth - element.clientWidth - element.clientLeft * 2);
-    if (gutter !== lastGutter.current) {
-      lastGutter.current = gutter;
-      mirror.style.marginRight = `${gutter}px`;
-    }
+    syncGutter(element, mirror);
     if (mirror.scrollTop !== element.scrollTop) mirror.scrollTop = element.scrollTop;
   }, [value, view]);
 
@@ -338,10 +354,20 @@ export function MentionTextarea({
     parts.push(
       mention.attachment ? (
         <mark key={`${mention.id}#${nth}`} className="composer-mention composer-attachment">
-          {mention.picture && !isUploading(mention.id) && (
-            <PictureThumbnail path={mention.id} className="composer-chip-thumbnail" />
+          {mention.picture &&
+          !isUploading(mention.id) &&
+          mention.text.startsWith(THUMBNAIL_PREFIX) ? (
+            <>
+              {CHIP_PAD}
+              <span className="composer-chip-thumbnail-slot">
+                <PictureThumbnail path={mention.id} className="composer-chip-thumbnail" />
+                {THUMBNAIL_ROOM}
+              </span>
+              {mention.text.slice(THUMBNAIL_PREFIX.length)}
+            </>
+          ) : (
+            mention.text
           )}
-          {mention.text}
         </mark>
       ) : mention.brief ? (
         <mark
@@ -365,6 +391,7 @@ export function MentionTextarea({
     <div className="mention-input">
       <textarea
         {...props}
+        dir={dir}
         ref={input}
         value={view.shown}
         onChange={(event) => {
@@ -419,7 +446,7 @@ export function MentionTextarea({
           onScroll?.(event);
         }}
       />
-      <div className="mention-overlay" ref={overlay} aria-hidden="true">
+      <div className="mention-overlay" dir={dir} ref={overlay} aria-hidden="true">
         {parts}
         {'\n'}
       </div>

@@ -34,7 +34,7 @@ import {
   useSharingOffers,
   useSharingToAsk,
 } from './sharingOffers';
-import type { Config, ModelList, ModelOption, SharingOffer } from './types';
+import type { Config, ModelList, ModelOption, SharingOffer, SharingPromotion } from './types';
 
 /** Like the host, prefer an explicit provider, then the first one serving
  * the ID. A legacy host may omit a provider that lists no models, so it
@@ -247,7 +247,7 @@ function SharingAsk({
  * composer: it opens the model menu on the offer's model. It shows until the
  * model menu first opens, however it opens, and again for a new offer; never
  * for a thread on a linked host, whose sign-ins are its own, nor once the
- * thread uses the model.
+ * thread uses any model in the offer.
  */
 export function OfferChip({
   config,
@@ -271,8 +271,12 @@ export function OfferChip({
     const promotion = offer?.promotion;
     const served = promotion?.models[0];
     if (!offer || !promotion || !served || seen.includes(promotion.title)) continue;
+    if (
+      signInOf(config, current) === account &&
+      promotion.models.includes(current.slice(current.indexOf('/') + 1))
+    )
+      return null;
     const model = `${provider.id}/${served}`;
-    if (model === current) return null;
     return (
       <span className="composer-offer">
         <OfferPill
@@ -304,6 +308,10 @@ function OfferPill({
 }
 
 type Row = ModelRow;
+
+function servedId({ model }: Row) {
+  return model.model ?? model.id.slice(model.id.indexOf('/') + 1);
+}
 
 /**
  * How a model choice goes, for `Palette`'s `choose`. A thread being created
@@ -463,7 +471,7 @@ export function Palette({
   const promotionOf = (row: Row) => {
     if (host) return undefined;
     const account = signInOf(config, row.model.id, row.model.provider);
-    const id = row.model.model ?? row.model.id.slice(row.model.id.indexOf('/') + 1);
+    const id = servedId(row);
     return offers?.find(
       (entry) =>
         entry.account === account && entry.offered && !!entry.promotion?.models.includes(id),
@@ -476,9 +484,22 @@ export function Palette({
     const all = rankModels(catalogModels, query, recent, favorites, order);
     if (query) return all;
     const seen = new Set<string>();
-    const free = all
-      .filter((row) => promoted(row) && !seen.has(row.model.id) && seen.add(row.model.id))
-      .map((row) => ({ ...row, group: promotionOf(row)!.label, section: 'promotion' }));
+    // Keep each offer together, in the same order as its sign-in card and Try it chip.
+    const groups = new Map<SharingPromotion, Row[]>();
+    for (const row of all) {
+      const promotion = promotionOf(row);
+      if (!promotion || seen.has(row.model.id)) continue;
+      seen.add(row.model.id);
+      const group = groups.get(promotion) ?? [];
+      group.push(row);
+      groups.set(promotion, group);
+    }
+    const free = [...groups].flatMap(([promotion, rows], index) => {
+      const position = (row: Row) => promotion.models.indexOf(servedId(row));
+      return rows
+        .sort((a, b) => position(a) - position(b))
+        .map((row) => ({ ...row, group: promotion.label, section: `promotion:${index}` }));
+    });
     return [...free, ...all.filter((row) => !seen.has(row.model.id))];
     // `promotionOf` reads the offers and the configuration, listed here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -545,7 +566,7 @@ export function Palette({
   const offered = useSharingToAsk(askedOf);
   // Only the models the sharing is for ask: the id the provider serves, as
   // the row lists it, or the reference's part after its provider.
-  const served = rows[cursor]?.model.model ?? highlighted?.slice(highlighted.indexOf('/') + 1);
+  const served = rows[cursor] && servedId(rows[cursor]);
   const sharing =
     offered?.promotion && served && offered.promotion.models.includes(served) ? offered : undefined;
   // The model is free while the account shares, and offered no other way:

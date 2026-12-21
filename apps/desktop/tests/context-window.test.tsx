@@ -6,7 +6,7 @@ import { backend, workflow } from '../src/api';
 import { ContextWindowMenu } from '../src/ContextWindowMenu';
 import { setHostsForTest } from '../src/hosts';
 import { DaemonCapabilities } from '../src/hooks';
-import { NewThread } from '../src/NewThread';
+import { NewThread, runThreadWorkflow } from '../src/NewThread';
 import { defaultConfig, type Config, type Thread } from '../src/types';
 
 vi.mock('../src/api', () => ({ act: vi.fn(), workflow: vi.fn(), backend: vi.fn() }));
@@ -26,13 +26,16 @@ beforeEach(() => {
     removeItem: vi.fn(),
   });
   vi.mocked(backend).mockResolvedValue({ models: [], errors: [] });
-  vi.mocked(workflow).mockImplementation(async (id, operation) => {
+  vi.mocked(workflow).mockImplementation(async (id, operation, input) => {
     if (operation === 'projects') return [project];
     if (operation === 'worktrees')
       return [{ path: '/repo', branch: 'main', head: null, primary: true, owner: null }];
     if (operation === 'import_candidates') return [];
     if (operation === 'worktree_defaults') return { branch: 'new', destination: '/new' };
-    if (operation === 'create') return { id };
+    if (operation === 'create') {
+      const remote = input && 'host' in input && input.host;
+      return { ...input, id, host: remote ? 'vm-host' : 'mac-host' };
+    }
     throw new Error(`Unexpected operation: ${operation}`);
   });
   container = document.createElement('div');
@@ -178,6 +181,11 @@ const mac: Config = {
 };
 
 function linkHost() {
+  vi.mocked(backend).mockImplementation(async (method) =>
+    method === 'model_route'
+      ? { provider: 'gemini', model: 'gemini-4-carbon' }
+      : { models: [], errors: [] },
+  );
   setHostsForTest({
     self: { id: 'mac-host', name: 'the Mac' },
     config: { defaultHost: '', hosts: [{ name: 'vm-ada', workspace: '', command: [] }] },
@@ -237,6 +245,130 @@ it('keeps legacy context choices when a linked host cannot list its models', asy
   );
   expect(choose).toHaveBeenCalledWith(1_000_000);
   expect(backend).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['gpt-5.5', false],
+  ['gpt-5.5', undefined],
+  ['claude-opus-5-5', undefined],
+] as const)(
+  'leaves automatic defaults to a linked host (%s, explicit: %s)',
+  async (model, explicit) => {
+    linkHost();
+    await renderNewThread(
+      model,
+      { ...mac, defaultModel: model, defaultModelExplicit: explicit },
+      'vm-ada',
+    );
+    await select('Workspace', '/repo');
+    await act(async () => {
+      container
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    const input = vi.mocked(workflow).mock.calls.find((call) => call[1] === 'create')![2];
+    expect(input).toMatchObject({ host: 'vm-ada', contextWindow: null });
+    expect(input).not.toHaveProperty('model');
+    expect(input).not.toHaveProperty('effort');
+    expect(container.querySelector('[aria-label="Context window"]')).toBeNull();
+  },
+);
+
+it('keeps an exact bare ID from an older local daemon on a linked host', async () => {
+  linkHost();
+  await renderNewThread('custom-model', { ...mac, defaultModel: 'custom-model' }, 'vm-ada');
+  await select('Workspace', '/repo');
+  await act(async () => {
+    container
+      .querySelector('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  expect(workflow).toHaveBeenCalledWith(
+    expect.anything(),
+    'create',
+    expect.objectContaining({ model: 'custom-model', effort: 'high' }),
+  );
+});
+
+it('accepts an unlisted custom model when the older owner confirms its route', async () => {
+  linkHost();
+  const model = 'custom/vendor/large';
+  const config = { ...mac, providers: [{ ...mac.providers[0], id: 'custom' }] };
+  vi.mocked(backend).mockImplementation(async (method) =>
+    method === 'models'
+      ? { models: [], errors: [] }
+      : { provider: 'custom', model: 'vendor/large' },
+  );
+  const thread = { id: 'unlisted', host: 'vm-host', model };
+  vi.mocked(workflow).mockResolvedValue(thread);
+  await expect(
+    runThreadWorkflow(thread.id, 'create', config, { host: 'vm-ada', model }),
+  ).resolves.toMatchObject(thread);
+});
+
+it.each(['import', 'create'] as const)(
+  'checks the legacy %s reply even after an exact listing',
+  async (operation) => {
+    linkHost();
+    const model = 'chatgpt/shared';
+    vi.mocked(backend).mockResolvedValue({ models: [{ id: model }], errors: [] });
+    vi.mocked(workflow).mockResolvedValue({ id: 't', model: 'other/chatgpt/shared' });
+    await expect(runThreadWorkflow('t', operation, mac, { host: 'vm-ada', model })).rejects.toThrow(
+      model,
+    );
+  },
+);
+
+it('rechecks the owner’s route when import kept the reference but lost the provider', async () => {
+  linkHost();
+  const model = 'chatgpt/shared';
+  vi.mocked(backend).mockImplementation(async (method) =>
+    method === 'models' ? { models: [{ id: model }], errors: [] } : { provider: 'other', model },
+  );
+  vi.mocked(workflow).mockResolvedValue({ id: 't', host: 'vm-host', model });
+  await expect(runThreadWorkflow('t', 'import', mac, { host: 'vm-ada', model })).rejects.toThrow(
+    model,
+  );
+  expect(backend).toHaveBeenCalledWith('model_route', { host: 'vm-host', model });
+});
+
+it.each(['models', 'model_route'])(
+  'gives connection guidance when the older owner cannot answer %s',
+  async (failed) => {
+    linkHost();
+    vi.mocked(backend).mockImplementation(async (method) => {
+      if (method === failed) throw new Error('Unsupported request');
+      return { models: [], errors: [] };
+    });
+    await expect(
+      runThreadWorkflow('offline', 'create', mac, { host: 'vm-ada', model: 'chatgpt/shared' }),
+    ).rejects.toThrow(/vm-ada.*connection.*update River Pilot/);
+    expect(workflow).not.toHaveBeenCalled();
+  },
+);
+
+it('refuses a different account with the same model on an older linked host', async () => {
+  linkHost();
+  const model = 'chatgpt/gpt-5.5';
+  vi.mocked(backend).mockImplementation(async (method) =>
+    method === 'model_route'
+      ? { provider: 'another', model: 'gpt-5.5' }
+      : { models: [{ id: 'another/gpt-5.5' }], errors: [] },
+  );
+  await renderNewThread(
+    model,
+    { ...mac, defaultModel: model, defaultModelExplicit: true },
+    'vm-ada',
+  );
+  await select('Workspace', '/repo');
+  await act(async () => {
+    container
+      .querySelector('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  expect(container.textContent).toContain(model);
+  expect(container.textContent).toMatch(/chosen model.*Settings/);
+  expect(vi.mocked(workflow).mock.calls.some((call) => call[1] === 'create')).toBe(false);
 });
 
 it('offers a new thread on a linked host that host’s tiers and creates it on its default', async () => {

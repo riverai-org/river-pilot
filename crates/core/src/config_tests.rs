@@ -1884,6 +1884,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("telemetry");
     file.as_table_mut().unwrap().remove("composer");
     file.as_table_mut().unwrap().remove("chat");
+    file.as_table_mut().unwrap().remove("chatDirection");
     file.as_table_mut().unwrap().remove("chatTables");
     file.as_table_mut().unwrap().remove("titleBar");
     file.as_table_mut().unwrap().remove("sidebar");

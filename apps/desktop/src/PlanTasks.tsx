@@ -1,3 +1,5 @@
+import { useContext } from 'react';
+import { ChatTextDirection, chatDir } from './chatTypography';
 import type { PlanTask } from './types';
 
 /**
@@ -14,11 +16,12 @@ export function PlanTasks({
   disabled?: boolean;
   onToggle?(task: PlanTask): void;
 }) {
+  const dir = chatDir(useContext(ChatTextDirection));
   if (tasks.length === 0) return null;
   const completedCount = tasks.filter((task) => task.status === 'completed').length;
   const readOnly = !onToggle;
   return (
-    <div className={readOnly ? 'plan-tasks readonly' : 'plan-tasks'}>
+    <div className={readOnly ? 'plan-tasks readonly' : 'plan-tasks'} dir={dir ? 'ltr' : undefined}>
       <div className="plan-task-heading">
         <span>Tasks</span>
         <span>
@@ -39,7 +42,7 @@ export function PlanTasks({
             }
             onChange={onToggle ? () => onToggle(task) : undefined}
           />
-          <span>{task.content}</span>
+          <span dir={dir}>{task.content}</span>
           {task.status === 'in_progress' && <small>In progress</small>}
         </div>
       ))}

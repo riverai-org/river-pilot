@@ -2,19 +2,22 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
+import ai.river.pilot.THREAD_ALERT_CHANNEL
 import android.Manifest
+import android.app.NotificationManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -87,11 +90,27 @@ internal fun ThreadNotificationSettings(model: AppModel) {
         },
         onNeedsYou = { alerts.categories(it, alerts.finishedReplies) },
         onReplies = { alerts.categories(alerts.needsYou, it) },
-        onSettings = {
-            val settings =
+        onSettings = { channel ->
+            val app =
                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-            context.startActivity(settings)
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val target =
+                if (channel && manager?.getNotificationChannel(THREAD_ALERT_CHANNEL) != null) {
+                    Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        .putExtra(Settings.EXTRA_CHANNEL_ID, THREAD_ALERT_CHANNEL)
+                } else app
+            try {
+                context.startActivity(target)
+            } catch (missing: ActivityNotFoundException) {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", context.packageName, null),
+                    )
+                )
+            }
         },
     )
 }
@@ -105,7 +124,7 @@ internal fun ThreadNotificationControls(
     onEnable: (Boolean) -> Unit,
     onNeedsYou: (Boolean) -> Unit,
     onReplies: (Boolean) -> Unit,
-    onSettings: () -> Unit,
+    onSettings: (channel: Boolean) -> Unit,
 ) {
     SettingsSection(
         stringResource(R.string.thread_alerts),
@@ -129,29 +148,66 @@ internal fun ThreadNotificationControls(
             Switch(checked = enabled, onCheckedChange = null)
         }
         if (enabled) {
-            AlertSwitch("notify-needs-you", R.string.thread_alerts_needs_you, needsYou, onNeedsYou)
+            AlertSwitch(
+                "notify-needs-you",
+                R.string.thread_alerts_needs_you,
+                R.string.thread_alerts_needs_detail,
+                needsYou,
+                onNeedsYou,
+            )
             AlertSwitch(
                 "notify-replies",
                 R.string.thread_alerts_finished_replies,
+                R.string.thread_alerts_replies_detail,
                 replies,
                 onReplies,
             )
         }
-        if (!allowed) {
-            TextButton(onClick = onSettings) {
-                Text(stringResource(R.string.thread_alerts_blocked))
+        if (enabled && allowed) {
+            SettingsDivider()
+            SettingsRow(
+                Modifier.testTag("notify-badge").clickable(role = Role.Button) { onSettings(true) }
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.thread_alerts_badge))
+                    Caption(stringResource(R.string.thread_alerts_badge_detail))
+                }
+                Chevron()
             }
+        }
+        SettingsDivider()
+        SettingsRow(
+            Modifier.testTag("notify-permission").clickable(role = Role.Button) {
+                onSettings(false)
+            }
+        ) {
+            Text(
+                stringResource(
+                    if (allowed) R.string.thread_alerts_settings else R.string.thread_alerts_blocked
+                ),
+                Modifier.weight(1f),
+            )
+            Chevron()
         }
     }
 }
 
 @Composable
-private fun AlertSwitch(tag: String, label: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun AlertSwitch(
+    tag: String,
+    label: Int,
+    detail: Int,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
     SettingsDivider()
     SettingsRow(
         Modifier.testTag(tag).toggleable(checked, role = Role.Switch, onValueChange = onChange)
     ) {
-        Text(stringResource(label), Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(label))
+            Caption(stringResource(detail))
+        }
         Switch(checked = checked, onCheckedChange = null)
     }
 }

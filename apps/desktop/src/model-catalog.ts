@@ -41,7 +41,9 @@ type CatalogState = {
   loading?: readonly string[];
 };
 const catalogs = new Map<string, ReturnType<typeof createCatalog>>();
-const MAX_AGE = 5 * 60_000;
+// Check with the owner on the next open after a minute. It rechecks providers
+// at this cadence too. Keep immediate reopens local, even over a slow link.
+const MAX_AGE = 60_000;
 
 /** A local listing depends on both providers and configured model tiers.
  * A linked host reports changes to its own settings over the link. */
@@ -121,7 +123,7 @@ export function listsNoModels(list: ModelList | undefined): boolean {
 
 /**
  * This computer's model list, loaded as `useModelCatalog` loads it (a list
- * younger than five minutes is kept), and only the list: for the composer's
+ * younger than a minute is kept), and only the list: for the composer's
  * chip, which asks for a provider while none lists a model. Nothing is
  * loaded while `load` is false.
  */

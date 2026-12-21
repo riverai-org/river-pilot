@@ -4817,6 +4817,31 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
     );
     assert!(core.state.config.lock().pr_links.default_browser);
 
+    for (raw, expected) in [
+        ("rtl", crate::config::ChatTextDirection::Rtl),
+        ("auto", crate::config::ChatTextDirection::Auto),
+        ("ltr", crate::config::ChatTextDirection::Ltr),
+    ] {
+        let chat_direction_ok = crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            Request::Act {
+                action: crate::action::Action::SetConfig {
+                    patch: json!({"chatDirection": {"mode": raw}}),
+                },
+            },
+            None,
+            shared_policy.clone(),
+            true,
+        )
+        .await;
+        assert!(
+            chat_direction_ok.is_ok(),
+            "shared_client should permit SetConfig chatDirection.mode={raw}: {chat_direction_ok:?}"
+        );
+        assert_eq!(core.state.config.lock().chat_direction.mode, expected);
+    }
+
     for patch in [
         json!({"sharedDaemon": {"enabled": false}}),
         json!({"phones": {"enabled": true}}),

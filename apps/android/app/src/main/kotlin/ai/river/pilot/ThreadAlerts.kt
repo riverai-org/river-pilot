@@ -40,7 +40,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-private const val CHANNEL = "thread-alerts"
+internal const val THREAD_ALERT_CHANNEL = "thread-alerts"
 private const val OPEN = "ai.river.pilot.OPEN_THREAD."
 private const val ENABLED = "enabled"
 private const val MAX_BASELINE_PAGES = 4
@@ -252,7 +252,7 @@ internal class ThreadAlerts(
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED) &&
             service.areNotificationsEnabled() &&
-            service.getNotificationChannel(CHANNEL)?.importance !=
+            service.getNotificationChannel(THREAD_ALERT_CHANNEL)?.importance !=
                 NotificationManager.IMPORTANCE_NONE
     }
 
@@ -282,7 +282,7 @@ internal class ThreadAlerts(
         }
         manager?.createNotificationChannel(
             NotificationChannel(
-                CHANNEL,
+                THREAD_ALERT_CHANNEL,
                 context.getString(R.string.thread_alerts),
                 NotificationManager.IMPORTANCE_DEFAULT,
             )
@@ -508,7 +508,7 @@ internal class ThreadAlerts(
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
             )
         val note =
-            Notification.Builder(context, CHANNEL)
+            Notification.Builder(context, THREAD_ALERT_CHANNEL)
                 .setVisibility(Notification.VISIBILITY_SECRET)
                 .setLocalOnly(true)
                 .setSmallIcon(R.drawable.ic_monogram)

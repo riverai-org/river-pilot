@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { chatDir, type ChatDirectionMode } from './chatTypography';
 import { useGrowWithText } from './composerAssist';
 import {
   cachedComposerDraft,
@@ -39,6 +40,7 @@ export async function startThreadWith(
     text: current?.text ? `${prompt}\n${current.text}` : prompt,
     attachments: current?.attachments ?? [],
     firstSend: { model: thread.model, delivery: 'steer' },
+    firstRoute: current?.firstRoute,
   };
   seedComposerDraft(id, draft);
   const rev = sendRev();
@@ -69,8 +71,10 @@ export function NewThreadBar({
   start,
   fail,
   autoFocus = true,
+  direction = 'ltr',
 }: {
   autoFocus?: boolean;
+  direction?: ChatDirectionMode;
   /** Starts a thread with `prompt` as its first message; false when no thread was started. */
   start(prompt: string): Promise<boolean>;
   fail(error: unknown): void;
@@ -98,6 +102,7 @@ export function NewThreadBar({
     >
       <textarea
         ref={box}
+        dir={chatDir(direction)}
         aria-label="Message"
         placeholder="Tell your agent what to do…"
         rows={1}

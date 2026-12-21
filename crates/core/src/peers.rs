@@ -2039,6 +2039,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PROVIDER_OFFER,
     link::MODEL_AVAILABILITY,
     link::HOST_MODELS,
+    link::wire::PINNED_PROVIDER,
     crate::github_cli::METHOD,
     link::CHECK_PROVIDER,
     #[cfg(river_pilot_chatgpt_sign_in)]

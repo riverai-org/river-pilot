@@ -326,10 +326,24 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("dismiss-need-pr").assertDoesNotExist()
         compose.onNodeWithTag("needs-all").performClick()
         reveal("needs-dismissed")
-        compose.onNodeWithTag("needs-dismissed").assertTextContains("Dismissed (1)").performClick()
+        val history = compose.onNodeWithTag("needs-dismissed")
+        val restore = compose.onNodeWithTag("restore-need-pr")
+        accessibleTarget(history)
+        restore.assertDoesNotExist()
+        history.assertTextContains("Dismissed (1)").performClick()
         reveal("restore-need-pr")
-        compose.onNodeWithTag("restore-need-pr").performClick()
-        acted("restore_need")
+        accessibleTarget(restore)
+        history.assertTextContains("Dismissed (1)").performClick()
+        restore.assertDoesNotExist()
+        assertNull(host.acted("restore_need"))
+        history.performClick()
+        reveal("restore-need-pr")
+        restore.performClick()
+        val restored = acted("restore_need")
+        assertEquals(
+            listOf(host.waitingThread, "pr", "v1"),
+            listOf("id", "need", "version").map { text(restored, it) },
+        )
         settled { listed("pr")?.dismissed == false }
         compose.waitForIdle()
         reveal("need-pr")

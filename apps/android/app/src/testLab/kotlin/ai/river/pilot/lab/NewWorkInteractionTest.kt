@@ -47,6 +47,8 @@ class NewWorkInteractionTest {
         tag("option-Step 48,000").performClick()
         tag("answer").performClick()
         tag("dismiss-need-budget").performClick()
+        tag("inbox-empty").assertIsDisplayed()
+        tag("restore-need-budget").assertDoesNotExist()
         tag("needs-dismissed").performClick()
         tag("restore-need-budget").performClick()
         tag("need-budget").performClick()

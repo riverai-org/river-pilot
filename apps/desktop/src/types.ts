@@ -1375,6 +1375,8 @@ export interface Offer {
   headline?: string[];
   /** The models an account gets there; `free` marks those the offer gives at no cost. */
   models?: { name: string; free?: boolean }[];
+  /** Display names for IDs in the service's answer. Feature the first if offered. */
+  modelNames?: { id: string; name: string }[];
   /** Its service's logo, mark and name, for the picture's top: one SVG path. */
   logo?: { viewBox: string; path: string };
   /**
@@ -1475,6 +1477,8 @@ export interface Config {
     errors: string[];
   };
   defaultModel: string;
+  /** Absent on daemons that predate the distinction in window snapshots. */
+  defaultModelExplicit?: boolean;
   defaultEffort: string;
   defaultWorkspace: string;
   policy: Policy;
@@ -1492,6 +1496,8 @@ export interface Config {
   chat?: { fontSize: number };
   /** Absent on older daemons: keep tables in the text column and do not offer the setting. */
   chatTables?: { fullWidth: boolean };
+  /** Absent on older daemons: keep LTR chat prose and do not offer the setting. */
+  chatDirection?: { mode: 'ltr' | 'auto' | 'rtl' };
   /** Absent on older daemons: name the warp ahead of the title and do not offer the setting. */
   titleBar?: { warpName: boolean };
   /**
@@ -1878,6 +1884,7 @@ export const defaultConfig: Config = {
   editor: { fontSize: 11, lineHeight: 1.1 },
   chat: { fontSize: 14 },
   chatTables: { fullWidth: true },
+  chatDirection: { mode: 'ltr' },
   titleBar: { warpName: true },
   sidebar: { foldIdle: true },
   sidebarTabs: { needsYou: false },

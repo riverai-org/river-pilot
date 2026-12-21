@@ -13,7 +13,9 @@ Send join a running turn (`steers`) without supporting an explicit queue
 [below](#differences-from-ios).
 
 Tap the computer name at the top left to choose a computer or **All computers**.
-Threads, Docs, Pull Requests and Search each remember their own selection.
+Threads, Docs, Pull Requests, Search and Settings share one saved selection.
+You can also change it in **Threads → More → Computers**. Docs and pull requests
+follow the owning computer even when another computer supplies a copy.
 Threads follows the selected computer’s warp and family order.
 The Chief of Staff shortcut in the header shows an unread
 dot and opens the same conversation as its list row. Tap a warp to collapse it
@@ -165,9 +167,9 @@ The sidebar menu also offers these actions:
   priority. Filter by questions, approvals, pull requests or actions. Open a
   request to see its context, review the thread or respond. A decision and its
   question appear together and count once. **Done** resolves an action. **Dismiss**
-  moves an item under **Dismissed**, where **Restore** puts it back. The
-  computer keeps both, so the desktop's board shows the same list. A memory
-  proposal is settled on the desktop.
+  removes an item from the open count without completing it. To put it back,
+  expand **Dismissed** below the open requests and tap **Restore**. The desktop
+  and phone share these changes. Settle memory proposals on the desktop.
 - **Stop all threads…** stops every running turn and pauses every persistent
   thread on the computer shown and the hosts linked to it, after a
   confirmation.
@@ -189,13 +191,20 @@ only.
 - **Computers** shows the current computer. Tap its name to switch computers,
   reconnect or forget a pairing. **Usage** opens the selected paired computer’s
   account limits when supported. **Add a computer** starts pairing.
-- **Preferences** groups notification, appearance and thread controls.
+- **Preferences** groups notification, appearance and thread controls. Both
+  **Threads** and **Appearance** let you fold quiet threads or show **Needs you**.
+  **Notifications** opens Android’s notification and badge controls.
   **Saved drafts** appears when there are drafts to recover or a scan to retry.
 - **App** contains **Storage & diagnostics** and **About River Pilot**. Check the
   **Waiting to send** count before clearing saved conversations. Clearing the
   local cache keeps queued messages and paired computers. Copy the diagnostics
   report or reconnect here. Open **Connection details** for each computer’s
   address, connection path, encryption and last failure.
+
+**About River Pilot** shows the version and build, licenses and, when configured,
+**Privacy policy** and **Support**. Publishers can set `RIVER_PILOT_PRIVACY_URL`
+and `RIVER_PILOT_SUPPORT_URL` to HTTPS pages. Without overrides, the build uses
+the same publisher listing as iOS and omits links that have no destination.
 
 Use the back arrow or Android Back to return to the previous screen.
 

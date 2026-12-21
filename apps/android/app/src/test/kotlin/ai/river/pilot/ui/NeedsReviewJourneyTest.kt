@@ -92,6 +92,34 @@ class NeedsReviewJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun focusedRequestKeepsNavigationSeparateFromPeekAndOpen() {
+        connect()
+        openInbox()
+        compose.onNodeWithTag("inbox-q1").performClick()
+        val back = compose.onNodeWithTag("needs-all")
+        val close = compose.onNodeWithTag("needs-close")
+        val position = compose.onNodeWithTag("needs-position").assertIsDisplayed()
+        accessibleTarget(back)
+        accessibleTarget(close)
+        assertTrue(back.getUnclippedBoundsInRoot().right < close.getUnclippedBoundsInRoot().left)
+        val peek = compose.onNodeWithTag("needs-peek").performScrollTo()
+        val open = compose.onNodeWithTag("needs-open-thread").performScrollTo()
+        accessibleTarget(peek)
+        accessibleTarget(open)
+        assertTrue(
+            open.getUnclippedBoundsInRoot().bottom <= position.getUnclippedBoundsInRoot().top
+        )
+        peek.performClick()
+        waitFor("thread-peek")
+        compose.onNodeWithTag("peek-close").performClick()
+        waitFor("thread-peek", present = false)
+        assertNull(model.route)
+        open.performClick()
+        settled { model.route == ThreadKey(host.id, host.waitingThread) }
+        assertTrue(host.answers.isEmpty() && host.approvals.isEmpty())
+    }
+
+    @Test
     fun questionUsesTheSameChoiceAndAnswerStateAsChat() {
         connect()
         openInbox()
@@ -174,6 +202,7 @@ class NeedsReviewJourneyTest : RiverPilotJourneyBase() {
         host.resolveRequest("q1")
         waitFor("needs-filter-questions")
         chip.assertIsSelected()
+        compose.onNodeWithTag("needs-filter-empty").assertIsDisplayed()
         compose.onNodeWithTag("inbox-empty").assertDoesNotExist()
         compose.onNodeWithTag("needs-filter-pullRequests").performScrollTo().performClick()
         compose.onNodeWithTag("need-pr").assertIsDisplayed()
@@ -346,6 +375,53 @@ class NeedsReviewJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("inbox-ap1").performClick()
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithTag("inbox-ap1").assertIsDisplayed()
+    }
+
+    @Test
+    fun restoreDesktopDismissalsInTheirOwnFiltersWithoutAnswering() {
+        connect()
+        val hidden =
+            listOf(
+                Need(
+                    "q",
+                    "question",
+                    title = "Choose a target",
+                    threadId = host.waitingThread,
+                    itemId = "q1",
+                    dismissed = true,
+                    version = "v1",
+                ),
+                Need(
+                    "a",
+                    "approval",
+                    title = "Review command",
+                    threadId = host.approvalThread,
+                    itemId = "ap1",
+                    dismissed = true,
+                    version = "v2",
+                ),
+            )
+        host.publishNeeds(hidden)
+        settled { model.store.needs.value[host.id]?.needs == hidden }
+        openInbox()
+        waitFor("inbox-empty")
+        compose.onNodeWithTag("needs-dismissed").assertTextContains("Dismissed (2)")
+        compose.onNodeWithTag("needs-filter-approvals").performScrollTo().performClick()
+        compose.onNodeWithTag("needs-dismissed").assertTextContains("Dismissed (1)").performClick()
+        compose.onNodeWithTag("restore-need-q").assertDoesNotExist()
+        compose.onNodeWithTag("restore-need-a").performScrollTo().performClick()
+        waitFor("inbox-ap1")
+        compose.onNodeWithTag("needs-dismissed").assertDoesNotExist()
+        compose.onNodeWithTag("needs-filter-questions").performScrollTo().performClick()
+        compose.onNodeWithTag("needs-dismissed").performClick()
+        compose.onNodeWithTag("restore-need-q").performScrollTo().performClick()
+        waitFor("inbox-q1")
+        compose.onNodeWithTag("needs-filter-all").assertTextContains("All 2")
+        compose.onNodeWithTag("inbox-q1").performClick()
+        compose.onNodeWithTag("dismiss-need-q").performScrollTo().performClick()
+        waitFor("needs-dismissed")
+        compose.onNodeWithTag("needs-filter-all").assertTextContains("All 1")
+        assertTrue(host.answers.isEmpty() && host.approvals.isEmpty())
     }
 
     @Test

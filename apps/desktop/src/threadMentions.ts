@@ -159,9 +159,9 @@ export interface ComposerText {
 }
 
 /** An attachment chip's padding at each end: a narrow space that does not break. */
-const CHIP_PAD = '\u202F';
+export const CHIP_PAD = '\u202F';
 /** Room for a picture's thumbnail ahead of its name: two figure spaces, which do not break. */
-const THUMBNAIL_ROOM = '\u2007\u2007';
+export const THUMBNAIL_ROOM = '\u2007\u2007';
 
 /** Whether an attachment reference is to a picture: by its label's extension, which names
  * the file the user gave, else by the saved file's, or as a pasted picture's `Image N`. */

@@ -56,7 +56,7 @@ import {
   useDraftSuggestion,
   useDraftSuggestionDebug,
 } from './draftSuggestion';
-import { ChatFontSize } from './chatTypography';
+import { ChatTextDirection, ChatTypography, chatDir } from './chatTypography';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { PeerExchange, PeerMessage } from './PeerMessage';
 import { copyRichSelection } from './richCopy';
@@ -258,6 +258,7 @@ import {
 } from './userMessage';
 import {
   clearSent,
+  clearFirstRoute,
   composerDraft,
   flushDrafts,
   rememberScroll,
@@ -663,6 +664,7 @@ export function ThreadChat({
     autoFocus && focused && !pendingApprovals.length && !revealsDocked,
   );
   const chatFontSize = config.chat?.fontSize ?? 14;
+  const chatDirection = config.chatDirection?.mode ?? 'ltr';
   useGrowWithText(composer, draft, chatFontSize);
   const sendMode = sendMessageMode.use();
   const sendKey = effectiveSendKeyLabel(config, sendMode, draft);
@@ -1718,7 +1720,7 @@ export function ThreadChat({
   ]);
 
   return (
-    <ChatFontSize value={chatFontSize}>
+    <ChatTypography fontSize={chatFontSize} direction={chatDirection}>
       <ThreadHeader thread={thread} details={details} detailsError={detailsError} />
       <ThreadNotice thread={thread} stale={history.stale} save={save} fail={fail} />
       {showAlertBanner && <ThreadAlertBanner alerts={openAlerts} onJump={jumpToItem} fail={fail} />}
@@ -1948,6 +1950,7 @@ export function ThreadChat({
             </div>
             <div
               className="question-panel-body report-card-body markdown"
+              dir={chatDir(chatDirection)}
               onCopy={copyRichSelection}
             >
               <Markdown
@@ -2040,6 +2043,7 @@ export function ThreadChat({
                   effort,
                   contextWindow: retainedWindow(config, replacement, providers, modelList, window),
                 });
+                clearFirstRoute(thread.id, replacement);
                 setHeldSend(undefined);
                 await submitComposer(heldSend);
               })
@@ -2048,6 +2052,12 @@ export function ThreadChat({
           />
         )}
         <section className={`composer${dropping ? ' drop-ready' : ''}`} ref={composerBox}>
+          {contents.firstRoute?.held && !unavailable && (
+            <div className="composer-error" role="alert">
+              The linked computer couldn’t use the chosen model. Your message is saved. Check the
+              model before sending.
+            </div>
+          )}
           {createFailed !== undefined && (
             <div className="composer-error" role="alert">
               <span>River Pilot couldn’t create this thread: {createFailed}</span>
@@ -2497,7 +2507,7 @@ export function ThreadChat({
           </div>
         </div>
       </div>
-    </ChatFontSize>
+    </ChatTypography>
   );
 }
 
@@ -2646,6 +2656,7 @@ export const Transcript = memo(function Transcript({
   const liveTasks = busy
     ? entries.findLast((entry) => entry.kind === 'assistant' && hasTaskList(entry.text))?.id
     : undefined;
+  const dir = chatDir(useContext(ChatTextDirection));
   const rows: (Item | CollapsedSpan)[] = listed
     ? withSends(
         answersLast(listed.filter((row) => row.kind === 'collapsed' || visible(row))),
@@ -2773,7 +2784,7 @@ export const Transcript = memo(function Transcript({
         ) : entry.kind === 'approval' ? (
           <p className="muted">{entry.text}</p>
         ) : (
-          <div className="markdown">
+          <div className="markdown" dir={dir}>
             <LiveTasks.Provider value={entry.id === liveTasks}>
               <Markdown
                 text={entry.text}
@@ -2971,6 +2982,7 @@ function CollapsedEntry({
   fail: ThreadProps['fail'];
   fork: ThreadProps['fork'];
 }) {
+  const dir = chatDir(useContext(ChatTextDirection));
   if (entry.kind === 'peers') {
     return <PeerMessage row={entry} cwd={cwd} openDocument={openDocument} fail={fail} />;
   }
@@ -3024,7 +3036,7 @@ function CollapsedEntry({
           </span>
         </div>
       )}
-      <div className="markdown">
+      <div className="markdown" dir={dir}>
         <LiveTasks.Provider value={entry.id === liveTasks}>
           <Markdown
             text={entry.text}
@@ -3244,6 +3256,7 @@ const NoticeMessage = memo(function NoticeMessage({
   // While River Pilot has no model it can use, an error setting one up answers
   // points at that setup.
   const setup = useContext(ProviderSetup);
+  const dir = chatDir(useContext(ChatTextDirection));
   return (
     <article className={`message ${error ? 'error' : 'recovery'}`} data-item-id={item.id}>
       <details className="trace" onToggle={(event) => setExpanded(event.currentTarget.open)}>
@@ -3270,7 +3283,7 @@ const NoticeMessage = memo(function NoticeMessage({
             {error ? (
               <pre className="error-detail">{error.detail}</pre>
             ) : (
-              <div className="markdown">
+              <div className="markdown" dir={dir}>
                 <Markdown text={item.text} at={item.at} cwd={cwd} openDocument={openDocument} />
               </div>
             )}
@@ -3436,6 +3449,7 @@ export const UserMessage = memo(function UserMessage({
   fork?: ThreadProps['fork'];
 }) {
   const show = useContext(ShowTranscriptItem);
+  const dir = chatDir(useContext(ChatTextDirection));
   const references = useContext(ThreadRepositories);
   const message = messageOf(item);
   const pageReply = message.type === 'text' ? message.page : undefined;
@@ -3563,7 +3577,7 @@ export const UserMessage = memo(function UserMessage({
             <div className="user-text answer-chip" ref={text} data-find-reveal="">
               {answers.map((entry) => (
                 <div key={entry.id} className="answer-row">
-                  <div className="answer-question markdown">
+                  <div className="answer-question markdown" dir={dir}>
                     <Markdown
                       text={entry.question}
                       at={item.at}
@@ -3572,7 +3586,7 @@ export const UserMessage = memo(function UserMessage({
                       openDocument={openDocument}
                     />
                   </div>
-                  <span className="answer-value">
+                  <span className="answer-value" dir={dir}>
                     {entry.answer?.skipped
                       ? 'Skipped'
                       : [...(entry.answer?.selected ?? []), entry.answer?.text ?? '']
@@ -3583,7 +3597,7 @@ export const UserMessage = memo(function UserMessage({
               ))}
             </div>
           ) : (
-            <div className="user-text markdown" ref={text} data-find-reveal="">
+            <div className="user-text markdown" dir={dir} ref={text} data-find-reveal="">
               <Markdown text={textBody} at={item.at} breaks cwd={cwd} openDocument={openDocument} />
               {planBuild && <PlanTasks tasks={planBuild.tasks} />}
             </div>

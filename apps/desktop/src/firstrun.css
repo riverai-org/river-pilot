@@ -686,6 +686,7 @@
 }
 .setup-offer-text {
   margin: 0;
+  text-wrap: pretty;
   color: var(--muted);
   font-size: 14px;
   line-height: 1.45;
@@ -700,6 +701,8 @@
 }
 .setup-offer-models li {
   display: inline-flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 6px;
   padding: 3px 9px;
@@ -710,6 +713,7 @@
   font-weight: 550;
 }
 .setup-offer-models li span {
+  flex: none;
   padding: 0 5px;
   border-radius: 999px;
   background: var(--offer-glyph, var(--text));
@@ -740,6 +744,7 @@
 .how-promo {
   --offer-ink: linear-gradient(var(--text), var(--text));
   --offer-mark: var(--muted);
+  container-type: inline-size;
   position: relative;
   display: flex;
   height: 100%;
@@ -849,20 +854,26 @@
   background: var(--offer-ink);
   background-clip: text;
   color: transparent;
-  font-size: 40px;
+  font-size: clamp(22px, 10cqw, 40px);
   font-weight: 700;
-  line-height: 1.05;
+  line-height: 1.1;
+  text-wrap: balance;
   letter-spacing: -0.035em;
 }
 .how-promo-subline {
-  color: color-mix(in srgb, currentColor 72%, transparent);
-  font-size: 22px;
+  color: color-mix(in srgb, currentColor 86%, transparent);
+  font-size: clamp(15px, 5.6cqw, 22px);
   font-weight: 500;
+  text-wrap: balance;
   letter-spacing: -0.015em;
 }
 :is(.how-promo, .setup-offer)[data-branded] .setup-offer-badge {
   background: color-mix(in oklab, var(--offer-glyph) 14%, transparent);
   color: var(--offer-glyph);
+}
+/* Scroll a short step rather than shrinking the card and clipping its button. */
+.first-run-start > .setup-offer {
+  flex: none;
 }
 /* The card on the Connect step: the slide's ground and pattern, under its words. */
 .setup-offer[data-branded] {

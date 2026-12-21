@@ -2,8 +2,8 @@
 <resources>
     <string name="inbox_title">Needs you</string>
     <string name="inbox_back">Back</string>
-    <string name="inbox_empty">All caught up</string>
-    <string name="inbox_empty_detail">Questions, approvals and anything else that waits on you appear here.</string>
+    <string name="inbox_empty">All clear</string>
+    <string name="inbox_empty_detail">Nothing is waiting on you. Your threads will ask here when they need you.</string>
     <string name="inbox_no_hosts">Waiting for a computer to connect.</string>
     <string name="inbox_relay_offline">Waiting for River Pilot to reconnect.</string>
     <string name="inbox_host_offline">Waiting for %1$s to reconnect.</string>
@@ -43,7 +43,6 @@
     <string name="question_answered_for_you">Answered by another thread on your behalf</string>
     <string name="question_send_failed">Answer not sent. Try again.</string>
     <string name="needs_waiting">Waiting for %1$s to confirm its Needs you list.</string>
-    <string name="needs_hide_dismissed">Hide dismissed</string>
     <plurals name="needs_dismissed">
         <item quantity="one">Dismissed (%1$d)</item>
         <item quantity="other">Dismissed (%1$d)</item>
@@ -65,6 +64,7 @@
     <string name="needs_kind_question">Question</string>
     <string name="needs_kind_approval">Approval</string>
     <string name="needs_kind_decision">Decision</string>
+    <string name="needs_dismiss_from_inbox">Dismiss from Needs you</string>
     <string name="needs_restore">Restore</string>
     <string name="needs_restoring">Restoring…</string>
     <string name="needs_memory">A memory proposal: confirm or retire it in River Pilot on the computer.</string>

@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act as action, backend } from '../src/api';
 import { DaemonCapabilities } from '../src/hooks';
+import { Palette } from '../src/Palette';
 import { Settings } from '../src/Settings';
 import { defaultConfig } from '../src/types';
 import { paneStart } from '../src/workspacePane';
@@ -150,6 +151,45 @@ it('saves chat and editor font sizes independently', async () => {
   });
 });
 
+it('persists chat text direction (ltr, auto, rtl) and hides the control on older daemons', async () => {
+  let save!: () => void;
+  vi.mocked(action).mockReturnValue(
+    new Promise<void>((resolve) => {
+      save = resolve;
+    }),
+  );
+  await renderSettings(defaultConfig);
+  await go('Appearance');
+  const select = [...container.querySelectorAll('label')]
+    .find((label) => label.textContent?.includes('Chat text direction'))!
+    .querySelector('select')!;
+  expect(select.value).toBe('ltr');
+  expect(Array.from(select.options).map((option) => option.value)).toEqual(['ltr', 'auto', 'rtl']);
+  await act(async () => {
+    select.value = 'auto';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { chatDirection: { mode: 'auto' } },
+  });
+  await expect.poll(() => select.value).toBe('auto');
+  await act(async () => save());
+  await renderSettings({ ...defaultConfig, chatDirection: { mode: 'rtl' } });
+  const saved = [...container.querySelectorAll('label')]
+    .find((label) => label.textContent?.includes('Chat text direction'))!
+    .querySelector('select')!;
+  expect(saved.value).toBe('rtl');
+
+  await renderSettings({ ...defaultConfig, chatDirection: undefined });
+  await go('Appearance');
+  expect(
+    [...container.querySelectorAll('label')].find((label) =>
+      label.textContent?.includes('Chat text direction'),
+    ),
+  ).toBeUndefined();
+});
+
 it('keeps the latest report over the message box as a choice of this device, not of the host', async () => {
   await go('Appearance');
   const toggle = input('Keep the latest report over the message box');
@@ -175,6 +215,61 @@ it('toggles next-message previews on this desktop without editing the host confi
   expect(toggle.checked).toBe(true);
   expect(localStorage.getItem('river-pilot-suggest-next-message')).toBe('on');
   expect(action).not.toHaveBeenCalled();
+});
+
+it('asks the thread host again when Settings has a newly listed model', async () => {
+  const config = {
+    ...defaultConfig,
+    providers: [{ ...defaultConfig.providers[0], baseUrl: 'https://discovery.test/v1' }],
+  };
+  const model = (id: string) => ({
+    id: `hosted/${id}`,
+    model: id,
+    api: 'messages',
+    provider: 'hosted',
+  });
+  const old = model('claude-sonnet-5-5');
+  const added = model('claude-sonnet-5-6');
+  const local = model('desktop-only');
+  const open = () =>
+    act(async () =>
+      root.render(
+        <DaemonCapabilities value={['host_models']}>
+          <Palette
+            config={config}
+            host="discovery-host"
+            current={old.id}
+            currentEffort="high"
+            currentWindow={null}
+            recent={[]}
+            choose={vi.fn()}
+            close={close}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+  Element.prototype.scrollIntoView = vi.fn();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  vi.mocked(backend).mockResolvedValue({ models: [old], errors: [] });
+  await open();
+  expect(container.textContent).toContain(old.model);
+  expect(container.textContent).not.toContain(added.model);
+  clock.mockReturnValue(now + 60_000);
+  vi.mocked(backend).mockResolvedValue({ models: [old, added, local], errors: [], sounds: [] });
+  await renderSettings(config);
+  await go('Agent');
+  const options = container.querySelectorAll<HTMLOptionElement>(
+    'select[data-search="defaultModel"] option',
+  );
+  expect([...options].map((option) => option.value)).toContain(added.id);
+  vi.mocked(backend).mockResolvedValue({ models: [old, added], errors: [] });
+  await open();
+  await type(container.querySelector('input')!, 'sonnet');
+  expect(container.textContent).toContain(added.model);
+  expect(backend).toHaveBeenLastCalledWith('models', { host: 'discovery-host' });
+  await type(container.querySelector('input')!, '');
+  expect(container.textContent).not.toContain(local.model);
 });
 
 it('distinguishes the same model on two providers and saves the chosen route', async () => {

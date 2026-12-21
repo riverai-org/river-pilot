@@ -5061,13 +5061,24 @@ pub(crate) async fn checked_out(machine: &Machine, operation: &Operation, path: 
 
 async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value> {
     let config = state.config.lock().clone();
-    // The desktop sends the default explicitly. Other clients can omit it.
+    // An automatic default belongs to the computer running the thread.
     let model = match input["model"]
         .as_str()
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .or_else(|| (input["humanCreated"] == true).then_some(config.default_model.as_str()))
     {
+        Some(name) if input["pinnedProvider"] == true => {
+            // A missing provider would make the whole reference a bare ID,
+            // possibly at a different account. Never resolve a pin by nickname.
+            if crate::provider::split(&config.providers, name).is_none() {
+                bail!(
+                    "The provider for {name} isn’t set up on {}. Add it there or choose another model in Settings.",
+                    crate::remote_control::computer_name()
+                );
+            }
+            name.to_owned()
+        }
         Some(name) => {
             let use_default = name == config.default_model;
             let name = if use_default {

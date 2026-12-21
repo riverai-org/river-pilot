@@ -8,6 +8,7 @@ import {
   type CSSProperties,
 } from 'react';
 import { withoutCitationMarkers } from './citationMarkers';
+import { ChatTextDirection, chatDir } from './chatTypography';
 import { ThreadRepositories } from './githubRepositories';
 import { Actions, Recommendation, recommendedOptions } from './hooks';
 import type { DockDecision } from './dockDecisions';
@@ -60,6 +61,8 @@ export const DecisionDock = memo(function DecisionDock({
 }) {
   const actions = useContext(Actions);
   const references = useContext(ThreadRepositories);
+  const direction = useContext(ChatTextDirection);
+  const dir = chatDir(direction);
   const lone = decisions.length === 1 ? decisions[0].item.id : undefined;
   const [folded, setFolded] = useState(() => !lone || foldedByReader.has(lone));
   const [loneSeen, setLoneSeen] = useState(lone);
@@ -146,9 +149,11 @@ export const DecisionDock = memo(function DecisionDock({
             const questions = item.request?.questions ?? [];
             const expanded = chosen === id;
             const text = (
-              <span className="dock-question-text">
+              <span className="dock-question-text" dir={dir}>
                 <MarkdownLabel text={withoutCitationMarkers(questions[0]?.question ?? item.text)} />
-                {questions.length > 1 && <em> · {questions.length} questions</em>}
+                {questions.length > 1 && (
+                  <em dir={dir ? 'ltr' : undefined}> · {questions.length} questions</em>
+                )}
               </span>
             );
             return (
@@ -210,7 +215,7 @@ export const DecisionDock = memo(function DecisionDock({
                 {expanded && (
                   <div className="dock-detail">
                     {need?.context && (
-                      <div className="dock-context markdown" onCopy={copyRichSelection}>
+                      <div className="dock-context markdown" dir={dir} onCopy={copyRichSelection}>
                         <Markdown
                           text={need.context}
                           cwd={cwd}

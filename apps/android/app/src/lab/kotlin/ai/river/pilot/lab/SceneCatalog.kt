@@ -130,6 +130,7 @@ internal object SceneCatalog {
             Scene("peek", "Peek at a question", Group.Inbox),
             Scene("inbox-empty", "All requests resolved", Group.Inbox),
             Scene("inbox-dismissed", "Restore a dismissed action", Group.Inbox),
+            Scene("inbox-dismissed-collapsed", "Dismissed requests collapsed", Group.Inbox),
             Scene("chat", "Conversation with attachments", Group.Conversation),
             Scene("chat-limited", "Conversation without attachments", Group.Conversation),
             Scene("quote", "Quote in an unsent reply", Group.Conversation),

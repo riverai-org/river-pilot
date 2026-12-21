@@ -3,6 +3,11 @@
     <string name="thread_alerts">Thread notifications</string>
     <string name="thread_alerts_summary">While you’re away, this phone checks paired computers when Android allows. Notifications may arrive late or not at all. No push service is used.</string>
     <string name="thread_alerts_blocked">Allow notifications in Android settings</string>
+    <string name="thread_alerts_settings">Android notification settings</string>
+    <string name="thread_alerts_badge">App icon badge</string>
+    <string name="thread_alerts_badge_detail">Manage notification dots in Android settings, where supported by your launcher.</string>
+    <string name="thread_alerts_needs_detail">A thread asks a question or needs your approval.</string>
+    <string name="thread_alerts_replies_detail">A thread finishes a reply while you’re away.</string>
     <string name="thread_alert_attention">A thread needs you.</string>
     <string name="thread_alert_finished">A thread finished a reply.</string>
     <string name="thread_alerts_master">Allow thread notifications</string>

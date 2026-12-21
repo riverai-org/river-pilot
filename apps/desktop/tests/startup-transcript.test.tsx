@@ -2994,6 +2994,10 @@ async function startWithModel(
   {
     linked = false,
     legacy = false,
+    pin = '',
+    manual = false,
+    peerPin = false,
+    route = 'openai',
     noProviders = false,
     message = '',
     hello = Promise.resolve(),
@@ -3016,7 +3020,11 @@ async function startWithModel(
             name: 'vm-ada',
             state: 'connected',
             data: 'up',
-            daemon: { capabilities: ['model_availability'] },
+            daemon: {
+              capabilities: peerPin
+                ? ['model_availability', 'pinned_provider']
+                : ['model_availability'],
+            },
           },
         ],
         config: {
@@ -3025,7 +3033,12 @@ async function startWithModel(
         },
       };
     if (method === 'provider_presets') return [];
-    if (method === 'models') return { models: [], errors: [] };
+    if (method === 'models')
+      return { models: pin ? [{ id: pin }, { id: 'openai/replacement' }] : [], errors: [] };
+    if (method === 'model_route' && pin) {
+      if (!route) throw new Error('Unable to resolve provider');
+      return { provider: route, model: route === 'openai' ? 'shared' : pin };
+    }
     if (method === 'model_availability') {
       const request = params as { model: string; host?: string };
       return request.model === model && request.host === (linked ? 'vm' : undefined)
@@ -3050,7 +3063,8 @@ async function startWithModel(
   await act(async () => root.render(<App />));
   await act(async () =>
     pending.complete(undefined, undefined, [], [], undefined, {
-      defaultModel: linked ? 'here/other' : model,
+      defaultModel: pin || (linked ? 'here/other' : model),
+      defaultModelExplicit: !!pin,
       providers: noProviders ? [] : defaultConfig.providers,
     }),
   );
@@ -3058,7 +3072,11 @@ async function startWithModel(
     (button) => button.textContent === 'Not now',
   );
   if (dismiss) await act(async () => dismiss.click());
-  if (message) {
+  if (manual) {
+    await act(async () => {
+      pressNewThread();
+    });
+  } else if (message) {
     const box = container.querySelector<HTMLTextAreaElement>('.new-thread-bar textarea')!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
@@ -3075,7 +3093,7 @@ async function startWithModel(
   }
   expect(createsOf()).toHaveLength(1);
   const id = createsOf()[0][0];
-  if (!message && !creation)
+  if (!message && !manual && !creation)
     expect(appAction).toHaveBeenCalledWith({ action: 'set_delegate', id, delegate: true });
   return id;
 }
@@ -3228,6 +3246,250 @@ it('still sends locally after an older daemon confirms an empty capability list'
   expect(cachedComposerDraft(id)?.text).toBe('');
 });
 
+it.each([
+  { defaultModelExplicit: true, peerPin: true },
+  { defaultModelExplicit: true, peerPin: false },
+  { defaultModelExplicit: undefined, peerPin: true },
+])(
+  'quick creation keeps a saved provider (local flag $defaultModelExplicit, peer pin $peerPin)',
+  async ({ defaultModelExplicit, peerPin }) => {
+    creatingQuietly();
+    const pending = startup();
+    withPeer(() => []);
+    await act(async () => root.render(<App />));
+    const defaultModel = 'openai/vendor/model';
+    await act(async () =>
+      pending.complete(undefined, undefined, [], [], undefined, {
+        defaultModel,
+        defaultModelExplicit,
+        defaultEffort: 'medium',
+      }),
+    );
+    const hosts = hostsSnapshot();
+    const capabilities = peerPin ? ['pinned_provider'] : [];
+    await act(async () =>
+      setHostsForTest({
+        ...hosts,
+        hosts: hosts.hosts.map((link) => ({ ...link, daemon: { capabilities } })),
+        config: { ...hosts.config, defaultHost: 'vm-ada' },
+      }),
+    );
+    vi.mocked(backend).mockResolvedValue({ models: [{ id: defaultModel }], errors: [] });
+    await act(async () => {
+      pressNewThread();
+    });
+    const input = createsOf()[0][2];
+    expect(input).toMatchObject({ host: 'vm-ada', model: defaultModel, effort: 'medium' });
+    if (defaultModelExplicit && peerPin) expect(input).toHaveProperty('pinnedProvider', true);
+    else {
+      expect(backend).toHaveBeenCalledWith('models', { host: 'vm' });
+      expect(input).not.toHaveProperty('pinnedProvider');
+    }
+  },
+);
+
+it.each(['typed', 'recovered'])(
+  'checks a %s first message after a legacy owner confirmed creation',
+  async (source) => {
+    const pin = 'openai/shared';
+    const id = await startWithModel(pin, () => ({ available: null }), {
+      linked: true,
+      manual: true,
+      pin,
+      route: 'gateway',
+    });
+    await act(async () =>
+      emit({ kind: 'thread', threadId: id, thread: hosted.find((t) => t.id === id)! }),
+    );
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>(`[data-thread="${id}"] .thread-select`)!.click(),
+    );
+    if (source === 'recovered') {
+      await act(async () => seedComposerDraft(id, { text: 'Follow up', attachments: [] }));
+    } else {
+      const box = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+          box,
+          'Follow up',
+        );
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    expect(cachedComposerDraft(id)?.text).toBe('Follow up');
+    expect(cachedComposerDraft(id)?.firstRoute?.pin).toBe(pin);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await act(async () => container.querySelector<HTMLButtonElement>('.composer .send')!.click());
+      expect(firstSends()).toHaveLength(0);
+      expect(cachedComposerDraft(id)?.text).toBe('Follow up');
+      expect(container.querySelector('.composer [role="alert"]')).not.toBeNull();
+    }
+  },
+);
+
+it('keeps the same Chief and its draft when a linked owner cannot confirm the provider', async () => {
+  const pin = 'openai/shared';
+  const id = await startWithModel(pin, () => ({ available: null }), {
+    linked: true,
+    pin,
+    route: 'gateway',
+  });
+  await act(async () => {
+    pressChief();
+  });
+  expect(createsOf()).toHaveLength(1);
+  expect(firstSends()).toHaveLength(0);
+  expect(cachedComposerDraft(id)?.text).toBe('/chief-of-staff');
+});
+
+it('allows a held first message after the model palette confirms a replacement', async ({
+  onTestFinished,
+}) => {
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  onTestFinished(() => {
+    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  });
+  const pin = 'openai/shared';
+  const id = await startWithModel(pin, () => ({ available: null }), {
+    linked: true,
+    pin,
+    route: 'gateway',
+  });
+  expect(cachedComposerDraft(id)?.firstRoute?.held).toBe(true);
+  await act(async () => container.querySelector<HTMLButtonElement>('.model-button')!.click());
+  const option = [...container.querySelectorAll<HTMLElement>('.palette [role="option"]')].find(
+    (row) => row.textContent?.includes('replacement'),
+  );
+  await act(async () => option!.click());
+  const selection = deferred<void>();
+  vi.mocked(appAction).mockReturnValueOnce(selection.promise);
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.palette-actions button:last-child')!.click(),
+  );
+  expect(appAction).toHaveBeenCalledWith(
+    expect.objectContaining({ action: 'set_model', id, model: 'openai/replacement' }),
+  );
+  expect(cachedComposerDraft(id)?.firstRoute?.held).toBe(true);
+  await act(async () => selection.resolve());
+  expect(firstSends()).toHaveLength(0);
+  expect(cachedComposerDraft(id)?.firstRoute).toBeUndefined();
+  await act(async () => container.querySelector<HTMLButtonElement>('.composer .send')!.click());
+  expect(firstSends()).toHaveLength(1);
+});
+
+it('releases a linked Chief prompt only after an explicit replacement succeeds', async () => {
+  const pin = 'openai/shared';
+  const id = await startWithModel(pin, () => ({ available: false, default: 'other/current' }), {
+    linked: true,
+    pin,
+    route: 'gateway',
+  });
+  expect(firstSends()).toHaveLength(0);
+  expect(cachedComposerDraft(id)?.firstRoute?.pin).toBe(pin);
+  const choose = container.querySelector<HTMLButtonElement>(
+    '.model-unavailable-notice button[title]',
+  );
+  await act(async () => choose!.click());
+  expect(appAction).toHaveBeenCalledWith(
+    expect.objectContaining({ action: 'set_model', id, model: 'other/current' }),
+  );
+  expect(firstSends()).toHaveLength(1);
+  expect(firstSends()[0][1]?.message).toMatchObject({ threadId: id, prompt: '/chief-of-staff' });
+  expect(cachedComposerDraft(id)?.firstRoute).toBeUndefined();
+});
+
+it.each(['other/openai/shared', 'openai/shared'])(
+  'withdraws a waiting send when the early row says %s but another provider routes it',
+  async (model) => {
+    const creation = deferred<void>();
+    const id = await startWithModel(
+      model,
+      () => ({ available: true }),
+      {
+        linked: true,
+        pin: 'openai/shared',
+        route: 'gateway',
+        message: 'Start a task',
+      },
+      creation.promise,
+    );
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>(`[data-thread="${id}"] .thread-select`)!.click(),
+    );
+    const box = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        box,
+        'Follow up',
+      );
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => container.querySelector<HTMLButtonElement>('.composer .send')!.click());
+    expect(container.querySelector('.messages')?.textContent).toContain('Follow up');
+    await act(async () =>
+      emit({ kind: 'thread', threadId: id, thread: { ...thread(id), host: 'vm', model } }),
+    );
+    await act(async () => creation.resolve());
+    expect(firstSends()).toHaveLength(0);
+    expect(cachedComposerDraft(id)?.text).toContain('Follow up');
+    expect(container.querySelector('.composer [role="alert"]')).not.toBeNull();
+  },
+);
+
+it.each([true, false])(
+  'keeps the draft if a saved provider was removed locally (peer pin: %s)',
+  async (peerPin) => {
+    const pin = 'openai/shared';
+    const message = 'Start a task';
+    const id = await startWithModel(pin, () => ({ available: null }), {
+      linked: true,
+      noProviders: true,
+      peerPin,
+      pin,
+      route: 'gateway',
+      message,
+    });
+    expect(firstSends()).toHaveLength(0);
+    if (peerPin) expect(createsOf()[0][2]).toHaveProperty('pinnedProvider', true);
+    else expect(createsOf()[0][2]).not.toHaveProperty('pinnedProvider');
+    expect(cachedComposerDraft(id)).toMatchObject({
+      text: message,
+      firstRoute: { pin, held: true },
+    });
+  },
+);
+
+it.each(['openai', 'gateway', ''])(
+  'checks the actual route (%s) when a legacy reply keeps the requested ID',
+  async (route) => {
+    const pin = 'openai/shared';
+    const message = 'Start a task';
+    const id = await startWithModel(pin, () => ({ available: null }), {
+      linked: true,
+      pin,
+      route,
+      message,
+    });
+    expect(firstSends()).toHaveLength(route === 'openai' ? 1 : 0);
+    expect(cachedComposerDraft(id)?.text).toBe(route === 'openai' ? '' : message);
+    expect(cachedComposerDraft(id)?.firstRoute?.held).toBe(route === 'openai' ? undefined : true);
+    expect(backend).toHaveBeenCalledWith('model_route', { host: 'vm', model: pin });
+  },
+);
+
+it('holds the first message if a legacy owner changes providers after listing', async () => {
+  const pin = 'openai/shared';
+  const message = 'Start a task';
+  const id = await startWithModel('gateway/openai/shared', () => ({ available: true }), {
+    linked: true,
+    pin,
+    message,
+  });
+  expect(createsOf()[0][2]).toMatchObject({ model: pin });
+  expect(firstSends()).toHaveLength(0);
+  expect(cachedComposerDraft(id)?.text).toBe(message);
+});
+
 it('checks the linked host’s confirmed model instead of the local default', async () => {
   const id = await startWithModel('there/pin', () => ({ available: false }), { linked: true });
   expect(createsOf()[0][2]).not.toHaveProperty('model');
@@ -3282,6 +3544,7 @@ it('defaults missing providers from an older daemon without fabricating optional
   };
   delete olderConfig.providers;
   delete olderConfig.chat;
+  delete olderConfig.chatDirection;
   delete olderConfig.chatTables;
   delete olderConfig.titleBar;
   delete olderConfig.sidebarTabs;
@@ -3324,6 +3587,7 @@ it('defaults missing providers from an older daemon without fabricating optional
   const ingested = settingsConfigs.at(-1)!;
   expect(ingested.providers).toEqual(defaultConfig.providers);
   expect('chat' in ingested).toBe(false);
+  expect('chatDirection' in ingested).toBe(false);
   expect('chatTables' in ingested).toBe(false);
   expect('titleBar' in ingested).toBe(false);
   expect('sidebarTabs' in ingested).toBe(false);

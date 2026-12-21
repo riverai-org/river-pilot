@@ -15,6 +15,7 @@ import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import org.json.JSONArray
@@ -70,6 +71,9 @@ class LabCaptureTest {
                 else hasTestTag(scene.readyTag)
             compose.runOnIdle { active = frame }
             compose.waitForIdle()
+            if (scene.id == "inbox-dismissed" || scene.id == "inbox-dismissed-collapsed") {
+                compose.onNode(hasTestTag("needs-list")).performScrollToNode(ready)
+            }
             if (scene.id == "sakura" && frame.display.font > 100) {
                 compose
                     .onNode(hasTestTag("palette-picker"), useUnmergedTree = true)

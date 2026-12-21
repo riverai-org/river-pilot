@@ -16,6 +16,7 @@ use crate::{
     agent::Agent,
     config::{Config, WorktreeTimeout},
     project::Project,
+    providers::ListMode,
     store::Store,
 };
 
@@ -1199,7 +1200,30 @@ pub async fn models(
     catalog: &crate::providers::Catalog,
     fresh: bool,
 ) -> Result<Value> {
-    let (mut done, _) = catalog.flight(config, fresh);
+    model_list(config, catalog, ListMode::requested(fresh)).await
+}
+
+/// Recheck warm rows in the background for desktop and phone pickers. Cold,
+/// expired and explicitly refreshed listings still answer on this read.
+pub(crate) async fn picker_models(
+    config: &Config,
+    catalog: &crate::providers::Catalog,
+    fresh: bool,
+) -> Result<Value> {
+    if fresh {
+        return models(config, catalog, true).await;
+    }
+    let list = model_list(config, catalog, catalog.picker_mode(config)).await?;
+    catalog.recheck_picker(config);
+    Ok(list)
+}
+
+async fn model_list(
+    config: &Config,
+    catalog: &crate::providers::Catalog,
+    mode: ListMode,
+) -> Result<Value> {
+    let (mut done, _) = catalog.flight(config, mode);
     let landed = done
         .wait_for(Option::is_some)
         .await
@@ -1211,6 +1235,14 @@ pub async fn models(
             // this caller's copy, not the result shared by both callers.
             let mut list = models.clone();
             for model in list["models"].as_array_mut().into_iter().flatten() {
+                if let Some((provider, id)) = model["id"]
+                    .as_str()
+                    .and_then(|id| crate::provider::split(&config.providers, id))
+                {
+                    model["nextMessage"] =
+                        crate::next_message::offered(config, &catalog.accounts, provider, id)
+                            .into();
+                }
                 if model.get("defaultContextWindow").is_some()
                     && let Some(id) = model["id"].as_str()
                     && config.configured_model(id).is_some()
@@ -1230,9 +1262,9 @@ pub async fn models(
 pub(crate) async fn list_models(
     config: &Config,
     catalog: &crate::providers::Catalog,
-    fresh: bool,
+    mode: ListMode,
 ) -> Result<Value> {
-    list_models_within(config, catalog, fresh, crate::providers::LISTING_TIMEOUT).await
+    list_models_within(config, catalog, mode, crate::providers::LISTING_TIMEOUT).await
 }
 
 /// Lists every configured provider within a single `budget`, attempting at most
@@ -1243,13 +1275,13 @@ pub(crate) async fn list_models(
 pub(crate) async fn list_models_within(
     config: &Config,
     catalog: &crate::providers::Catalog,
-    fresh: bool,
+    mode: ListMode,
     budget: std::time::Duration,
 ) -> Result<Value> {
     list_models_until(
         config,
         catalog,
-        fresh,
+        mode,
         crate::providers::Deadline::At(tokio::time::Instant::now() + budget),
     )
     .await
@@ -1258,7 +1290,7 @@ pub(crate) async fn list_models_within(
 pub(crate) async fn list_models_until(
     config: &Config,
     catalog: &crate::providers::Catalog,
-    fresh: bool,
+    mode: ListMode,
     deadline: crate::providers::Deadline,
 ) -> Result<Value> {
     use futures_util::FutureExt;
@@ -1274,12 +1306,15 @@ pub(crate) async fn list_models_until(
             .collect();
         unique
             .into_iter()
+            .filter(|_| mode != ListMode::Recheck)
             .filter_map(|name| {
                 let account = catalog.accounts.get(name)?;
                 (account.readiness() == crate::providers::Readiness::RequiresReauth).then(|| {
                     let recovery_deadline = deadline.clone();
                     let fut = async move {
-                        let _ = recovery_deadline.run(account.try_recover(fresh)).await;
+                        let _ = recovery_deadline
+                            .run(account.try_recover(mode == ListMode::Fresh))
+                            .await;
                     }
                     .boxed()
                     .shared();
@@ -1304,6 +1339,13 @@ pub(crate) async fn list_models_until(
         Listed(Result<Vec<river_pilot_harness::ModelEntry>>),
     }
 
+    let published = if matches!(mode, ListMode::Picker | ListMode::Cached) && recoveries.is_empty()
+    {
+        catalog.warm_picker(config, mode)
+    } else {
+        None
+    };
+    let warm = published.is_some();
     let results = futures_util::future::join_all(config.providers.iter().map(|provider| {
         let recovery = provider
             .account()
@@ -1322,8 +1364,11 @@ pub(crate) async fn list_models_until(
                     .map(|error| format!("{error:#}"));
                 return (provider, reason.map(Outcome::Unavailable));
             }
+            if warm {
+                return (provider, None);
+            }
             let listing = catalog
-                .models_until(provider, fresh, &listing_deadline)
+                .models_until(provider, mode, &listing_deadline)
                 .await;
             (provider, Some(Outcome::Listed(listing)))
         }
@@ -1331,7 +1376,7 @@ pub(crate) async fn list_models_until(
     .await;
 
     let mut unavailable = Vec::new();
-    let mut models = Vec::new();
+    let mut models = published.unwrap_or_default();
     let mut errors = Vec::new();
     for (provider, outcome) in results {
         let Some(outcome) = outcome else {
@@ -1381,13 +1426,6 @@ pub(crate) async fn list_models_until(
                 "api": provider.api,
                 "owner": entry.owned_by,
                 "efforts": dialect.efforts,
-                // Offered for Tab suggestions (`crate::next_message::offered`).
-                "nextMessage": crate::next_message::offered(
-                    config,
-                    &catalog.accounts,
-                    provider,
-                    &entry.id,
-                ),
             });
             if dialect.open_router {
                 if dialect.efforts.is_empty() {
@@ -1418,7 +1456,9 @@ pub(crate) async fn list_models_until(
         .iter()
         .filter_map(|error| error["provider"].as_str())
         .collect();
-    catalog.relist(config, &models, &failed).await;
+    if !warm {
+        catalog.relist(config, &models, &failed).await;
+    }
     let providers: Vec<&str> = config
         .providers
         .iter()

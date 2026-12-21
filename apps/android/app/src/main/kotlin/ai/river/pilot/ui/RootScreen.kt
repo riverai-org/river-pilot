@@ -66,7 +66,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -236,9 +235,6 @@ private fun ColumnScope.PairedShell(model: AppModel) {
     var composing by rememberSaveable { mutableStateOf(false) }
     var questions by rememberSaveable { mutableStateOf(false) }
     var selectedRequest by rememberSaveable { mutableStateOf<String?>(null) }
-    // Filtering another tab must not change the sidebar's ordering computer.
-    var filters by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
-    val filter = filters[model.selectedTab.name]
     // Search checks the effective computer and current sources before reusing this index.
     var cachedSearchIndex by remember { mutableStateOf<DashboardSearch?>(null) }
 
@@ -270,8 +266,6 @@ private fun ColumnScope.PairedShell(model: AppModel) {
                     composing = composing && !utility,
                     onComposing = { composing = it },
                     onQuestions = { model.select(model.selectedTab); questions = true },
-                    filter = filter,
-                    onFilter = { filters = filters + (model.selectedTab.name to it) },
                     cachedSearchIndex = cachedSearchIndex,
                     onCachedSearchIndex = { cachedSearchIndex = it },
                 )
@@ -324,18 +318,9 @@ internal fun InboxScaffold(
     onClose: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    PilotSheet(onClose, dismissOnBack = !selectedRequest) {
+    PilotSheet(onClose, dismissOnBack = !selectedRequest, containerColor = RiverPilotPalette.page) {
         BackHandler(enabled = selectedRequest, onBack = onBack)
-        val back = stringResource(R.string.inbox_back)
-        SheetHeader(
-            stringResource(R.string.inbox_title), onBack, label = if (selectedRequest) back else stringResource(R.string.common_close),
-            navigationModifier = if (selectedRequest) Modifier.semantics { contentDescription = back } else Modifier,
-            trailing = if (!selectedRequest) null else ({
-                IconButton(onClick = onClose, modifier = Modifier.testTag("needs-close")) {
-                    Icon(Icons.Filled.Close, stringResource(R.string.inbox_close))
-                }
-            }),
-        )
+        InboxHeader(selectedRequest, onBack, onClose)
         Box(Modifier.fillMaxSize().imePadding()) { content() }
     }
 }
@@ -382,8 +367,6 @@ private fun RootTabsShell(
     composing: Boolean,
     onComposing: (Boolean) -> Unit,
     onQuestions: () -> Unit,
-    filter: String?,
-    onFilter: (String) -> Unit,
     cachedSearchIndex: DashboardSearch?,
     onCachedSearchIndex: (DashboardSearch?) -> Unit,
 ) {
@@ -411,8 +394,8 @@ private fun RootTabsShell(
     }
     observer?.let { SideEffect { it.onRootTabsShellComposed() } }
     val threads = tab == AppTab.Threads
-    val selected = if (threads) model.orderingHost else filter?.takeIf { id -> computers.entries.any { it.id == id } } ?: ThreadGrouping.ALL_HOSTS
-    val owner = selected.takeUnless { ThreadGrouping.isAllHosts(it) }
+    val selected = computers.selected
+    val owner = selected.takeUnless { computers.unified }
     val page = if (tab == AppTab.Threads) "tab/Threads/$placement/${model.orderingHost}" else "tab/${tab.name}"
     var headerScrolled by remember(page) { mutableStateOf(false) }
     val history = model.store.placementUndo
@@ -448,7 +431,7 @@ private fun RootTabsShell(
                     Box(Modifier.weight(1f)) {
                         ComputerPickerContent(computers.entries, selected, rootHostId,
                             pairedName = { model.pairingFor(it)?.hostName },
-                            onSelect = if (threads) model::chooseOrderingHost else onFilter,
+                            onSelect = model::chooseOrderingHost,
                         ) {
                             { id -> effectiveHostConnection(id, computers.connection, computers.hostConnections, computers.pairingStatuses) }
                         }
@@ -474,7 +457,7 @@ private fun RootTabsShell(
         },
         dock = {
             // A host can signal waiting threads without exposing their individual requests.
-            FloatingDock(tab, maxOf(waitingCount, requests), model::select, { onComposing(true) }, unreadBriefs = unreadBriefCount(model, hosts))
+            FloatingDock(tab, maxOf(waitingCount, requests), model::select, { onComposing(true) }, unreadBriefs = unreadBriefCount(model, hosts, owner))
         },
     ) { bottomClearance ->
         screens.SaveableStateProvider(page) {
@@ -599,27 +582,45 @@ internal fun ComputerPickerContent(
     }
     var open by remember { mutableStateOf(initiallyOpen) }
     TextButton(onClick = { open = true }, modifier = Modifier.testTag("sidebar-host"), contentPadding = PaddingValues(horizontal = 4.dp)) {
-        Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall, color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.weight(1f, fill = false)) {
+            Text(label, style = MaterialTheme.typography.titleSmall, color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (missing && current != null) Caption(stringResource(R.string.sidebar_saved))
+        }
         Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
     }
     PilotMenu(open, { open = false }) {
-        val connectionFor = connections()
-        Choice(all, selected = unified, modifier = Modifier.testTag("sidebar-host-all")) {
-            onSelect(ThreadGrouping.ALL_HOSTS)
-            open = false
+        ComputerChoices(entries, saved, pairedName, connections(), onSelect) { open = false }
+    }
+}
+
+@Composable
+private fun ComputerChoices(
+    entries: List<HostState>,
+    saved: String,
+    pairedName: (String) -> String?,
+    connectionFor: (String) -> ConnectionState,
+    onSelect: (String) -> Unit,
+    dismiss: () -> Unit,
+) {
+    val unified = ThreadGrouping.isAllHosts(saved)
+    Choice(stringResource(R.string.sidebar_all_computers), unified, Modifier.testTag("sidebar-host-all")) {
+        onSelect(ThreadGrouping.ALL_HOSTS)
+        dismiss()
+    }
+    if (!unified && entries.none { it.id == saved }) {
+        Choice(stringResource(R.string.sidebar_saved), selected = true, onClick = dismiss)
+    }
+    for (host in entries) {
+        val conn = connectionFor(host.id)
+        val dot = when {
+            host.online && conn == ConnectionState.Open -> StatusColors.online
+            conn == ConnectionState.Connecting -> RiverPilotPalette.subtle
+            else -> MaterialTheme.colorScheme.outline
         }
-        if (missing) Choice(stringResource(R.string.sidebar_saved), selected = true) { open = false }
-        for (host in entries) {
-            val conn = connectionFor(host.id)
-            val dot = when {
-                host.online && conn == ConnectionState.Open -> StatusColors.online
-                conn == ConnectionState.Connecting -> RiverPilotPalette.subtle
-                else -> MaterialTheme.colorScheme.outline
-            }
-            Choice(cleanHostDisplayName(host.name) ?: fallback, selected = host.id == saved, modifier = Modifier.testTag("sidebar-host-${host.id}"), statusColor = dot) {
-                onSelect(host.id)
-                open = false
-            }
+        val label = cleanHostDisplayName(host.name) ?: cleanHostDisplayName(pairedName(host.id)) ?: stringResource(R.string.sidebar_mac)
+        Choice(label, host.id == saved, Modifier.testTag("sidebar-host-${host.id}"), dot) {
+            onSelect(host.id)
+            dismiss()
         }
     }
 }
@@ -648,6 +649,7 @@ private fun SidebarOptions(
     SidebarOptionsContent(
         computers, directHostIds, stopAllBusy, placement, onPlacement, onQuestions,
         model.showRequestPill, model::chooseRequestPill,
+        onComputer = model::chooseOrderingHost,
         joined = joined,
         preferredHost = { model.unifiedOrderingHost(computers.hosts) },
         runScope = { stop, targets -> model.runStopOrResumeAll(stop, targets) },
@@ -670,6 +672,7 @@ internal fun SidebarOptionsContent(
     onQuestions: () -> Unit,
     showRequestPill: Boolean,
     onRequestPill: (Boolean) -> Unit,
+    onComputer: (String) -> Unit,
     preferredHost: () -> String?,
     runScope: (Boolean, List<HostState>) -> Unit,
     moveOptions: @Composable (close: () -> Unit) -> Unit,
@@ -680,6 +683,7 @@ internal fun SidebarOptionsContent(
     initialScopeStop: Boolean? = null,
 ) {
     var open by remember { mutableStateOf(initiallyOpen) }
+    var choosingComputer by remember(open) { mutableStateOf(false) }
     var stopHost by rememberSaveable { mutableStateOf(initialStopHost) }
     var scopeDialogStop by rememberSaveable { mutableStateOf(initialScopeStop) }
     val (hosts, computerEntries, saved, pairedNames, connection, hostConnections, pairedStatuses) = computers
@@ -699,7 +703,15 @@ internal fun SidebarOptionsContent(
             tint = RiverPilotPalette.ink,
         )
     }
-    PilotMenu(open, { open = false }, width = 336.dp) {
+    PilotMenu(open, { open = false }, width = 336.dp, page = choosingComputer) {
+        if (choosingComputer) {
+            PilotMenuItem(ThreadGlyph.Back, stringResource(R.string.settings_computers)) { choosingComputer = false }
+            PilotMenuDivider()
+            ComputerChoices(computerEntries, saved, pairedNames::get,
+                { effectiveHostConnection(it, connection, hostConnections, pairedStatuses) }, onComputer,
+            ) { open = false }
+            return@PilotMenu
+        }
         if (placement != Placement.Retired) {
             // The unified list can contain warps ordered by different computers. Name the
             // target before opening the editor and never redirect an edit to another host.
@@ -746,6 +758,14 @@ internal fun SidebarOptionsContent(
             },
         )
         PilotMenuDivider()
+        if (multiComputer || (!unified && explicitTarget == null)) {
+            val currentName = if (unified) stringResource(R.string.sidebar_all_computers)
+                else computerEntries.firstOrNull { it.id == saved }?.name ?: stringResource(R.string.sidebar_saved)
+            PilotMenuItem(ThreadGlyph.Computer, stringResource(R.string.settings_computers),
+                Modifier.testTag("sidebar-computers"), current = currentName,
+            ) { choosingComputer = true }
+            PilotMenuDivider()
+        }
         for ((option, label) in listOf(Placement.Active to R.string.sidebar_active, Placement.Backlog to R.string.sidebar_backlog, Placement.Retired to R.string.sidebar_retired)) {
             PilotMenuItem(option.menuGlyph, stringResource(label), selected = placement == option) {
                 onPlacement(option)

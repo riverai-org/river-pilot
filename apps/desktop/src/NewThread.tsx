@@ -1,16 +1,22 @@
 import { useEffect, useState } from 'react';
 import { openFileDialog } from './fileDialog';
-import { act, workflow } from './api';
+import { act, backend, workflow } from './api';
 import {
   getExtensionThreadFlags,
   hasExtensionCapability,
   type ExtensionMetadata,
 } from './extensions';
-import { defaultHost, hostChoices, hostIdOf, hostOffline, useHosts } from './hosts';
+import { defaultHost, hostChoices, hostIdOf, hostOffline, hostsSnapshot, useHosts } from './hosts';
 import { onBackdropClick, useEscape } from './hooks';
 import { ImportSessions } from './ImportSessions';
 import { useWindowChoices, windowLabel } from './Palette';
 import { defaultThreadModel } from './threadTree';
+import {
+  checkFirstRoute,
+  confirmFirstRoute,
+  confirmsModelRoute,
+  pinFirstRoute,
+} from './composerDrafts';
 
 /**
  * The form's memory is per host: a project typed for one machine is a
@@ -34,6 +40,7 @@ function restoreForm(host: string): { title: string; project: string } {
 import type {
   Config,
   ImportCandidate,
+  ModelList,
   Project,
   Thread,
   Warp,
@@ -55,6 +62,54 @@ export function threadCwd(
   if (!project || listing?.root !== project.root) return undefined;
   if (listing.gitless || workspace === NEW_WORKTREE) return project.root;
   return listing.worktrees.find((w) => w.path === workspace)?.path;
+}
+
+export async function runThreadWorkflow<T extends { host: string; model?: string }>(
+  id: string,
+  kind: 'quick' | 'create' | 'import',
+  defaults: Config | undefined,
+  input: T,
+): Promise<Thread> {
+  const operation = kind === 'quick' ? 'create' : kind;
+  const { host, model } = input;
+  // A saved provider reference outlives removal of the provider on this computer.
+  if (host && defaults && model?.includes('/')) {
+    const peer = hostsSnapshot().hosts.find((link) => link.name === host);
+    // Older local snapshots predate both the explicit flag and pin forwarding.
+    const pinned =
+      defaults.defaultModelExplicit && peer?.daemon?.capabilities?.includes('pinned_provider');
+    if (!pinned) {
+      // Older owners can serve custom models that don't appear in their listing.
+      const owner = hostIdOf(host);
+      const list = await backend<ModelList>('models', { host: owner }).catch(() => undefined);
+      const confirmed =
+        list &&
+        (list.models.some((entry) => entry.id === model) ||
+          (await confirmsModelRoute(owner, model)));
+      if (confirmed === undefined) {
+        throw new Error(
+          `Couldn’t check models on ${host}. Check the connection and update River Pilot on both computers.`,
+        );
+      }
+      if (!confirmed) {
+        throw new Error(
+          `The linked computer couldn’t use the chosen model (${model}). Check the provider or choose another model in Settings.`,
+        );
+      }
+    }
+    pinFirstRoute(id, model);
+    const request = pinned ? { ...input, pinnedProvider: true } : input;
+    const thread = await workflow<Thread>(id, operation, request);
+    if (kind === 'quick') return thread;
+    confirmFirstRoute(thread);
+    if (!pinned && !(await checkFirstRoute(id))) {
+      throw new Error(
+        `${host} created the thread but couldn’t confirm the provider for ${model}. Open it in the sidebar and check the model before sending.`,
+      );
+    }
+    return thread;
+  }
+  return workflow<Thread>(id, operation, input);
 }
 
 export function NewThread({
@@ -95,12 +150,16 @@ export function NewThread({
   const [host, setHost] = useState(() => initialHost ?? (launched ? '' : defaultHost(hosts)));
   const remote = host !== '';
   const hostId = remote ? hostIdOf(host, hosts) : undefined;
-  const effectiveModel = defaultThreadModel({ model, effort }, hostId);
+  const effectiveModel = defaultThreadModel(
+    { model, effort, explicit: config.defaultModelExplicit },
+    hostId,
+  );
   const launchedHere = remote ? undefined : launched;
   const attachedHost = remote ? host : '';
   const [chosenWindow, setChosenWindow] = useState<number | null>(null);
   // The tiers the chosen host offers, read by its providers.
-  const windows = useWindowChoices(config, model, hostId);
+  const tiers = useWindowChoices(config, model, hostId);
+  const windows = effectiveModel ? tiers : [];
   // Only a tier past the default is a choice: the default is none.
   const contextWindow =
     chosenWindow !== null && windows.indexOf(chosenWindow) > 0 ? chosenWindow : null;
@@ -290,7 +349,11 @@ export function NewThread({
     setSaving(true);
     setError('');
     try {
-      let thread = await workflow<Thread>(threadId, 'create', input);
+      let thread = await runThreadWorkflow(threadId, 'create', config, {
+        ...input,
+        host,
+        ...effectiveModel,
+      });
       if (sharedWarp && joinWarp) {
         const moved = await act<Thread[]>({
           action: 'assign_warp',
@@ -312,14 +375,13 @@ export function NewThread({
     try {
       localStorage.removeItem(formKey(host));
       created(
-        await workflow<Thread>(id, 'import', {
+        await runThreadWorkflow(id, 'import', config, {
           source: candidate.source,
           path: candidate.path,
           cwd,
           host,
           title: title.trim() || candidate.title,
-          model: effectiveModel.model,
-          effort: effectiveModel.effort,
+          ...effectiveModel,
           contextWindow,
           flags: selectedFlags.length ? selectedFlags : undefined,
         }),
@@ -350,12 +412,9 @@ export function NewThread({
           void create(id, {
             title,
             cwd,
-            host,
             newWorktree: fresh,
             branch: fresh ? branch : undefined,
             destination: fresh ? destination : undefined,
-            model: effectiveModel.model,
-            effort: effectiveModel.effort,
             contextWindow,
             flags: selectedFlags.length ? selectedFlags : undefined,
           });

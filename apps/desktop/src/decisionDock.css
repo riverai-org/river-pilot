@@ -142,6 +142,10 @@ button.dock-question:focus-visible::after {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
+.dock-question-text[dir='rtl'],
+.dock-question-text[dir='auto'] {
+  text-align: start;
+}
 .dock-row[data-open] .dock-question-text {
   display: block;
   font-weight: 600;
@@ -150,6 +154,13 @@ button.dock-question:focus-visible::after {
   color: var(--muted);
   font-style: normal;
   font-weight: 400;
+}
+.dock-question-text[dir] em {
+  unicode-bidi: isolate;
+}
+.dock-question-text[dir] code {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 .dock-ignore {
   grid-column: 4;

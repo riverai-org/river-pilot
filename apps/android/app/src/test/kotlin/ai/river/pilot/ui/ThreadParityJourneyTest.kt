@@ -88,8 +88,9 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("show-request-pill").performScrollTo().assertIsOff().performClick()
         waitFor("needs-inbox-open")
         compose.runOnIdle { model.showSettings = true }
-        compose.onNodeWithTag("settings-threads").performScrollTo().performClick()
+        compose.onNodeWithTag("settings-appearance").performScrollTo().performClick()
         setting.performScrollTo().assertIsOn()
+        compose.onNodeWithTag("fold-idle-threads").performScrollTo().assertIsDisplayed()
     }
 
     @Test

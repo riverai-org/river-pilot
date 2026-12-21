@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.R
+import ai.river.pilot.THREAD_ALERT_CHANNEL
 import ai.river.pilot.ThreadAlertChoice
 import android.Manifest
 import android.app.Application
@@ -90,6 +91,26 @@ class ThreadAlertSettingsTest : RiverPilotJourneyBase() {
         resume()
         master.assertIsOff().assertTextContains(blocked)
         fix.assertIsDisplayed()
+    }
+
+    @Test
+    fun androidSettingsStayAccessibleAfterOptInAndBadgesUseTheThreadChannel() {
+        val app = RuntimeEnvironment.getApplication() as Application
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        connect()
+        compose.runOnIdle { model.showSettings = true }
+        compose.onNodeWithTag("settings-notifications").performClick()
+        compose.onNodeWithTag("thread-alerts").performClick()
+        compose.onNodeWithTag("notify-badge").performScrollTo().performClick()
+        val badge = shadowOf(app).nextStartedActivity
+        assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, badge.action)
+        assertEquals(app.packageName, badge.getStringExtra(Settings.EXTRA_APP_PACKAGE))
+        assertEquals(THREAD_ALERT_CHANNEL, badge.getStringExtra(Settings.EXTRA_CHANNEL_ID))
+        compose.onNodeWithTag("notify-permission").performScrollTo().performClick()
+        assertEquals(
+            Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+            shadowOf(app).nextStartedActivity.action,
+        )
     }
 
     @Test

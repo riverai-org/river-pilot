@@ -956,6 +956,16 @@ impl Request {
             Request::Act {
                 action: crate::action::Action::SetFlag { .. },
             } => Some(crate::link::THREAD_FLAGS),
+            // A peer may have rolled back since the window saw its hello.
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if matches!(operation.as_str(), "create" | "import")
+                && input["pinnedProvider"] == true =>
+            {
+                Some(crate::link::wire::PINNED_PROVIDER)
+            }
             Request::Workflow {
                 operation,
                 input: Some(input),
@@ -2884,6 +2894,7 @@ const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
     "layout",
     "editor",
     "chat",
+    "chatDirection",
     "chatTables",
     "titleBar",
     "sidebar",
@@ -6435,7 +6446,7 @@ async fn backend_method(
             }
             let config = state.config.lock().clone();
             let fresh = params["refresh"].as_bool().unwrap_or(false);
-            let list = crate::app::models(&config, &state.catalog, fresh).await?;
+            let list = crate::app::picker_models(&config, &state.catalog, fresh).await?;
             if matches!(actor, Actor::Peer(_)) {
                 return Ok(crate::remote_control::phone_models(&config, list));
             }

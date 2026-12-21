@@ -40,6 +40,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -74,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -116,7 +118,7 @@ internal fun SettingsForm(
     val failed by model.messageDrafts.recoveryScanFailed.collectAsStateWithLifecycle()
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val entries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
-    val selected = resolveRootHostId(model.orderingHost, hosts, model.pairings).orEmpty()
+    val selected = if (model.isUnifiedSidebar && entries.size == 1) entries.single().id else model.orderingHost
     SettingsFormContent(
         modifier = modifier,
         scroll = scroll,
@@ -136,6 +138,7 @@ internal fun SettingsForm(
         storage = { open -> StorageSettings(model, entries, open) },
         connectionDetails = { ConnectionDetails(model) },
         appearance = model.appearance,
+        palette = model.palette,
         display = {
             AppearanceSection(
                 model.appearance,
@@ -179,6 +182,7 @@ internal fun SettingsFormContent(
     storage: @Composable (onDetails: () -> Unit) -> Unit,
     connectionDetails: @Composable () -> Unit,
     appearance: Appearance,
+    palette: PaletteChoice,
     display: @Composable () -> Unit,
     threads: @Composable () -> Unit,
 ) {
@@ -204,7 +208,8 @@ internal fun SettingsFormContent(
                     computers = { computers { onOpen(SettingsPage.Computers) } },
                     open = onOpen,
                     alertSummary = alertSummary(),
-                    appearance = appearance.label,
+                    appearance = if (palette == PaletteChoice.Default) appearance.label
+                        else "${stringResource(palette.label)} · ${appearance.label}",
                     drafts = draftCount,
                     scanFailed = scanFailed,
                     waiting = waiting,
@@ -219,7 +224,10 @@ internal fun SettingsFormContent(
                 }
             SettingsPage.Storage -> storage { onOpen(SettingsPage.ConnectionDetails) }
             SettingsPage.ConnectionDetails -> connectionDetails()
-            SettingsPage.Appearance -> display()
+            SettingsPage.Appearance -> {
+                display()
+                threads()
+            }
             SettingsPage.Threads -> threads()
             SettingsPage.About -> AboutSection(updates, onLicenses)
         }
@@ -269,7 +277,7 @@ internal fun ThreadSettingsSection(
     foldIdleThreads: Boolean,
     onFoldIdleThreads: (Boolean) -> Unit,
 ) {
-    SettingsSection {
+    SettingsSection(stringResource(R.string.tab_threads)) {
         SettingsRow(
             Modifier.testTag("settings-show-request-pill")
                 .toggleable(
@@ -278,7 +286,10 @@ internal fun ThreadSettingsSection(
                     onValueChange = onRequestPill,
                 )
         ) {
-            Text(stringResource(R.string.sidebar_show_requests), Modifier.weight(1f))
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.settings_show_needs))
+                Caption(stringResource(R.string.settings_needs_detail))
+            }
             Switch(checked = showRequestPill, onCheckedChange = null)
         }
         SettingsDivider()
@@ -291,12 +302,8 @@ internal fun ThreadSettingsSection(
                 )
         ) {
             Column(Modifier.weight(1f)) {
-                Text("Fold idle threads")
-                Text(
-                    "Hides quiet threads unused for an hour once a group has more than four.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text(stringResource(R.string.settings_fold_quiet))
+                Caption(stringResource(R.string.settings_fold_detail))
             }
             Switch(checked = foldIdleThreads, onCheckedChange = null)
         }
@@ -306,7 +313,12 @@ internal fun ThreadSettingsSection(
 @Composable
 private fun AboutSection(updates: @Composable () -> Unit, onLicenses: () -> Unit) {
     SettingsSection {
-        SettingsValue(stringResource(R.string.settings_version), BuildConfig.VERSION_NAME)
+        val version = BuildConfig.VERSION_NAME
+        SettingsValue(
+            stringResource(R.string.settings_version),
+            if (version == BuildConfig.VERSION_CODE.toString()) version
+            else stringResource(R.string.settings_version_build, version, BuildConfig.VERSION_CODE),
+        )
         SettingsDivider()
         updates()
         SettingsDivider()
@@ -322,7 +334,24 @@ private fun AboutSection(updates: @Composable () -> Unit, onLicenses: () -> Unit
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        PublisherPage(stringResource(R.string.settings_privacy), BuildConfig.PRIVACY_URL, "privacy-policy")
+        PublisherPage(stringResource(R.string.settings_support), BuildConfig.SUPPORT_URL, "support")
     }
+}
+
+@Composable
+internal fun PublisherPage(label: String, url: String, tag: String) {
+    if (url.isEmpty()) return
+    val handler = LocalUriHandler.current
+    var failed by remember(url) { mutableStateOf(false) }
+    SettingsDivider()
+    SettingsRow(Modifier.testTag(tag).clickable(role = Role.Button) {
+        failed = runCatching { handler.openUri(url) }.isFailure
+    }) {
+        Text(label, Modifier.weight(1f))
+        Icon(ThreadGlyph.Link.image, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
+    }
+    if (failed) SelectionContainer { Caption(url, Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
 }
 
 @Composable
@@ -667,7 +696,7 @@ internal fun ComputersContent(
             if (hosts.isNotEmpty()) {
                 val index = hosts.indexOfFirst { it.id == selected }
                 val current = hosts.getOrNull(index)
-                ComputerSummary(hosts, current, now, openDetails)
+                ComputerSummary(hosts, current, ThreadGrouping.isAllHosts(selected), now, openDetails)
                 if (current != null && current.paired) limits(index, current)
             }
             SettingsLink(
@@ -682,13 +711,23 @@ internal fun ComputersContent(
     }
     var forgettingId by rememberSaveable { mutableStateOf(initiallyForgetting) }
     val forgettingName = hosts.firstOrNull { it.id == forgettingId }?.name
-    SettingsSection(footer = "Threads shows the list from the selected computer.".takeIf { hosts.size > 1 }) {
+    SettingsSection(footer = stringResource(R.string.settings_scope).takeIf { hosts.size > 1 }) {
         if (hosts.isEmpty()) {
             SettingsRow {
                 Text("Open River Pilot on a paired computer to connect.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         Column(Modifier.selectableGroup()) {
+            if (hosts.size > 1) {
+                val unified = ThreadGrouping.isAllHosts(selected)
+                SettingsRow(Modifier.testTag("settings-computer-all").selectable(
+                    unified, role = Role.RadioButton, onClick = { onSelect(ThreadGrouping.ALL_HOSTS) },
+                )) {
+                    Text(stringResource(R.string.sidebar_all_computers), Modifier.weight(1f))
+                    if (unified) Icon(Icons.Filled.Check, null, Modifier.size(18.dp))
+                }
+                SettingsDivider()
+            }
             hosts.forEachIndexed { index, host ->
                 if (index > 0) SettingsDivider()
                 val direct = host.paired

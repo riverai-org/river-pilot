@@ -1189,13 +1189,13 @@ pub(crate) fn phone_repo_urls(store: &Store) -> Result<std::collections::HashMap
 /// stays on the desktop.
 pub async fn models(core: &Core) -> Result<Value> {
     let config = core.state.config.lock().clone();
-    let list = crate::app::models(&config, &core.state.catalog, false).await?;
+    let list = crate::app::picker_models(&config, &core.state.catalog, false).await?;
     Ok(phone_models(&config, list))
 }
 
 /// `list`, the desktop's model list, as a phone is sent it: each model
 /// keeps the reasoning efforts its provider's dialect gives it
-/// (`app::models`) and gains the context windows the desktop's picker
+/// (`app::picker_models`) and gains the context windows the desktop's picker
 /// offers for it.
 pub(crate) fn phone_models(config: &crate::config::Config, mut list: Value) -> Value {
     for model in list["models"].as_array_mut().into_iter().flatten() {

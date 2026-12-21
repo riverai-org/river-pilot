@@ -7,7 +7,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::launch_offer::{answer, shown_at, shown_at_with_ua, shows};
+use crate::launch_offer::{answer, answer_at, answer_at_with_ua, parse};
 
 /// A service at a local address that answers `/offer` with what `said`
 /// holds now, as a status and a body, recording each received `User-Agent`.
@@ -35,9 +35,10 @@ async fn service(
 
 #[test]
 fn only_an_offer_with_a_title_shows() {
-    assert!(shows(
-        r#"{"offer": {"title": "Free model", "models": ["m"]}}"#
-    ));
+    let reply = parse(r#"{"offer":{"title":"Free models","models":["a/one",null," ","b/two"]}}"#);
+    // Older windows still decide visibility from this boolean alone.
+    assert_eq!(reply["shown"], true);
+    assert_eq!(reply["models"], json!(["a/one", "b/two"]));
     for none in [
         r#"{"offer": null}"#,
         r#"{"offer": {"title": "  "}}"#,
@@ -47,7 +48,7 @@ fn only_an_offer_with_a_title_shows() {
         "not json",
         "",
     ] {
-        assert!(!shows(none), "{none}");
+        assert_eq!(parse(none), json!({"shown": false}), "{none}");
     }
 }
 
@@ -58,11 +59,11 @@ async fn it_shows_only_while_the_service_says_so() {
     let user_agents = Arc::new(Mutex::new(Vec::new()));
     let url = service(said.clone(), user_agents.clone()).await;
     // Third-party offer URLs do not receive River Pilot's User-Agent.
-    assert!(shown_at(&url).await);
+    assert_eq!(answer_at(&url).await, json!({"shown": true, "models": []}));
     assert_eq!(user_agents.lock().unwrap().as_slice(), &[None]);
 
     // Built-in hosted service offer URLs carry the version-derived User-Agent.
-    assert!(shown_at_with_ua(&url, true).await);
+    assert_eq!(answer_at_with_ua(&url, true).await["shown"], true);
     assert_eq!(
         user_agents.lock().unwrap().as_slice(),
         &[None, Some(river_pilot_harness::build::user_agent())]
@@ -92,19 +93,22 @@ async fn it_shows_only_while_the_service_says_so() {
 
     // Switched off at the service: hidden at the next ask.
     *said.lock().unwrap() = (StatusCode::OK, json!({"offer": null}).to_string());
-    assert!(!shown_at(&url).await);
+    assert_eq!(answer_at(&url).await, json!({"shown": false}));
 
     // A service that cannot say, or says it with an error, shows none.
     *said.lock().unwrap() = (StatusCode::SERVICE_UNAVAILABLE, on.clone());
-    assert!(!shown_at(&url).await);
+    assert_eq!(answer_at(&url).await, json!({"shown": false}));
     *said.lock().unwrap() = (StatusCode::NOT_FOUND, String::new());
-    assert!(!shown_at(&url).await);
+    assert_eq!(answer_at(&url).await, json!({"shown": false}));
 
     // Nobody listening there.
     let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = gone.local_addr().unwrap();
     drop(gone);
-    assert!(!shown_at(&format!("http://{address}/offer")).await);
+    assert_eq!(
+        answer_at(&format!("http://{address}/offer")).await,
+        json!({"shown": false})
+    );
 }
 
 #[tokio::test]

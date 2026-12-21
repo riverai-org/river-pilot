@@ -247,7 +247,7 @@ internal fun SettingsLink(
 }
 
 @Composable
-private fun Chevron() {
+internal fun Chevron() {
     Icon(
         Icons.AutoMirrored.Filled.KeyboardArrowRight,
         null,
@@ -260,13 +260,14 @@ private fun Chevron() {
 internal fun ComputerSummary(
     hosts: List<SettingsComputer>,
     selected: SettingsComputer?,
+    unified: Boolean,
     now: Long,
     open: () -> Unit,
 ) {
     val online = hosts.count { it.online }
     val status =
         when {
-            selected?.online ?: (online > 0) -> StatusColors.online
+            selected?.online ?: (unified && online > 0) -> StatusColors.online
             selected?.state == ConnectionState.Connecting -> RiverPilotPalette.subtle
             else -> MaterialTheme.colorScheme.outline
         }
@@ -291,18 +292,23 @@ internal fun ComputerSummary(
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                selected?.name ?: stringResource(R.string.sidebar_all_computers),
+                selected?.name
+                    ?: stringResource(
+                        if (unified) R.string.sidebar_all_computers else R.string.sidebar_saved
+                    ),
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
                 selected?.detail(now)
                     ?: AnnotatedString(
-                        pluralStringResource(
-                            R.plurals.settings_connected_count,
-                            hosts.size,
-                            online,
-                            hosts.size,
-                        )
+                        if (unified)
+                            pluralStringResource(
+                                R.plurals.settings_connected_count,
+                                hosts.size,
+                                online,
+                                hosts.size,
+                            )
+                        else stringResource(R.string.connection_offline)
                     ),
                 style = MaterialTheme.typography.bodySmall,
                 color = RiverPilotPalette.muted,

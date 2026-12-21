@@ -261,6 +261,7 @@ internal fun SettingsScene(id: String) {
                         },
                         updates = { UpdatesUnavailableRow() },
                         appearance = appearance,
+                        palette = palette,
                         display = {
                             AppearanceSection(
                                 appearance,

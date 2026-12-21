@@ -1,5 +1,6 @@
 import { useContext, type ComponentProps } from 'react';
 import { OpenThread, ThreadTitles, recommendedOptions } from './hooks';
+import { ChatTextDirection, chatDir } from './chatTypography';
 import { Markdown } from './Markdown';
 import type { NeedsHuman } from './types';
 
@@ -18,6 +19,7 @@ export function DecisionBrief({
 }) {
   const titles = useContext(ThreadTitles);
   const open = useContext(OpenThread);
+  const dir = chatDir(useContext(ChatTextDirection));
   if (!need) return null;
   const priority = need.priority?.toUpperCase();
   const about = need.url.startsWith('thread:') ? need.url.slice('thread:'.length) : undefined;
@@ -40,7 +42,7 @@ export function DecisionBrief({
         )}
       </div>
       {need.context && (
-        <div className="markdown">
+        <div className="markdown" dir={dir}>
           <Markdown text={need.context} cwd={cwd} {...references} openDocument={openDocument} />
         </div>
       )}

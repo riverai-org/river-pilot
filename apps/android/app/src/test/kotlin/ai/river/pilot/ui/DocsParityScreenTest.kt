@@ -8,10 +8,12 @@ import ai.river.pilot.kit.BriefDetail
 import ai.river.pilot.kit.BriefSummary
 import ai.river.pilot.kit.Capabilities
 import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DocRef
 import ai.river.pilot.kit.HostInfo
 import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.MobileDashboard
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlanDetail
 import ai.river.pilot.kit.PlanSummary
@@ -21,6 +23,7 @@ import ai.river.pilot.kit.RelayUpdate
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.toJson
@@ -37,7 +40,9 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import java.io.IOException
@@ -116,7 +121,30 @@ class DocsParityScreenTest {
                             emptyList(),
                             listOf(QueuedMessage("q", "queued", "later", "queued")),
                             emptyMap(),
-                            capabilities = Capabilities(documents = true, buildPlan = true),
+                            capabilities =
+                                Capabilities(documents = true, buildPlan = true, dashboard = true),
+                        )
+                        .toJson()
+                }
+                "dashboard" -> {
+                    val number = if (host == "a") 1 else 2
+                    val pr =
+                        DashboardPR(
+                            "change-$host",
+                            "https://github.com/team/project/pull/$number",
+                            number,
+                            "idle",
+                            threadTitle = "Review",
+                            title = "Change $host",
+                            state = "open",
+                            autoMerge = false,
+                        )
+                    MobileDashboard(
+                            listOf(pr),
+                            emptyList(),
+                            totalPRs = 1,
+                            moreHistory = false,
+                            truncated = false,
                         )
                         .toJson()
                 }
@@ -166,7 +194,12 @@ class DocsParityScreenTest {
         }
     }
 
-    private fun start(scoped: String? = null, plan: String? = null, tab: AppTab = AppTab.Docs) {
+    private fun start(
+        scoped: String? = null,
+        plan: String? = null,
+        tab: AppTab = AppTab.Docs,
+        selected: String = ThreadGrouping.ALL_HOSTS,
+    ) {
         val app = RuntimeEnvironment.getApplication() as Application
         PairingPreferences(app)
             .saveAll(
@@ -186,7 +219,7 @@ class DocsParityScreenTest {
                 }
             )
         model = AppModel(app, relayClient = relay, routes = { error("No live routes") })
-        model.chooseOrderingHost("a")
+        model.chooseOrderingHost(selected)
         model.select(tab)
         if (plan != null) model.openPlan("a", plan)
         compose.runOnUiThread { model.store.start() }
@@ -210,25 +243,56 @@ class DocsParityScreenTest {
     }
 
     @Test
-    fun computerPickerStaysOnTheLeftAndKeepsEachTabsSelection() {
-        start()
+    fun oneComputerSelectionScopesEveryTabAndSettings() {
+        start(selected = "a")
         waitFor("plan-pa")
+        val picker = compose.onNodeWithTag("sidebar-host")
         val left = compose.onNodeWithTag("settings").fetchSemanticsNode().boundsInRoot.left
-        for (tab in listOf(AppTab.Docs, AppTab.PullRequests, AppTab.Search)) {
+        fun visit(tab: AppTab, name: String) {
             compose.onNodeWithTag("tab-${tab.name}").performClick()
             val status = compose.onNodeWithTag("settings").fetchSemanticsNode().boundsInRoot
             assertEquals(left, status.left)
-            val picker = compose.onNodeWithTag("sidebar-host").assertTextContains("All computers")
+            picker.assertTextContains(name)
             assertTrue(status.right <= picker.fetchSemanticsNode().boundsInRoot.left)
-            picker.performClick()
-            compose.onNodeWithTag("sidebar-host-b").performClick()
-            picker.assertTextContains("Laptop")
         }
-        compose.onNodeWithTag("tab-Threads").performClick()
-        compose.onNodeWithTag("sidebar-host").assertTextContains("Desk")
-        compose.onNodeWithTag("tab-Docs").performClick()
-        compose.onNodeWithTag("sidebar-host").assertTextContains("Laptop")
+        picker.assertTextContains("Desk")
+        compose.onNodeWithTag("plan-pb").assertDoesNotExist()
+        visit(AppTab.PullRequests, "Desk")
+        waitFor("pr-change-a")
+        compose.onNodeWithTag("pr-change-b").assertDoesNotExist()
+        picker.performClick()
+        compose.onNodeWithTag("sidebar-host-b").performClick()
+        waitFor("pr-change-b")
+        compose.onNodeWithTag("pr-change-a").assertDoesNotExist()
+        visit(AppTab.Search, "Laptop")
+        compose.onNodeWithTag("search-field").performTextReplacement("Change")
+        waitFor("pr-change-b")
+        compose.onNodeWithTag("pr-change-a").assertDoesNotExist()
+        visit(AppTab.Threads, "Laptop")
+        visit(AppTab.Docs, "Laptop")
+        waitFor("plan-pb")
         compose.onNodeWithTag("plan-pa").assertDoesNotExist()
+        compose.onNodeWithTag("settings").performClick()
+        compose.onNodeWithTag("settings-computers").assertTextContains("Laptop").performClick()
+        compose.onNodeWithTag("settings-computer-a").performClick()
+        repeat(2) { compose.onNodeWithTag("settings-back").performClick() }
+        waitFor("plan-pa")
+        visit(AppTab.PullRequests, "Desk")
+        waitFor("pr-change-a")
+        visit(AppTab.Search, "Desk")
+        compose.onNodeWithTag("search-field").assertTextContains("Change")
+        waitFor("pr-change-a")
+        compose.onNodeWithTag("pr-change-b").assertDoesNotExist()
+        visit(AppTab.Threads, "Desk")
+        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithTag("sidebar-computers").performScrollTo().performClick()
+        compose.onNodeWithTag("sidebar-host-all").performClick()
+        visit(AppTab.Docs, "All computers")
+        waitFor("plan-pa")
+        waitFor("plan-pb")
+        visit(AppTab.PullRequests, "All computers")
+        waitFor("pr-change-a")
+        waitFor("pr-change-b")
     }
 
     @Test
@@ -259,12 +323,12 @@ class DocsParityScreenTest {
         compose.onNodeWithTag("sidebar-host").performClick()
         compose.onNodeWithTag("sidebar-host-all").performClick()
         compose.onNodeWithTag("plan-pa").assertIsDisplayed()
-        assertEquals("a", model.orderingHost)
+        assertEquals(ThreadGrouping.ALL_HOSTS, model.orderingHost)
     }
 
     @Test
     fun chatScopeNeverAsksTheOtherComputer() {
-        start(scoped = "b")
+        start(scoped = "b", selected = "a")
         waitFor("plan-pb")
         compose.onNodeWithTag("sidebar-host").assertDoesNotExist()
         compose.onNodeWithTag("docs-briefs").performClick()
@@ -377,6 +441,10 @@ class DocsParityScreenTest {
         compose.onNodeWithTag("brief-actions-a|ra").performClick()
         compose.onNodeWithText("Archive").performClick()
         compose.onNodeWithTag("brief-ra").assertDoesNotExist()
+        compose.runOnIdle { model.chooseOrderingHost("a") }
+        compose.onNodeWithTag("docs-unread", useUnmergedTree = true).assertDoesNotExist()
+        compose.runOnIdle { model.chooseOrderingHost(ThreadGrouping.ALL_HOSTS) }
+        compose.onNodeWithTag("docs-unread", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("brief-filter-Archived").assertTextContains("Archived 1")
         relay.failRead = true
         compose.onNodeWithTag("brief-rb").performClick()

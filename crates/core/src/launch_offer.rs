@@ -16,36 +16,34 @@ use tracing::debug;
 /// How long the window waits on the service before it shows no offer.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What `provider_offer` answers for the preset `id`: `{"shown": bool}`.
+/// Older windows read only `shown`. New ones also show the advertised models.
 pub async fn answer(id: &str) -> Result<Value> {
     let preset = crate::provider::presets()
         .iter()
         .find(|preset| preset.id == id)
         .with_context(|| format!("No preset {id:?}"))?;
-    let shown = match preset.offer.as_ref() {
-        None => false,
-        Some(offer) if offer.url.is_empty() => true,
-        Some(offer) => shown_at(&offer.url).await,
-    };
-    Ok(json!({ "shown": shown }))
+    Ok(match preset.offer.as_ref() {
+        None => json!({"shown": false}),
+        Some(offer) if offer.url.is_empty() => json!({"shown": true}),
+        Some(offer) => answer_at(&offer.url).await,
+    })
 }
 
-/// Whether the service at `url` says its offer shows now.
-pub(crate) async fn shown_at(url: &str) -> bool {
-    shown_at_with_ua(url, crate::provider::is_preset_service_url(url)).await
+pub(crate) async fn answer_at(url: &str) -> Value {
+    answer_at_with_ua(url, crate::provider::is_preset_service_url(url)).await
 }
 
-pub(crate) async fn shown_at_with_ua(url: &str, send_client_ua: bool) -> bool {
+pub(crate) async fn answer_at_with_ua(url: &str, send_client_ua: bool) -> Value {
     match ask(url, send_client_ua).await {
-        Ok(shown) => shown,
+        Ok(answer) => answer,
         Err(error) => {
             debug!(url, error = %format!("{error:#}"), "the launch offer's service did not say");
-            false
+            json!({"shown": false})
         }
     }
 }
 
-async fn ask(url: &str, send_client_ua: bool) -> Result<bool> {
+async fn ask(url: &str, send_client_ua: bool) -> Result<Value> {
     let mut builder = rustls_provider::http_client()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -64,15 +62,27 @@ async fn ask(url: &str, send_client_ua: bool) -> Result<bool> {
         response.status()
     );
     let text = response.text().await.context("Read the offer")?;
-    Ok(shows(&text))
+    Ok(parse(&text))
 }
 
-/// Whether an answer says the offer shows: an object under `offer` with a
-/// title to show.
-pub(crate) fn shows(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|answer| {
-        answer["offer"]["title"]
-            .as_str()
-            .is_some_and(|title| !title.trim().is_empty())
-    })
+/// A title still suffices when the service doesn't list models. Keep the
+/// preset's own copy and branding; only the model ids come from the service.
+pub(crate) fn parse(text: &str) -> Value {
+    let answer = serde_json::from_str::<Value>(text).unwrap_or_default();
+    let offer = &answer["offer"];
+    if offer["title"]
+        .as_str()
+        .is_none_or(|title| title.trim().is_empty())
+    {
+        return json!({"shown": false});
+    }
+    let models: Vec<_> = offer["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    json!({"shown": true, "models": models})
 }

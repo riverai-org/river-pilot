@@ -1987,6 +1987,78 @@ nav {
   overflow-wrap: anywhere;
   font-size: var(--font-reading);
 }
+/* Chat text direction belongs to prose and editable inputs, never application chrome. */
+.markdown[dir='rtl'],
+.markdown[dir='auto'],
+.user-text[dir='rtl'],
+.user-text[dir='auto'],
+.after-turn-text[dir='rtl'],
+.after-turn-text[dir='auto'],
+.answer-value[dir='rtl'],
+.answer-value[dir='auto'],
+.question-answered-value[dir='rtl'],
+.question-answered-value[dir='auto'],
+.plan-task > span[dir='rtl'],
+.plan-task > span[dir='auto'] {
+  text-align: start;
+}
+/* A bidi isolate keeps embedded links, code, math, and technical runs with their own run. */
+.markdown[dir]
+  :is(
+    a,
+    code,
+    pre,
+    kbd,
+    samp,
+    var,
+    .file-reference,
+    .markdown-math,
+    .markdown-math-block,
+    .markdown-table-block
+  ) {
+  unicode-bidi: isolate;
+}
+.markdown[dir]
+  :is(
+    code,
+    pre,
+    kbd,
+    samp,
+    var,
+    .file-reference,
+    .pr-reference,
+    .commit-link,
+    .markdown-math,
+    .markdown-math-block,
+    .markdown-table-block,
+    .markdown-image-gallery
+  ) {
+  direction: ltr;
+}
+.markdown[dir] :is(code, pre) {
+  text-align: left;
+}
+.markdown[dir] :is(th, td) {
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+.mention-input > textarea[dir],
+.mention-overlay[dir],
+.new-thread-bar textarea[dir],
+.question-reply textarea[dir] {
+  text-align: start;
+}
+/* Match textarea's per-paragraph dir="auto" bidi algorithm in the backdrop overlay so chips stay aligned. */
+.mention-input > textarea[dir='auto'],
+.mention-overlay[dir='auto'],
+.answer-value[dir='auto'],
+.question-answered-value[dir='auto'] {
+  unicode-bidi: plaintext;
+}
+/* Action buttons inside prose blocks stay LTR with window chrome. */
+.markdown[dir] :is(button, input) {
+  direction: ltr;
+}
 .markdown h1 {
   font-size: 24px;
   line-height: 1.35;
@@ -2170,9 +2242,9 @@ code.markdown-math-block {
   border-radius: 4px;
 }
 .markdown blockquote {
-  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, var(--border));
-  padding-left: 14px;
-  margin-left: 0;
+  border-inline-start: 2px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  padding-inline-start: 14px;
+  margin-inline-start: 0;
   color: var(--muted);
 }
 .markdown-table-block {
@@ -2376,14 +2448,18 @@ code.markdown-math-block {
   display: flex;
   justify-content: center;
   width: var(--transcript-width, 100%);
-  /* Back to the transcript's left edge: the space beside the centered floor,
-     plus the reply's indent. */
+  /* Back to the transcript's edges: the space beside the centered floor,
+     plus the reply's indent on the left. Setting both sides keeps wide tables
+     centered whether the enclosing markdown block is LTR or RTL. */
   margin-left: calc(
     -1 *
       (
         max(0px, (var(--transcript-width, var(--column-width)) - var(--column-width)) / 2) +
           var(--assistant-indent)
       )
+  );
+  margin-right: calc(
+    -1 * max(0px, (var(--transcript-width, var(--column-width)) - var(--column-width)) / 2)
   );
 }
 /* Centered with the table, the reply's indent puts the table's center on the
@@ -7546,7 +7622,11 @@ body,
 }
 .model-palette .palette-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 400px;
+  grid-template-columns: minmax(0, 1fr) min(400px, 53%);
+}
+.model-palette li:has(.model-free) strong {
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 .model-palette .palette-body ul[role='listbox'] {
   height: min(420px, 55vh);
@@ -7580,7 +7660,7 @@ body,
     height: min(200px, 28vh);
   }
   .model-palette .palette-side {
-    max-height: min(260px, 38vh);
+    max-height: clamp(200px, 100vh - 360px, 440px);
     border-left: 0;
     border-top: 1px solid var(--border);
   }
@@ -7802,10 +7882,12 @@ body,
 .palette li.unserved {
   cursor: default;
 }
-.palette li.unserved strong,
 /* A model a sign-in's offer is for: free while its account shares (`ModelSharingAsk`). */
 .palette .model-free {
-  margin-left: 8px;
+  flex: none;
+}
+.palette li.unserved strong,
+.palette .model-free {
   padding: 1px 8px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -12350,14 +12432,17 @@ button.attachment-file:hover .attachment-file-footer {
   background: color-mix(in srgb, var(--text) 7%, transparent);
   box-shadow: 0 0 0 1px var(--border);
 }
-/* A picture's thumbnail, over the room its chip's text leaves ahead of its name. */
+/* A picture's thumbnail, centered over the exact figure-space slot chipText leaves ahead of its name. */
+.composer-chip-thumbnail-slot {
+  position: relative;
+}
 .composer-chip-thumbnail {
   position: absolute;
   top: 50%;
-  left: 0.3em;
+  left: 50%;
   width: 1.05em;
   height: 1.05em;
-  transform: translateY(-50%);
+  transform: translate(-50%, -50%);
   border-radius: 3px;
   object-fit: cover;
 }

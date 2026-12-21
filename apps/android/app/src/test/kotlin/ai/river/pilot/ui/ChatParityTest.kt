@@ -172,6 +172,29 @@ class ChatParityTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun runningBetweenStepsShowsActivityInTheHeaderWithoutAnotherChatRow() {
+        connect()
+        val idle =
+            checkNotNull(model.store.host(host.id)?.snapshot).threads.single {
+                it.status == ThreadStatus.Idle
+            }
+        val key = open(idle.id)
+        host.publishStatus(key.thread, ThreadStatus.Running)
+        host.publishItem(key.thread, "prompt", "user", "Run a sample", 100)
+        settled { model.store.transcript(key).items.lastOrNull()?.id == "prompt" }
+        compose
+            .onNodeWithTag("thread-heading")
+            .assertIsDisplayed()
+            .assertTextContains("Working", substring = true)
+        compose.onNodeWithTag("stop").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("Run a sample").assertIsDisplayed()
+        compose.onNodeWithText("Working…").assertDoesNotExist()
+        host.publishItem(key.thread, "reply", "assistant", "Sample ready", 101)
+        waitFor("assistant-reply")
+        compose.onNodeWithTag("assistant-reply").assertIsDisplayed()
+    }
+
+    @Test
     fun collapsedWorkNamesOnlyTheRunningActivityAndKeepsDurationAndCount() {
         connect()
         val key = open(host.runningThread)

@@ -35,7 +35,7 @@ import { isVideoSource } from './attachmentPreviews';
 import { Lightbox } from './Lightbox';
 import { VideoPreview } from './VideoPreview';
 import { copyRichSelection } from './richCopy';
-import { ChatFontSize } from './chatTypography';
+import { ChatFontSize, ChatTextDirection, firstStrongDirection } from './chatTypography';
 import { MermaidDiagram } from './MermaidDiagram';
 import { fencedSource, Tex } from './MarkdownMath';
 import { streamingMarkdown } from './streamingMarkdown';
@@ -48,7 +48,7 @@ import { localTimeTooltip, remarkLocalTimes, writtenInstant } from './localTimes
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown';
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime';
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime';
-import type { Root } from 'hast';
+import type { Element, ElementContent, Root } from 'hast';
 import type { PluggableList } from 'unified';
 import { markdownPlugins, markdownUrl } from './markdownTree';
 import {
@@ -84,12 +84,12 @@ import {
   type MachineFileRequest,
 } from './workspace';
 
-function renderTree(tree: Root) {
+function renderTree(tree: Root, componentMap: Components = components) {
   return toJsxRuntime(tree, {
     Fragment,
     jsx,
     jsxs,
-    components,
+    components: componentMap,
     passKeys: true,
     passNode: true,
   });
@@ -116,6 +116,8 @@ const MarkdownContext = createContext<{
   chat?: boolean;
   /** Whether the text is still streaming, so speculative network lookups wait until it settles. */
   streaming?: boolean;
+  /** Whether chat direction is non-LTR (`auto` or `rtl`), requiring explicit bidi isolation on technical runs. */
+  bidi?: boolean;
 }>({
   written: 0,
   host: null,
@@ -165,8 +167,11 @@ export const Markdown = memo(function Markdown({
   const surfaceHost = useContext(FileHost);
   const surfaceThread = useContext(FileThread);
   const chat = useContext(ChatMarkdown);
+  const direction = useContext(ChatTextDirection);
   const openers = useLinkOpeners(openDocument);
   const activeThread = threadId ?? surfaceThread;
+  const activeComponents = direction === 'auto' ? autoComponents : components;
+  const bidi = direction !== 'ltr';
 
   // Keep the same renderer through completion, including the last selected text.
   const [incremental] = useState(streaming);
@@ -176,16 +181,21 @@ export const Markdown = memo(function Markdown({
     if (repoUrl) plugins.push([remarkPrLinks, { repoUrl, repositories, prs, listed }]);
     // Local times split text nodes, so they follow the plugins that read source positions.
     plugins.push(remarkPlanIds, remarkLocalTimes);
-    if (incremental) return streamingMarkdown(plugins, !!repoUrl, renderTree);
+    if (incremental)
+      return streamingMarkdown(plugins, !!repoUrl, (root) => renderTree(root, activeComponents));
     return (source: string) => (
-      <ReactMarkdown remarkPlugins={plugins} urlTransform={markdownUrl} components={components}>
+      <ReactMarkdown
+        remarkPlugins={plugins}
+        urlTransform={markdownUrl}
+        components={activeComponents}
+      >
         {source}
       </ReactMarkdown>
     );
-  }, [incremental, breaks, repoUrl, repositories, prs, listed]);
+  }, [incremental, breaks, repoUrl, repositories, prs, listed, activeComponents]);
   const content = useMemo(
-    () => (tree && !repoUrl ? renderTree(tree) : render(text)),
-    [text, tree, repoUrl, render],
+    () => (tree && !repoUrl ? renderTree(tree, activeComponents) : render(text)),
+    [text, tree, repoUrl, render, activeComponents],
   );
   const [shown] = useState(Date.now);
   const writtenAt = Date.parse(at ?? '');
@@ -204,8 +214,9 @@ export const Markdown = memo(function Markdown({
       },
       chat,
       streaming,
+      bidi,
     }),
-    [cwd, writtenAt, shown, host, surfaceHost, activeThread, openers, chat, streaming],
+    [cwd, writtenAt, shown, host, surfaceHost, activeThread, openers, chat, streaming, bidi],
   );
   return (
     <MarkdownContext.Provider value={context}>
@@ -216,7 +227,8 @@ export const Markdown = memo(function Markdown({
 
 function MarkdownCode({ children, className, node }: ComponentProps<'code'> & ExtraProps) {
   const insideLink = useContext(InsideLink);
-  const { cwd, host } = useContext(MarkdownContext);
+  const { cwd, host, bidi } = useContext(MarkdownContext);
+  const ltr = bidi ? 'ltr' : undefined;
   const text = String(children);
   const inline =
     !className && node?.position?.start.line === node?.position?.end.line && !text.includes('\n');
@@ -234,15 +246,22 @@ function MarkdownCode({ children, className, node }: ComponentProps<'code'> & Ex
   if (language === 'math')
     return <Tex tex={text} display={/\bmath-display\b/.test(className ?? '')} />;
   if (language) return <HighlightedCode text={text} language={language} className={className} />;
-  if (insideLink || !inline) return <code className={className}>{children}</code>;
+  if (insideLink || !inline)
+    return (
+      <code dir={ltr} className={className}>
+        {children}
+      </code>
+    );
 
   const matched = resolveInlineFileReference(text, basenames);
   return matched ? (
     <PathChip href={matched.href} visibleText={text}>
-      <code>{children}</code>
+      <code dir={ltr}>{children}</code>
     </PathChip>
   ) : (
-    <code className={className}>{children}</code>
+    <code dir={ltr} className={className}>
+      {children}
+    </code>
   );
 }
 
@@ -310,10 +329,13 @@ const HighlightedCode = memo(function HighlightedCode({
       active = false;
     };
   }, [text, language]);
+  const { bidi } = useContext(MarkdownContext);
   const current = result?.text === text && result.language === language ? result : undefined;
   return (
     <>
-      <code className={className}>{current?.content ?? text}</code>
+      <code dir={bidi ? 'ltr' : undefined} className={className}>
+        {current?.content ?? text}
+      </code>
       {current?.error && <span role="alert">{current.error}</span>}
     </>
   );
@@ -407,7 +429,6 @@ function MarkdownLink({ href, children, node }: ComponentProps<'a'> & ExtraProps
       <WebLink
         href={href}
         visible={visible}
-        isPullRequest={!!pullRequest}
         isHttp={classified.kind === 'web'}
         url={
           classified.kind === 'web' || classified.kind === 'contact' ? classified.url : (href ?? '')
@@ -430,13 +451,12 @@ function WebLink({
 }: {
   href?: string;
   visible: string;
-  isPullRequest: boolean;
   isHttp: boolean;
   url: string;
   kind: ReturnType<typeof classifyLink>['kind'];
   children?: ReactNode;
 }) {
-  const { open, thread } = useContext(MarkdownContext);
+  const { open, thread, bidi } = useContext(MarkdownContext);
   const anchorRef = useRef<HTMLAnchorElement>(null);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
 
@@ -472,6 +492,7 @@ function WebLink({
     <>
       <a
         ref={anchorRef}
+        dir={bidi ? 'auto' : undefined}
         href={href}
         draggable={false}
         className={className}
@@ -528,7 +549,7 @@ function CommitLink({
   enabled: boolean;
   children?: ReactNode;
 }) {
-  const { open, thread } = useContext(MarkdownContext);
+  const { open, thread, bidi } = useContext(MarkdownContext);
   const anchorRef = useRef<HTMLAnchorElement>(null);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
   const commit = useCommit(href, enabled, fallbacks);
@@ -538,6 +559,7 @@ function CommitLink({
     <>
       <a
         ref={anchorRef}
+        dir={bidi ? 'ltr' : undefined}
         href={url}
         draggable={false}
         className="commit-link"
@@ -651,10 +673,10 @@ function PathChip({
   children?: ReactNode;
 }) {
   const files = useContext(Files);
-  const { cwd, host } = useContext(MarkdownContext);
+  const { cwd, host, bidi } = useContext(MarkdownContext);
   if (!files.local)
     return (
-      <span className="file-reference" title={href}>
+      <span dir={bidi ? 'ltr' : undefined} className="file-reference" title={href}>
         {children}
       </span>
     );
@@ -723,7 +745,7 @@ function LocalPathChip({
   visibleText?: string;
   children?: ReactNode;
 }) {
-  const { cwd, host, thread, open } = useContext(MarkdownContext);
+  const { cwd, host, thread, open, bidi } = useContext(MarkdownContext);
   const capabilities = useContext(DaemonCapabilities);
   const anchor = useRef<HTMLAnchorElement>(null);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
@@ -971,6 +993,7 @@ function LocalPathChip({
     <>
       <a
         ref={anchor}
+        dir={bidi ? 'ltr' : undefined}
         href={href}
         draggable={false}
         className="file-reference"
@@ -1179,6 +1202,60 @@ function MarkdownImage({ src, alt }: ComponentProps<'img'>) {
   );
 }
 
+const SKIPPED_BIDI_TAGS = new Set([
+  'a',
+  'code',
+  'pre',
+  'table',
+  'kbd',
+  'samp',
+  'var',
+  'script',
+  'style',
+]);
+
+function firstStrongInHast(
+  node: Element | ElementContent,
+  skipTechnical: boolean,
+): 'ltr' | 'rtl' | undefined {
+  if (node.type === 'text') return firstStrongDirection(node.value);
+  if (node.type !== 'element') return undefined;
+  if (skipTechnical && SKIPPED_BIDI_TAGS.has(node.tagName)) return undefined;
+  for (const child of node.children) {
+    const dir = firstStrongInHast(child, skipTechnical);
+    if (dir) return dir;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a Markdown block's direction from its HAST prose rather than emitting
+ * nested `dir="auto"`. HTML specifies that `dir="auto"` skips descendants with
+ * their own `dir`, which would make RTL blockquotes, loose lists, and link-only
+ * paragraphs fall back to LTR.
+ */
+function detectNodeDirection(node: Element | undefined): 'ltr' | 'rtl' {
+  if (!node) return 'ltr';
+  return firstStrongInHast(node, true) ?? firstStrongInHast(node, false) ?? 'ltr';
+}
+
+function makeAutoBlock<
+  Tag extends 'p' | 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6' | 'blockquote' | 'ul' | 'ol',
+>(Tag: Tag) {
+  return function AutoBlock(props: ComponentProps<Tag> & ExtraProps) {
+    const domProps = { ...props };
+    const node = domProps.node;
+    delete domProps.node;
+    const isGallery =
+      Tag === 'p' &&
+      typeof domProps.className === 'string' &&
+      domProps.className.includes('markdown-image-gallery');
+    const dir = domProps.dir ?? (isGallery ? 'ltr' : detectNodeDirection(node));
+    const Element = Tag as 'p';
+    return <Element {...(domProps as ComponentProps<'p'>)} dir={dir} />;
+  };
+}
+
 const components: Components = {
   code: MarkdownCode,
   pre: CodeBlock,
@@ -1190,16 +1267,40 @@ const components: Components = {
   input: TaskMark,
 };
 
+const autoComponents: Components = {
+  ...components,
+  p: makeAutoBlock('p'),
+  h1: makeAutoBlock('h1'),
+  h2: makeAutoBlock('h2'),
+  h3: makeAutoBlock('h3'),
+  h4: makeAutoBlock('h4'),
+  h5: makeAutoBlock('h5'),
+  h6: makeAutoBlock('h6'),
+  blockquote: makeAutoBlock('blockquote'),
+  ul: makeAutoBlock('ul'),
+  ol: makeAutoBlock('ol'),
+};
+
 function MarkdownListItem({
   children,
   className,
   id,
   value,
+  dir,
+  node,
   'data-state': dataState,
   'data-next': dataNext,
-}: ComponentProps<'li'> & { 'data-state'?: string; 'data-next'?: string }) {
+}: ComponentProps<'li'> & ExtraProps & { 'data-state'?: string; 'data-next'?: string }) {
+  const direction = useContext(ChatTextDirection);
   const item = (
-    <li className={className} id={id} value={value} data-state={dataState} data-next={dataNext}>
+    <li
+      className={className}
+      id={id}
+      value={value}
+      dir={dir ?? (direction === 'auto' ? detectNodeDirection(node) : undefined)}
+      data-state={dataState}
+      data-next={dataNext}
+    >
       {children}
     </li>
   );
@@ -1251,6 +1352,7 @@ function FileIcon() {
 
 function MarkdownTable({ children }: { children?: ReactNode }) {
   const fontSize = useContext(ChatFontSize);
+  const { bidi } = useContext(MarkdownContext);
   const region = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -1283,7 +1385,10 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
     };
   }, []);
   return (
-    <div className={`markdown-table-block${overflowing ? ' is-overflowing' : ''}`}>
+    <div
+      dir={bidi ? 'ltr' : undefined}
+      className={`markdown-table-block${overflowing ? ' is-overflowing' : ''}`}
+    >
       {/* The table and its tools, placed together where chat lets tables leave the text column. */}
       <div className="markdown-table-frame" data-scroll-right={canScrollRight ? '' : undefined}>
         {(overflowing || !cut) && (
@@ -1413,6 +1518,7 @@ function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const cut = useContext(CutText);
+  const { bidi } = useContext(MarkdownContext);
   useEffect(() => () => clearTimeout(reset.current), []);
   useLayoutEffect(() => {
     if (cut || !block.current) return;
@@ -1436,7 +1542,7 @@ function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
   }
 
   return (
-    <div className="markdown-code-block" ref={block}>
+    <div dir={bidi ? 'ltr' : undefined} className="markdown-code-block" ref={block}>
       {diagram !== undefined ? (
         <MermaidDiagram text={diagram} />
       ) : math !== undefined ? (

@@ -19,6 +19,7 @@ import {
   shouldIgnoreLinkClick,
 } from './linkActions';
 import { KeyConfig } from './keys';
+import { ChatTextDirection } from './chatTypography';
 import { LinkContextMenu } from './LinkContextMenu';
 import { ExternalBrowserIcon } from './LinkHoverBar';
 import { placeAbove } from './placement';
@@ -129,10 +130,12 @@ export function PrLink({
     settle();
   };
   const status = preview.pr && observedStatus(preview);
+  const direction = useContext(ChatTextDirection);
   return (
     <>
       <a
         ref={anchor}
+        dir={direction !== 'ltr' ? 'ltr' : undefined}
         href={href}
         draggable={false}
         className="pr-reference"

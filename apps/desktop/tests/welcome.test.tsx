@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { SetupBack } from '../src/FirstRun';
+import { SetupPresets } from '../src/HowItWorks';
 import { DaemonCapabilities } from '../src/hooks';
 import { Welcome, checkConnection, firstRunPatch } from '../src/Welcome';
 import { resetLaunchOffersForTest } from '../src/launchOffer';
@@ -125,18 +126,20 @@ async function render() {
   await act(async () =>
     root.render(
       <DaemonCapabilities value={capabilities}>
-        <SetupBack value={(way) => (wayBack = way)}>
-          <Welcome
-            config={props.config}
-            presets={props.presets}
-            addProvider={props.addProvider}
-            providers={props.providers}
-            setUp={props.setUp}
-            startFirstThread={props.startFirstThread}
-            dismiss={props.dismiss}
-            back={back}
-          />
-        </SetupBack>
+        <SetupPresets value={props.presets}>
+          <SetupBack value={(way) => (wayBack = way)}>
+            <Welcome
+              config={props.config}
+              presets={props.presets}
+              addProvider={props.addProvider}
+              providers={props.providers}
+              setUp={props.setUp}
+              startFirstThread={props.startFirstThread}
+              dismiss={props.dismiss}
+              back={back}
+            />
+          </SetupBack>
+        </SetupPresets>
       </DaemonCapabilities>,
     ),
   );
@@ -266,6 +269,52 @@ describe('first-run welcome', () => {
       'Use Hosted to connect to open models, or use your own providers.',
     );
   });
+
+  it.each([
+    { models: ['a/one', 'b/two', 'a/one'], names: ['one', 'two'] },
+    { models: ['a/one', 'b/one'], names: ['a/one', 'b/one'] },
+  ])('shows distinct model names for $models in the offer', async ({ models, names }) => {
+    const offer = {
+      badge: 'Launch offer',
+      title: 'Free access',
+      text: 'Sign up.',
+      url: 'https://auth.example/offer',
+    };
+    props.presets = [keyed, { ...hosted, offer }];
+    native.offer = async () => ({ shown: true, models });
+    await render();
+    const pills = container.querySelectorAll('.setup-offer-models li[data-free]');
+    expect([...pills].map((pill) => pill.firstChild?.textContent)).toEqual(names);
+  });
+
+  it.each([
+    { models: ['a/x', 'b/y'], title: 'Free One', subline: '+ Two', pills: ['One', 'Two'] },
+    { models: ['a/x', 'c/other'], title: 'Free One', pills: ['One', 'other'] },
+    { models: ['b/y'], title: 'Free access', pills: ['Two'] },
+    { models: undefined, title: 'Free access', pills: [] },
+  ])(
+    'features only models in the live offer: $models',
+    async ({ models, title, subline, pills }) => {
+      const offer = {
+        badge: 'Launch offer',
+        title: 'Free access',
+        text: 'Sign up.',
+        url: 'https://auth.example/offer',
+        modelNames: [
+          { id: 'a/x', name: 'One' },
+          { id: 'b/y', name: 'Two' },
+        ],
+      };
+      props.presets = [keyed, { ...hosted, offer }];
+      native.offer = async () => ({ shown: true, models });
+      await render();
+      expect(container.querySelector('.setup-offer-title')?.textContent).toBe(title);
+      expect(container.querySelector('.how-promo-headline')?.textContent).toBe(title);
+      expect(container.querySelector('.how-promo-subline')?.textContent).toBe(subline);
+      const free = container.querySelectorAll('.setup-offer-models li[data-free]');
+      expect([...free].map((pill) => pill.firstChild?.textContent)).toEqual(pills);
+    },
+  );
 
   it('keeps the sign-in in its own card, without the offer, while the offer is off', async () => {
     const offer = {

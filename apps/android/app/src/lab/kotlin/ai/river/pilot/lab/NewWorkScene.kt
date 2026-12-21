@@ -43,6 +43,7 @@ internal fun newWorkReady(id: String): String =
         "review-action" -> "need-budget"
         "inbox-empty" -> "inbox-empty"
         "inbox-dismissed" -> "restore-need-budget"
+        "inbox-dismissed-collapsed" -> "needs-dismissed"
         "review" -> "option-Step 48,000"
         "approval" -> "approval-computer-report-approval"
         "review-pr" -> "merge-need-merge"
@@ -75,6 +76,7 @@ internal fun NewWorkScene(id: String) {
         "inbox",
         "inbox-empty",
         "inbox-dismissed",
+        "inbox-dismissed-collapsed",
         "filter-questions",
         "filter-approvals",
         "filter-pullRequests",
@@ -229,13 +231,17 @@ private fun InboxScene(id: String, example: InboxExample) {
         mutableStateOf(
             when (id) {
                 "inbox-empty" -> example.allIds
-                "inbox-dismissed" -> example.allIds - "budget"
+                "inbox-dismissed",
+                "inbox-dismissed-collapsed" -> setOf("report-approval")
                 else -> emptySet()
             }
         )
     }
     var dismissed by remember {
-        mutableStateOf(if (id == "inbox-dismissed") setOf("budget") else emptySet())
+        mutableStateOf(
+            if (id == "inbox-dismissed" || id == "inbox-dismissed-collapsed") setOf("budget")
+            else emptySet()
+        )
     }
     val host = remember(example, done) { example.host(done) }
     val needs = remember(example, done, dismissed) { example.needs(done, dismissed) }

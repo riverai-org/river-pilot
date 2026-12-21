@@ -94,6 +94,12 @@ class SettingsOverviewTest : RiverPilotJourneyBase() {
         backOnTheSheet()
         summary.assertTextContains("Ada's MacBook Pro")
         sync.performScrollTo().assertIsDisplayed()
+        summary.performScrollTo().performClick()
+        compose.onNodeWithTag("settings-computer-all").performClick()
+        backOnTheSheet()
+        summary.assertTextContains(connected)
+        sync.assertDoesNotExist()
+        assertTrue(model.isUnifiedSidebar)
     }
 
     @Test

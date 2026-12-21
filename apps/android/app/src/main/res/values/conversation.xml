@@ -34,7 +34,6 @@
     <string name="conversation_sync_current">Up to date</string>
     <string name="conversation_deleting">Deleting…</string>
     <string name="conversation_finished">Finished</string>
-    <string name="conversation_working">Working…</string>
     <string name="dictation_mic">Dictate a message. Audio stays on this device.</string>
     <string name="dictation_cancel">Cancel dictation</string>
     <string name="dictation_done">Finish dictation</string>
