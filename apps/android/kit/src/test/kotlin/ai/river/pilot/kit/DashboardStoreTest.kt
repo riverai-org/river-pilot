@@ -426,7 +426,9 @@ class DashboardStoreTest {
                         else mini
                     when (frame.getValue("call").jsonPrimitive.content) {
                         "snapshot" -> FakeHost.result(frame, dashboardCapableSnapshot())
-                        "dashboard" -> if (row == null) FakeHost.error(frame, "offline") else FakeHost.result(frame, dashboard(listOf(row)))
+                        "dashboard" ->
+                            if (row == null) FakeHost.error(frame, "offline")
+                            else FakeHost.result(frame, dashboard(listOf(row)))
                         else -> FakeHost.responder()(frame)
                     }
                 },

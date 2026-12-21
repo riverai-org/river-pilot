@@ -100,17 +100,19 @@ class MultiRelayTest {
             stableConnection = 60_000,
         )
 
-    private fun uploadSocket() = ScriptedSocket().apply {
-        responder = { frame ->
-            when (frame.getValue("call").jsonPrimitive.content) {
-                "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
-                "save_attachment" -> null
-                else -> FakeHost.responder()(frame)
+    private fun uploadSocket() =
+        ScriptedSocket().apply {
+            responder = { frame ->
+                when (frame.getValue("call").jsonPrimitive.content) {
+                    "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
+                    "save_attachment" -> null
+                    else -> FakeHost.responder()(frame)
+                }
             }
         }
-    }
 
-    private fun ScriptedSocket.uploads() = calls("save_attachment").map { it.getValue("host").jsonPrimitive.content }
+    private fun ScriptedSocket.uploads() =
+        calls("save_attachment").map { it.getValue("host").jsonPrimitive.content }
 
     private fun ScriptedSocket.confirmUpload() {
         val frame = calls("save_attachment").last()
@@ -119,28 +121,32 @@ class MultiRelayTest {
     }
 
     private suspend fun TestScope.withUploadRoutes(
-        test: suspend (ThreadStore, ScriptedSocket, ScriptedSocket, ScriptedSocket) -> Unit,
+        test: suspend (ThreadStore, ScriptedSocket, ScriptedSocket, ScriptedSocket) -> Unit
     ) {
         val a = uploadSocket()
         val b = uploadSocket()
         val replacement = uploadSocket()
         val socketsA = ArrayDeque(listOf(a, replacement))
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val relay = MultiRelay(
-            url = "wss://river-pilot.invalid/client",
-            initialPairings = listOf(pairingA, pairingB),
-            routes = { address ->
-                object : DirectRoute {
-                    override val hasConnectDeadline = false
-                    override suspend fun admit(
-                        request: RelayRequest,
-                        claim: PairingClaim?,
-                        confirm: (String) -> Unit,
-                    ) = if (address == epA) Admission(socketsA.removeFirst(), pairingA) else Admission(b, pairingB)
-                }
-            },
-            dispatcher = dispatcher,
-        )
+        val relay =
+            MultiRelay(
+                url = "wss://river-pilot.invalid/client",
+                initialPairings = listOf(pairingA, pairingB),
+                routes = { address ->
+                    object : DirectRoute {
+                        override val hasConnectDeadline = false
+
+                        override suspend fun admit(
+                            request: RelayRequest,
+                            claim: PairingClaim?,
+                            confirm: (String) -> Unit,
+                        ) =
+                            if (address == epA) Admission(socketsA.removeFirst(), pairingA)
+                            else Admission(b, pairingB)
+                    }
+                },
+                dispatcher = dispatcher,
+            )
         val store = ThreadStore(relay, backgroundScope, dispatcher, prefetchLimit = 0)
         try {
             store.start()
@@ -156,7 +162,9 @@ class MultiRelayTest {
     @Test
     fun uploadDeadlineReplacesOnlyTheStalledSocketAndItsProxyWaitsForTheNewSnapshot() = runTest {
         withUploadRoutes { store, a, b, replacement ->
-            fun save(host: String) = async { store.saveAttachment(host, host, "text/plain", byteArrayOf(1)) }
+            fun save(host: String) = async {
+                store.saveAttachment(host, host, "text/plain", byteArrayOf(1))
+            }
             val stalled = save("host-a")
             val queued = save("proxy")
             runCurrent()
@@ -183,8 +191,12 @@ class MultiRelayTest {
     @Test
     fun queuedUploadRechecksTheProxyRouteEvenWhenTheOldHubRemainsOpen() = runTest {
         withUploadRoutes { store, a, b, _ ->
-            val direct = async { store.saveAttachment("host-a", "direct", "text/plain", byteArrayOf(1)) }
-            val queued = async { store.saveAttachment("proxy", "linked", "text/plain", byteArrayOf(2)) }
+            val direct = async {
+                store.saveAttachment("host-a", "direct", "text/plain", byteArrayOf(1))
+            }
+            val queued = async {
+                store.saveAttachment("proxy", "linked", "text/plain", byteArrayOf(2))
+            }
             runCurrent()
             assertEquals(listOf("host-a"), a.uploads())
             b.deliver(hostsFrame("host-b" to "Fedora", "proxy" to "Linked"))
@@ -203,7 +215,9 @@ class MultiRelayTest {
     @Test
     fun aRemovalFollowedImmediatelyByAnUploadAckCannotBeatTheRouteCollector() = runTest {
         withUploadRoutes { store, a, b, _ ->
-            val saved = async { runCatching { store.saveAttachment("proxy", "file", "text/plain", byteArrayOf(1)) } }
+            val saved = async {
+                runCatching { store.saveAttachment("proxy", "file", "text/plain", byteArrayOf(1)) }
+            }
             runCurrent()
             a.deliver(hostsFrame("host-a" to "MacBook"))
             a.confirmUpload()
@@ -217,11 +231,17 @@ class MultiRelayTest {
     @Test
     fun anAwayProxyCannotReviveAnAdmittedUploadOrReleaseItsSlotBeforeTheAck() = runTest {
         withUploadRoutes { store, a, _, _ ->
-            val saved = async { runCatching { store.saveAttachment("proxy", "file", "text/plain", byteArrayOf(1)) } }
-            val queued = async { store.saveAttachment("host-a", "next", "text/plain", byteArrayOf(2)) }
+            val saved = async {
+                runCatching { store.saveAttachment("proxy", "file", "text/plain", byteArrayOf(1)) }
+            }
+            val queued = async {
+                store.saveAttachment("host-a", "next", "text/plain", byteArrayOf(2))
+            }
             runCurrent()
-            a.deliver("""{"type":"hosts","hosts":[{"id":"host-a","name":"MacBook","protocol":1,"version":"1.0"},
-                {"id":"proxy","name":"Linked","protocol":1,"version":"1.0","online":false}]}""")
+            a.deliver(
+                """{"type":"hosts","hosts":[{"id":"host-a","name":"MacBook","protocol":1,"version":"1.0"},
+                {"id":"proxy","name":"Linked","protocol":1,"version":"1.0","online":false}]}"""
+            )
             a.deliver(hostsFrame("host-a" to "MacBook", "proxy" to "Linked"))
             runCurrent()
             assertTrue(saved.isActive)
@@ -238,7 +258,11 @@ class MultiRelayTest {
     @Test
     fun aLateAnswerFromTheFormerProxyCannotAttachAPathOrReplayTheUpload() = runTest {
         withUploadRoutes { store, a, b, _ ->
-            val admitted = async { runCatching { store.saveAttachment("proxy", "linked", "text/plain", byteArrayOf(2)) } }
+            val admitted = async {
+                runCatching {
+                    store.saveAttachment("proxy", "linked", "text/plain", byteArrayOf(2))
+                }
+            }
             runCurrent()
             assertEquals(listOf("proxy"), a.uploads())
             b.deliver(hostsFrame("host-b" to "Fedora", "proxy" to "Linked"))

@@ -418,21 +418,28 @@ internal class MessageDraft(
     val visible
         get() = readers > 0
 
-    val pickerOwner: String? get() = owner?.filename
+    val pickerOwner: String?
+        get() = owner?.filename
 
-    val uploads = DraftUploads(
-        scope,
-        saved = { file ->
-            // Keep the new tile separate until the outbox has accepted or rejected
-            // the previous draft, even when the upload reply wins the race.
-            if (submissions.isNotEmpty()) snapshotFlow { submissions.isEmpty() }.first { it }
-            if (attachments.none { it.path == file.path }) attachments = attachments + file
-        },
-        idle = ::releaseIfIdle,
-    )
+    val uploads =
+        DraftUploads(
+            scope,
+            saved = { file ->
+                // Keep the new tile separate until the outbox has accepted or rejected
+                // the previous draft, even when the upload reply wins the race.
+                if (submissions.isNotEmpty()) snapshotFlow { submissions.isEmpty() }.first { it }
+                if (attachments.none { it.path == file.path }) attachments = attachments + file
+            },
+            idle = ::releaseIfIdle,
+        )
 
     val retainingText
-        get() = writing || revision != saved || submissions.isNotEmpty() || openingQueuedEdit || uploads.items.isNotEmpty()
+        get() =
+            writing ||
+                revision != saved ||
+                submissions.isNotEmpty() ||
+                openingQueuedEdit ||
+                uploads.items.isNotEmpty()
 
     /** Whether this editor has an active read, write, debounced save, or in-flight send. */
     val isBusy: Boolean
@@ -451,7 +458,11 @@ internal class MessageDraft(
         get() = content.queuedOpen || openingQueuedEdit
 
     val hasUnsentContent
-        get() = content.hasChanges || uploads.items.isNotEmpty() || queuedEditOpen || problem == DraftProblem.Read
+        get() =
+            content.hasChanges ||
+                uploads.items.isNotEmpty() ||
+                queuedEditOpen ||
+                problem == DraftProblem.Read
 
     fun belongsTo(thread: ThreadKey): Boolean = owner?.thread == thread
 
@@ -501,7 +512,10 @@ internal class MessageDraft(
         get() = content.creation
         set(options) {
             if (options == creation) return
-            check((attachments.isEmpty() && uploads.items.isEmpty()) || creation?.host == options?.host)
+            check(
+                (attachments.isEmpty() && uploads.items.isEmpty()) ||
+                    creation?.host == options?.host
+            )
             update(content.copy(creation = options, attempted = false))
         }
 

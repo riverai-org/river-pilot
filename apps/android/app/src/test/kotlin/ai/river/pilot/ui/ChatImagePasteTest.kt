@@ -166,25 +166,36 @@ class ChatImagePasteTest : RiverPilotJourneyBase() {
     @Test
     fun pickerReturningDuringReconnectShowsThePreviewAndWaitsForTheSameComputer() {
         putImageOnClipboard()
-        app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("text", "test"))
+        app.getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("text", "test"))
         connect()
         val key = open(host.runningThread)
         val draft = model.messageDraft(key)
         host.replyToCall = { _, call, _ ->
             if (call != "save_attachment") null
-            else buildJsonObject {
-                put("path", "/saved/picked")
-                put("name", "screen.png")
-                put("mediaType", "image/png")
-            }
+            else
+                buildJsonObject {
+                    put("path", "/saved/picked")
+                    put("name", "screen.png")
+                    put("mediaType", "image/png")
+                }
         }
         compose.onNodeWithTag("attach").performClick()
         host.publishOffline()
         settled { model.store.host(key.host)?.online == false }
         compose.runOnIdle {
-            val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).single() as ComponentActivity
+            val activity =
+                ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(Stage.RESUMED)
+                    .single() as ComponentActivity
             val request = shadowOf(activity).nextStartedActivityForResult
-            assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK, Intent().setData(uri)))
+            assertTrue(
+                activity.activityResultRegistry.dispatchResult(
+                    request.requestCode,
+                    Activity.RESULT_OK,
+                    Intent().setData(uri),
+                )
+            )
         }
         settled { draft.uploads.items.singleOrNull()?.thumbnail != null }
         compose.onNodeWithTag("pending-image").assertIsDisplayed()
@@ -215,13 +226,22 @@ class ChatImagePasteTest : RiverPilotJourneyBase() {
             }
         }
         try {
-            val finish = compose.runOnIdle {
-                draft.text = "Earlier message"
-                val receipt = draft.submit()
-                for (n in 1..3) draft.uploads.add(model.store, key.host, app.contentResolver, Uri.parse("content://test.clip/$n.png"), false)
-                receipt
+            val finish =
+                compose.runOnIdle {
+                    draft.text = "Earlier message"
+                    val receipt = draft.submit()
+                    for (n in 1..3) draft.uploads.add(
+                        model.store,
+                        key.host,
+                        app.contentResolver,
+                        Uri.parse("content://test.clip/$n.png"),
+                        false,
+                    )
+                    receipt
+                }
+            settled {
+                started.isCompleted && draft.uploads.items.count { it.thumbnail != null } == 3
             }
-            settled { started.isCompleted && draft.uploads.items.count { it.thumbnail != null } == 3 }
             compose.runOnIdle {
                 assertTrue(finish(true))
                 assertEquals("", draft.text)
@@ -254,13 +274,14 @@ class ChatImagePasteTest : RiverPilotJourneyBase() {
             }
         }
         for (accepted in listOf(true, false)) {
-            val finish = compose.runOnIdle {
-                draft.discard()
-                draft.text = "Earlier message"
-                val receipt = draft.submit()
-                draft.uploads.add(model.store, key.host, app.contentResolver, uri, false)
-                receipt
-            }
+            val finish =
+                compose.runOnIdle {
+                    draft.discard()
+                    draft.text = "Earlier message"
+                    val receipt = draft.submit()
+                    draft.uploads.add(model.store, key.host, app.contentResolver, uri, false)
+                    receipt
+                }
             settled { replies.isNotEmpty() }
             replies.clear()
             compose.runOnIdle { assertTrue(finish(accepted)) }
@@ -279,18 +300,20 @@ class ChatImagePasteTest : RiverPilotJourneyBase() {
         val draft = model.messageDraft(key)
         host.replyToCall = { _, call, _ ->
             if (call != "save_attachment") null
-            else buildJsonObject {
-                put("path", "/saved/retried")
-                put("name", "screen.png")
-                put("mediaType", "image/png")
-            }
+            else
+                buildJsonObject {
+                    put("path", "/saved/retried")
+                    put("name", "screen.png")
+                    put("mediaType", "image/png")
+                }
         }
         source.readable = false
         compose.onNodeWithTag("attach").performClick()
         compose.onNodeWithTag("paste-image").performClick()
         settled { draft.uploads.items.singleOrNull()?.problem != null }
         compose.onNodeWithTag("composer").performTextReplacement("Keep this")
-        app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("other", "new"))
+        app.getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("other", "new"))
         source.readable = true
         compose.onNodeWithTag("retry-attachment").performClick()
         settled { draft.attachments.isNotEmpty() }

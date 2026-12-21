@@ -269,12 +269,20 @@ class MoveTest {
         val onIroh = ScriptedSocket()
         irohRoute.scripts += listOf(FakeIrohRoute.Step.Await(allowed), irohWelcome(onIroh))
         running(linked(v1)) { relay ->
-            val store = ThreadStore(relay, backgroundScope, StandardTestDispatcher(testScheduler), prefetchLimit = 0)
+            val store =
+                ThreadStore(
+                    relay,
+                    backgroundScope,
+                    StandardTestDispatcher(testScheduler),
+                    prefetchLimit = 0,
+                )
             store.start()
             onWss.deliver(FakeHost.hostsFrame)
             runCurrent()
             val file = Attachment("/data/file", "file", "text/plain")
-            val saved = async { store.saveAttachment(Fixtures.MAC, "file", "text/plain", byteArrayOf(1)) }
+            val saved = async {
+                store.saveAttachment(Fixtures.MAC, "file", "text/plain", byteArrayOf(1))
+            }
             runCurrent()
             val upload = onWss.calls("save_attachment").single()
             allowed.complete(Unit)

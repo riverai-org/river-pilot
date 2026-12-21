@@ -27,8 +27,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** The draft, not the screen, owns work in flight. Only a host-confirmed attachment
- * enters the saved draft. A dismissed picker, retry or removal never sends a message. */
+/**
+ * The draft, not the screen, owns work in flight. Only a host-confirmed attachment enters the saved
+ * draft. A dismissed picker, retry or removal never sends a message.
+ */
 internal class DraftUploads(
     private val scope: CoroutineScope,
     private val saved: suspend (Attachment) -> Unit,
@@ -63,13 +65,18 @@ internal class DraftUploads(
     ) {
         var name by mutableStateOf(uri.lastPathSegment?.substringAfterLast('/').orEmpty())
             private set
+
         var thumbnail by mutableStateOf<Bitmap?>(null)
             private set
+
         var problem by mutableStateOf<Int?>(null)
             private set
+
         private var job: Job? = null
 
-        fun cancel() { job?.cancel() }
+        fun cancel() {
+            job?.cancel()
+        }
 
         fun remove() {
             cancel()
@@ -80,37 +87,44 @@ internal class DraftUploads(
         fun retry() {
             if (job?.isActive == true || this !in items) return
             problem = null
-            job = scope.launch {
-                try {
-                    // Preview the rest of a selection without waiting for network I/O.
-                    // Queued items keep only a small bitmap and reopen the URI when admitted.
-                    if (!transfer.tryLock()) {
-                        preparation.withLock { preview(read()) }
-                        transfer.lock()
-                    }
+            job =
+                scope.launch {
                     try {
-                        val file = read()
-                        preview(file)
-                        val attachment = store.saveAttachment(host, file.name, file.mediaType, file.bytes)
-                        withContext(Dispatchers.Default) { primePickedAttachment(host, attachment, file.bytes) }
-                        ensureActive()
-                        saved(attachment)
-                        items.remove(this@Pending)
-                        if (items.isEmpty()) idle()
-                    } finally {
-                        transfer.unlock()
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    problem = when {
-                        failure is StoreError.AttachmentTooLarge -> R.string.attach_too_large
-                        failure is StoreError.TimedOut || failure is StoreError.HostNotReady -> R.string.attach_timeout
-                        paste && thumbnail == null -> R.string.attach_paste_unavailable
-                        else -> R.string.attach_failed
+                        // Preview the rest of a selection without waiting for network I/O.
+                        // Queued items keep only a small bitmap and reopen the URI when admitted.
+                        if (!transfer.tryLock()) {
+                            preparation.withLock { preview(read()) }
+                            transfer.lock()
+                        }
+                        try {
+                            val file = read()
+                            preview(file)
+                            val attachment =
+                                store.saveAttachment(host, file.name, file.mediaType, file.bytes)
+                            withContext(Dispatchers.Default) {
+                                primePickedAttachment(host, attachment, file.bytes)
+                            }
+                            ensureActive()
+                            saved(attachment)
+                            items.remove(this@Pending)
+                            if (items.isEmpty()) idle()
+                        } finally {
+                            transfer.unlock()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        problem =
+                            when {
+                                failure is StoreError.AttachmentTooLarge ->
+                                    R.string.attach_too_large
+                                failure is StoreError.TimedOut ||
+                                    failure is StoreError.HostNotReady -> R.string.attach_timeout
+                                paste && thumbnail == null -> R.string.attach_paste_unavailable
+                                else -> R.string.attach_failed
+                            }
                     }
                 }
-            }
         }
 
         private suspend fun preview(file: PickedFile) {
@@ -121,12 +135,13 @@ internal class DraftUploads(
         // Document providers may perform a network read or ignore interruption. Do
         // not keep the composer waiting for a provider after cancellation or timeout.
         private suspend fun read(): PickedFile {
-            val request = scope.async(Dispatchers.IO) {
-                runInterruptible {
-                    if (paste) readPastedImage(resolver, uri) ?: throw java.io.IOException()
-                    else PickedFile.read(resolver, uri)
+            val request =
+                scope.async(Dispatchers.IO) {
+                    runInterruptible {
+                        if (paste) readPastedImage(resolver, uri) ?: throw java.io.IOException()
+                        else PickedFile.read(resolver, uri)
+                    }
                 }
-            }
             return try {
                 withTimeoutOrNull(30_000) { request.await() } ?: throw StoreError.TimedOut()
             } finally {

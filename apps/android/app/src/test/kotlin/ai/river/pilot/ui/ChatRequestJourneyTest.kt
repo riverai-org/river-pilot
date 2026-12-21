@@ -1,5 +1,6 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.R
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.ItemRequest
@@ -13,6 +14,8 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -92,13 +95,23 @@ class ChatRequestJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("docked-question").assertIsDisplayed()
     }
 
+    // q1 is already visible before the relay delivers the other requests.
+    private fun waitForRequestCount(count: Int) {
+        val position =
+            RuntimeEnvironment.getApplication().getString(R.string.request_count, 1, count)
+        val first = hasTestTag("request-toggle-q1") and hasText(position)
+        settled("q1 showing $position") {
+            compose.onAllNodes(first).fetchSemanticsNodes().size == 1
+        }
+    }
+
     @Test
     fun steppingBetweenRequestsKeepsPendingApprovalLockedAndAnswerIntact() {
         connect()
         val key = open(host.waitingThread)
         answerField.performScrollTo().performTextInput("Use the roots")
         host.publishApproval(key.thread)
-        waitFor("request-toggle-q1")
+        waitForRequestCount(2)
         val next = compose.onNodeWithContentDescription("Next request")
         val previous = compose.onNodeWithContentDescription("Previous request")
         next.performClick()
@@ -146,7 +159,7 @@ class ChatRequestJourneyTest : RiverPilotJourneyBase() {
                 request = ItemRequest("r3", false, listOf(Question("q3-inner", "Third decision?"))),
             )
         )
-        waitFor("request-toggle-q1")
+        waitForRequestCount(3)
         val next = compose.onNodeWithContentDescription("Next request")
         val previous = compose.onNodeWithContentDescription("Previous request")
         // Previous wraps from first to last without being blocked.
@@ -201,7 +214,7 @@ class ChatRequestJourneyTest : RiverPilotJourneyBase() {
                 request = ItemRequest("r2", false, listOf(Question("q2-inner", "Second decision?"))),
             )
         )
-        waitFor("request-toggle-q1")
+        waitForRequestCount(2)
         compose.onNodeWithTag("snooze").performClick()
         compose.onNodeWithTag("snooze-1h").performClick()
         // Rolls forward to q2 and surfaces the snoozed bar.
