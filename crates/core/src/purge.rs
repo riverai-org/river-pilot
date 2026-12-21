@@ -108,6 +108,21 @@ const OWNED: &[Owned] = &[
         "length(CAST(kind AS BLOB))+length(CAST(item_id AS BLOB))",
     ),
     keyed(
+        "thread_unread_items",
+        "thread_id",
+        "length(CAST(item_id AS BLOB))",
+    ),
+    keyed(
+        "thread_answers_items",
+        "thread_id",
+        "length(CAST(item_id AS BLOB))+length(CAST(kind AS BLOB))+coalesce(length(CAST(paired_user_id AS BLOB)),0)+coalesce(length(CAST(extra_paired_ids AS BLOB)),0)",
+    ),
+    keyed(
+        "thread_answers_through",
+        "thread_id",
+        "length(CAST(generation AS BLOB))",
+    ),
+    keyed(
         "journal",
         "thread_id",
         "length(CAST(text AS BLOB))+length(CAST(data AS BLOB))",

@@ -107,6 +107,8 @@ fn item(id: &str, thread: &str, kind: ItemKind, state: ItemState, text: &str) ->
         answers: None,
         needs: Vec::new(),
         reply: false,
+        reply_to: None,
+        unacked: None,
         scheduled: false,
         to: None,
         peer: None,

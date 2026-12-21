@@ -176,4 +176,23 @@ object ThreadTriage {
             if (fresh?.isPendingRequest == false || loaded?.isPendingRequest == false) null else fresh ?: loaded
         }.sortedWith(compareBy({ it.at.orEmpty() }, { it.seq ?: Long.MAX_VALUE }, { it.id }))
     }
+
+    /**
+     * Keep the selected request across updates; when it leaves the list (answered, dismissed, or
+     * snoozed), roll forward to the next surviving request, wrapping to the first if it was last.
+     */
+    fun advanceRequest(currentId: String?, previousIds: List<String>, currentIds: List<String>): Int {
+        if (currentIds.isEmpty()) return 0
+        if (currentId != null) {
+            val kept = currentIds.indexOf(currentId)
+            if (kept >= 0) return kept
+            val oldIndex = previousIds.indexOf(currentId)
+            if (oldIndex >= 0) {
+                val present = currentIds.toSet()
+                val nextId = previousIds.subList(oldIndex + 1, previousIds.size).firstOrNull { it in present }
+                if (nextId != null) return currentIds.indexOf(nextId)
+            }
+        }
+        return 0
+    }
 }

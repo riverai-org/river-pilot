@@ -1366,6 +1366,8 @@ async fn guards_match_existing_permissions_and_protect_running_work() -> Result<
         answers: None,
         needs: Vec::new(),
         reply: false,
+        reply_to: None,
+        unacked: None,
         scheduled: false,
         to: None,
         peer: None,

@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import {
   type Batch,
   type Entry,
+  HELD_MAX_ENTRIES,
   SETTLE_MS,
   applyBatch,
   emptyPeers,
@@ -401,5 +402,115 @@ describe('useInvalidated', () => {
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect(load).toHaveBeenCalledTimes(3);
     await act(async () => root.unmount());
+  });
+});
+
+describe('held row-seq pruning', () => {
+  it('prunes old non-live and retired entries past maxHeld while preserving active rows and held turns', () => {
+    expect(HELD_MAX_ENTRIES).toBe(8_192);
+    const held = new Map<string, number>();
+    let rows = emptyRows;
+
+    // Seed an active thread, a retired thread, an open question item, and a held turn.
+    ({ rows } = applyBatch(
+      rows,
+      batch(
+        [
+          thread('active', 1, { placement: 'active' }),
+          thread('retired', 2, { placement: 'retired' }),
+          item('active', 'open-q', { kind: 'question', state: 'pending' }, 3),
+        ],
+        3,
+      ),
+      held,
+      10,
+    ));
+    rows = { ...rows, turns: new Map([['active', new Map()]]) };
+    ({ rows } = applyBatch(
+      rows,
+      batch(
+        [
+          {
+            tbl: 'turns',
+            key: JSON.stringify(['active', 1]),
+            seq: 4,
+            row: {
+              thread_id: 'active',
+              seq: 1,
+              body: {
+                entries: [{ kind: 'assistant', id: '1', seq: 1, text: 'hi', state: 'complete' }],
+              },
+            },
+          },
+        ],
+        4,
+      ),
+      held,
+      10,
+    ));
+
+    // Stream 20 closed items and non-Row table entries (exceeding maxHeld = 10).
+    for (let i = 5; i <= 24; i++) {
+      ({ rows } = applyBatch(
+        rows,
+        batch(
+          [
+            item('active', `closed-${i}`, { kind: 'assistant', state: 'complete' }, i),
+            { tbl: 'prs', key: `pr-${i}`, thread: 'active', seq: i, row: { body: {} } },
+          ],
+          i,
+        ),
+        held,
+        10,
+      ));
+    }
+
+    // Held stays bounded, and retired/old closed entries were pruned.
+    expect(held.size).toBeLessThanOrEqual(10);
+    expect(held.has('threads\0retired')).toBe(false);
+    expect(held.has(`items\0${JSON.stringify(['active', 'closed-5'])}`)).toBe(false);
+
+    // Live entries (active thread, open item, held turn) are never evicted and still skip replays.
+    expect(held.has('threads\0active')).toBe(true);
+    expect(held.has(`items\0${JSON.stringify(['active', 'open-q'])}`)).toBe(true);
+    expect(held.has(`turns\0${JSON.stringify(['active', 1])}`)).toBe(true);
+
+    const replay = applyBatch(
+      rows,
+      batch(
+        [
+          { ...thread('active', 1, { title: 'stale', placement: 'active' }), seq: 1 },
+          {
+            tbl: 'turns',
+            key: JSON.stringify(['active', 1]),
+            seq: 2,
+            row: {
+              thread_id: 'active',
+              seq: 1,
+              body: {
+                entries: [{ kind: 'assistant', id: '1', seq: 1, text: 'stale', state: 'complete' }],
+              },
+            },
+          },
+        ],
+        25,
+      ),
+      held,
+      10,
+    );
+    expect(replay.rows.threads.get('active')?.title).toBe('active');
+    expect(
+      (replay.rows.turns.get('active')?.get(1)?.[0] as { text?: string } | undefined)?.text,
+    ).toBe('hi');
+
+    // Deleting a thread immediately purges its turns and items entries from held.
+    applyBatch(
+      rows,
+      batch([{ tbl: 'threads', key: 'active', thread: 'active', seq: 30, row: null }], 30),
+      held,
+      10,
+    );
+    expect(held.has(`turns\0${JSON.stringify(['active', 1])}`)).toBe(false);
+    expect(held.has(`items\0${JSON.stringify(['active', 'open-q'])}`)).toBe(false);
   });
 });

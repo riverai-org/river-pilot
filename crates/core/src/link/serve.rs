@@ -994,6 +994,10 @@ pub struct Inbound {
     /// Whether the far end negotiated `link::wire::DELTA_TOOL`, permitting
     /// running `"tool"` items to travel as deltas.
     pub delta_tool: bool,
+    /// Whether the attached window negotiated `link::TRANSCRIPT_STALE_RESET`,
+    /// allowing surgical `river-pilot-transcript-stale` invalidations for
+    /// inherited fork history instead of falling back to `DataMsg::Rebase`.
+    pub stale_reset: bool,
     /// Whether an incoming peer advertised `link::WINDOWS_PATHS` in its hello
     /// (populated for both bidirectional peers and `one_way_peer` shared links).
     pub peer_supports_windows_paths: bool,
@@ -1026,6 +1030,7 @@ impl Inbound {
             shared_client: false,
             delta_rev: false,
             delta_tool: false,
+            stale_reset: false,
             peer_supports_windows_paths: true,
             peer_supports_thread_flags: false,
             peer_supported_flags: std::collections::BTreeSet::new(),
@@ -1055,6 +1060,7 @@ impl Inbound {
             shared_client: false,
             delta_rev: false,
             delta_tool: false,
+            stale_reset: false,
             peer_supports_windows_paths,
             peer_supports_thread_flags,
             peer_supported_flags,
@@ -1890,6 +1896,7 @@ where
             skip_fork_items,
             inbound.delta_rev,
             inbound.delta_tool,
+            inbound.stale_reset,
             inbound.shared_client,
         )),
     };

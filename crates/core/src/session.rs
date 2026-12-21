@@ -666,6 +666,7 @@ impl Request {
                         | "import_candidates"
                         | "thread_diff"
                         | "thread_prs"
+                        | "thread_answers"
                         | "resolved_decisions"
                 ) =>
             {
@@ -745,6 +746,11 @@ impl Request {
             }
             Request::Workflow { operation, .. } if operation == "thread_prs" => {
                 Some(crate::link::THREAD_PRS)
+            }
+            Request::Workflow { operation, .. }
+                if matches!(operation.as_str(), "thread_answers" | "set_answer_acks") =>
+            {
+                Some(crate::link::THREAD_ANSWERS)
             }
             Request::Workflow { operation, .. } if operation == "resolved_decisions" => {
                 Some(crate::link::RESOLVED_DECISIONS)
@@ -1894,6 +1900,7 @@ fn is_mutating_workflow_op(operation: &str, input: &Value) -> bool {
         | "update_brief"
         | "set_brief_state"
         | "set_brief_states"
+        | "set_answer_acks"
         | "update_note"
         | "trash_plan"
         | "restore_plan"
@@ -3609,12 +3616,13 @@ pub(crate) async fn handle_in_with_session_policy(
                             | "state"
                             | "activity"
                             | "set_brief_states"
+                            | "set_answer_acks"
                     ) {
                         obj.insert("local".into(), json!(true));
                     }
                 }
             }
-            if operation == "set_brief_states"
+            if matches!(operation.as_str(), "set_brief_states" | "set_answer_acks")
                 && (shared_client || !matches!(actor, Actor::User))
                 && let Some(obj) = input.as_object_mut()
             {
@@ -5099,6 +5107,20 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
                 }
                 return Ok(None);
             }
+            if operation == "thread_answers" {
+                if !thread_id.is_empty()
+                    && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, thread_id)
+                {
+                    let asks = peers.get(&host).is_some_and(|peer| {
+                        peer.session.connected() && peer.runs(crate::link::THREAD_ANSWERS)
+                    });
+                    return Ok(asks.then(|| (host, request.clone())));
+                }
+                return Ok(None);
+            }
+            if operation == "set_answer_acks" {
+                return Ok(None);
+            }
             if matches!(operation.as_str(), "details" | "activity")
                 && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, thread_id)
             {
@@ -5629,7 +5651,8 @@ async fn transcript_page_for_session(
         #[cfg(test)]
         run_test_mid_tx_hook(&core.state.host, &thread_id);
         let started = std::time::Instant::now();
-        let page = store.transcript_page(&thread_id, before);
+        let allow_fork_preview = before.is_none() && matches!(actor, Actor::User | Actor::Peer(_));
+        let page = store.transcript_page_with_preview(&thread_id, before, allow_fork_preview);
         drop(_snapshot);
         drop(store);
         debug!(

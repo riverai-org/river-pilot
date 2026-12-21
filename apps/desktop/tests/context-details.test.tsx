@@ -3,7 +3,13 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { SETTLE_MS, rowsStore } from '../src/rows';
-import { DETAILS_FLOOR_MS, refreshDetailsNow, useDetails } from '../src/ThreadHeader';
+import {
+  DETAILS_CACHE_LIMIT,
+  DETAILS_FLOOR_MS,
+  refreshDetailsNow,
+  resetWarmDetailsForTest,
+  useDetails,
+} from '../src/ThreadHeader';
 import type { RuntimeEvent, ThreadDetails } from '../src/types';
 
 const pending = vi.hoisted(() => ({
@@ -335,5 +341,68 @@ it("refetches at once, past the floor, when the user's own action changed the de
     await act(async () => root.unmount());
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  }
+});
+
+it('caps warmDetails and useDetails cached entries to an LRU of DETAILS_CACHE_LIMIT threads', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  resetWarmDetailsForTest();
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const snapshots: Array<number | undefined> = [];
+  function Probe({ id }: { id: string }) {
+    const { details } = useDetails(id);
+    snapshots.push(details?.stats.compactions);
+    return <span>{details?.stats.compactions ?? 'cold'}</span>;
+  }
+  const visit = async (id: string, compactions: number) => {
+    await act(async () => root.render(<Probe id={id} />));
+    await act(async () => pending.requests.shift()!({ stats: { compactions } } as ThreadDetails));
+  };
+  try {
+    // Fill exactly DETAILS_CACHE_LIMIT threads (t-0 .. t-15).
+    for (let i = 0; i < DETAILS_CACHE_LIMIT; i++) {
+      await visit(`lru-${i}`, i + 1);
+    }
+    // Revisit lru-0 so it becomes MRU; lru-1 is now the oldest (LRU).
+    await visit('lru-0', 100);
+    // Visiting one more thread must evict lru-1 while keeping lru-0 and lru-2..15.
+    await visit('lru-overflow', 999);
+
+    // Returning to lru-1 starts cold (evicted from both local cached and warmDetails).
+    snapshots.length = 0;
+    await act(async () => root.render(<Probe id="lru-1" />));
+    expect(snapshots[0]).toBeUndefined();
+    expect(container.textContent).toBe('cold');
+    await act(async () =>
+      pending.requests.shift()!({ stats: { compactions: 202 } } as ThreadDetails),
+    );
+
+    // Returning to lru-0 renders warm immediately on the first frame (not evicted).
+    snapshots.length = 0;
+    await act(async () => root.render(<Probe id="lru-0" />));
+    expect(snapshots[0]).toBe(100);
+    await act(async () =>
+      pending.requests.shift()!({ stats: { compactions: 100 } } as ThreadDetails),
+    );
+
+    // A freshly mounted consumer also sees warmDetails capped to DETAILS_CACHE_LIMIT
+    // (lru-2 was evicted when lru-1 was re-inserted above).
+    await act(async () => root.unmount());
+    const fresh = createRoot(container);
+    try {
+      snapshots.length = 0;
+      await act(async () => fresh.render(<Probe id="lru-2" />));
+      expect(snapshots[0]).toBeUndefined();
+      await act(async () =>
+        pending.requests.shift()!({ stats: { compactions: 3 } } as ThreadDetails),
+      );
+    } finally {
+      await act(async () => fresh.unmount());
+    }
+  } finally {
+    pending.requests.length = 0;
+    resetWarmDetailsForTest();
+    vi.unstubAllGlobals();
   }
 });

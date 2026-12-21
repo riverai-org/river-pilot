@@ -117,6 +117,60 @@ function turnKey(key: string): { threadId: string; seq: number } {
   return { threadId, seq };
 }
 
+/** Cap on row-seq deduplication entries kept in `held` before pruning non-live/retired keys. */
+export const HELD_MAX_ENTRIES = 8_192;
+
+const pruneFloor = new WeakMap<Map<string, number>, number>();
+
+function isLiveHeldKey(at: string, rows: Rows): boolean {
+  const sep = at.indexOf('\0');
+  if (sep === -1) return false;
+  const tbl = at.slice(0, sep);
+  const key = at.slice(sep + 1);
+  switch (tbl) {
+    case 'threads': {
+      const thread = rows.threads.get(key);
+      return thread !== undefined && thread.placement !== 'retired';
+    }
+    case 'warps':
+      return rows.warps.has(key);
+    case 'items': {
+      const item = itemKey(key);
+      return rows.items.has(`${item.threadId}\0${item.id}`);
+    }
+    case 'queued_messages':
+      return rows.queued.has(key);
+    case 'peer_inbox':
+      return rows.inbox.has(key);
+    case 'turns':
+      return rows.turns.has(turnKey(key).threadId);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Drops oldest non-live entries (closed items, consumed inbox rows, retired/deleted
+ * threads, non-Row tables) once `held` crosses `maxEntries`, while preserving active
+ * row keys and currently held `turns`.
+ */
+export function pruneHeld(held: Map<string, number>, rows: Rows, maxEntries = HELD_MAX_ENTRIES) {
+  const threshold = Math.max(maxEntries, pruneFloor.get(held) ?? 0);
+  if (held.size <= threshold) return;
+  const removable: string[] = [];
+  for (const at of held.keys()) {
+    if (!isLiveHeldKey(at, rows)) removable.push(at);
+  }
+  const target = Math.floor(maxEntries / 2);
+  const drop = Math.min(removable.length, Math.max(0, held.size - target));
+  for (let i = 0; i < drop; i++) held.delete(removable[i]);
+  if (held.size >= maxEntries) {
+    pruneFloor.set(held, held.size + Math.max(1, target));
+  } else {
+    pruneFloor.delete(held);
+  }
+}
+
 /**
  * Folds `batch` into `rows`, copying only the maps it touches. With `held`,
  * the seq last applied per row, an entry no newer than its row's is skipped:
@@ -126,6 +180,7 @@ export function applyBatch(
   rows: Rows,
   batch: Batch,
   held?: Map<string, number>,
+  maxHeld = HELD_MAX_ENTRIES,
 ): { rows: Rows; changes: Changes } {
   const changes: Changes = {
     threads: [],
@@ -148,6 +203,7 @@ export function applyBatch(
     if (held && tbl !== 'events') {
       const at = `${tbl}\0${key}`;
       if ((held.get(at) ?? -Infinity) >= seq) continue;
+      held.delete(at);
       held.set(at, seq);
     }
     const touched = changes.touched.get(tbl) ?? new Set<string>();
@@ -259,17 +315,26 @@ export function applyBatch(
       queued = new Map(queued ?? rows.queued);
       for (const [key, message] of queued) if (gone.has(message.threadId)) queued.delete(key);
     }
+    if (held) {
+      for (const at of [...held.keys()]) {
+        if (at.startsWith('turns\0') && gone.has(turnKey(at.slice(6)).threadId)) held.delete(at);
+        else if (at.startsWith('items\0') && gone.has(itemKey(at.slice(6)).threadId))
+          held.delete(at);
+      }
+    }
   }
+  const nextRows: Rows = {
+    through: Math.max(rows.through, batch.through),
+    threads: threads ?? rows.threads,
+    items: items ?? rows.items,
+    queued: queued ?? rows.queued,
+    warps: warps ?? rows.warps,
+    inbox: inbox ?? rows.inbox,
+    turns: turns ?? rows.turns,
+  };
+  if (held) pruneHeld(held, nextRows, maxHeld);
   return {
-    rows: {
-      through: Math.max(rows.through, batch.through),
-      threads: threads ?? rows.threads,
-      items: items ?? rows.items,
-      queued: queued ?? rows.queued,
-      warps: warps ?? rows.warps,
-      inbox: inbox ?? rows.inbox,
-      turns: turns ?? rows.turns,
-    },
+    rows: nextRows,
     changes,
   };
 }
@@ -349,6 +414,7 @@ export const rowsStore = {
   /** Replaces every row, as a bootstrap does. */
   reset(batch: Batch) {
     held.clear();
+    pruneFloor.delete(held);
     resets += 1;
     const { rows, changes: applied } = applyBatch(emptyRows, batch, held);
     const changes = { ...applied, everything: true };

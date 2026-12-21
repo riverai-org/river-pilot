@@ -9698,3 +9698,288 @@ fn silent_tick_tail_folding_replay_equivalence_fork_and_rollback_safety() -> Res
     assert_eq!(legacy_history.input_id.as_deref(), Some("tick-silent-4"));
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_pragmas_and_reader_pool_size_are_configured() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::open(root.path())?;
+    let pragmas = |conn: &rusqlite::Connection| -> Result<(i64, i64, i64)> {
+        let cache_size: i64 = conn.query_row("PRAGMA cache_size", [], |row| row.get(0))?;
+        let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+        let mmap_size: i64 = conn.query_row("PRAGMA mmap_size", [], |row| row.get(0))?;
+        Ok((cache_size, temp_store, mmap_size))
+    };
+    assert_eq!(
+        pragmas(&store.conn)?,
+        (crate::store::WRITER_CACHE_SIZE_KIB, 2, 0),
+        "writer connection must use 64 MiB cache_size, MEMORY temp_store, and mmap_size=0"
+    );
+    let reader = store.archive_reader()?;
+    assert_eq!(
+        pragmas(&reader.conn)?,
+        (crate::store::READER_CACHE_SIZE_KIB, 2, 0),
+        "archive_reader connection must use 16 MiB cache_size, MEMORY temp_store, and mmap_size=0"
+    );
+    drop(reader);
+    drop(store);
+
+    let core = crate::stop_all_tests::core(root.path())?;
+    let mut count = 0usize;
+    core.state.reader.each(|conn| {
+        count += 1;
+        assert_eq!(
+            pragmas(&conn.conn)?,
+            (crate::store::READER_CACHE_SIZE_KIB, 2, 0),
+            "each reader pool connection must use 16 MiB cache_size, MEMORY temp_store, and mmap_size=0"
+        );
+        Ok(())
+    })?;
+    assert_eq!(count, crate::app::READER_POOL_SIZE);
+    Ok(())
+}
+
+#[test]
+fn thread_unread_items_triggers_track_lifecycle_and_rollback_writes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let thread = create(&mut store, root.path())?;
+    let unread_ids = |store: &Store| -> Result<Vec<(i64, String)>> {
+        let mut stmt = store.conn.prepare(
+            "SELECT seq, item_id FROM thread_unread_items WHERE thread_id=?1 ORDER BY seq ASC, item_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([&thread], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    assert!(store.thread_unread_items_global_done()?);
+    let uv: i64 = store
+        .conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    assert_eq!(uv, 2, "thread_unread_items must not bump user_version");
+
+    // Non-user, non-awaiting user, and already-read user items stay out of `thread_unread_items`.
+    store.conn.execute(
+        "INSERT INTO items VALUES(?1,?2,?3,?4)",
+        params![
+            &thread,
+            "t1",
+            json!({"id":"t1","kind":"tool","text":"x"}).to_string(),
+            1
+        ],
+    )?;
+    store.conn.execute(
+        "INSERT INTO items VALUES(?1,?2,?3,?4)",
+        params![
+            &thread,
+            "u-plain",
+            json!({"id":"u-plain","kind":"user","text":"hi"}).to_string(),
+            2
+        ],
+    )?;
+    store.conn.execute(
+        "INSERT INTO items VALUES(?1,?2,?3,?4)",
+        params![
+            &thread,
+            "u-read",
+            json!({"id":"u-read","kind":"user","awaitsRead":true,"readAt":"2026-12-18T00:00:00Z"})
+                .to_string(),
+            3
+        ],
+    )?;
+    assert_eq!(unread_ids(&store)?, Vec::<(i64, String)>::new());
+
+    // Direct INSERT with awaitsRead=true and no readAt (e.g. fork or older-binary write after rollback).
+    store.conn.execute(
+        "INSERT INTO items VALUES(?1,?2,?3,?4)",
+        params![
+            &thread,
+            "u-await-1",
+            json!({"id":"u-await-1","kind":"user","awaitsRead":true}).to_string(),
+            4
+        ],
+    )?;
+    assert_eq!(unread_ids(&store)?, vec![(4, "u-await-1".to_owned())]);
+
+    // UPDATE setting awaitsRead=true (as `await_read` does) adds the item.
+    store.conn.execute(
+        "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
+        params![
+            &thread,
+            "u-plain",
+            json!({"id":"u-plain","kind":"user","text":"hi","awaitsRead":true}).to_string()
+        ],
+    )?;
+    assert_eq!(
+        unread_ids(&store)?,
+        vec![(2, "u-plain".to_owned()), (4, "u-await-1".to_owned())]
+    );
+
+    // UPDATE changing seq keeps `thread_unread_items.seq` synchronized.
+    store.conn.execute(
+        "UPDATE items SET seq=10 WHERE thread_id=?1 AND id=?2",
+        params![&thread, "u-plain"],
+    )?;
+    assert_eq!(
+        unread_ids(&store)?,
+        vec![(4, "u-await-1".to_owned()), (10, "u-plain".to_owned())]
+    );
+
+    // UPDATE setting readAt (as `mark_read` does) removes the item.
+    store.conn.execute(
+        "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
+        params![
+            &thread,
+            "u-await-1",
+            json!({"id":"u-await-1","kind":"user","awaitsRead":true,"readAt":"2026-12-20T00:00:00Z"}).to_string()
+        ],
+    )?;
+    assert_eq!(unread_ids(&store)?, vec![(10, "u-plain".to_owned())]);
+
+    // DELETE removes the item.
+    store.conn.execute(
+        "DELETE FROM items WHERE thread_id=?1 AND id=?2",
+        params![&thread, "u-plain"],
+    )?;
+    assert_eq!(unread_ids(&store)?, Vec::<(i64, String)>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_unread_items_upgrades_existing_db_online_without_blocking_open() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (live_thread, deleted_thread);
+    {
+        let mut store = Store::open(root.path())?;
+        live_thread = create(&mut store, root.path())?;
+        deleted_thread = create(&mut store, root.path())?;
+        store.mark_deleted(&deleted_thread)?;
+
+        // Simulate an existing database created before `thread_unread_items` existed.
+        store.conn.execute_batch(
+            "DROP TRIGGER IF EXISTS thread_unread_items_insert;
+             DROP TRIGGER IF EXISTS thread_unread_items_update;
+             DROP TRIGGER IF EXISTS thread_unread_items_delete;
+             DROP TABLE IF EXISTS thread_unread_items;
+             DELETE FROM maintenance WHERE task='thread_unread_items_backfill';",
+        )?;
+        for (thread, id, seq, body) in [
+            (
+                &live_thread,
+                "old-read",
+                1,
+                json!({"id":"old-read","kind":"user","awaitsRead":true,"readAt":"2026-12-18T00:00:00Z"}),
+            ),
+            (
+                &live_thread,
+                "old-tool",
+                2,
+                json!({"id":"old-tool","kind":"tool","text":"x"}),
+            ),
+            (
+                &live_thread,
+                "old-unread-keep",
+                3,
+                json!({"id":"old-unread-keep","kind":"user","awaitsRead":true}),
+            ),
+            (
+                &live_thread,
+                "old-unread-raced",
+                4,
+                json!({"id":"old-unread-raced","kind":"user","awaitsRead":true}),
+            ),
+            (
+                &live_thread,
+                "old-plain",
+                5,
+                json!({"id":"old-plain","kind":"user"}),
+            ),
+            (
+                &deleted_thread,
+                "del-unread",
+                1,
+                json!({"id":"del-unread","kind":"user","awaitsRead":true}),
+            ),
+        ] {
+            store.conn.execute(
+                "INSERT INTO items VALUES(?1,?2,?3,?4)",
+                params![thread, id, body.to_string(), seq],
+            )?;
+        }
+    }
+
+    // Reopen must create schema+triggers in O(1) without blocking to scan `items`.
+    {
+        let mut reopened = Store::open(root.path())?;
+        let uv: i64 = reopened
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(uv, 2);
+        assert!(
+            !reopened.thread_unread_items_global_done()?,
+            "existing store with items must defer thread_unread_items backfill online"
+        );
+
+        // Snapshot race check: read a chunk on a reader, then mark `old-unread-raced`
+        // read on the writer BEFORE applying the chunk — the stale candidate must NOT
+        // be installed into `thread_unread_items`.
+        let reader = reopened.archive_reader()?;
+        let chunk = crate::store::read_unread_items_backfill_chunk(
+            &reader.conn,
+            None,
+            1_000,
+            16 * 1024 * 1024,
+            Duration::from_secs(5),
+        )?
+        .expect("backfill chunk");
+        assert!(
+            chunk
+                .entries
+                .iter()
+                .any(|(t, _, id)| t == &live_thread && id == "old-unread-raced")
+        );
+        reopened.conn.execute(
+            "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
+            params![
+                &live_thread,
+                "old-unread-raced",
+                json!({"id":"old-unread-raced","kind":"user","awaitsRead":true,"readAt":"2026-12-20T01:00:00Z"}).to_string()
+            ],
+        )?;
+        assert!(crate::store::apply_unread_items_backfill_chunk(
+            &mut reopened.conn,
+            &chunk
+        )?);
+        let rows: Vec<(String, i64, String)> = reopened
+            .conn
+            .prepare(
+                "SELECT thread_id, seq, item_id FROM thread_unread_items ORDER BY thread_id, seq",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            rows,
+            vec![(live_thread.clone(), 3, "old-unread-keep".to_owned())],
+            "raced read item and deleted thread item must not be installed"
+        );
+
+        // Reset progress to exercise `app::backfill_online_indexes` end-to-end too.
+        reopened.conn.execute_batch(
+            "DELETE FROM thread_unread_items;
+             UPDATE maintenance SET through=0, done=0 WHERE task='thread_unread_items_backfill';",
+        )?;
+    }
+
+    let core = crate::stop_all_tests::core(root.path())?;
+    let report = crate::app::backfill_online_indexes(&core).await?;
+    assert!(report.unread_items_chunks > 0);
+    let store = core.state.store.lock();
+    assert!(store.thread_unread_items_global_done()?);
+    let rows: Vec<(String, i64, String)> = store
+        .conn
+        .prepare("SELECT thread_id, seq, item_id FROM thread_unread_items ORDER BY thread_id, seq")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(rows, vec![(live_thread, 3, "old-unread-keep".to_owned())]);
+    Ok(())
+}

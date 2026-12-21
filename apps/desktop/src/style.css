@@ -862,6 +862,7 @@ nav {
   color: var(--subtle);
 }
 .thread-indicator svg {
+  grid-area: 1 / 1;
   display: block;
   width: 16px;
   height: 16px;
@@ -871,6 +872,45 @@ nav {
 }
 .thread-status-glyph[data-visible='true'] {
   opacity: 1;
+}
+.thread-spinner-arc {
+  transform-origin: 50% 50%;
+}
+.thread-spinner-arc[data-spinning='true'] {
+  animation: spinner-turn 1.15s linear infinite;
+}
+.running-spinner[data-spinning='true'],
+.plan-task-mark[data-spinning='true'],
+.task-mark[data-spinning='true'] {
+  animation: spinner-turn 800ms linear infinite;
+}
+.thread-spinner-arc[data-spinner-paused='true'],
+.running-spinner[data-spinner-paused='true'],
+.plan-task-mark[data-spinner-paused='true'],
+.task-mark[data-spinner-paused='true'] {
+  animation-play-state: paused;
+}
+@keyframes spinner-turn {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .thread-spinner-arc[data-spinning='true'],
+  .running-spinner[data-spinning='true'],
+  .plan-task-mark[data-spinning='true'],
+  .task-mark[data-spinning='true'] {
+    animation: none;
+  }
+}
+:root[data-window-hidden='true'] .shimmer,
+:root[data-window-hidden='true'] .reasoning-dots > span,
+:root[data-window-hidden='true'] .host-glyph.syncing,
+:root[data-window-hidden='true'] .markdown a.file-reference[data-resolving='true']::after {
+  animation-play-state: paused;
 }
 .thread-unread-dot {
   fill: var(--unread);

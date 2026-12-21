@@ -17,8 +17,8 @@
 }
 @media (prefers-reduced-motion: reduce) {
   /* The arc still reads as working when it stands still. */
-  .thread-spinner-arc {
-    stroke-dashoffset: 0;
+  .thread-spinner-arc[data-spinning='true'] {
+    animation: none;
   }
 }
 .thread-meta {

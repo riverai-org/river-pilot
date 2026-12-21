@@ -99,7 +99,7 @@ describe('Warp activity', () => {
       const unreadGeometry = await browser.execute((id) => {
         const indicator = document.querySelector(`[data-thread="${id}"] .thread-indicator`);
         const dot = indicator.querySelector('.thread-unread-dot');
-        const arc = indicator.querySelector('.thread-spinner-arc');
+        const arc = indicator.querySelector('.thread-spinner-arc circle');
         return {
           centered:
             dot.cx.baseVal.value === arc.cx.baseVal.value &&

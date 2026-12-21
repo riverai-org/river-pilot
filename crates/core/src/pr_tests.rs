@@ -1345,3 +1345,37 @@ fn pr_body_parses_records_clips_and_leans_for_summary_vs_inspector() {
     assert!(body.len() <= 64 * 1024, "body len {}", body.len());
     assert!(body.ends_with('…'));
 }
+
+#[test]
+fn same_observation_ignores_only_last_checked_at() {
+    let mut first = snapshot().record();
+    first["lastCheckedAt"] = json!("2026-12-20T00:00:00Z");
+    first["error"] = Value::Null;
+
+    let mut second = first.clone();
+    second["lastCheckedAt"] = json!("2026-12-20T00:05:00Z");
+    assert!(
+        crate::pr::same_observation(&first, &second),
+        "differing only in lastCheckedAt must be treated as unchanged"
+    );
+
+    let mut missing_ts = first.clone();
+    missing_ts.as_object_mut().unwrap().remove("lastCheckedAt");
+    assert!(crate::pr::same_observation(&first, &missing_ts));
+
+    for (field, value) in [
+        ("state", json!("MERGED")),
+        ("checks", json!("failed")),
+        ("reviewDecision", json!("APPROVED")),
+        ("mergeable", json!("CONFLICTING")),
+        ("error", json!("rate limited")),
+        ("unknownSince", json!("2026-12-20T00:05:00Z")),
+    ] {
+        let mut mutated = second.clone();
+        mutated[field] = value;
+        assert!(
+            !crate::pr::same_observation(&first, &mutated),
+            "changing {field} must be detected as a semantic change"
+        );
+    }
+}

@@ -9,6 +9,7 @@ import ai.river.pilot.kit.NeedFilter
 import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.NeedCard
 import ai.river.pilot.kit.NeedsInbox
+import ai.river.pilot.kit.SnoozedRequests
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
@@ -103,6 +104,8 @@ fun QuestionsScreen(model: AppModel, selected: String?, select: (String?) -> Uni
     val needs by store.needs.collectAsStateWithLifecycle()
     val currentNeeds by store.needsCurrent.collectAsStateWithLifecycle()
     val connection by store.connection.collectAsStateWithLifecycle()
+    val snoozed by model.snoozes.state.collectAsStateWithLifecycle()
+    val snoozeNow = remember(snoozed) { model.snoozeNowMillis() }
     QuestionsContent(
         hosts, needs, currentNeeds, connection, selected, select,
         onRefresh = store::resync,
@@ -111,6 +114,11 @@ fun QuestionsScreen(model: AppModel, selected: String?, select: (String?) -> Uni
         preview = { thread, pending, close -> InboxPeek(model, thread, pending, close) },
         review = { row, current -> RequestBody(model, row, current) },
         dismissed = { card, current -> NeedCardView(model, card, current, showHost = hosts.size > 1) },
+        snoozed = snoozed,
+        snoozeNowMillis = snoozeNow,
+        onUnsnooze = { row ->
+            row.item?.let { model.snoozes.unsnooze(row.threadKey.host, row.threadKey.thread, it.id) }
+        },
     )
 }
 
@@ -132,14 +140,20 @@ internal fun QuestionsContent(
     initialPeek: InboxNeed? = null,
     initialChipOffset: Int = 0,
     initiallyShowDismissed: Boolean = false,
+    snoozed: SnoozedRequests = SnoozedRequests(),
+    snoozeNowMillis: Long = System.currentTimeMillis(),
+    onUnsnooze: ((InboxNeed) -> Unit)? = null,
 ) {
-    val inbox = remember(hosts, needs) { NeedsInbox.of(hosts, needs) }
+    val inbox = remember(hosts, needs, snoozed, snoozeNowMillis) {
+        NeedsInbox.of(hosts, needs, snoozed, snoozeNowMillis)
+    }
     val byHost = remember(hosts) { hosts.associateBy { it.id } }
     val connected = connection == ConnectionState.Open
     val cut = remember(hosts, needs) {
         hosts.mapNotNull { host -> needs[host.id]?.takeIf { it.total > it.needs.size }?.let { host to it } }
     }
     var showDismissed by rememberSaveable { mutableStateOf(initiallyShowDismissed) }
+    var showSnoozed by rememberSaveable { mutableStateOf(false) }
     val missing = remember(hosts, currentNeeds, connection) {
         hosts.filter { host ->
             connection != ConnectionState.Open || !host.hasCurrentSnapshot ||
@@ -226,6 +240,40 @@ internal fun QuestionsContent(
                     onReview = { select(row.id) },
                     onPeek = { peek = row },
                 )
+            }
+            if (filter == NeedFilter.All && inbox.snoozed.isNotEmpty()) {
+                item(key = "snoozed") {
+                    TextButton(onClick = { showSnoozed = !showSnoozed }, modifier = Modifier.testTag("needs-snoozed")) {
+                        Text(if (showSnoozed) stringResource(R.string.needs_hide_snoozed) else pluralStringResource(R.plurals.needs_snoozed, inbox.snoozed.size, inbox.snoozed.size))
+                    }
+                }
+                if (showSnoozed) {
+                    items(inbox.snoozed, key = { "snoozed-${it.id}" }) { row ->
+                        val until = row.item?.let { snoozed.untilMillis(row.threadKey.host, row.threadKey.thread, it.id, snoozeNowMillis) }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            InboxRow(
+                                byHost[row.threadKey.host], connected, onOpen, row, row.threadKey.host !in unavailable,
+                                onReview = { onUnsnooze?.invoke(row); select(row.id) },
+                                onPeek = { peek = row },
+                            )
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                if (until != null) Caption(snoozedUntilLabel(until, snoozeNowMillis))
+                                if (onUnsnooze != null) {
+                                    TextButton(
+                                        onClick = { onUnsnooze(row) },
+                                        modifier = Modifier.testTag("needs-unsnooze-${row.id}"),
+                                    ) {
+                                        Text(stringResource(R.string.question_unsnooze))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if (filter == NeedFilter.All && inbox.dismissed.isNotEmpty()) {
                 item(key = "dismissed") {

@@ -277,11 +277,18 @@ pub(crate) fn tail(core: &Core, after: log::Seq) -> Result<(log::Seq, bool, BTre
         return Ok((after, false, BTreeSet::new()));
     };
     let more = entries.len() == BATCH;
-    let (mut threads, mut written) = (BTreeSet::new(), BTreeSet::new());
+    let (mut threads, mut written, mut ancestor_seeds) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for (_, tbl, key, thread, owned) in entries {
         match (tbl.as_str(), thread) {
-            ("threads", _) => threads.insert(key),
-            ("items", Some(thread)) if owned => written.insert(thread),
+            ("threads", _) => {
+                ancestor_seeds.insert(key.clone());
+                threads.insert(key)
+            }
+            ("items", Some(thread)) if owned => {
+                ancestor_seeds.insert(thread.clone());
+                written.insert(thread)
+            }
             // A turns row anyone wrote, such as a first read's fold, changes what its directory row shows.
             (turn_rows::TABLE, _) => match serde_json::from_str::<(String, i64)>(&key) {
                 Ok((thread, _)) => threads.insert(thread),
@@ -289,6 +296,24 @@ pub(crate) fn tail(core: &Core, after: log::Seq) -> Result<(log::Seq, bool, BTre
             },
             _ => false,
         };
+    }
+    if !ancestor_seeds.is_empty() {
+        let (dependents, self_inherited) = {
+            let reader = core.state.reader.lock();
+            let mut self_inherited = Vec::new();
+            for tid in &threads {
+                if crate::fork::has_inheritance_conn(&reader.conn, tid)? {
+                    self_inherited.push(tid.clone());
+                }
+            }
+            (
+                crate::fork::dependent_forks_conn(&reader.conn, ancestor_seeds)?,
+                self_inherited,
+            )
+        };
+        for fork_id in dependents.into_iter().chain(self_inherited) {
+            written.insert(fork_id);
+        }
     }
     reconcile(core, &threads.into_iter().collect::<Vec<_>>())?;
     Ok((through, more, written))

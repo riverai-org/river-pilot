@@ -421,6 +421,7 @@ private fun ThreadPage(id: String, samples: ThreadSamples, clearance: Dp) {
             if (id == "warp-edit") mapOf("training" to "Run review") else emptyMap()
         )
     }
+    var important by remember { mutableStateOf(emptySet<ThreadKey>()) }
     ThreadListContent(
         computers,
         samples.placement,
@@ -434,6 +435,10 @@ private fun ThreadPage(id: String, samples: ThreadSamples, clearance: Dp) {
         busy = emptySet(),
         collapsed = samples.collapsed,
         foldIdle = false,
+        important = important,
+        onToggleImportant = { key ->
+            important = if (key in important) important - key else important + key
+        },
         onShowActive = { samples.placement = Placement.Active },
         onRefresh = { samples.refresh() },
         onReconnect = { samples.refresh() },

@@ -45,7 +45,9 @@ import { Activity } from './Activity';
 import { DocumentReader } from './DocumentReader';
 import { PlanPane } from './PlanPane';
 import { ThreadChanges } from './ThreadChanges';
+import { ThreadAnswersPane } from './ThreadAnswersPane';
 import { ThreadPrsPane } from './ThreadPrsPane';
+import { useThreadAnswerCount } from './threadAnswers';
 import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
 import { supportsRichHtmlPreview } from './briefHtml';
 import { BriefBar, findWarpCaptain, type BriefBarDocument } from './BriefBar';
@@ -214,6 +216,13 @@ const allViews = [
     action: null,
     label: 'PRs',
     path: 'M6 4a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6 M6 12.4a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6 M6 7.6v4.8 M14 12.4a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6 M14 12.4V8a2 2 0 0 0-2-2h-1.8 M12 4.2 10.2 6l1.8 1.8',
+  },
+  {
+    kind: 'thread-answers',
+    // No key opens it yet.
+    action: null,
+    label: 'Answers',
+    path: 'M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v7A1.5 1.5 0 0 1 14.5 14H9l-3.5 2.5V14H5.5A1.5 1.5 0 0 1 4 12.5z M7.5 9l1.8 1.8L12.8 7.3',
   },
   {
     kind: 'plans',
@@ -589,6 +598,8 @@ export function RecordPane({
           (view.kind !== 'changes' || capabilities.includes('thread_diff')) &&
           // A daemon from before `thread_prs` cannot list thread PRs, so it offers no PRs view.
           (view.kind !== 'thread-prs' || capabilities.includes('thread_prs')) &&
+          // A daemon from before `thread_answers` cannot list thread answers, so it offers no Answers view.
+          (view.kind !== 'thread-answers' || capabilities.includes('thread_answers')) &&
           // Simulators run where Xcode (macOS) or the Android SDK (macOS/Linux) is installed.
           (view.kind !== 'simulator' || simulators),
       ),
@@ -975,6 +986,13 @@ export function RecordPane({
     else if (tab.kind === 'briefs' && tab.briefId && tab.briefThreadId)
       planThreadHints.set(tab.briefId, tab.briefThreadId);
   }
+  const hasAnswersTab = Boolean(
+    visible &&
+    thread &&
+    capabilities.includes('thread_answers') &&
+    workspace.tabs.some((tab) => tab.kind === 'thread-answers'),
+  );
+  const answerCount = useThreadAnswerCount(thread?.id, thread?.host, hasAnswersTab);
   const openPlans = usePlans(planIds, planThreadHints);
   const knownPlans = planIds.flatMap((id) => openPlans.plan(id).plan ?? []);
   const plansIndex = usePlanIndex(
@@ -3038,6 +3056,11 @@ export function RecordPane({
           id={`tab-${tab.id}`}
           aria-controls={`panel-${tab.id}`}
           aria-selected={shownTab === tab.id}
+          aria-label={
+            tab.kind === 'thread-answers' && answerCount.loaded && answerCount.unackedCount > 0
+              ? `${title(tab)}, ${answerCount.unackedCount}${answerCount.countsPartial ? '+' : ''} unacknowledged ${answerCount.unackedCount === 1 ? 'answer' : 'answers'}`
+              : undefined
+          }
           tabIndex={workspace.active === tab.id ? 0 : -1}
           title={tab.kind === 'file' ? tab.path : title(tab)}
           onClick={() => {
@@ -3057,6 +3080,22 @@ export function RecordPane({
             </svg>
           ) : null}
           <span className="editor-tab-title">{title(tab)}</span>
+          {tab.kind === 'thread-answers' &&
+            answerCount.loaded &&
+            (answerCount.unackedCount > 0 ? (
+              <span className="editor-tab-answers-badge" aria-hidden="true">
+                <span className="editor-tab-answers-dot" />
+                <span>
+                  {answerCount.unackedCount}
+                  {answerCount.countsPartial ? '+' : ''}
+                </span>
+              </span>
+            ) : answerCount.totalAnswers > 0 ? (
+              <span className="editor-tab-answers-count" aria-hidden="true">
+                {answerCount.totalAnswers}
+                {answerCount.countsPartial ? '+' : ''}
+              </span>
+            ) : null)}
         </button>
         {tab.pinned ? (
           tabDirty && (
@@ -3663,12 +3702,20 @@ export function RecordPane({
                     />
                   </div>
                 )}
-                {!thread && ['plans', 'briefs', 'changes', 'thread-prs'].includes(tab.kind) && (
-                  <p className="document-body muted">
-                    Select a thread to view its{' '}
-                    {tab.kind === 'thread-prs' ? 'pull requests' : tab.kind}.
-                  </p>
-                )}
+                {!thread &&
+                  ['plans', 'briefs', 'changes', 'thread-prs', 'thread-answers'].includes(
+                    tab.kind,
+                  ) && (
+                    <p className="document-body muted">
+                      Select a thread to view its{' '}
+                      {tab.kind === 'thread-prs'
+                        ? 'pull requests'
+                        : tab.kind === 'thread-answers'
+                          ? 'answers'
+                          : tab.kind}
+                      .
+                    </p>
+                  )}
                 {tab.kind === 'changes' && thread && (
                   <ThreadChanges
                     key={thread.id}
@@ -3691,6 +3738,19 @@ export function RecordPane({
                       else if (inSheet) revealChat?.();
                     }}
                     fail={fail}
+                  />
+                )}
+                {tab.kind === 'thread-answers' && thread && (
+                  <ThreadAnswersPane
+                    key={thread.id}
+                    thread={thread}
+                    active={visible && workspace.active === tab.id}
+                    openDocument={(path) => void view(path).catch(fail)}
+                    onJumpToItem={(targetThreadId, itemId) => {
+                      openNeed(targetThreadId, itemId);
+                      if (takeover) showChat?.();
+                      else if (inSheet) revealChat?.();
+                    }}
                   />
                 )}
                 {tab.kind === 'briefs' && thread && (

@@ -12,6 +12,7 @@ import ai.river.pilot.kit.MarkdownBlock
 import ai.river.pilot.kit.MarkdownParser
 import ai.river.pilot.kit.QuestionDraft
 import ai.river.pilot.kit.QuestionDrafts
+import ai.river.pilot.kit.SnoozePreset
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadStore
@@ -19,6 +20,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,6 +58,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,9 +87,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -94,6 +102,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 
 private val requestSurface: Color
     @Composable get() = lerp(ConversationColors.card, RiverPilotPalette.needsYou, 0.09f)
@@ -113,6 +126,21 @@ internal fun RequestPanel(question: Boolean, content: @Composable () -> Unit) {
     }
 }
 
+internal fun requestPreviewLine(item: Item): String? {
+    val firstLine =
+        (item.request?.questions?.firstOrNull()?.question ?: item.text)
+            .lineSequence()
+            .firstOrNull { it.isNotBlank() }
+            ?.trim() ?: return null
+    return if (item.kind == ItemKind.Approval) firstLine
+    else
+        when (val first = MarkdownParser.blocks(firstLine).firstOrNull()) {
+            is MarkdownBlock.Paragraph -> MarkdownParser.plain(first.inline)
+            is MarkdownBlock.Heading -> MarkdownParser.plain(first.inline)
+            else -> firstLine
+        }
+}
+
 @Composable
 internal fun RequestToggle(
     item: Item,
@@ -129,26 +157,23 @@ internal fun RequestToggle(
             if (item.kind == ItemKind.Question) R.string.question_waiting
             else R.string.approval_heading
         )
-    val summary =
-        remember(item, minimized) {
-            if (!minimized) return@remember null
-            val firstLine =
-                (item.request?.questions?.firstOrNull()?.question ?: item.text)
-                    .lineSequence()
-                    .firstOrNull { it.isNotBlank() }
-                    ?.trim() ?: return@remember null
-            if (item.kind == ItemKind.Approval) firstLine
-            else
-                firstLine.let { question ->
-                    when (val first = MarkdownParser.blocks(question).firstOrNull()) {
-                        is MarkdownBlock.Paragraph -> MarkdownParser.plain(first.inline)
-                        is MarkdownBlock.Heading -> MarkdownParser.plain(first.inline)
-                        else -> question
-                    }
-                }
-        }
+    val summary = remember(item, minimized) { if (minimized) requestPreviewLine(item) else null }
+    val dragThresholdPx = with(LocalDensity.current) { 24.dp.toPx() }
+    val currentOnToggle by rememberUpdatedState(onToggle)
+    val currentMinimized by rememberUpdatedState(minimized)
     Row(
         Modifier.fillMaxWidth()
+            .pointerInput(dragThresholdPx) {
+                var dragY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { dragY = 0f },
+                    onVerticalDrag = { _, dragAmount -> dragY += dragAmount },
+                    onDragEnd = {
+                        if (!currentMinimized && dragY > dragThresholdPx) currentOnToggle()
+                        else if (currentMinimized && dragY < -dragThresholdPx) currentOnToggle()
+                    },
+                )
+            }
             .clickable(role = Role.Button, onClickLabel = label, onClick = onToggle)
             .heightIn(min = RiverPilotMetrics.touchTarget)
             .padding(horizontal = 12.dp)
@@ -168,7 +193,7 @@ internal fun RequestToggle(
         )
         if (count > 1) {
             if (!minimized)
-                IconButton(onClick = { onStep(index - 1) }, enabled = index > 0) {
+                IconButton(onClick = { onStep((index - 1 + count) % count) }) {
                     Icon(
                         Icons.AutoMirrored.Filled.KeyboardArrowLeft,
                         stringResource(R.string.request_previous),
@@ -179,7 +204,7 @@ internal fun RequestToggle(
                 style = MaterialTheme.typography.labelMedium,
             )
             if (!minimized)
-                IconButton(onClick = { onStep(index + 1) }, enabled = index < count - 1) {
+                IconButton(onClick = { onStep((index + 1) % count) }) {
                     Icon(
                         Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         stringResource(R.string.request_next),
@@ -201,6 +226,7 @@ fun QuestionCard(
     drafts: QuestionDrafts,
     docked: Boolean = false,
     dictatingAnswer: Boolean = false,
+    onSnooze: ((SnoozePreset) -> Unit)? = null,
 ) {
     val key = ThreadKey(hostId, item.threadId)
     val host by
@@ -220,6 +246,7 @@ fun QuestionCard(
         onChange = { id, answer -> drafts.set(hostId, item, id, answer) },
         onAnswer = { drafts.answer(hostId, item) },
         onDismiss = if (host?.questionDismiss == true) ({ drafts.dismiss(hostId, item) }) else null,
+        onSnooze = onSnooze,
         onExplain = { id, prompt -> drafts.explain(hostId, item, id, prompt) },
         explanation = { request ->
             val pending by
@@ -271,6 +298,7 @@ internal fun QuestionContent(
     onExplain: (String, String) -> Unit,
     explanation: @Composable (String) -> Unit,
     history: @Composable () -> Unit,
+    onSnooze: ((SnoozePreset) -> Unit)? = null,
     stepState: MutableIntState = rememberSaveable(item.id) { mutableIntStateOf(0) },
     initiallyReading: Boolean = false,
     scrollActions: Boolean = false,
@@ -308,7 +336,8 @@ internal fun QuestionContent(
                         onExplain,
                         explanation,
                         history,
-                        stepState,
+                        onSnooze = onSnooze,
+                        stepState = stepState,
                         // On short screens the wrapped actions can otherwise take the entire
                         // viewport.
                         scrollActions = maxHeight < 400.dp * LocalDensity.current.fontScale,
@@ -460,56 +489,62 @@ internal fun QuestionContent(
                             }
                         }
                     }
-                    if (!docked || questions.size > 1) {
-                        if (sheet && options.isNotEmpty()) SettingsDivider()
-                        val label =
-                            stringResource(
-                                if (options.isEmpty()) R.string.question_input
-                                else R.string.question_write_answer
+                    if (options.isNotEmpty()) {
+                        if (sheet) SettingsDivider()
+                        else if (docked)
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 32.dp),
+                                thickness = 0.5.dp,
+                                color = RiverPilotPalette.border,
                             )
-                        BasicTextField(
-                            value = answer.text,
-                            onValueChange = { onChange(question.id, Answer(answer.selected, it)) },
-                            enabled = !sending,
-                            maxLines = 5,
-                            textStyle =
-                                MaterialTheme.typography.bodyMedium.copy(
-                                    color = RiverPilotPalette.primaryText
-                                ),
-                            cursorBrush = SolidColor(RiverPilotPalette.ink),
-                            modifier =
-                                Modifier.fillMaxWidth()
-                                    .bringIntoViewRequester(field)
-                                    .onFocusChanged { writing = it.isFocused }
-                                    .testTag("answer-text-${question.id}")
-                                    .semantics { contentDescription = label },
-                            decorationBox = { editor ->
-                                Row(
-                                    Modifier.fillMaxWidth()
-                                        .heightIn(min = RiverPilotMetrics.touchTarget)
-                                        .padding(horizontal = if (sheet) 16.dp else 0.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Filled.Edit,
-                                        null,
-                                        Modifier.size(20.dp).padding(2.dp),
-                                        tint = RiverPilotPalette.subtle,
-                                    )
-                                    Box(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                                        if (answer.text.isEmpty())
-                                            Text(
-                                                label,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = RiverPilotPalette.muted,
-                                            )
-                                        editor()
-                                    }
-                                }
-                            },
-                        )
                     }
+                    val label =
+                        stringResource(
+                            if (options.isEmpty()) R.string.question_input
+                            else R.string.question_write_answer
+                        )
+                    BasicTextField(
+                        value = answer.text,
+                        onValueChange = { onChange(question.id, Answer(answer.selected, it)) },
+                        enabled = !sending,
+                        maxLines = 5,
+                        textStyle =
+                            MaterialTheme.typography.bodyMedium.copy(
+                                color = RiverPilotPalette.primaryText
+                            ),
+                        cursorBrush = SolidColor(RiverPilotPalette.ink),
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .bringIntoViewRequester(field)
+                                .onFocusChanged { writing = it.isFocused }
+                                .testTag("answer-text-${question.id}")
+                                .semantics { contentDescription = label },
+                        decorationBox = { editor ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = RiverPilotMetrics.touchTarget)
+                                    .padding(horizontal = if (sheet) 16.dp else 0.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Edit,
+                                    null,
+                                    Modifier.size(20.dp).padding(2.dp),
+                                    tint = RiverPilotPalette.subtle,
+                                )
+                                Box(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                                    if (answer.text.isEmpty())
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = RiverPilotPalette.muted,
+                                        )
+                                    editor()
+                                }
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -541,6 +576,44 @@ internal fun QuestionContent(
                     modifier = Modifier.testTag("skip"),
                 ) {
                     Text(stringResource(R.string.question_skip))
+                }
+            }
+            if (onSnooze != null) {
+                var snoozeMenu by remember(item.id) { mutableStateOf(false) }
+                Box {
+                    TextButton(
+                        onClick = { snoozeMenu = true },
+                        enabled = !sending,
+                        modifier = Modifier.testTag("snooze"),
+                    ) {
+                        Text(stringResource(R.string.question_snooze))
+                    }
+                    DropdownMenu(expanded = snoozeMenu, onDismissRequest = { snoozeMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.question_snooze_1h)) },
+                            onClick = {
+                                snoozeMenu = false
+                                onSnooze(SnoozePreset.OneHour)
+                            },
+                            modifier = Modifier.testTag("snooze-1h"),
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.question_snooze_3h)) },
+                            onClick = {
+                                snoozeMenu = false
+                                onSnooze(SnoozePreset.ThreeHours)
+                            },
+                            modifier = Modifier.testTag("snooze-3h"),
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.question_snooze_tomorrow)) },
+                            onClick = {
+                                snoozeMenu = false
+                                onSnooze(SnoozePreset.TomorrowMorning)
+                            },
+                            modifier = Modifier.testTag("snooze-tomorrow"),
+                        )
+                    }
                 }
             }
             if (onDismiss != null) {
@@ -826,3 +899,123 @@ internal val ActionFeedback.helpResource: Int?
             ActionFeedback.Unknown -> R.string.action_waiting
             ActionFeedback.Unconfirmed -> R.string.action_unconfirmed
         }
+
+@Composable
+internal fun snoozedUntilLabel(untilMillis: Long, nowMillis: Long): String {
+    val locale = LocalConfiguration.current.locales[0]
+    val zone = ZoneId.systemDefault()
+    val target = Instant.ofEpochMilli(untilMillis).atZone(zone)
+    val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
+    val formatter =
+        if (target.toLocalDate() == LocalDate.from(today)) {
+            DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale)
+        } else {
+            DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+                .withLocale(locale)
+        }
+    return stringResource(R.string.question_snoozed_until, formatter.format(target))
+}
+
+@Composable
+internal fun SnoozedRequestsBar(count: Int, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+            .fillMaxWidth()
+            .clip(shape)
+            .background(RiverPilotPalette.inset)
+            .border(0.5.dp, RiverPilotPalette.border, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = RiverPilotMetrics.touchTarget)
+            .padding(horizontal = 14.dp)
+            .testTag("snoozed-requests-bar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            pluralStringResource(R.plurals.question_snoozed_bar, count, count),
+            style = MaterialTheme.typography.labelLarge,
+            color = RiverPilotPalette.muted,
+        )
+        Text(
+            stringResource(R.string.question_snoozed_show),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+@Composable
+internal fun SnoozedRequestsSheet(
+    items: List<Pair<Item, Long>>,
+    nowMillis: Long,
+    onUnsnooze: (Item) -> Unit,
+    onUnsnoozeAll: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    PilotSheet(onDismiss = onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 16.dp).testTag("snoozed-requests-sheet")) {
+            SheetHeader(
+                stringResource(R.string.question_snoozed_title),
+                onNavigate = onDismiss,
+                trailing =
+                    if (items.size > 1) {
+                        {
+                            TextButton(
+                                onClick = onUnsnoozeAll,
+                                modifier = Modifier.testTag("unsnooze-all"),
+                            ) {
+                                Text(stringResource(R.string.question_unsnooze_all))
+                            }
+                        }
+                    } else null,
+            )
+            Column(
+                Modifier.fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                for ((item, until) in items) {
+                    val preview =
+                        remember(item) {
+                            requestPreviewLine(item)?.takeIf { it.isNotBlank() } ?: item.text
+                        }
+                    val shape = RoundedCornerShape(16.dp)
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(shape)
+                            .background(RiverPilotPalette.card)
+                            .border(0.5.dp, RiverPilotPalette.border, shape)
+                            .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                preview,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                snoozedUntilLabel(until, nowMillis),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = RiverPilotPalette.muted,
+                            )
+                        }
+                        TextButton(
+                            onClick = { onUnsnooze(item) },
+                            modifier = Modifier.testTag("unsnooze-${item.id}"),
+                        ) {
+                            Text(stringResource(R.string.question_unsnooze))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

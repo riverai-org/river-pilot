@@ -410,12 +410,12 @@ class DictationTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun pagingFromAnApprovalToAQuestionCancelsMessageDictation() {
+    fun pagingBetweenRequestsKeepsMessageDictationBoundToTheThreadDraft() {
         running()
         compose.runOnUiThread { model.back() }
         val key = open(host.waitingThread)
         waitFor("dictate")
-        field.performTextInput("Roots")
+        compose.onNodeWithTag("answer-text-q1").performTextInput("Roots")
         host.publishApproval(key.thread)
         settled { model.store.transcript(key).items.any { it.id == "another" } }
         compose.onNodeWithContentDescription("Next request").performClick()
@@ -423,38 +423,38 @@ class DictationTest : RiverPilotJourneyBase() {
         mic.performClick()
         val listening = speech
         compose.runOnIdle { listening.triggerOnPartialResults(result("pending")) }
+        compose.onNodeWithTag("request-toggle-another").performClick()
         compose.onNodeWithContentDescription("Previous request").performClick()
         waitFor("docked-question")
-        assertTrue(listening.isDestroyed)
-        compose.runOnIdle { listening.triggerOnResults(result("late result")) }
-        field.assertTextContains("Roots")
-        compose.onNodeWithContentDescription("Next request").performClick()
-        field.assertTextContains("Regular draft")
+        compose.runOnIdle { listening.triggerOnResults(result("update")) }
+        done.performClick()
+        field.assertTextContains("Regular draft update")
+        compose.onNodeWithTag("answer-text-q1").assertTextContains("Roots")
         assertTrue(host.answers.isEmpty() && host.approvals.isEmpty() && host.sends.isEmpty())
     }
 
     @Test
-    fun minimizingAnAnswerCancelsSpeechBeforeItCanLandInTheMessage() {
+    fun minimizingAQuestionKeepsMessageDictationSeparateFromTheAnswer() {
         running()
         compose.runOnUiThread { model.back() }
         open(host.waitingThread)
         waitFor("dictate")
-        field.performTextInput("Roots")
+        compose.onNodeWithTag("answer-text-q1").performTextInput("Roots")
         mic.performClick()
         val listening = speech
         compose.runOnIdle { listening.triggerOnPartialResults(result("pending")) }
         val toggle = compose.onNodeWithTag("request-toggle-q1")
         toggle.performClick()
-        field.performTextInput("Regular draft")
-        compose.runOnIdle { listening.triggerOnResults(result("late result")) }
+        compose.runOnIdle { listening.triggerOnResults(result("Regular draft")) }
+        done.performClick()
         field.assertTextContains("Regular draft")
         toggle.performClick()
-        field.assertTextContains("Roots")
+        compose.onNodeWithTag("answer-text-q1").assertTextContains("Roots")
         assertTrue(host.answers.isEmpty() && host.sends.isEmpty())
     }
 
     @Test
-    fun aCompletedAnswerSurvivesPauseUntilTheUserConfirmsIt() {
+    fun aCompletedMessageDictationSurvivesPauseWithoutAnsweringTheDockedQuestion() {
         val owner =
             object : LifecycleOwner {
                 override val lifecycle = LifecycleRegistry(this)
@@ -465,32 +465,28 @@ class DictationTest : RiverPilotJourneyBase() {
         open(host.waitingThread)
         waitFor("dictate")
         compose.onNodeWithTag("docked-question").assertIsDisplayed()
+        compose.onNodeWithTag("answer-text-q1").performTextInput("Roots")
         field.performTextInput("My")
-        val cardAnswer = compose.onNodeWithTag("answer")
         val send = compose.onNodeWithTag("send")
-        cardAnswer.assertIsEnabled()
         send.assertIsEnabled()
         mic.performClick()
         val listening = speech
         compose.runOnIdle { listening.triggerOnPartialResults(result("so far")) }
         preview.assertTextEquals("so far")
-        cardAnswer.assertIsNotEnabled()
         send.assertIsNotEnabled()
         compose.runOnIdle {
-            listening.triggerOnResults(result("answer"))
+            listening.triggerOnResults(result("message"))
             owner.lifecycle.currentState = Lifecycle.State.CREATED
         }
         compose.runOnUiThread { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
-        preview.assertTextEquals("answer")
-        cardAnswer.assertIsNotEnabled()
+        preview.assertTextEquals("message")
         send.assertIsNotEnabled()
         assertTrue(host.answers.isEmpty())
         done.performClick()
-        field.assertTextContains("My answer")
-        cardAnswer.assertIsEnabled()
+        field.assertTextContains("My message")
         send.assertIsEnabled().performClick()
-        settled { host.answers.isNotEmpty() }
-        assertTrue(host.sends.isEmpty())
+        settled { host.sends.isNotEmpty() }
+        assertTrue(host.answers.isEmpty())
     }
 
     @Test

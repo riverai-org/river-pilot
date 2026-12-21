@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
-    sync::atomic::Ordering,
+    sync::{LazyLock, atomic::Ordering},
     time::Duration,
 };
 
@@ -485,18 +485,81 @@ pub(crate) fn refresh_interval(pr: &Value) -> TimeDelta {
     }
 }
 
+/// In-memory poll cadence and freshness for PR-linked `human_decisions` rows,
+/// so no-op polls do not rewrite `lastCheckedAt` into the replicated
+/// `human_decisions` table and its change `log`.
+#[derive(Clone, Debug)]
+struct DecisionPrPoll {
+    /// When this daemon last claimed or observed this decision PR.
+    checked_at: DateTime<Utc>,
+    /// The `GROUP BY prUrl` `$.lastCheckedAt` value persisted in SQLite when
+    /// `checked_at` was recorded. If the DB value changes out-of-band, the DB
+    /// timestamp takes precedence.
+    db_checked_at: Option<String>,
+    /// Per unresolved decision ID, the last successful fetched observation time
+    /// and the persisted `$.pr.lastCheckedAt` string it corresponds to.
+    observed: HashMap<String, (DateTime<Utc>, Option<String>)>,
+}
+
+static DECISION_PR_POLLS: LazyLock<parking_lot::Mutex<HashMap<(String, String), DecisionPrPoll>>> =
+    LazyLock::new(Default::default);
+
+fn parse_utc(at: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn effective_decision_checked_at(
+    host: &str,
+    url: &str,
+    db_checked_at: Option<&str>,
+) -> Option<DateTime<Utc>> {
+    let db_dt = db_checked_at.and_then(parse_utc);
+    let polls = DECISION_PR_POLLS.lock();
+    match polls.get(&(host.to_owned(), url.to_owned())) {
+        Some(entry) if entry.db_checked_at.as_deref() == db_checked_at => {
+            Some(db_dt.map_or(entry.checked_at, |db| db.max(entry.checked_at)))
+        }
+        _ => db_dt,
+    }
+}
+
+fn decision_pr_observed_at(
+    host: &str,
+    url: &str,
+    need_id: &str,
+    db_pr_checked_at: Option<&str>,
+) -> Option<DateTime<Utc>> {
+    let polls = DECISION_PR_POLLS.lock();
+    let entry = polls.get(&(host.to_owned(), url.to_owned()))?;
+    let (observed_at, stored_db) = entry.observed.get(need_id)?;
+    (stored_db.as_deref() == db_pr_checked_at).then_some(*observed_at)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_poll_cache_for_host(host: &str) {
+    DECISION_PR_POLLS.lock().retain(|(h, _), _| h != host);
+}
+
 pub(crate) fn pr_kind(pr: &Value) -> Option<(NeedKind, &'static str)> {
+    pr_kind_at(pr, None)
+}
+
+fn pr_kind_at(pr: &Value, observed_at: Option<DateTime<Utc>>) -> Option<(NeedKind, &'static str)> {
     if pr["state"] != "OPEN" || pr["isDraft"] == true || pr["mergeQueue"]["state"] == "queued" {
         return None;
     }
     if pr["checks"] == "failed" {
         return Some((NeedKind::PrFailed, "fix checks"));
     }
+    let last_checked = pr["lastCheckedAt"].as_str().and_then(parse_utc);
+    let freshest = match (last_checked, observed_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     if !pr["error"].is_null()
-        || pr["lastCheckedAt"]
-            .as_str()
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-            .is_none_or(|at| Utc::now().signed_duration_since(at) > OBSERVATION_LIFETIME)
+        || freshest.is_none_or(|at| Utc::now().signed_duration_since(at) > OBSERVATION_LIFETIME)
         || pr["checks"] != "passed"
         || pr["checkDetails"].as_array().is_some_and(|checks| {
             let required = checks.iter().any(|check| check["required"] == true);
@@ -531,7 +594,12 @@ pub(crate) fn pr_kind(pr: &Value) -> Option<(NeedKind, &'static str)> {
 
 /// The chip a declared PR item shows: what the PR's GitHub state asks for.
 /// A label only; it never hides the item.
+#[cfg(test)]
 pub(crate) fn pr_label(pr: Option<&Value>) -> &'static str {
+    pr_label_at(pr, None)
+}
+
+fn pr_label_at(pr: Option<&Value>, observed_at: Option<DateTime<Utc>>) -> &'static str {
     let Some(pr) = pr else { return "pending" };
     match pr["state"].as_str() {
         Some("MERGED") => return "merged",
@@ -544,7 +612,7 @@ pub(crate) fn pr_label(pr: Option<&Value>) -> &'static str {
     if pr["mergeQueue"]["state"] == "queued" {
         return "queued";
     }
-    match pr_kind(pr) {
+    match pr_kind_at(pr, observed_at) {
         Some((NeedKind::PrApproval, action)) => return action,
         Some((NeedKind::PrFailed, _)) => return "checks failed",
         Some((NeedKind::PrBlocked, _)) => return "changes requested",
@@ -636,6 +704,10 @@ pub(crate) fn lean_resolved_need(need: Value) -> Value {
     }
     out
 }
+
+const DECISION_PR_LAST_CHECKED_AGG: &str = "CASE WHEN MIN(CASE WHEN json_extract(d.body,'$.lastCheckedAt') IS NULL THEN 0 ELSE 1 END)=0 THEN NULL ELSE MAX(json_extract(d.body,'$.lastCheckedAt')) END";
+
+const LOCAL_ELIGIBLE_DECISION_PR_WHERE: &str = "json_extract(d.body,'$.prUrl') IS NOT NULL AND json_extract(t.body,'$.deleted') IS NOT 1 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host) AND json_extract(d.body,'$.resolved') IS NOT 1 AND (json_extract(d.body,'$.declaredKind') IS NOT 'decision' OR json_extract(d.body,'$.declaredAction') IS 1 OR json_extract(d.body,'$.pr.checks') IS NULL OR json_extract(d.body,'$.pr.error') IS NOT NULL OR coalesce(json_extract(d.body,'$.prState'),'OPEN') NOT IN ('MERGED','CLOSED'))";
 
 impl Store {
     pub(crate) fn needs_schema(conn: &Connection) -> Result<()> {
@@ -829,6 +901,21 @@ impl Store {
             };
             need.thread_title = owner.title.clone();
             need.retired = owner.placement == Placement::Retired;
+            let mut need_observed = pr_url(&need.url).and_then(|url| {
+                need.pr.as_ref().and_then(|pr| {
+                    pr["error"]
+                        .is_null()
+                        .then(|| {
+                            decision_pr_observed_at(
+                                &self.host,
+                                &url,
+                                &need.id,
+                                pr["lastCheckedAt"].as_str(),
+                            )
+                        })
+                        .flatten()
+                })
+            });
             if let Some(url) = pr_url(&need.url)
                 && let Some(pr) = rows(
                     &self.conn,
@@ -836,16 +923,31 @@ impl Store {
                     [&url],
                 )?
                 .pop()
-                && is_newer_pr(&pr, need.pr.as_ref())
             {
-                need.pr = Some(pr);
+                if is_newer_pr_at(&pr, need.pr.as_ref(), need_observed) {
+                    need.pr = Some(pr);
+                    need_observed = None;
+                } else if let (Some(current), Some(owner_thread)) = (
+                    need.pr.as_mut().and_then(Value::as_object_mut),
+                    pr["threadId"].as_str(),
+                ) {
+                    current
+                        .entry("threadId".to_owned())
+                        .or_insert_with(|| json!(owner_thread));
+                    if let Some(via) = pr["via"].as_str() {
+                        current
+                            .entry("via".to_owned())
+                            .or_insert_with(|| json!(via));
+                    }
+                }
             }
             if need.declared_kind == Some(DeclaredKind::PrApproval) {
                 need.kind = NeedKind::PrApproval;
-                need.action = Some(pr_label(need.pr.as_ref()).to_owned());
+                need.action = Some(pr_label_at(need.pr.as_ref(), need_observed).to_owned());
             }
             if let Some(mut pr) = need.pr.take() {
-                pr["readyToMerge"] = json!(pr_kind(&pr) == Some((NeedKind::PrApproval, "merge")));
+                pr["readyToMerge"] =
+                    json!(pr_kind_at(&pr, need_observed) == Some((NeedKind::PrApproval, "merge")));
                 need.pr = Some(crate::pr::lean(pr));
             }
             needs.push(need);
@@ -1669,43 +1771,185 @@ impl Store {
     }
 
     pub(crate) fn observe_needs_pr(&mut self, pr: &Value) -> Result<()> {
-        let url = pr["url"].as_str();
-        let state = pr["state"].as_str();
-        let now = self.now()?;
-        let tx = self.conn.transaction()?;
-        let normalized = url.and_then(pr_url);
-        let ended_at = pr["closedAt"].as_str().or(pr["mergedAt"].as_str());
-        if pr["mergeQueue"]["state"] == "ejected" {
-            tx.execute(
-                "DELETE FROM dismissed_needs WHERE kind='decision' AND id IN (SELECT id FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.declaredKind')='pr_approval' AND json_extract(body,'$.pr.mergeQueue.at') IS NOT ?2)",
-                params![normalized, pr["mergeQueue"]["at"].as_str()],
+        let Some(normalized) = pr["url"].as_str().and_then(pr_url) else {
+            return Ok(());
+        };
+        let matching: Vec<(String, Value, bool)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT d.id, d.body, coalesce(json_extract(t.body,'$.host') IN (SELECT host FROM local_host), 0) FROM human_decisions d LEFT JOIN threads t ON t.id=d.thread_id WHERE json_extract(d.body,'$.prUrl')=?1 AND (t.id IS NULL OR json_extract(t.body,'$.deleted') IS NOT 1)",
             )?;
+            let raw: Vec<(String, String, bool)> = stmt
+                .query_map([&normalized], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            raw.into_iter()
+                .map(|(id, body, is_local)| {
+                    Ok((id, serde_json::from_str::<Value>(&body)?, is_local))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        if matching.is_empty() {
+            DECISION_PR_POLLS
+                .lock()
+                .remove(&(self.host.clone(), normalized));
+            return Ok(());
         }
+
+        let state = pr["state"].as_str();
+        let ended_at = pr["closedAt"].as_str().or(pr["mergedAt"].as_str());
         let fetched = pr["checks"].is_string();
-        tx.execute("UPDATE human_decisions SET body=json_set(body,'$.prState',?2,'$.prEndedAt',?3,'$.lastCheckedAt',CASE WHEN ?5 THEN ?4 ELSE json_extract(body,'$.lastCheckedAt') END) WHERE json_extract(body,'$.prUrl')=?1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", params![normalized, state, ended_at, now, fetched])?;
-        if fetched {
-            let previous = rows(&tx, "SELECT json_extract(body,'$.pr') FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.pr') IS NOT NULL LIMIT 1", [&normalized])?.pop();
+        let now = self.now()?;
+        let now_dt = parse_utc(&now).unwrap_or_else(Utc::now);
+
+        let eject_at = pr["mergeQueue"]["at"].as_str();
+        let eject_ids: Vec<&str> = if pr["mergeQueue"]["state"] == "ejected" {
+            matching
+                .iter()
+                .filter(|(_, body, _)| {
+                    body["declaredKind"].as_str() == Some("pr_approval")
+                        && body["pr"]["mergeQueue"]["at"].as_str() != eject_at
+                })
+                .map(|(id, _, _)| id.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let observed = fetched.then(|| {
+            let previous = matching
+                .iter()
+                .find(|(_, body, _)| body["resolved"] != true && !body["pr"].is_null())
+                .map(|(_, body, _)| &body["pr"]);
             let mut observed = pr.clone();
+            if let Some(object) = observed.as_object_mut() {
+                // Normalize away attachment-only fields that `Store::save_pr` adds
+                // so a raw `Snapshot::record()` from `workflow::record_pr` and the
+                // immediately following `save_pr` call produce the same observation.
+                object.remove("threadId");
+                object.remove("via");
+                object.remove("needsHumanSince");
+            }
             observed["lastCheckedAt"] = json!(now);
             observed["error"] = Value::Null;
-            mark_unknown_since(&mut observed, previous.as_ref(), &now);
-            tx.execute("UPDATE human_decisions SET body=json_set(body,'$.pr',json(?2)) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", params![normalized, observed.to_string()])?;
+            mark_unknown_since(&mut observed, previous, &now);
+            observed
+        });
+
+        let mut updates: Vec<(&str, Value)> = Vec::new();
+        let mut local_unresolved_pr_checked: Vec<(String, Option<String>)> = Vec::new();
+        let mut to_resolve: Vec<String> = Vec::new();
+        let terminal = matches!(state, Some("MERGED" | "CLOSED"));
+
+        for (id, body, is_local) in &matching {
+            let resolved = body["resolved"] == true;
+            let state_changed =
+                body["prState"].as_str() != state || body["prEndedAt"].as_str() != ended_at;
+            if resolved {
+                let needs_terminal_timestamp =
+                    fetched && terminal && body["lastCheckedAt"].is_null();
+                if state_changed || needs_terminal_timestamp {
+                    let mut next = body.clone();
+                    next["prState"] = json!(state);
+                    next["prEndedAt"] = json!(ended_at);
+                    if fetched {
+                        next["lastCheckedAt"] = json!(now);
+                    }
+                    updates.push((id.as_str(), next));
+                }
+                continue;
+            }
+
+            let auto_resolves = terminal
+                && (body["declaredKind"].as_str() != Some("decision")
+                    || body["declaredAction"] == true);
+            if auto_resolves {
+                to_resolve.push(id.clone());
+            }
+
+            if let Some(observed) = &observed {
+                let pr_changed = !crate::pr::same_observation(&body["pr"], observed);
+                let first_check = body["lastCheckedAt"].is_null();
+                if state_changed || pr_changed || first_check {
+                    let mut next = body.clone();
+                    next["prState"] = json!(state);
+                    next["prEndedAt"] = json!(ended_at);
+                    next["lastCheckedAt"] = json!(now);
+                    next["pr"] = observed.clone();
+                    updates.push((id.as_str(), next));
+                    if *is_local && !auto_resolves {
+                        local_unresolved_pr_checked.push((id.clone(), Some(now.clone())));
+                    }
+                } else if *is_local && !auto_resolves {
+                    local_unresolved_pr_checked.push((
+                        id.clone(),
+                        body["pr"]["lastCheckedAt"].as_str().map(str::to_owned),
+                    ));
+                }
+            } else if state_changed {
+                let mut next = body.clone();
+                next["prState"] = json!(state);
+                next["prEndedAt"] = json!(ended_at);
+                updates.push((id.as_str(), next));
+            }
         }
-        tx.commit()?;
-        if let (Some(url), Some(state @ ("MERGED" | "CLOSED"))) = (normalized.as_deref(), state) {
-            for need in rows(
-                &self.conn,
-                "SELECT body FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND (json_extract(body,'$.declaredKind') IS NOT 'decision' OR json_extract(body,'$.declaredAction') IS 1) AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)",
-                params![url],
-            )? {
-                self.resolve_need_id(
-                    need["id"].as_str().context("Need ID missing")?,
-                    if state == "MERGED" {
-                        "pr_merged"
-                    } else {
-                        "pr_closed"
-                    },
-                )?;
+
+        if !eject_ids.is_empty() || !updates.is_empty() {
+            let tx = self.conn.transaction()?;
+            if !eject_ids.is_empty() {
+                let mut clear =
+                    tx.prepare("DELETE FROM dismissed_needs WHERE kind='decision' AND id=?1")?;
+                for id in eject_ids {
+                    clear.execute([id])?;
+                }
+            }
+            if !updates.is_empty() {
+                let mut update = tx.prepare("UPDATE human_decisions SET body=?2 WHERE id=?1")?;
+                for (id, body) in updates {
+                    update.execute(params![id, body.to_string()])?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        if let Some(state @ ("MERGED" | "CLOSED")) = state {
+            let reason = if state == "MERGED" {
+                "pr_merged"
+            } else {
+                "pr_closed"
+            };
+            for id in to_resolve {
+                self.resolve_need_id(&id, reason)?;
+            }
+        }
+
+        // Compute `db_checked_at` using the exact same locally owned eligible
+        // row predicate as `due_decision_prs` so replica timestamps from peers
+        // never invalidate this host's poll-cadence cache entry.
+        let (local_eligible_count, local_db_checked_at): (i64, Option<String>) =
+            self.conn.query_row(
+                &format!(
+                    "SELECT COUNT(*), {DECISION_PR_LAST_CHECKED_AGG} FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE json_extract(d.body,'$.prUrl')=?1 AND {LOCAL_ELIGIBLE_DECISION_PR_WHERE}"
+                ),
+                [&normalized],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+
+        let mut polls = DECISION_PR_POLLS.lock();
+        let cache_key = (self.host.clone(), normalized);
+        if local_eligible_count == 0 && local_unresolved_pr_checked.is_empty() {
+            polls.remove(&cache_key);
+        } else if fetched {
+            let entry = polls.entry(cache_key).or_insert_with(|| DecisionPrPoll {
+                checked_at: now_dt,
+                db_checked_at: local_db_checked_at.clone(),
+                observed: HashMap::new(),
+            });
+            entry.checked_at = now_dt;
+            entry.db_checked_at = local_db_checked_at;
+            entry.observed.clear();
+            for (need_id, pr_checked_at) in local_unresolved_pr_checked {
+                entry.observed.insert(need_id, (now_dt, pr_checked_at));
             }
         }
         Ok(())
@@ -1729,49 +1973,102 @@ impl Store {
         .collect())
     }
 
+    fn due_decision_prs(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let now = Utc::now();
+        rows(
+            &self.conn,
+            &format!(
+                "SELECT json_array(json_extract(d.body,'$.prUrl'),json_extract(d.body,'$.threadId'),{DECISION_PR_LAST_CHECKED_AGG},json_object('state',json_extract(d.body,'$.pr.state'),'mergeable',json_extract(d.body,'$.pr.mergeable'),'unknownSince',json_extract(d.body,'$.pr.unknownSince'))) FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE {LOCAL_ELIGIBLE_DECISION_PR_WHERE} AND NOT EXISTS(SELECT 1 FROM prs p JOIN threads pt ON pt.id=p.thread_id WHERE lower(json_extract(p.body,'$.url'))=json_extract(d.body,'$.prUrl') AND json_extract(p.body,'$.state')='OPEN' AND json_extract(pt.body,'$.deleted') IS NOT 1 AND json_extract(pt.body,'$.placement')!='retired' AND (json_extract(pt.body,'$.host') IN (SELECT host FROM local_host) OR EXISTS(SELECT 1 FROM threads v WHERE v.id=json_extract(p.body,'$.via') AND json_extract(v.body,'$.deleted') IS NOT 1 AND json_extract(v.body,'$.host') IN (SELECT host FROM local_host)))) GROUP BY json_extract(d.body,'$.prUrl')"
+            ),
+            [],
+        )?
+        .into_iter()
+        .filter_map(|need| {
+            let url = match need[0].as_str().context("Decision PR URL missing") {
+                Ok(url) => url.to_owned(),
+                Err(error) => return Some(Err(error)),
+            };
+            let thread = match need[1].as_str().context("Decision thread missing") {
+                Ok(thread) => thread.to_owned(),
+                Err(error) => return Some(Err(error)),
+            };
+            let db_checked_at = need[2].as_str().map(str::to_owned);
+            let effective =
+                effective_decision_checked_at(&self.host, &url, db_checked_at.as_deref());
+            let due = effective.is_none_or(|at| {
+                now.signed_duration_since(at) >= refresh_interval(&need[3])
+            });
+            due.then_some(Ok((url, thread, db_checked_at)))
+        })
+        .collect()
+    }
+
     /// The PR URL and declaring thread of each unresolved PR-linked need on
     /// this host whose PR the attached-PR refresh does not poll and is due a
     /// read (`refresh_interval`). A decision outlives its PR, so its PR stops
     /// being polled once a fetch succeeds and finds it merged or closed.
+    #[cfg(test)]
     pub(crate) fn decision_prs_to_refresh(&self) -> Result<Vec<(String, String)>> {
-        rows(
-            &self.conn,
-            "SELECT json_array(json_extract(d.body,'$.prUrl'),json_extract(d.body,'$.threadId'),json_extract(d.body,'$.lastCheckedAt'),json_object('state',json_extract(d.body,'$.pr.state'),'mergeable',json_extract(d.body,'$.pr.mergeable'),'unknownSince',json_extract(d.body,'$.pr.unknownSince'))) FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE json_extract(d.body,'$.prUrl') IS NOT NULL AND json_extract(t.body,'$.deleted') IS NOT 1 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host) AND (json_extract(d.body,'$.lastCheckedAt') IS NULL OR julianday(json_extract(d.body,'$.lastCheckedAt'))<=julianday('now',?1)) AND json_extract(d.body,'$.resolved') IS NOT 1 AND (json_extract(d.body,'$.declaredKind') IS NOT 'decision' OR json_extract(d.body,'$.declaredAction') IS 1 OR json_extract(d.body,'$.pr.checks') IS NULL OR json_extract(d.body,'$.pr.error') IS NOT NULL OR coalesce(json_extract(d.body,'$.prState'),'OPEN') NOT IN ('MERGED','CLOSED')) AND NOT EXISTS(SELECT 1 FROM prs p JOIN threads pt ON pt.id=p.thread_id WHERE lower(json_extract(p.body,'$.url'))=json_extract(d.body,'$.prUrl') AND json_extract(p.body,'$.state')='OPEN' AND json_extract(pt.body,'$.deleted') IS NOT 1 AND json_extract(pt.body,'$.placement')!='retired' AND (json_extract(pt.body,'$.host') IN (SELECT host FROM local_host) OR EXISTS(SELECT 1 FROM threads v WHERE v.id=json_extract(p.body,'$.via') AND json_extract(v.body,'$.deleted') IS NOT 1 AND json_extract(v.body,'$.host') IN (SELECT host FROM local_host)))) GROUP BY json_extract(d.body,'$.prUrl')",
-            [format!("-{} seconds", UNKNOWN_RETRY.num_seconds())],
-        )?
-        .into_iter()
-        .filter(|need| {
-            need[2]
-                .as_str()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .is_none_or(|at| {
-                    Utc::now().signed_duration_since(at) >= refresh_interval(&need[3])
-                })
-        })
-        .map(|need| {
-            Ok((
-                need[0].as_str().context("Decision PR URL missing")?.to_owned(),
-                need[1].as_str().context("Decision thread missing")?.to_owned(),
-            ))
-        })
-        .collect()
+        Ok(self
+            .due_decision_prs()?
+            .into_iter()
+            .map(|(url, thread, _)| (url, thread))
+            .collect())
+    }
+
+    /// Claims due decision PRs in memory for `refresh_decisions`, advancing
+    /// their poll cadence without writing timestamp-only updates to
+    /// `human_decisions` or the replicated change `log`.
+    pub(crate) fn claim_decision_prs_to_refresh(&self) -> Result<Vec<(String, String)>> {
+        let due = self.due_decision_prs()?;
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now();
+        let mut polls = DECISION_PR_POLLS.lock();
+        let mut claimed = Vec::with_capacity(due.len());
+        for (url, thread, db_checked_at) in due {
+            let entry = polls
+                .entry((self.host.clone(), url.clone()))
+                .or_insert_with(|| DecisionPrPoll {
+                    checked_at: now,
+                    db_checked_at: db_checked_at.clone(),
+                    observed: HashMap::new(),
+                });
+            entry.checked_at = now;
+            entry.db_checked_at = db_checked_at;
+            claimed.push((url, thread));
+        }
+        Ok(claimed)
     }
 
     /// Records a failed decision-PR refresh on both matching unresolved
     /// decisions and any matching attached `prs` row, so a retired thread's
     /// previously green attachment cannot hide the newer failure.
     pub(crate) fn record_decision_pr_error(&self, url: &str, error: &str) -> Result<()> {
-        let matching = self.conn.execute(
-            "UPDATE human_decisions SET body=json_set(body,'$.pr.error',?2) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)",
-            params![url, error],
+        let has_matching: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1))",
+            [url],
+            |row| row.get(0),
         )?;
-        if matching == 0 {
+        if !has_matching {
             return Ok(());
         }
         self.conn.execute(
-            "UPDATE prs SET body=json_set(body,'$.error',?2) WHERE lower(json_extract(body,'$.url'))=lower(?1)",
+            "UPDATE human_decisions SET body=json_set(body,'$.pr.error',?2) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.pr') IS NOT NULL AND json_extract(body,'$.pr.error') IS NOT ?2 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)",
             params![url, error],
         )?;
+        self.conn.execute(
+            "UPDATE prs SET body=json_set(body,'$.error',?2) WHERE lower(json_extract(body,'$.url'))=lower(?1) AND json_extract(body,'$.error') IS NOT ?2",
+            params![url, error],
+        )?;
+        if let Some(normalized) = pr_url(url)
+            && let Some(entry) = DECISION_PR_POLLS
+                .lock()
+                .get_mut(&(self.host.clone(), normalized))
+        {
+            entry.observed.clear();
+        }
         Ok(())
     }
 }
@@ -2122,15 +2419,9 @@ pub async fn publish_periodically(core: &Core, period: Duration) {
 }
 
 pub async fn refresh_decisions(core: &Core) -> Result<()> {
-    let decisions = core.state.store.lock().decision_prs_to_refresh()?;
+    let decisions = core.state.store.lock().claim_decision_prs_to_refresh()?;
     if decisions.is_empty() {
         return Ok(());
-    }
-    {
-        let store = core.state.store.lock();
-        for (url, _) in &decisions {
-            store.conn.execute("UPDATE human_decisions SET body=json_set(body,'$.lastCheckedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.prUrl')=?1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", [url.as_str()])?;
-        }
     }
     let results =
         futures_util::future::join_all(decisions.into_iter().map(|(url, thread)| async move {
@@ -2154,18 +2445,23 @@ pub async fn refresh_decisions(core: &Core) -> Result<()> {
 }
 
 /// Whether `candidate` (from `prs`) is at least as fresh as `current` (from
-/// `human_decisions.pr`), so a fresher decision-PR refresh is not hidden by a
-/// stale attached-PR row on an unrelated retired thread.
-fn is_newer_pr(candidate: &Value, current: Option<&Value>) -> bool {
+/// `human_decisions.pr`), taking any in-memory `current_observed` timestamp
+/// into account, so a fresher decision-PR refresh is not hidden by a stale
+/// attached-PR row on an unrelated retired thread.
+fn is_newer_pr_at(
+    candidate: &Value,
+    current: Option<&Value>,
+    current_observed: Option<DateTime<Utc>>,
+) -> bool {
     let Some(current) = current else {
         return true;
     };
-    let parsed = |value: &Value| {
-        value["lastCheckedAt"]
-            .as_str()
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+    let parsed = |value: &Value| value["lastCheckedAt"].as_str().and_then(parse_utc);
+    let current_at = match (parsed(current), current_observed) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     };
-    match (parsed(candidate), parsed(current)) {
+    match (parsed(candidate), current_at) {
         (Some(candidate_at), Some(current_at)) => candidate_at >= current_at,
         (_, None) => true,
         (None, Some(_)) => false,

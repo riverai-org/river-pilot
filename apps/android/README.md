@@ -26,8 +26,12 @@ inbox. The Threads badge also counts waiting threads when they outnumber open
 requests. Swipe a thread toward the start, or
 long-press it, then choose Read, Unread or Stop. Stop appears on running turns.
 
-Long-press a thread for **Peek latest**, or **Rename** if its computer advertises
-`titleEdits`. You can also move it to Backlog or retire it. If its computer supports
+Long-press a thread for **Peek latest**, **Mark as important** (or **Remove from
+important**), or **Rename** if its computer advertises `titleEdits`. You can also
+mark a thread as important from its conversation menu. Important Active threads
+appear in an **Important** card at the top of Threads, even when their warp is
+collapsed or quiet threads are folded, and these marks stay on the phone. You can
+also move a thread to Backlog or retire it. If its computer supports
 `placementUndo`, the move starts immediately. Tap **Undo** above the dock or
 expand the summary to undo individual moves or the entire batch. After the bar
 closes, use **Review thread moves** in the sidebar menu. Each move stays available
@@ -69,12 +73,15 @@ Reopening an unchanged draft and retrying after a lost reply uses the original
 request and thread IDs. Changing the draft or destination starts a new request.
 
 Inside a thread, pending questions and approvals appear above the composer,
-oldest first. Use the arrows to switch requests. An expanded single question
-uses the composer for your answer. Tap its header to write a message without
-losing your answer. **Explain** asks for clarification in the thread and leaves
-the question open. **Don’t answer** dismisses it on supported computers.
-Approvals leave the message box available. Stop is available
-during a running turn on a connected computer.
+oldest first. Use the arrows or swipe horizontally to roll through requests in
+any order without answering them first. Each question carries its own answer
+field inside the card so the bottom message box always stays ready to message
+the thread; tapping the message box or the card header minimizes the card
+without losing your answer. **Snooze** defers a question on this phone for
+1 hour, 3 hours, or until tomorrow morning without dismissing it, and keeps it
+accessible under **Snoozed**. **Explain** asks for clarification in the thread
+and leaves the question open. **Don’t answer** dismisses it on supported
+computers. Stop is available during a running turn on a connected computer.
 
 ## What a thread offers
 

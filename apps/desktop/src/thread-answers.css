@@ -1,0 +1,668 @@
+/* Answers right-panel tab (Variant A — Compact Q→A List). */
+
+.editor-tab-answers-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+  padding: 0 5.5px;
+  height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--unread) 14%, transparent);
+  color: var(--unread);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  flex: none;
+}
+
+.editor-tab-answers-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--unread);
+  flex: none;
+}
+
+.editor-tab-answers-count {
+  margin-left: 2px;
+  font-size: 10.5px;
+  color: var(--subtle);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.thread-answers-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: var(--canvas);
+  color: var(--text);
+  container-type: inline-size;
+  container-name: thread-answers-pane;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.thread-answers-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: var(--canvas);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+
+.thread-answers-segs {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  min-width: 0;
+}
+
+.thread-answers-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2.5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.thread-answers-seg:hover {
+  color: var(--text);
+  background: transparent;
+}
+
+.thread-answers-seg.active {
+  background: var(--selected);
+  color: var(--text);
+}
+
+.thread-answers-seg-count {
+  font-size: 10.5px;
+  color: var(--subtle);
+}
+
+.thread-answers-seg.active .thread-answers-seg-count {
+  color: var(--muted);
+}
+
+.thread-answers-seg-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--unread);
+  flex: none;
+}
+
+.thread-answers-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.thread-answers-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 25px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.thread-answers-tool-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.thread-answers-tool-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.thread-answers-tool-btn.active {
+  border-color: color-mix(in srgb, var(--unread) 45%, var(--border));
+  background: color-mix(in srgb, var(--unread) 10%, var(--surface));
+  color: var(--unread);
+}
+
+.thread-answers-tool-btn.ack-all {
+  color: var(--text);
+}
+
+.thread-answers-tool-btn.undo {
+  border-color: color-mix(in srgb, var(--unread) 35%, var(--border));
+  color: var(--unread);
+  background: color-mix(in srgb, var(--unread) 8%, var(--canvas));
+}
+
+.thread-answers-auto-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--control);
+  flex: none;
+}
+
+.thread-answers-tool-btn.active .thread-answers-auto-dot {
+  background: var(--unread);
+}
+
+.thread-answers-list {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 14px 16px;
+  gap: 5px;
+}
+
+.thread-answers-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--subtle);
+}
+
+.thread-answers-group-head:first-child {
+  margin-top: 2px;
+}
+
+.thread-answers-group-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.thread-answers-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-inline: -8px;
+  padding: 8px 9px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.thread-answers-row:hover {
+  background: var(--hover);
+}
+
+.thread-answers-row.selected {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.thread-answers-row.is-unacked {
+  background: color-mix(in srgb, var(--unread) 3.5%, var(--canvas));
+}
+
+.thread-answers-row.is-unacked:hover {
+  background: color-mix(in srgb, var(--unread) 7.5%, var(--hover));
+}
+
+.thread-answers-row.is-unacked.selected {
+  background: color-mix(in srgb, var(--unread) 6%, var(--surface));
+  border-color: color-mix(in srgb, var(--unread) 28%, var(--border));
+}
+
+.thread-answers-row.is-acked .thread-answers-excerpt {
+  color: var(--muted);
+}
+
+.thread-answers-row.is-acked .thread-answers-q-line {
+  color: var(--subtle);
+}
+
+.thread-answers-gutter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  flex: none;
+  color: var(--subtle);
+}
+
+button.thread-answers-gutter:hover {
+  background: var(--canvas);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.thread-answers-gutter.acked {
+  color: var(--success);
+}
+
+.thread-answers-gutter.pending-q {
+  color: var(--warning);
+}
+
+.thread-answers-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--unread);
+}
+
+.thread-answers-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.thread-answers-top-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.thread-answers-q-line {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.thread-answers-q-prefix {
+  flex: none;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--subtle);
+  letter-spacing: 0.02em;
+}
+
+.thread-answers-q-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.thread-answers-q-text.proactive {
+  font-style: italic;
+  color: var(--subtle);
+}
+
+.thread-answers-time {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--subtle);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.thread-answers-excerpt {
+  font-size: 12.5px;
+  line-height: 1.44;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.thread-answers-markdown {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.thread-answers-markdown > :first-child {
+  margin-top: 0;
+}
+
+.thread-answers-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.thread-answers-markdown h1,
+.thread-answers-markdown h2,
+.thread-answers-markdown h3 {
+  font-size: 12.5px;
+  line-height: 1.35;
+  margin: 0.35em 0 0.2em;
+}
+
+.thread-answers-markdown p,
+.thread-answers-markdown ul,
+.thread-answers-markdown ol {
+  margin: 0.3em 0;
+}
+
+.thread-answers-excerpt.question-lead {
+  font-weight: 500;
+}
+
+.thread-answers-excerpt.placeholder {
+  color: var(--subtle);
+  font-style: italic;
+}
+
+.thread-answers-row.expanded .thread-answers-excerpt {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.thread-answers-row.expanded .thread-answers-q-text {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: unset;
+}
+
+.thread-answers-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+  min-height: 22px;
+}
+
+.thread-answers-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.thread-answers-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0.5px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.thread-answers-tag.notify {
+  background: color-mix(in srgb, var(--unread) 12%, transparent);
+  color: var(--unread);
+}
+
+.thread-answers-tag.reply {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.thread-answers-tag.decision {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.thread-answers-tag.resolved {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.thread-answers-tag.working {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--subtle);
+}
+
+.thread-answers-expand {
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--subtle);
+}
+
+.thread-answers-expand:hover {
+  color: var(--text);
+  background: transparent;
+  text-decoration: underline;
+}
+
+.thread-answers-row-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.thread-answers-ack-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.thread-answers-ack-btn:hover {
+  background: var(--hover);
+  border-color: color-mix(in srgb, var(--text) 20%, var(--border));
+}
+
+.thread-answers-ack-btn.acked {
+  border-color: transparent;
+  background: transparent;
+  color: var(--subtle);
+}
+
+.thread-answers-row:hover .thread-answers-ack-btn.acked,
+.thread-answers-row.selected .thread-answers-ack-btn.acked,
+.thread-answers-row:focus-within .thread-answers-ack-btn.acked {
+  border-color: var(--border);
+  background: var(--canvas);
+  color: var(--muted);
+}
+
+.thread-answers-ack-btn.acked:hover {
+  color: var(--text);
+}
+
+.thread-answers-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--subtle);
+  opacity: 0.7;
+}
+
+.thread-answers-row:hover .thread-answers-mini,
+.thread-answers-row.selected .thread-answers-mini,
+.thread-answers-row:focus-within .thread-answers-mini {
+  opacity: 1;
+}
+
+.thread-answers-mini:hover {
+  background: var(--canvas);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.thread-answers-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 6px;
+  padding: 36px 20px;
+  color: var(--muted);
+}
+
+.thread-answers-empty-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--success-bg);
+  color: var(--success);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 2px;
+}
+
+.thread-answers-empty-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.thread-answers-empty-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  max-width: 250px;
+}
+
+.thread-answers-empty-link {
+  margin-top: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--unread);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 6px;
+}
+
+.thread-answers-empty-link:hover {
+  background: transparent;
+  text-decoration: underline;
+}
+
+.thread-answers-more {
+  align-self: center;
+  margin: 4px 0 12px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.thread-answers-more:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.thread-answers-notice {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.thread-answers-tool-btn.resume {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+  color: var(--warning);
+}
+
+.thread-answers-row:focus-visible,
+.thread-answers-seg:focus-visible,
+.thread-answers-tool-btn:focus-visible,
+.thread-answers-ack-btn:focus-visible,
+.thread-answers-mini:focus-visible,
+.thread-answers-gutter:focus-visible,
+.thread-answers-expand:focus-visible,
+.thread-answers-more:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--unread) 65%, transparent);
+  outline-offset: 1px;
+}
+
+@container thread-answers-pane (max-width: 310px) {
+  .thread-answers-toolbar {
+    padding: 8px 10px 7px;
+  }
+  .thread-answers-list {
+    padding: 6px 10px 14px;
+  }
+  .thread-answers-seg {
+    padding: 2px 6px;
+    font-size: 10.5px;
+  }
+  .thread-answers-row {
+    margin-inline: -5px;
+    padding: 7px 6px;
+    gap: 6px;
+  }
+  .thread-answers-excerpt {
+    -webkit-line-clamp: 2;
+    font-size: 12px;
+  }
+  .thread-answers-tag.reply {
+    display: none;
+  }
+}

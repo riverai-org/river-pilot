@@ -851,6 +851,10 @@ export interface Item {
   needs?: { kind: 'decision' | 'pr_approval' | 'action'; url: string; title: string }[];
   /** The final reply to a human-addressed request. */
   reply?: boolean;
+  /** User message ID this reply or notification answered, when recorded by the daemon. */
+  replyTo?: string;
+  /** Whether this human-facing answer has not yet been acknowledged by the user. */
+  unacked?: boolean;
   /** Assistant display priority; omitted values default to reply. */
   display?: 'reply' | 'background';
   /** A prompt River Pilot's scheduler wrote (a tick or reminder), not the user. */

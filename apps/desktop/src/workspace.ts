@@ -177,6 +177,7 @@ export const WORKSPACE_TAB_KINDS = [
   'work',
   'changes',
   'thread-prs',
+  'thread-answers',
   'plans',
   'briefs',
   'instructions',
@@ -203,6 +204,7 @@ type WorkspaceTabBody =
         | 'work'
         | 'changes'
         | 'thread-prs'
+        | 'thread-answers'
         | 'plans'
         | 'instructions'
         | 'scratchpad'

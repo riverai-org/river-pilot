@@ -325,7 +325,9 @@ describe('thread indicator', () => {
     expect(markup).toContain(`aria-label="${label}"`);
     expect(markup).toContain(`title="${label}"`);
     expect(markup).toContain(`class="thread-indicator ${status}${unread ? ' unread' : ''}"`);
-    expect(markup.match(/<svg /g)).toHaveLength(1);
+    const expectedSvgs = status === 'running' || status === 'idle' ? 2 : 1;
+    expect(markup.match(/<svg /g)).toHaveLength(expectedSvgs);
+    expect(markup.match(/aria-hidden="true"/g)).toHaveLength(expectedSvgs);
     expect(markup.includes('thread-spinner-arc')).toBe(status === 'running' || status === 'idle');
     if (status === 'idle') {
       expect(markup).toContain('data-indicator="spinner" data-visible="false"');

@@ -83,6 +83,8 @@ impl NotifyUser {
             answers: None,
             needs: self.needs,
             reply: false,
+            reply_to: None,
+            unacked: None,
             scheduled: false,
             to: None,
             peer: None,

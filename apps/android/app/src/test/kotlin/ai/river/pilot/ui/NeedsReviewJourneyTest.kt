@@ -361,4 +361,20 @@ class NeedsReviewJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("deny").assertIsNotEnabled()
         assertTrue(host.approvals.isEmpty())
     }
+
+    @Test
+    fun snoozingInNeedsYouMovesTheQuestionUnderSnoozedAndUnsnoozeRestoresIt() {
+        connect()
+        openInbox()
+        compose.onNodeWithTag("inbox-q1").performClick()
+        compose.onNodeWithTag("snooze").performClick()
+        compose.onNodeWithTag("snooze-1h").performClick()
+        compose.onNodeWithTag("needs-all").performClick()
+        compose.onNodeWithTag("inbox-q1").assertDoesNotExist()
+        compose.onNodeWithTag("needs-snoozed").assertIsDisplayed().performClick()
+        val snoozedId = "${host.id}/${host.waitingThread}/q1"
+        compose.onNodeWithTag("needs-unsnooze-$snoozedId").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("inbox-q1").assertIsDisplayed()
+        assertTrue(host.answers.isEmpty())
+    }
 }

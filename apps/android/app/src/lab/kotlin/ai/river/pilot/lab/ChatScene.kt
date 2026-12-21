@@ -580,15 +580,11 @@ private fun ColumnScope.ChatTranscript(
 
 @Composable
 private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
-    val question = chat.request?.takeUnless { chat.minimized }?.request?.questions?.singleOrNull()
-    val answer = chat.answers.draft.answers[question?.id] ?: Answer()
     val manager = LocalFocusManager.current
     val thread = chat.thread
-    val text = if (question != null) answer.text else chat.draft
-    val canAttach = question == null && chat.sample.capabilities.attachments == true
-    val canSend =
-        if (question != null) text.isNotBlank()
-        else text.isNotBlank() || chat.attachments.isNotEmpty()
+    val text = chat.draft
+    val canAttach = chat.sample.capabilities.attachments == true
+    val canSend = text.isNotBlank() || chat.attachments.isNotEmpty()
     val attacher =
         Attacher(
             false,
@@ -597,7 +593,7 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
             chat.overlay = Overlay.Attach
         }
     fun send(queue: Boolean) {
-        if (question != null) chat.answer(answer) else chat.send(queue)
+        chat.send(queue)
         manager.clearFocus()
     }
     val voice =
@@ -610,45 +606,41 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
                 }
             }
         } else null
-    key(question?.id) {
-        ConversationComposer(
-            text = text,
-            onChange = {
-                if (question == null) chat.draft = it
-                else chat.answers.change(question.id, answer.copy(text = it, skipped = null))
-            },
-            writtenAnswer = question != null,
-            editable = true,
-            canSend = canSend,
-            onSend = { send(false) },
-            stop = ActionFeedback.Ready.takeIf { thread.isRunning },
-            canStop = true,
-            onStop = { chat.stop(false) },
-            onAttach = attacher.attach.takeIf { canAttach },
-            canAttach = chat.online,
-            modelLabel =
-                composerModelLabel(
-                        thread.model,
-                        thread.effort,
-                        thread.chosenWindow,
-                        stringResource(R.string.conversation_model_default),
-                    )
-                    .takeIf { question == null },
-            canChooseModel = chat.online,
-            onChooseModel = { chat.overlay = Overlay.Model },
-            modelPickerOpen = chat.overlay == Overlay.Model,
-            dictation = voice,
-            onQueueAfterTurn = if (thread.isRunning) ({ send(true) }) else null,
-            sendOptionsOpen = chat.id == "send-options",
-            composerFocus = focus,
-            attachments = {
-                if (question == null)
-                    ComposerAttachments(chat.attachments, attacher) {
-                        chat.attachments = chat.attachments - it
-                    }
-            },
-        )
-    }
+    ConversationComposer(
+        text = text,
+        onChange = { chat.draft = it },
+        writtenAnswer = false,
+        editable = true,
+        canSend = canSend,
+        onSend = { send(false) },
+        stop = ActionFeedback.Ready.takeIf { thread.isRunning },
+        canStop = true,
+        onStop = { chat.stop(false) },
+        onAttach = attacher.attach.takeIf { canAttach },
+        canAttach = chat.online,
+        modelLabel =
+            composerModelLabel(
+                thread.model,
+                thread.effort,
+                thread.chosenWindow,
+                stringResource(R.string.conversation_model_default),
+            ),
+        canChooseModel = chat.online,
+        onChooseModel = { chat.overlay = Overlay.Model },
+        modelPickerOpen = chat.overlay == Overlay.Model,
+        dictation = voice,
+        onQueueAfterTurn = if (thread.isRunning) ({ send(true) }) else null,
+        sendOptionsOpen = chat.id == "send-options",
+        composerFocus = focus,
+        onFocusChange = {
+            if (it && chat.request != null && !chat.minimized) chat.minimized = true
+        },
+        attachments = {
+            ComposerAttachments(chat.attachments, attacher) {
+                chat.attachments = chat.attachments - it
+            }
+        },
+    )
     if (chat.id == "composer") LaunchedEffect(focus) { focus.requestFocus() }
 }
 

@@ -110,6 +110,12 @@ pub const LOCAL: &[&str] = &[
     // Highest `log.seq` of bulk-copied items per forked thread (`i64::MAX` while
     // copying), so current window tails skip copied history without altering `log`.
     "fork_copy_log",
+    // Local-only parent sequence cutoffs for forks whose pre-compaction UI
+    // history stays on the parent and is served on demand.
+    "fork_inheritance",
+    // Change-log seqs at which a fork's inheritance link was removed or
+    // materialized, so replicas still rebase after zero-row materialization.
+    "fork_inheritance_cleared",
     // Receipts of `kill_request`s this host ran, so a repeat runs no kill.
     "kill_receipts",
     "maintenance",
@@ -180,10 +186,13 @@ pub const LOCAL: &[&str] = &[
     "shared_warps",
     "team_conversations",
     "team_outbox",
+    "thread_answers_items",
+    "thread_answers_through",
     "thread_edit_files",
     "thread_latest_items",
     "thread_skills",
     "thread_stats",
+    "thread_unread_items",
     // How far each thread's `turns` rows are folded on this host.
     "turns_through",
     "watch_sent",
@@ -346,6 +355,9 @@ pub fn schema(conn: &Connection, host: &str) -> Result<()> {
             CREATE TABLE IF NOT EXISTS log_self(singleton INTEGER PRIMARY KEY CHECK(singleton=1), host TEXT NOT NULL, generation TEXT NOT NULL, schema TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS log_applying(origin TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS fork_copy_log(thread_id TEXT PRIMARY KEY, through INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS fork_inheritance(thread_id TEXT PRIMARY KEY, source_thread_id TEXT NOT NULL, inherited_before INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS fork_inheritance_source ON fork_inheritance(source_thread_id);
+            CREATE TABLE IF NOT EXISTS fork_inheritance_cleared(thread_id TEXT PRIMARY KEY, cleared_seq INTEGER NOT NULL);
             DELETE FROM log_applying;",
         )?;
         for (name, sql) in [
@@ -1024,26 +1036,33 @@ pub fn tail_batch(conn: &Connection, after: Seq, scope: Scope, limits: Limits) -
             logged,
         )?
         .collect::<rusqlite::Result<_>>()?;
-    if raw.is_empty()
-        && matches!(
+    if raw.is_empty() && matches!(scope, Scope::Window { .. }) && snapshot_head > after {
+        // Advance only through skipped copied fork items and durable
+        // `fork_inheritance_cleared` markers (including remote peer resets on
+        // a hub) so directory/turns rows alone still never move a window's cursor.
+        let skipped: Option<i64> = if matches!(
             scope,
             Scope::Window {
                 skip_fork_items: true,
                 ..
             }
-        )
-        && snapshot_head > after
-    {
-        // Advance only through skipped copied fork items so directory/turns
-        // rows alone still never move a window's cursor.
-        let skipped: Option<i64> = conn
-            .prepare_cached(
+        ) {
+            conn.prepare_cached(
                 "SELECT max(seq) FROM log INDEXED BY log_owned
                  WHERE owned AND tbl='items' AND seq>?1 AND seq<=?2
                    AND EXISTS(SELECT 1 FROM fork_copy_log WHERE thread_id=log.thread_id AND log.seq<=through)",
             )?
+            .query_row(params![after.0, snapshot_head.0], |row| row.get(0))?
+        } else {
+            None
+        };
+        let cleared: Option<i64> = conn
+            .prepare_cached(
+                "SELECT max(cleared_seq) FROM fork_inheritance_cleared
+                 WHERE cleared_seq>?1 AND cleared_seq<=?2",
+            )?
             .query_row(params![after.0, snapshot_head.0], |row| row.get(0))?;
-        if let Some(through) = skipped {
+        if let Some(through) = skipped.max(cleared) {
             return Ok(Batch {
                 entries: Vec::new(),
                 through: Seq(through),

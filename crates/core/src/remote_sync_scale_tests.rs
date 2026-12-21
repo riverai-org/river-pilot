@@ -92,6 +92,8 @@ fn make_item(thread_id: &str, id: &str, text: &str, state: ItemState) -> Runtime
             answers: None,
             needs: Vec::new(),
             reply: false,
+            reply_to: None,
+            unacked: None,
             scheduled: false,
             to: None,
             peer: None,

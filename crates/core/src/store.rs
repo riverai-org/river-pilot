@@ -1091,6 +1091,15 @@ impl Stopwatch {
 }
 
 pub(crate) const JOURNAL_SIZE_LIMIT: i64 = 64 << 20;
+/// SQLite page cache budget for the main read/write connection (64 MiB;
+/// negative values express KiB in SQLite). Allocated lazily as pages are read.
+pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = -65_536;
+/// SQLite page cache budget for each read-only connection (16 MiB). Allocated
+/// lazily as pages are read.
+pub(crate) const READER_CACHE_SIZE_KIB: i64 = -16_384;
+/// `maintenance.task` key tracking the one-time online backfill of
+/// `thread_unread_items` on upgraded stores.
+pub(crate) const THREAD_UNREAD_ITEMS_BACKFILL: &str = "thread_unread_items_backfill";
 
 /// The current time as the store writes it, `2026-11-22T19:40:53.785Z`,
 /// read without a connection, so it never waits for the store lock.
@@ -1231,6 +1240,13 @@ impl Store {
         let mut conn = connect(root.join("threads.sqlite"), OpenFlags::default(), lock)
             .context("opening thread database")?;
         conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        // Keep hot B-tree pages in SQLite's page cache and spill temp B-trees
+        // and sorts to RAM instead of disk. `PRAGMA mmap_size` is intentionally
+        // left at 0 because River Pilot stores can live on NFS/networked
+        // filesystems where mmap I/O errors raise unrecoverable SIGBUS, and
+        // local OSes already cache hot file pages in the unified buffer cache.
+        conn.pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         if fresh {
             // Before the first table: a new store returns the pages archived
             // events leave a step at a time (`Store::reclaim_cold_pages`). An
@@ -1299,6 +1315,13 @@ impl Store {
             CREATE INDEX IF NOT EXISTS directory_order ON directory(coalesce(json_extract(body,'$.placement')='retired',0), coalesce(json_extract(body,'$.position'),0), id);
             CREATE TABLE IF NOT EXISTS turns(thread_id TEXT NOT NULL, seq INTEGER NOT NULL, through INTEGER NOT NULL, items INTEGER NOT NULL, shown INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(thread_id,seq));
             CREATE TABLE IF NOT EXISTS turns_through(thread_id TEXT PRIMARY KEY, through INTEGER NOT NULL, generation TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS thread_answers_items(thread_id TEXT NOT NULL, item_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, eligible INTEGER NOT NULL, unacked INTEGER NOT NULL, paired_user_id TEXT, extra_paired_ids TEXT, PRIMARY KEY(thread_id,item_id));
+            CREATE INDEX IF NOT EXISTS thread_answers_items_seq ON thread_answers_items(thread_id,seq DESC);
+            CREATE INDEX IF NOT EXISTS thread_answers_items_eligible ON thread_answers_items(thread_id,seq DESC) WHERE eligible=1;
+            CREATE INDEX IF NOT EXISTS thread_answers_items_unacked ON thread_answers_items(thread_id,seq DESC) WHERE eligible=1 AND unacked=1;
+            CREATE INDEX IF NOT EXISTS thread_answers_items_paired ON thread_answers_items(thread_id,paired_user_id) WHERE paired_user_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS thread_answers_items_extra ON thread_answers_items(thread_id) WHERE extra_paired_ids IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS thread_answers_through(thread_id TEXT PRIMARY KEY, through INTEGER NOT NULL, moves INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS items(thread_id TEXT REFERENCES threads(id), id TEXT, body TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(thread_id,id));
             CREATE TABLE IF NOT EXISTS queued_messages(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), thread_id TEXT REFERENCES threads(id), body TEXT NOT NULL);
@@ -1449,6 +1472,8 @@ impl Store {
             tx.execute_batch(crate::records::THREAD_STATS_SCHEMA)?;
             crate::records::ensure_latest_items_schema(&tx)?;
             crate::records::seed_latest_items_backfill(&tx)?;
+            ensure_unread_items_schema(&tx)?;
+            seed_unread_items_backfill(&tx)?;
             let has_stats_marker: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM maintenance WHERE task=?1)",
                 [crate::records::THREAD_STATS_BACKFILL],
@@ -1922,7 +1947,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=10 => return Ok(()),
+            2..=11 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -2088,6 +2113,10 @@ impl Store {
         let mut conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY, self.conn.lock())
             .with_context(|| format!("Opening archive reader for {path}"))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Same cache and temp_store tuning as the writer, sized for read-only
+        // pool connections; `mmap_size` stays 0 for NFS/SIGBUS safety.
+        conn.pragma_update(None, "cache_size", READER_CACHE_SIZE_KIB)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(Self {
             threads: ThreadCache::watch(&mut conn)?,
             conn,
@@ -2999,23 +3028,105 @@ impl Store {
     }
 
     pub fn transcript_page(&self, id: &str, before: Option<i64>) -> Result<Value> {
-        self.thread(id)?;
+        self.transcript_page_with_preview(id, before, false)
+    }
+
+    pub(crate) fn transcript_page_with_preview(
+        &self,
+        id: &str,
+        before: Option<i64>,
+        allow_fork_preview: bool,
+    ) -> Result<Value> {
+        let thread = self.thread(id)?;
+        if allow_fork_preview
+            && before.is_none()
+            && crate::fork::copying(&thread)
+            && let Some(fork_source) = &thread.forked_from
+            && let Some(parent) = self.find_thread(&fork_source.thread_id)?
+            && !parent.deleted
+            && parent.host == thread.host
+            && parent.flags.iter().all(|flag| thread.flags.contains(flag))
+        {
+            return self.fork_preview_transcript_page(
+                id,
+                &fork_source.thread_id,
+                fork_source.event_seq,
+            );
+        }
         let is_latest_page = before.is_none();
-        let mut items = match before {
-            Some(before) => rows(
-                &self.conn,
-                "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT 100",
-                params![id, before],
-            )?,
-            None => rows(
-                &self.conn,
-                "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 ORDER BY seq DESC LIMIT 100",
-                [id],
-            )?,
-        };
+        let mut items: Vec<Value> = Vec::new();
+        let mut cur_id = id.to_owned();
+        let mut cur_thread = thread;
+        let mut upper = before;
+        let mut visited = std::collections::HashSet::from([cur_id.clone()]);
+        let mut nearer_ids: Vec<(String, i64)> = Vec::new();
+        let mut cur_cutoff = i64::MAX;
+        while items.len() < 100 {
+            let remaining = i64::try_from(100 - items.len()).unwrap_or(100);
+            let batch = if cur_id == id {
+                match upper {
+                    Some(limit) => rows(
+                        &self.conn,
+                        "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+                        params![&cur_id, limit, remaining],
+                    )?,
+                    None => rows(
+                        &self.conn,
+                        "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 ORDER BY seq DESC LIMIT ?2",
+                        params![&cur_id, remaining],
+                    )?,
+                }
+            } else {
+                let limit = upper.unwrap_or(i64::MAX);
+                let nearer_json = serde_json::to_string(&nearer_ids)?;
+                rows(
+                    &self.conn,
+                    "SELECT json_set(
+                        json_remove(body,'$.request'),
+                        '$.seq',seq,
+                        '$.threadId',?3,
+                        '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                        '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                            THEN 'resolved' ELSE json_extract(body,'$.state') END
+                     ) FROM items
+                     WHERE thread_id=?1 AND seq<?2
+                       AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                         OR json_extract(body,'$.notification')=1)
+                       AND NOT EXISTS(
+                           SELECT 1 FROM json_each(?5) AS n
+                           JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                             AND own.id=items.id
+                             AND own.seq<json_extract(n.value,'$[1]')
+                       )
+                     ORDER BY seq DESC LIMIT ?4",
+                    params![&cur_id, limit, id, remaining, nearer_json],
+                )?
+            };
+            let fetched = i64::try_from(batch.len()).unwrap_or(0);
+            items.extend(batch);
+            if fetched >= remaining {
+                break;
+            }
+            let Some((parent, cutoff)) =
+                crate::fork::authorized_fork_parent_conn(&self.conn, &cur_thread)?
+            else {
+                break;
+            };
+            if !visited.insert(parent.id.clone()) {
+                break;
+            }
+            nearer_ids.push((cur_id, cur_cutoff));
+            cur_cutoff = cur_cutoff.min(cutoff);
+            upper = Some(upper.map_or(cutoff, |u| u.min(cutoff)));
+            cur_id = parent.id.clone();
+            cur_thread = parent;
+        }
         items.reverse();
         for item in &mut items {
-            if item["notification"] == true && item["needs"].is_null() {
+            if item["notification"] == true
+                && item["needs"].is_null()
+                && item["originThreadId"].is_null()
+            {
                 item["needs"] = json!(rows(
                     &self.conn,
                     "SELECT coalesce(json_extract(body,'$.declaration'),json_object('kind',coalesce(json_extract(body,'$.declaredKind'),'decision'),'url',json_extract(body,'$.url'),'title',json_extract(body,'$.title'))) FROM human_decisions WHERE thread_id=?1 AND json_extract(body,'$.itemId')=?2 ORDER BY rowid",
@@ -3023,14 +3134,58 @@ impl Store {
                 )?);
             }
         }
-        let before = if let Some(seq) = items.first().and_then(|item| item["seq"].as_i64()) {
-            self.conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 AND seq<?2)",
-                    params![id, seq],
-                    |row| row.get::<_, bool>(0),
-                )?
-                .then_some(seq)
+        let before = if let Some(first_seq) = items.first().and_then(|item| item["seq"].as_i64()) {
+            let mut has_earlier = false;
+            let mut check_id = cur_id;
+            let mut check_thread = cur_thread;
+            let mut check_upper = first_seq;
+            let mut check_nearer = nearer_ids;
+            let mut check_cutoff = cur_cutoff;
+            loop {
+                let exists: bool = if check_id == id {
+                    self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 AND seq<?2)",
+                        params![&check_id, check_upper],
+                        |row| row.get(0),
+                    )?
+                } else {
+                    let nearer_json = serde_json::to_string(&check_nearer)?;
+                    self.conn.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM items
+                            WHERE thread_id=?1 AND seq<?2
+                              AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                                OR json_extract(body,'$.notification')=1)
+                              AND NOT EXISTS(
+                                  SELECT 1 FROM json_each(?3) AS n
+                                  JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                                    AND own.id=items.id
+                                    AND own.seq<json_extract(n.value,'$[1]')
+                              )
+                         )",
+                        params![&check_id, check_upper, nearer_json],
+                        |row| row.get(0),
+                    )?
+                };
+                if exists {
+                    has_earlier = true;
+                    break;
+                }
+                let Some((parent, cutoff)) =
+                    crate::fork::authorized_fork_parent_conn(&self.conn, &check_thread)?
+                else {
+                    break;
+                };
+                if !visited.insert(parent.id.clone()) {
+                    break;
+                }
+                check_nearer.push((check_id, check_cutoff));
+                check_cutoff = check_cutoff.min(cutoff);
+                check_upper = check_upper.min(cutoff);
+                check_id = parent.id.clone();
+                check_thread = parent;
+            }
+            has_earlier.then_some(first_seq)
         } else {
             None
         };
@@ -3060,14 +3215,385 @@ impl Store {
         )?;
         let mut page = json!({"threadId":id,"items":items,"related":related,"before":before});
         if is_latest_page && before.is_some() {
-            let latest_reply_id: Option<String> = self.conn.query_row(
-                "SELECT id FROM items WHERE thread_id=?1 AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1) ORDER BY seq DESC LIMIT 1",
-                [id],
-                |row| row.get(0),
-            ).optional()?;
+            let mut latest_reply_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM items WHERE thread_id=?1 AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1) ORDER BY seq DESC LIMIT 1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if latest_reply_id.is_none() {
+                let mut check_thread = self.thread(id)?;
+                let mut check_upper = i64::MAX;
+                let mut seen = std::collections::HashSet::from([id.to_owned()]);
+                while latest_reply_id.is_none() {
+                    let Some((parent, cutoff)) =
+                        crate::fork::authorized_fork_parent_conn(&self.conn, &check_thread)?
+                    else {
+                        break;
+                    };
+                    if !seen.insert(parent.id.clone()) {
+                        break;
+                    }
+                    check_upper = check_upper.min(cutoff);
+                    latest_reply_id = self
+                        .conn
+                        .query_row(
+                            "SELECT id FROM items WHERE thread_id=?1 AND seq<?2 AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1) ORDER BY seq DESC LIMIT 1",
+                            params![&parent.id, check_upper],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    check_thread = parent;
+                }
+            }
             page["latestReplyId"] = json!(latest_reply_id);
         }
         Ok(page)
+    }
+
+    /// Serves a copying fork's latest transcript page directly from its source
+    /// thread up to `boundary` so opening a new fork shows its latest messages
+    /// immediately without waiting for background history copy to finish.
+    ///
+    /// Always returns `before: null` (never exposing source sequence numbers as
+    /// pagination cursors) and matches `fork::stage_history`'s boundary,
+    /// model-membership, and pending-tool semantics so the preview matches the
+    /// final copied latest page once copying completes.
+    fn fork_preview_transcript_page(&self, id: &str, source: &str, boundary: i64) -> Result<Value> {
+        use std::collections::{HashMap, HashSet};
+
+        // Resolve the selected message when `boundary` points at a message-level
+        // fork (`modelItem` message or `notification`), checking archived events
+        // when the boundary row is no longer in hot `events`.
+        let hot_boundary_item: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(body,'$.item.id') FROM events
+                 WHERE thread_id=?1 AND seq=?2
+                   AND (json_extract(body,'$.kind')='notification'
+                     OR (json_extract(body,'$.kind')='modelItem' AND json_extract(body,'$.item.type')='message'))",
+                params![source, boundary],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let boundary_item_id = match hot_boundary_item {
+            Some(item_id) => Some(item_id),
+            None => {
+                crate::events_archive::newest(&self.conn, source, boundary..=boundary, |body| {
+                    let kind = body["kind"].as_str();
+                    kind == Some("notification")
+                        || (kind == Some("modelItem") && body["item"]["type"] == "message")
+                })?
+                .and_then(|row| serde_json::from_str::<Value>(&row.body).ok())
+                .and_then(|body| body["item"]["id"].as_str().map(str::to_owned))
+            }
+        };
+        let effective_boundary = match boundary_item_id.as_deref() {
+            Some(item_id) => {
+                let item_seq: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT seq FROM items WHERE thread_id=?1 AND id=?2",
+                        params![source, item_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                item_seq.map_or(boundary, |seq| boundary.max(seq))
+            }
+            None => boundary,
+        };
+
+        let mut candidates = rows(
+            &self.conn,
+            "SELECT json_set(body,'$.seq',seq) FROM items
+             WHERE thread_id=?1 AND seq<=?2
+               AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                 OR json_extract(body,'$.notification')=1)
+             ORDER BY seq DESC LIMIT 150",
+            params![source, effective_boundary],
+        )?;
+        candidates.reverse();
+
+        let mut need_model: HashSet<String> = candidates
+            .iter()
+            .filter(|item| {
+                item["notification"] != true
+                    && item["kind"] != "compaction"
+                    && boundary_item_id.as_deref() != item["id"].as_str()
+            })
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+
+        let mut confirmed_model: HashSet<String> = HashSet::new();
+        let mut hosted_tools: HashSet<String> = HashSet::new();
+        let mut tool_ids: HashSet<String> = candidates
+            .iter()
+            .filter(|item| item["kind"] == "tool")
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        let mut tool_call_owner: HashMap<String, String> = HashMap::new();
+        let mut tool_completed: HashSet<String> = HashSet::new();
+
+        let record_model_event =
+            |body: &Value,
+             need_model: &mut HashSet<String>,
+             confirmed_model: &mut HashSet<String>,
+             hosted_tools: &mut HashSet<String>,
+             tool_ids: &HashSet<String>,
+             tool_call_owner: &mut HashMap<String, String>,
+             tool_completed: &mut HashSet<String>| {
+                let kind = body["kind"].as_str();
+                if kind == Some("modelItem") {
+                    let item_id = body["item"]["call_id"]
+                        .as_str()
+                        .or_else(|| body["item"]["id"].as_str());
+                    if let Some(item_id) = item_id
+                        && need_model.remove(item_id)
+                    {
+                        confirmed_model.insert(item_id.to_owned());
+                    }
+                    if let Some(call_id) = body["item"]["call_id"].as_str()
+                        && tool_ids.contains(call_id)
+                    {
+                        match body["item"]["type"].as_str() {
+                            Some("function_call") => {
+                                let owner =
+                                    body["originThreadId"].as_str().unwrap_or(source).to_owned();
+                                tool_call_owner.insert(call_id.to_owned(), owner);
+                            }
+                            Some("function_call_output") => {
+                                let out = body["item"]["output"].as_str().unwrap_or_default();
+                                if out != river_pilot_harness::compaction::NOT_YET_AVAILABLE
+                                    && out != river_pilot_harness::context::RUNNING_PLACEHOLDER
+                                {
+                                    tool_completed.insert(call_id.to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if kind == Some("hostedItem") {
+                    let item_id = body["item"]["block"]["tool_use_id"]
+                        .as_str()
+                        .or_else(|| body["item"]["block"]["id"].as_str())
+                        .or_else(|| body["item"]["id"].as_str());
+                    if let Some(item_id) = item_id {
+                        if need_model.remove(item_id) {
+                            confirmed_model.insert(item_id.to_owned());
+                        }
+                        if tool_ids.contains(item_id) {
+                            hosted_tools.insert(item_id.to_owned());
+                        }
+                    }
+                }
+            };
+
+        // Strictly bound raw database rows examined under the shared reader lock:
+        // scan at most 2,000 rows from `events_thread` in reverse seq order
+        // (no SQL kind filter before `LIMIT`, so intervening non-matching events
+        // cannot force an unbounded table scan) and stop as soon as every
+        // candidate's model membership and tool origin is known. Walking
+        // `ORDER BY seq DESC` visits any `function_call_output` before its
+        // `function_call`, so once a tool's origin is seen, its completion state
+        // at `<= boundary` is already exact.
+        const PREVIEW_EVENT_SCAN_LIMIT: i64 = 2_000;
+        let missing_tool_origin = |owners: &HashMap<String, String>, hosted: &HashSet<String>| {
+            tool_ids
+                .iter()
+                .any(|call_id| !owners.contains_key(call_id) && !hosted.contains(call_id))
+        };
+        let mut hot_rows_scanned: i64 = 0;
+        if !need_model.is_empty() || !tool_ids.is_empty() {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT body FROM events INDEXED BY events_thread
+                 WHERE thread_id=?1 AND seq<=?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let mut cursor = stmt.query(params![source, boundary, PREVIEW_EVENT_SCAN_LIMIT])?;
+            while (!need_model.is_empty() || missing_tool_origin(&tool_call_owner, &hosted_tools))
+                && let Some(row) = cursor.next()?
+            {
+                hot_rows_scanned += 1;
+                let raw: String = row.get(0)?;
+                if let Ok(body) = serde_json::from_str::<Value>(&raw)
+                    && matches!(body["kind"].as_str(), Some("modelItem" | "hostedItem"))
+                {
+                    record_model_event(
+                        &body,
+                        &mut need_model,
+                        &mut confirmed_model,
+                        &mut hosted_tools,
+                        &tool_ids,
+                        &mut tool_call_owner,
+                        &mut tool_completed,
+                    );
+                }
+            }
+        }
+        if (!need_model.is_empty() || missing_tool_origin(&tool_call_owner, &hosted_tools))
+            && hot_rows_scanned < PREVIEW_EVENT_SCAN_LIMIT
+            && crate::events_archive::newest_cold_seq(&self.conn, source)?.is_some()
+            && let Some(segment) = crate::events_archive::segments(&self.conn, source, boundary)?
+                .into_iter()
+                .max_by_key(|seg| seg.last_seq)
+        {
+            for row in crate::events_archive::load(&self.conn, &segment)? {
+                if row.seq <= boundary
+                    && let Ok(body) = serde_json::from_str::<Value>(&row.body)
+                {
+                    record_model_event(
+                        &body,
+                        &mut need_model,
+                        &mut confirmed_model,
+                        &mut hosted_tools,
+                        &tool_ids,
+                        &mut tool_call_owner,
+                        &mut tool_completed,
+                    );
+                }
+            }
+        }
+
+        // Keep only items that `stage_history` includes at `boundary`.
+        candidates.retain(|item| {
+            item["notification"] == true
+                || item["kind"] == "compaction"
+                || item["id"].as_str().is_some_and(|item_id| {
+                    boundary_item_id.as_deref() == Some(item_id)
+                        || confirmed_model.contains(item_id)
+                })
+        });
+        if candidates.len() > 100 {
+            candidates.drain(..candidates.len() - 100);
+        }
+        tool_ids.retain(|call_id| {
+            candidates
+                .iter()
+                .any(|item| item["id"].as_str() == Some(call_id.as_str()))
+        });
+
+        // If `source` recorded events after `boundary`, replace each surviving
+        // item's body with its latest snapshot at `seq <= boundary` (within the
+        // bounded raw-row scan cap) so updates after the fork point never leak.
+        let source_head: i64 = self.conn.query_row(
+            "SELECT coalesce(max(seq), 0) FROM events WHERE thread_id=?1",
+            [source],
+            |row| row.get(0),
+        )?;
+        if source_head > boundary {
+            let mut snapshots: HashMap<String, Value> = HashMap::new();
+            let mut wanted: HashSet<String> = candidates
+                .iter()
+                .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                .filter(|item_id| boundary_item_id.as_deref() != Some(item_id.as_str()))
+                .collect();
+            let mut snap_rows_scanned: i64 = 0;
+            if !wanted.is_empty() {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT body FROM events INDEXED BY events_thread
+                     WHERE thread_id=?1 AND seq<=?2
+                     ORDER BY seq DESC LIMIT ?3",
+                )?;
+                let mut cursor = stmt.query(params![source, boundary, PREVIEW_EVENT_SCAN_LIMIT])?;
+                while !wanted.is_empty()
+                    && let Some(row) = cursor.next()?
+                {
+                    snap_rows_scanned += 1;
+                    let raw: String = row.get(0)?;
+                    if let Ok(body) = serde_json::from_str::<Value>(&raw)
+                        && matches!(body["kind"].as_str(), Some("item" | "notification"))
+                        && let Some(item_id) = body["item"]["id"].as_str()
+                        && wanted.remove(item_id)
+                    {
+                        snapshots.insert(item_id.to_owned(), body["item"].clone());
+                    }
+                }
+            }
+            if !wanted.is_empty()
+                && snap_rows_scanned < PREVIEW_EVENT_SCAN_LIMIT
+                && crate::events_archive::newest_cold_seq(&self.conn, source)?.is_some()
+                && let Some(segment) =
+                    crate::events_archive::segments(&self.conn, source, boundary)?
+                        .into_iter()
+                        .max_by_key(|seg| seg.last_seq)
+            {
+                let mut archived: HashMap<String, (i64, Value)> = HashMap::new();
+                for row in crate::events_archive::load(&self.conn, &segment)? {
+                    if row.seq <= boundary
+                        && let Ok(body) = serde_json::from_str::<Value>(&row.body)
+                        && matches!(body["kind"].as_str(), Some("item" | "notification"))
+                        && let Some(item_id) = body["item"]["id"].as_str()
+                        && wanted.contains(item_id)
+                        && archived
+                            .get(item_id)
+                            .is_none_or(|(prev_seq, _)| row.seq > *prev_seq)
+                    {
+                        archived.insert(item_id.to_owned(), (row.seq, body["item"].clone()));
+                    }
+                }
+                for (item_id, (_, item)) in archived {
+                    wanted.remove(&item_id);
+                    snapshots.insert(item_id, item);
+                }
+            }
+            if !wanted.is_empty() {
+                return Ok(json!({
+                    "threadId": id,
+                    "items": [],
+                    "related": [],
+                    "before": Value::Null,
+                }));
+            }
+            for item in &mut candidates {
+                let seq = item["seq"].clone();
+                if let Some(item_id) = item["id"].as_str()
+                    && let Some(mut snap) = snapshots.remove(item_id)
+                {
+                    snap["seq"] = seq;
+                    *item = snap;
+                }
+            }
+        }
+
+        // Match `fork::stage_history` normalization and pending-call substitution.
+        for item in &mut candidates {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("request");
+            }
+            item["threadId"] = json!(id);
+            if item["originThreadId"].is_null() {
+                item["originThreadId"] = json!(source);
+            }
+            if matches!(item["state"].as_str(), Some("running" | "pending")) {
+                item["state"] = json!("resolved");
+            }
+            if item["kind"] == "tool"
+                && let Some(call_id) = item["id"].as_str()
+                && !hosted_tools.contains(call_id)
+                && let Some(owner) = tool_call_owner.get(call_id)
+                && !tool_completed.contains(call_id)
+            {
+                let output = format!(
+                    "This call belongs to source thread {owner}. Its result was not available at the fork point. It may still run or have side effects in the shared workspace. It is not running in this fork; do not repeat it without checking the source and obtaining authorization."
+                );
+                item["state"] = json!("resolved");
+                item["text"] = json!(&output);
+                if let Some(tool) = item.get_mut("tool").and_then(Value::as_object_mut) {
+                    tool.insert("output".into(), json!(&output));
+                }
+            }
+        }
+
+        Ok(json!({
+            "threadId": id,
+            "items": candidates,
+            "related": [],
+            "before": Value::Null,
+            "forkPreview": true,
+        }))
     }
 
     /// Drives one bounded chunk of `log_latest_backfill` on this connection,
@@ -3101,7 +3627,7 @@ impl Store {
                 .query_map([after], |row| Ok((row.get(0)?, Some(row.get(1)?))))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        let item_changed: Vec<String> = if use_materialized {
+        let mut item_changed: Vec<String> = if use_materialized {
             snapshot
                 .prepare_cached("SELECT thread_id FROM log_items_latest WHERE seq>?1")?
                 .query_map([after], |row| row.get(0))?
@@ -3115,6 +3641,32 @@ impl Store {
                 .query_map([after], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
+        // Propagate ancestor item or visibility/deletion changes into dependent
+        // forks so complete replicas re-fetch `items_since` before advancing
+        // their cursors.
+        let seeds: Vec<String> = changed
+            .iter()
+            .map(|(id, _)| id.clone())
+            .chain(item_changed.iter().cloned())
+            .collect();
+        if !seeds.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                item_changed.iter().cloned().collect();
+            for fork_id in crate::fork::dependent_forks_conn(snapshot, seeds)? {
+                if seen.insert(fork_id.clone()) {
+                    item_changed.push(fork_id);
+                }
+            }
+            // A thread metadata change (e.g. clearing/setting flags) on a fork
+            // with inheritance can change which ancestors it is authorized to
+            // read, so include it in `item_changed` too.
+            for (tid, _) in &changed {
+                if !seen.contains(tid) && crate::fork::has_inheritance_conn(snapshot, tid)? {
+                    seen.insert(tid.clone());
+                    item_changed.push(tid.clone());
+                }
+            }
+        }
         Ok(ThreadsSinceChanges {
             changed,
             item_changed,
@@ -3248,24 +3800,113 @@ impl Store {
             .transpose()?;
         self.thread(id)?;
         let through = crate::log::head(&self.conn)?.0;
+        let raw_ancestors = crate::fork::raw_inherited_ancestors_conn(&self.conn, id)?;
+        let authorized_chain = if raw_ancestors.is_empty() {
+            Vec::new()
+        } else {
+            crate::fork::inherited_chain_conn(&self.conn, id)?
+        };
         let mut gone = None;
         if let Some((generation, after)) = gone_after
             && confirm.len() <= GONE
             && crate::log::holds(&self.conn, generation, *after, through)?
             && through - after <= GONE_BEHIND
         {
-            let deleted = rows(
-                &self.conn,
-                "SELECT json_quote(json_extract(key,'$[1]')) FROM log INDEXED BY log_thread
-                    WHERE thread_id=?1 AND seq>?2 AND tbl='items'
-                        AND NOT EXISTS (SELECT 1 FROM items WHERE thread_id=?1 AND id=json_extract(log.key,'$[1]'))
-                UNION
-                SELECT json_quote(value) FROM json_each(?4)
-                    WHERE NOT EXISTS (SELECT 1 FROM items WHERE thread_id=?1 AND id=value)
-                LIMIT ?3",
-                params![id, after, GONE as i64 + 1, serde_json::to_string(confirm)?],
-            )?;
-            gone = (deleted.len() <= GONE).then_some(deleted);
+            // If `id` itself or any raw inherited ancestor had a thread-row
+            // change since `after`, OR `id`'s inheritance link was cleared after
+            // `after` (including zero-row materialization), force full
+            // reconciliation (`gone = None` / `rebase: true`) so replicas never
+            // retain revoked prefixes or stay truncated after access is restored.
+            let mut ancestor_invalidated =
+                crate::fork::inheritance_cleared_after_conn(&self.conn, id, *after)?;
+            if !ancestor_invalidated && !raw_ancestors.is_empty() {
+                for tid in std::iter::once(id).chain(raw_ancestors.iter().map(String::as_str)) {
+                    let touched: bool = self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM log INDEXED BY log_thread WHERE thread_id=?1 AND seq>?2 AND tbl='threads')",
+                        params![tid, after],
+                        |row| row.get(0),
+                    )?;
+                    if touched {
+                        ancestor_invalidated = true;
+                        break;
+                    }
+                }
+            }
+            if !ancestor_invalidated {
+                let mut deleted = rows(
+                    &self.conn,
+                    "SELECT json_quote(json_extract(key,'$[1]')) FROM log INDEXED BY log_thread
+                        WHERE thread_id=?1 AND seq>?2 AND tbl='items'
+                            AND NOT EXISTS (SELECT 1 FROM items WHERE thread_id=?1 AND id=json_extract(log.key,'$[1]'))
+                    UNION
+                    SELECT json_quote(value) FROM json_each(?4)
+                        WHERE NOT EXISTS (SELECT 1 FROM items WHERE thread_id=?1 AND id=value)
+                    LIMIT ?3",
+                    params![id, after, GONE as i64 + 1, serde_json::to_string(confirm)?],
+                )?;
+                if !authorized_chain.is_empty() {
+                    let mut still_inherited: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if !confirm.is_empty() {
+                        let confirm_json = serde_json::to_string(confirm)?;
+                        for (ancestor_id, upper, nearer_ids) in &authorized_chain {
+                            let nearer_json = serde_json::to_string(nearer_ids)?;
+                            for val in rows(
+                                &self.conn,
+                                "SELECT json_quote(id) FROM items
+                                 WHERE thread_id=?1 AND seq<?2 AND id IN (SELECT value FROM json_each(?3))
+                                   AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                                     OR json_extract(body,'$.notification')=1)
+                                   AND NOT EXISTS(
+                                       SELECT 1 FROM json_each(?4) AS n
+                                       JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                                         AND own.id=items.id
+                                         AND own.seq<json_extract(n.value,'$[1]')
+                                   )",
+                                params![ancestor_id, upper, &confirm_json, &nearer_json],
+                            )? {
+                                if let Some(s) = val.as_str() {
+                                    still_inherited.insert(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if !still_inherited.is_empty() {
+                        deleted.retain(|val| {
+                            !val.as_str().is_some_and(|s| still_inherited.contains(s))
+                        });
+                    }
+                    // Include items deleted from any authorized ancestor since `after`.
+                    let mut seen_deleted: std::collections::HashSet<String> = deleted
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    for (ancestor_id, _, nearer_ids) in &authorized_chain {
+                        let nearer_json = serde_json::to_string(nearer_ids)?;
+                        for val in rows(
+                            &self.conn,
+                            "SELECT json_quote(json_extract(key,'$[1]')) FROM log INDEXED BY log_thread
+                             WHERE thread_id=?1 AND seq>?2 AND tbl='items'
+                               AND NOT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 AND id=json_extract(log.key,'$[1]'))
+                               AND NOT EXISTS(
+                                   SELECT 1 FROM json_each(?4) AS n
+                                   JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                                     AND own.id=json_extract(log.key,'$[1]')
+                                     AND own.seq<json_extract(n.value,'$[1]')
+                               )
+                             LIMIT ?3",
+                            params![ancestor_id, after, GONE as i64 + 1, &nearer_json],
+                        )? {
+                            if let Some(s) = val.as_str()
+                                && seen_deleted.insert(s.to_owned())
+                            {
+                                deleted.push(val);
+                            }
+                        }
+                    }
+                }
+                gone = (deleted.len() <= GONE).then_some(deleted);
+            }
         }
         if changed && gone.is_none() {
             return Ok(json!({"threadId": id, "rebase": true}));
@@ -3273,7 +3914,26 @@ impl Store {
         let changed_after = gone_after
             .filter(|_| changed)
             .map_or(i64::MAX, |(_, after)| *after);
-        let items = rows(
+        // Legacy complete-replica callers pass `changed = false`; still include
+        // ancestor item edits after `gone_after` (e.g. a pre-compaction tool
+        // finishing on the parent) AND return all currently authorized inherited
+        // item bodies whenever incremental `gone` reconciliation is unavailable
+        // (expired cursor, > GONE_BEHIND, generation mismatch, or ancestor
+        // invalidation) so restored prefixes arrive with their bodies.
+        let ancestor_changed_after = gone_after.map_or(i64::MAX, |(_, after)| *after);
+        let inherited_after = if !changed && gone.is_none() {
+            0
+        } else {
+            after_seq
+        };
+        let mut items = crate::fork::inherited_items_since_conn(
+            &self.conn,
+            id,
+            inherited_after,
+            refresh,
+            ancestor_changed_after,
+        )?;
+        items.extend(rows(
             &self.conn,
             "WITH wanted(id) AS (
                 SELECT id FROM items INDEXED BY items_thread_seq WHERE thread_id=?1 AND seq>?2
@@ -3282,7 +3942,7 @@ impl Store {
             SELECT json_set(items.body,'$.seq',items.seq) FROM wanted CROSS JOIN items ON items.thread_id=?1 AND items.id=wanted.id
                 ORDER BY items.seq",
             params![id, after_seq, serde_json::to_string(refresh)?, changed_after],
-        )?;
+        )?);
         let up_to: Option<i64> = self
             .conn
             .query_row("SELECT max(seq) FROM events", [], |row| row.get(0))
@@ -3301,11 +3961,17 @@ impl Store {
         match gone {
             Some(gone) => answer["gone"] = json!(gone),
             None => {
-                answer["ids"] = json!(rows(
+                let mut ids: Vec<Value> =
+                    crate::fork::inherited_item_ids_and_seqs_conn(&self.conn, id)?
+                        .into_iter()
+                        .map(|(item_id, _)| json!(item_id))
+                        .collect();
+                ids.extend(rows(
                     &self.conn,
                     "SELECT json_quote(id) FROM items WHERE thread_id=?1",
                     [id],
                 )?);
+                answer["ids"] = json!(ids);
             }
         }
         if after_seq == 0 && refresh.is_empty() {
@@ -3343,19 +4009,22 @@ impl Store {
             .query_row("SELECT max(seq) FROM events", [], |row| row.get(0))
             .optional()?
             .flatten();
-        let (mut items, mut bytes, mut more) = (Vec::new(), 0, false);
-        let mut statement = self.conn.prepare(
-            "SELECT json_set(body,'$.seq',seq) FROM items INDEXED BY items_thread_seq WHERE thread_id=?1 AND seq>?2 ORDER BY seq",
-        )?;
-        let mut found = statement.query(params![id, after_seq])?;
-        while let Some(row) = found.next()? {
-            let item: String = row.get(0)?;
-            if !items.is_empty() && bytes + item.len() > limit {
-                more = true;
-                break;
+        let (mut items, mut bytes, mut more) =
+            crate::fork::inherited_items_page_conn(&self.conn, id, after_seq, limit)?;
+        if !more {
+            let mut statement = self.conn.prepare(
+                "SELECT json_set(body,'$.seq',seq) FROM items INDEXED BY items_thread_seq WHERE thread_id=?1 AND seq>?2 ORDER BY seq",
+            )?;
+            let mut found = statement.query(params![id, after_seq])?;
+            while let Some(row) = found.next()? {
+                let item: String = row.get(0)?;
+                if !items.is_empty() && bytes + item.len() > limit {
+                    more = true;
+                    break;
+                }
+                bytes += item.len();
+                items.push(serde_json::from_str::<Value>(&item)?);
             }
-            bytes += item.len();
-            items.push(serde_json::from_str::<Value>(&item)?);
         }
         Ok(json!({
             "threadId": id,
@@ -3986,7 +4655,9 @@ impl Store {
                     );
                 }
                 let effects = crate::placement_undo::settle_before_delete(store, &thread)?;
-                Ok((store.mark_deleted(id)?, effects))
+                let deleted = store.mark_deleted(id)?;
+                crate::fork::invalidate_inherited_turns_conn(&store.conn, id)?;
+                Ok((deleted, effects))
             })
         })
     }
@@ -4949,6 +5620,27 @@ impl Store {
         })
     }
 
+    /// Materializes inherited pre-compaction events and UI items into `id`'s
+    /// own tables and removes its `fork_inheritance` link, releasing the schema
+    /// fence once no inherited forks remain (safe rollback path).
+    pub fn materialize_fork_inheritance(&mut self, id: &str) -> Result<usize> {
+        let tx = self.conn.write_transaction()?;
+        let written = crate::fork::materialize_thread_conn(&tx, id)?;
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Materializes every local fork's inherited events and UI items in one
+    /// transaction (snapshotting all chains before rewriting sequences) and
+    /// drops the `fork_inheritance` schema fence so the store can roll back to
+    /// an older River Pilot build without losing pre-compaction history.
+    pub fn materialize_all_fork_inheritance(&mut self) -> Result<usize> {
+        let tx = self.conn.write_transaction()?;
+        let total = crate::fork::materialize_all_conn(&tx)?;
+        tx.commit()?;
+        Ok(total)
+    }
+
     pub fn last_head(&self, thread_id: &str) -> Option<String> {
         self.conn
             .query_row(
@@ -5357,8 +6049,19 @@ impl Store {
             )?;
             if current == 1 && event["human"] == true {
                 conn.execute(
-                    "UPDATE items SET body=json_set(body,'$.reply',json('true'),'$.display','reply') WHERE thread_id=?1 AND id=?2",
-                    params![id, item_id],
+                    "UPDATE items SET body=json_patch(
+                        json_set(
+                            body,
+                            '$.reply', json('true'),
+                            '$.display', 'reply',
+                            '$.unacked', CASE json_type(body,'$.unacked') WHEN 'false' THEN json('false') ELSE json('true') END
+                        ),
+                        CASE WHEN ?3 != '' AND json_type(body,'$.replyTo') IS NULL
+                            THEN json_object('replyTo', ?3)
+                            ELSE '{}'
+                        END
+                    ) WHERE thread_id=?1 AND id=?2",
+                    params![id, item_id, input_id],
                 )?;
             }
             if current == 1
@@ -5461,6 +6164,18 @@ impl Store {
             }
             if item["kind"] == "assistant" && item["state"] == "complete" {
                 item["completedSeq"] = json!(seq);
+                if event["kind"] == "notification"
+                    && item["notification"] == true
+                    && item["to"].is_null()
+                    && item["unacked"].is_null()
+                {
+                    item["unacked"] = json!(true);
+                    if item["replyTo"].is_null()
+                        && let Some(input_id) = event["inputId"].as_str().filter(|s| !s.is_empty())
+                    {
+                        item["replyTo"] = json!(input_id);
+                    }
+                }
                 if self.viewing.as_deref() == Some(id) {
                     conn.execute(
                         "UPDATE requests SET body=json_set(body,'$.readSeq',?3) WHERE id=?1 AND thread_id=?2",
@@ -5475,7 +6190,24 @@ impl Store {
                     params![id, item_id, json!({"item":item_id}).to_string()],
                 )?;
             }
-            conn.execute("INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=json_patch(json_set(excluded.body,'$.at',coalesce(json_extract(items.body,'$.at'),json_extract(excluded.body,'$.at')),'$.doneAt',coalesce(json_extract(items.body,'$.doneAt'),json_extract(excluded.body,'$.doneAt'))),json_object('completedSeq',coalesce(json_extract(items.body,'$.completedSeq'),json_extract(excluded.body,'$.completedSeq')),'readAt',coalesce(json_extract(items.body,'$.readAt'),json_extract(excluded.body,'$.readAt')),'awaitsRead',json(coalesce(items.body->'$.awaitsRead',excluded.body->'$.awaitsRead'))))",params![id,item_id,item.to_string(),seq])?;
+            conn.execute(
+                "INSERT INTO items VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(thread_id,id) DO UPDATE SET body=json_patch(
+                    json_set(
+                        excluded.body,
+                        '$.at', coalesce(json_extract(items.body,'$.at'), json_extract(excluded.body,'$.at')),
+                        '$.doneAt', coalesce(json_extract(items.body,'$.doneAt'), json_extract(excluded.body,'$.doneAt'))
+                    ),
+                    json_object(
+                        'completedSeq', coalesce(json_extract(items.body,'$.completedSeq'), json_extract(excluded.body,'$.completedSeq')),
+                        'readAt', coalesce(json_extract(items.body,'$.readAt'), json_extract(excluded.body,'$.readAt')),
+                        'awaitsRead', json(coalesce(items.body->'$.awaitsRead', excluded.body->'$.awaitsRead')),
+                        'unacked', json(coalesce(items.body->'$.unacked', excluded.body->'$.unacked')),
+                        'replyTo', coalesce(json_extract(items.body,'$.replyTo'), json_extract(excluded.body,'$.replyTo'))
+                    )
+                 )",
+                params![id, item_id, item.to_string(), seq],
+            )?;
         }
         if event.get("status").is_some() && !thread.status.busy() {
             conn.execute("UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",[id])?;
@@ -6099,6 +6831,35 @@ impl Store {
         }
     }
 
+    pub(crate) fn thread_unread_items_global_done(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT done FROM maintenance WHERE task=?1",
+                [THREAD_UNREAD_ITEMS_BACKFILL],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Drives one bounded backfill chunk for `thread_unread_items` on this
+    /// store connection. Returns `true` once the global backfill is complete.
+    pub fn backfill_unread_items_chunk(&mut self, limit_rows: usize) -> Result<bool> {
+        const BYTE_BUDGET: usize = 32 * 1024 * 1024;
+        const TIME_BUDGET: Duration = Duration::from_millis(150);
+        if let Some(chunk) = read_unread_items_backfill_chunk(
+            &self.conn,
+            None,
+            limit_rows,
+            BYTE_BUDGET,
+            TIME_BUDGET,
+        )? {
+            return apply_unread_items_backfill_chunk(&mut self.conn, &chunk);
+        }
+        self.thread_unread_items_global_done()
+    }
+
     pub(crate) fn privacy_epoch(&self) -> Result<i64> {
         self.max_flagged_deletion_seq()
     }
@@ -6187,7 +6948,8 @@ pub(crate) fn ensure_flag_schema_version_conn(
         .max(crate::events_archive::fence(conn)?)
         .max(crate::artifact_shares::fence(conn)?)
         .max(crate::team_sharing::external_caller_fence(conn)?)
-        .max(crate::placement_undo::fence(conn)?);
+        .max(crate::placement_undo::fence(conn)?)
+        .max(crate::fork::inheritance_fence(conn)?);
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current != target {
         #[cfg(test)]
@@ -6983,3 +7745,292 @@ pub const CLOSABLE_UNHEARD: &[(&str, &str)] = &[(
     "team_conversations",
     "no longer written: rows an older River Pilot wrote only go while no daemon holds the store (`migrate::forget_stale_team_conversations`), and a window reads its views afresh once its daemon is back",
 )];
+
+/// Creates `thread_unread_items` and ensures its triggers match the current SQL
+/// definitions. Kept current by triggers on `items` and backfilled online in
+/// bounded chunks so opening a multi-GB store never runs a blocking full-table
+/// `CREATE INDEX` over `items`.
+///
+/// The table holds only user messages currently awaiting their read mark
+/// (`kind = 'user'`, `awaitsRead = true`, `readAt IS NULL`), so `mark_read`
+/// queries a handful of rows instead of scanning thousands of tool/assistant
+/// items along `items_thread_seq`.
+// Not `INSERT OR IGNORE`: the statement that fires a trigger decides how a conflict inside it ends.
+pub(crate) fn ensure_unread_items_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS thread_unread_items(
+            thread_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            item_id TEXT NOT NULL,
+            PRIMARY KEY(thread_id, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS thread_unread_items_thread_seq
+            ON thread_unread_items(thread_id, seq, item_id);",
+    )?;
+    let triggers = [
+        (
+            "thread_unread_items_insert",
+            "CREATE TRIGGER thread_unread_items_insert AFTER INSERT ON items
+                WHEN NEW.thread_id IS NOT NULL
+                  AND json_extract(NEW.body,'$.kind') IS 'user'
+                  AND json_extract(NEW.body,'$.awaitsRead') IS 1
+                  AND json_extract(NEW.body,'$.readAt') IS NULL BEGIN
+                    INSERT INTO thread_unread_items(thread_id, seq, item_id)
+                    VALUES(NEW.thread_id, NEW.seq, NEW.id)
+                    ON CONFLICT(thread_id, item_id) DO UPDATE SET seq = excluded.seq;
+                END",
+        ),
+        (
+            "thread_unread_items_update",
+            "CREATE TRIGGER thread_unread_items_update AFTER UPDATE ON items
+                WHEN (OLD.thread_id IS NOT NULL
+                      AND json_extract(OLD.body,'$.kind') IS 'user'
+                      AND json_extract(OLD.body,'$.awaitsRead') IS 1
+                      AND json_extract(OLD.body,'$.readAt') IS NULL)
+                  OR (NEW.thread_id IS NOT NULL
+                      AND json_extract(NEW.body,'$.kind') IS 'user'
+                      AND json_extract(NEW.body,'$.awaitsRead') IS 1
+                      AND json_extract(NEW.body,'$.readAt') IS NULL) BEGIN
+                    DELETE FROM thread_unread_items
+                    WHERE OLD.thread_id IS NOT NULL
+                      AND thread_id = OLD.thread_id
+                      AND item_id = OLD.id
+                      AND (
+                          NEW.thread_id IS NOT OLD.thread_id
+                          OR NEW.id IS NOT OLD.id
+                          OR NOT (
+                              NEW.thread_id IS NOT NULL
+                              AND json_extract(NEW.body,'$.kind') IS 'user'
+                              AND json_extract(NEW.body,'$.awaitsRead') IS 1
+                              AND json_extract(NEW.body,'$.readAt') IS NULL
+                          )
+                      );
+                    INSERT INTO thread_unread_items(thread_id, seq, item_id)
+                    SELECT NEW.thread_id, NEW.seq, NEW.id
+                    WHERE NEW.thread_id IS NOT NULL
+                      AND json_extract(NEW.body,'$.kind') IS 'user'
+                      AND json_extract(NEW.body,'$.awaitsRead') IS 1
+                      AND json_extract(NEW.body,'$.readAt') IS NULL
+                    ON CONFLICT(thread_id, item_id) DO UPDATE SET seq = excluded.seq
+                    WHERE thread_unread_items.seq IS NOT excluded.seq;
+                END",
+        ),
+        (
+            "thread_unread_items_delete",
+            "CREATE TRIGGER thread_unread_items_delete AFTER DELETE ON items
+                WHEN OLD.thread_id IS NOT NULL
+                  AND json_extract(OLD.body,'$.kind') IS 'user'
+                  AND json_extract(OLD.body,'$.awaitsRead') IS 1
+                  AND json_extract(OLD.body,'$.readAt') IS NULL BEGIN
+                    DELETE FROM thread_unread_items
+                    WHERE thread_id = OLD.thread_id AND item_id = OLD.id;
+                END",
+        ),
+    ];
+    for (name, sql) in triggers {
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(sql) {
+            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}; {sql};"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Seeds `maintenance(THREAD_UNREAD_ITEMS_BACKFILL)` once on open via an O(1)
+/// right-edge seek on `items(rowid)`. Fresh stores start with `done = 1`;
+/// existing stores backfill online in bounded chunks without blocking startup.
+pub(crate) fn seed_unread_items_backfill(conn: &Connection) -> Result<()> {
+    let has_marker: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM maintenance WHERE task=?1)",
+        [THREAD_UNREAD_ITEMS_BACKFILL],
+        |row| row.get(0),
+    )?;
+    if !has_marker {
+        let max_rowid: i64 =
+            conn.query_row("SELECT coalesce(max(rowid), 0) FROM items", [], |row| {
+                row.get(0)
+            })?;
+        let done = i64::from(max_rowid == 0);
+        conn.execute(
+            "INSERT INTO maintenance(task, through, done) VALUES(?1, ?2, ?3)",
+            params![THREAD_UNREAD_ITEMS_BACKFILL, 0_i64, done],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) struct UnreadItemsChunk {
+    pub from_through: i64,
+    pub next_through: i64,
+    pub done: bool,
+    /// `(thread_id, seq, item_id)` candidates awaiting read in this slice.
+    pub entries: Vec<(String, i64, String)>,
+}
+
+/// Reads one bounded slice of historical `items` rows forward by `rowid` on
+/// `conn` (safe on a read-only connection, off `store.lock()`), collecting any
+/// user messages still awaiting their read mark (`awaitsRead = true` and
+/// `readAt IS NULL`).
+pub(crate) fn read_unread_items_backfill_chunk(
+    conn: &Connection,
+    target_rowid: Option<i64>,
+    limit_rows: usize,
+    byte_budget: usize,
+    time_budget: Duration,
+) -> Result<Option<UnreadItemsChunk>> {
+    const MAX_ENTRIES: usize = 1_024;
+    let limit = limit_rows.max(1) as i64;
+    let started = Instant::now();
+    let tx = conn.unchecked_transaction()?;
+    let progress: Option<(i64, bool)> = tx
+        .query_row(
+            "SELECT through, done FROM maintenance WHERE task=?1",
+            [THREAD_UNREAD_ITEMS_BACKFILL],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((after, false)) = progress else {
+        return Ok(None);
+    };
+    let stop_rowid = match target_rowid {
+        Some(target) => target,
+        None => tx.query_row("SELECT coalesce(max(rowid), 0) FROM items", [], |row| {
+            row.get(0)
+        })?,
+    };
+    if after >= stop_rowid {
+        return Ok(Some(UnreadItemsChunk {
+            from_through: after,
+            next_through: after.max(stop_rowid).max(0),
+            done: true,
+            entries: Vec::new(),
+        }));
+    }
+    let mut stmt = tx.prepare_cached(
+        "SELECT rowid, thread_id, id, seq, octet_length(body),
+            CASE WHEN thread_id IS NOT NULL AND json_valid(body)
+                  AND json_extract(body,'$.kind') IS 'user'
+                  AND json_extract(body,'$.awaitsRead') IS 1
+                  AND json_extract(body,'$.readAt') IS NULL
+                THEN 1 ELSE 0 END
+         FROM items
+         WHERE rowid > ?1 AND rowid <= ?2
+         ORDER BY rowid ASC
+         LIMIT ?3",
+    )?;
+    let mut rows = stmt.query(params![after, stop_rowid, limit])?;
+    let mut max_rowid = after;
+    let mut seen = 0_i64;
+    let mut bytes = 0_usize;
+    let mut exhausted = true;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        max_rowid = rowid;
+        seen += 1;
+        bytes += row.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as usize;
+        if row.get::<_, i64>(5)? != 0
+            && let Some(thread_id) = row.get::<_, Option<String>>(1)?
+        {
+            let item_id: String = row.get(2)?;
+            let seq: i64 = row.get(3)?;
+            entries.push((thread_id, seq, item_id));
+        }
+        if seen >= limit
+            || bytes >= byte_budget
+            || entries.len() >= MAX_ENTRIES
+            || (seen & 31 == 0 && started.elapsed() >= time_budget)
+        {
+            exhausted = false;
+            break;
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    let next_through = if exhausted { stop_rowid } else { max_rowid };
+    let done = exhausted || next_through >= stop_rowid;
+    Ok(Some(UnreadItemsChunk {
+        from_through: after,
+        next_through: next_through.max(0),
+        done,
+        entries,
+    }))
+}
+
+/// Applies one [`UnreadItemsChunk`] atomically inside a short write
+/// transaction, verifying each candidate still exists as an unread awaiting
+/// user item in `items` by PK so concurrent `mark_read` updates or deletes
+/// between snapshot read and commit can never install a stale row.
+pub(crate) fn apply_unread_items_backfill_chunk(
+    conn: &mut Connection,
+    chunk: &UnreadItemsChunk,
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let progress: Option<(i64, bool)> = tx
+        .query_row(
+            "SELECT through, done FROM maintenance WHERE task=?1",
+            [THREAD_UNREAD_ITEMS_BACKFILL],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((through, false)) = progress else {
+        tx.commit()?;
+        return Ok(true);
+    };
+    if through != chunk.from_through {
+        tx.commit()?;
+        return Ok(false);
+    }
+    if !chunk.entries.is_empty() {
+        let mut verify_thread = tx.prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM threads
+                WHERE id=?1
+                  AND coalesce(json_extract(body,'$.deleted'), 0) != 1
+                  AND NOT EXISTS(SELECT 1 FROM purged_threads WHERE thread_id=?1)
+            )",
+        )?;
+        let mut verify_item = tx.prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM items
+                WHERE thread_id=?1 AND id=?2 AND seq=?3
+                  AND json_valid(body)
+                  AND json_extract(body,'$.kind') IS 'user'
+                  AND json_extract(body,'$.awaitsRead') IS 1
+                  AND json_extract(body,'$.readAt') IS NULL
+            )",
+        )?;
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO thread_unread_items(thread_id, seq, item_id)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(thread_id, item_id) DO UPDATE SET seq = excluded.seq
+             WHERE thread_unread_items.seq IS NOT excluded.seq",
+        )?;
+        for (thread_id, seq, item_id) in &chunk.entries {
+            if !verify_thread.query_row([thread_id], |row| row.get::<_, bool>(0))? {
+                continue;
+            }
+            let live: bool =
+                verify_item.query_row(params![thread_id, item_id, seq], |row| row.get(0))?;
+            if live {
+                upsert.execute(params![thread_id, seq, item_id])?;
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE maintenance SET through=?1, done=?2 WHERE task=?3",
+        params![
+            chunk.next_through,
+            i64::from(chunk.done),
+            THREAD_UNREAD_ITEMS_BACKFILL
+        ],
+    )?;
+    tx.commit()?;
+    Ok(chunk.done)
+}

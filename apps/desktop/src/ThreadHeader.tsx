@@ -18,8 +18,44 @@ const REFETCH_STATS = (kind: string) => kind !== 'usage' && kind !== 'context';
 
 const NEWEST = { milestones: 'newest' };
 
+/** Maximum number of threads kept in the warm/local details LRU caches. */
+export const DETAILS_CACHE_LIMIT = 16;
+
 /** Details fetched ahead of a visit, so the header and status bar render on the first frame. */
 const warmDetails = new Map<string, ThreadDetails>();
+
+function lruPut<V>(map: Map<string, V>, key: string, value: V, limit = DETAILS_CACHE_LIMIT) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function lruSet<V>(
+  source: ReadonlyMap<string, V>,
+  key: string,
+  value: V,
+  limit = DETAILS_CACHE_LIMIT,
+): Map<string, V> {
+  const next = new Map(source);
+  lruPut(next, key, value, limit);
+  return next;
+}
+
+function touchWarmDetails(id: string) {
+  const existing = warmDetails.get(id);
+  if (!existing) return;
+  warmDetails.delete(id);
+  warmDetails.set(id, existing);
+}
+
+/** Clears module-level warm details cache between isolated unit tests. */
+export function resetWarmDetailsForTest() {
+  warmDetails.clear();
+}
 
 /** A thread's details reply is large, so its rows refetch it at most this often. */
 export const DETAILS_FLOOR_MS = 10_000;
@@ -32,12 +68,13 @@ export function refreshDetailsNow(id: string) {
 }
 
 export function useDetails(id: string | undefined) {
-  const [cached, setCached] = useState<Record<string, ThreadDetails>>(() =>
-    Object.fromEntries(warmDetails),
+  const [cached, setCached] = useState<ReadonlyMap<string, ThreadDetails>>(
+    () => new Map(warmDetails),
   );
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
   useEffect(() => {
     if (!id) return;
+    touchWarmDetails(id);
     let active = true;
     let request = 0;
     let usageRevision = 0;
@@ -55,41 +92,43 @@ export function useDetails(id: string | undefined) {
       const compactionAtRequest = compactionRevision;
       return workflow<ThreadDetails>(id, 'details', NEWEST).then(
         (d) => {
-          warmDetails.set(id, d);
+          lruPut(warmDetails, id, d);
           if (active && requested === request) {
             replica = d.ownerOffline ? d : undefined;
             if (compactionRevision !== compactionAtRequest) d.stats.compactions = liveCompactions;
             const missed = early;
             setCached((cache) => {
-              const current = cache[id];
-              return {
-                ...cache,
-                [id]: current
-                  ? {
-                      ...d,
-                      stats: {
-                        ...d.stats,
-                        usage:
-                          usageRevision === usageAtRequest ? d.stats.usage : current.stats.usage,
-                        context:
-                          contextRevision === contextAtRequest
-                            ? d.stats.context
-                            : current.stats.context,
-                      },
-                    }
-                  : { ...d, stats: missed.reduce(applyContextEvent, d.stats) },
-              };
+              const current = cache.get(id);
+              const next: ThreadDetails = current
+                ? {
+                    ...d,
+                    stats: {
+                      ...d.stats,
+                      usage: usageRevision === usageAtRequest ? d.stats.usage : current.stats.usage,
+                      context:
+                        contextRevision === contextAtRequest
+                          ? d.stats.context
+                          : current.stats.context,
+                    },
+                  }
+                : { ...d, stats: missed.reduce(applyContextEvent, d.stats) };
+              return lruSet(cache, id, next);
             });
             loaded = true;
             early = [];
-            setErrors((errors) => ({ ...errors, [id]: '' }));
+            setErrors((current) => {
+              if (!current.has(id)) return current;
+              const next = new Map(current);
+              next.delete(id);
+              return next;
+            });
           }
         },
         (e) => {
           // A dead link keeps whatever details are on screen; the chip
           // says the host is away and the resync refreshes them.
           if (active && requested === request && !isLinkError(e))
-            setErrors((errors) => ({ ...errors, [id]: String(e) }));
+            setErrors((current) => lruSet(current, id, String(e)));
         },
       );
     };
@@ -165,9 +204,9 @@ export function useDetails(id: string | undefined) {
       }
       if (!loaded) early.push(payload);
       setCached((cache) => {
-        const current = cache[id];
+        const current = cache.get(id);
         return current
-          ? { ...cache, [id]: { ...current, stats: applyContextEvent(current.stats, payload) } }
+          ? lruSet(cache, id, { ...current, stats: applyContextEvent(current.stats, payload) })
           : cache;
       });
     };
@@ -183,8 +222,8 @@ export function useDetails(id: string | undefined) {
   }, [id]);
   // A visit to a thread whose details were prefetched renders them on the
   // first frame; the refresh above reconciles.
-  const details = id ? (cached[id] ?? warmDetails.get(id)) : undefined;
-  return { details, error: id ? (errors[id] ?? '') : '' };
+  const details = id ? (cached.get(id) ?? warmDetails.get(id)) : undefined;
+  return { details, error: id ? (errors.get(id) ?? '') : '' };
 }
 
 export function CopyValue({

@@ -2,6 +2,10 @@
     <string name="thread_row_pr">Pull request %1$d, %2$s</string>
     <string name="thread_row_pr_status">Pull request, %1$s</string>
     <string name="thread_peek_latest">Peek latest</string>
+    <string name="thread_important_section">Important</string>
+    <string name="thread_important">Important</string>
+    <string name="thread_mark_important">Mark as important</string>
+    <string name="thread_unmark_important">Remove from important</string>
     <string name="thread_rename">Rename…</string>
     <string name="thread_rename_title">Rename thread</string>
     <string name="thread_rename_field">Title</string>

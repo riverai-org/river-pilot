@@ -4653,7 +4653,7 @@ fn write_archive_in_memory(directory: &Path, manifest: &Value) -> Result<()> {
     )?;
     atomic_write(
         &directory.join("manifest.json"),
-        &serde_json::to_string_pretty(manifest)?,
+        &serde_json::to_string(manifest)?,
     )
 }
 
@@ -5402,5 +5402,360 @@ async fn pr_index_second_batch_fails_closed_when_withheld_pr_keys_grow_between_b
             "{label}: expected generic retryable privacy error, got: {msg}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn manifest_around_activity_query_uses_events_kind_thread_index() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let id = create(&mut store, data.path())?;
+    let other = create(&mut store, data.path())?;
+
+    // Seed mixed event kinds across two threads so both indexes have real rows.
+    for n in 1..=20 {
+        exchange(&mut store, &id, n)?;
+    }
+    store.event(&json!({
+        "kind": "edit",
+        "threadId": id,
+        "path": "src/a.rs",
+        "added": 3,
+        "removed": 1
+    }))?;
+    store.event(&json!({
+        "kind": "command",
+        "threadId": id,
+        "command": "cargo test"
+    }))?;
+    store.event(&json!({
+        "kind": "edit",
+        "threadId": other,
+        "path": "src/other.rs",
+        "added": 1,
+        "removed": 0
+    }))?;
+
+    let mut plan = store.conn.prepare(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::records::ARCHIVE_ACTIVITY_SQL
+    ))?;
+    let steps: Vec<String> = plan
+        .query_map([&id], |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<_>>()?;
+    let joined = steps.join(" | ");
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("USING INDEX events_kind_thread")),
+        "expected ARCHIVE_ACTIVITY_SQL to use events_kind_thread, got: {joined}"
+    );
+    assert!(
+        !steps.iter().any(|step| step.contains("events_thread")),
+        "ARCHIVE_ACTIVITY_SQL must not fall back to events_thread: {joined}"
+    );
+    assert!(
+        !steps.iter().any(|step| step.starts_with("SCAN events")),
+        "ARCHIVE_ACTIVITY_SQL must not scan events: {joined}"
+    );
+
+    let around = store.manifest_around(&id)?;
+    let activity = around["activity"]
+        .as_array()
+        .expect("manifest_around activity array");
+    let kinds: Vec<&str> = activity
+        .iter()
+        .filter_map(|entry| entry["body"]["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, vec!["edit", "command"]);
+    assert_eq!(activity[0]["body"]["path"], "src/a.rs");
+    assert_eq!(activity[1]["body"]["command"], "cargo test");
+    Ok(())
+}
+
+#[test]
+fn large_active_thread_archive_is_throttled_while_retirement_and_export_stay_immediate()
+-> Result<()> {
+    let base = crate::records::ARCHIVE_EVERY;
+    assert_eq!(crate::records::archive_min_age(base, 0), base);
+    assert_eq!(
+        crate::records::archive_min_age(base, crate::records::LARGE_ARCHIVE_BYTES - 1),
+        base
+    );
+    assert_eq!(
+        crate::records::archive_min_age(base, crate::records::LARGE_ARCHIVE_BYTES),
+        base * 4
+    );
+    assert_eq!(
+        crate::records::archive_min_age(base, crate::records::HUGE_ARCHIVE_BYTES),
+        base * 16
+    );
+    assert_eq!(
+        crate::records::archive_min_age(
+            std::time::Duration::ZERO,
+            crate::records::HUGE_ARCHIVE_BYTES
+        ),
+        std::time::Duration::ZERO
+    );
+
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let id = create(&mut store, data.path())?;
+    // Seed a transcript item large enough that compact manifest.json >= LARGE_ARCHIVE_BYTES.
+    let big_text = "x".repeat(crate::records::LARGE_ARCHIVE_BYTES as usize + 64 * 1024);
+    store.event(&json!({
+        "threadId": id,
+        "kind": "item",
+        "item": {
+            "id": "big-1",
+            "threadId": id,
+            "kind": "tool",
+            "state": "complete",
+            "text": big_text
+        }
+    }))?;
+    let archive = crate::store_lock::TimedMutex::new(store);
+    let sweep = |archive: &crate::store_lock::TimedMutex<Store>| {
+        crate::records::archive_changed_paced(archive, base, publish, &|| false, |_| {})
+    };
+
+    assert_eq!(sweep(&archive)?, vec![id.clone()], "initial archive writes");
+    let manifest_len =
+        fs_err::metadata(archive.lock().archive_dir(&id).join("manifest.json"))?.len();
+    assert!(
+        manifest_len >= crate::records::LARGE_ARCHIVE_BYTES,
+        "expected manifest >= LARGE_ARCHIVE_BYTES, got {manifest_len}"
+    );
+    let throttled_age = crate::records::archive_min_age(base, manifest_len);
+    assert!(throttled_age > base);
+
+    // Mutate the thread, then advance `archived_at` just past base `ARCHIVE_EVERY`:
+    // large active threads stay throttled past `ARCHIVE_EVERY`.
+    exchange(&mut archive.lock(), &id, 1)?;
+    archive.lock().archived_at.insert(
+        id.clone(),
+        Instant::now() - base - std::time::Duration::from_secs(1),
+    );
+    assert!(
+        sweep(&archive)?.is_empty(),
+        "large active thread should remain throttled past base ARCHIVE_EVERY"
+    );
+
+    // Explicit export still writes immediately regardless of size.
+    archive.lock().archive_thread(&id)?;
+    assert_eq!(
+        manifest(&archive.lock(), &id)?["transcript"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "explicit export must bypass large-archive throttling"
+    );
+
+    // Another mutation waits until `throttled_age` elapses.
+    exchange(&mut archive.lock(), &id, 2)?;
+    archive
+        .lock()
+        .archived_at
+        .insert(id.clone(), Instant::now() - throttled_age);
+    assert_eq!(
+        sweep(&archive)?,
+        vec![id.clone()],
+        "large active thread writes once throttled interval elapses"
+    );
+
+    // Retirement writes immediately even right after an archive.
+    exchange(&mut archive.lock(), &id, 3)?;
+    {
+        let store = archive.lock();
+        let mut thread = store.thread(&id)?;
+        thread.placement = Placement::Retired;
+        store.save_thread(&thread)?;
+    }
+    assert_eq!(
+        sweep(&archive)?,
+        vec![id.clone()],
+        "retiring a large thread must archive immediately"
+    );
+    Ok(())
+}
+
+#[test]
+fn lean_prs_strips_closed_and_merged_check_details_in_sql_and_matches_pr_lean() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let id = create(&mut store, data.path())?;
+
+    let huge_checks: Vec<Value> = (0..200)
+        .map(|i| {
+            json!({
+                "name": format!("ci/check-{i:03}"),
+                "state": "passed",
+                "url": format!("https://github.com/acme/repo/actions/runs/{i}"),
+                "summary": "x".repeat(512),
+            })
+        })
+        .collect();
+    let prs_to_seed = [
+        json!({
+            "id": "https://github.com/acme/repo/pull/1",
+            "url": "https://github.com/acme/repo/pull/1",
+            "number": 1,
+            "state": "MERGED",
+            "title": "Merged PR",
+            "body": "Long merged PR description".repeat(100),
+            "checkDetails": huge_checks,
+        }),
+        json!({
+            "id": "https://github.com/acme/repo/pull/2",
+            "url": "https://github.com/acme/repo/pull/2",
+            "number": 2,
+            "state": "CLOSED",
+            "title": "Closed PR with checks",
+            "body": "Closed body",
+            "checkDetails": [
+                {"name": "ci/fail", "state": "failed"},
+                {"name": "ci/pending", "state": "pending"}
+            ],
+        }),
+        json!({
+            "id": "https://github.com/acme/repo/pull/3",
+            "url": "https://github.com/acme/repo/pull/3",
+            "number": 3,
+            "state": "CLOSED",
+            "title": "Closed PR without checkDetails",
+            "body": "Closed body 2",
+        }),
+        json!({
+            "id": "https://github.com/acme/repo/pull/4",
+            "url": "https://github.com/acme/repo/pull/4",
+            "number": 4,
+            "state": "OPEN",
+            "title": "Open PR",
+            "body": "Open body",
+            "checkDetails": [
+                {"name": "ci/pass", "state": "passed"},
+                {"name": "ci/fail", "state": "failed"},
+                {"name": "ci/pending", "state": "pending"}
+            ],
+        }),
+        json!({
+            "id": "https://github.com/acme/repo/pull/5",
+            "url": "https://github.com/acme/repo/pull/5",
+            "number": 5,
+            "title": "Missing state PR",
+            "body": "Missing state body",
+            "checkDetails": [{"name": "ci/fail", "state": "failed"}],
+        }),
+    ];
+    for pr in prs_to_seed {
+        store.save_pr(&id, pr)?;
+    }
+
+    // Verify SQLite strips the huge merged checkDetails payload BEFORE Rust reads the row.
+    let raw_sql_rows: Vec<String> = store
+        .conn
+        .prepare(crate::records::LEAN_PRS_SQL)?
+        .query_map([&id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let merged_raw = raw_sql_rows
+        .iter()
+        .find(|row| row.contains("\"Merged PR\""))
+        .expect("merged PR row present");
+    assert!(
+        merged_raw.len() < 1024,
+        "merged PR SQL projection should be compact (<1 KiB), got {} bytes",
+        merged_raw.len()
+    );
+    assert!(
+        !merged_raw.contains("ci/check-000"),
+        "merged PR SQL projection must strip checkDetails in SQL"
+    );
+    assert!(
+        !merged_raw.contains("Long merged PR description"),
+        "SQL projection must strip body in SQL"
+    );
+
+    // Exact parity with `store.prs().map(crate::pr::lean)`.
+    let expected: Vec<Value> = store.prs(&id)?.into_iter().map(crate::pr::lean).collect();
+    let actual = store.lean_prs(&id)?;
+    assert_eq!(actual, expected);
+
+    // Header details carries lean PRs; full details still carries full PRs for archives/exports.
+    let header = store.header_details(&id, true, None)?;
+    assert_eq!(header["prs"], json!(expected));
+    let open_pr = header["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pr| pr["number"] == 4)
+        .unwrap();
+    assert_eq!(open_pr["checkDetails"].as_array().unwrap().len(), 2);
+    let merged_pr = header["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pr| pr["number"] == 1)
+        .unwrap();
+    assert_eq!(merged_pr["checkDetails"], json!([]));
+    assert!(merged_pr.get("body").is_none());
+
+    let full = store.details(&id)?;
+    let full_merged = full["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pr| pr["number"] == 1)
+        .unwrap();
+    assert_eq!(full_merged["checkDetails"].as_array().unwrap().len(), 200);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn details_rpc_reads_without_waiting_for_store_write_lock() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(data.path())?;
+    let id = {
+        let mut store = core.state.store.lock();
+        let id = create(&mut store, data.path())?;
+        exchange(&mut store, &id, 1)?;
+        id
+    };
+
+    // Hold the global write lock on a background thread across both header and full `details` RPCs.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder_core = core.clone();
+    let holder = std::thread::spawn(move || {
+        let _guard = holder_core.state.store.lock();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().ok();
+    });
+    locked_rx.recv()?;
+
+    let header = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::workflow::execute(
+            &core,
+            &id,
+            "details",
+            json!({"milestones": "newest"}),
+            false,
+        ),
+    )
+    .await
+    .expect("header details RPC blocked on state.store write lock")?;
+    assert_eq!(header["thread"]["id"], id);
+
+    let full = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::workflow::execute(&core, &id, "details", json!({"view": "full"}), false),
+    )
+    .await
+    .expect("full details RPC blocked on state.store write lock")?;
+    assert_eq!(full["thread"]["id"], id);
+
+    release_tx.send(()).ok();
+    holder.join().expect("write-lock holder thread");
+    core.state.agent.shutdown();
     Ok(())
 }

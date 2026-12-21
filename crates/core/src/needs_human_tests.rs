@@ -4229,3 +4229,330 @@ fn listed_needs_reads_only_the_threads_its_needs_name() -> Result<()> {
     assert!(retired_need.retired);
     Ok(())
 }
+
+#[test]
+fn unchanged_decision_pr_polls_produce_zero_log_writes_and_preserve_freshness() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let owner = create(&mut store, root.path())?;
+    let mut value = pr(701);
+    let url = value["url"].as_str().unwrap().to_owned();
+
+    // Create an open PR approval, an open decision linked to the same PR,
+    // and a historical resolved card for the same PR.
+    store.declare_needs(
+        &owner,
+        Some("n-open"),
+        &[
+            approval(&url, "Merge PR 701"),
+            declaration(&url, "Confirm rollout of PR 701"),
+            declaration(&url, "Old resolved note"),
+        ],
+    )?;
+    let old_id = store
+        .needs_human(None)?
+        .into_iter()
+        .find(|n| n.title == "Old resolved note")
+        .context("old card")?
+        .id;
+    store.resolve_need_id(&old_id, "resolved_by_thread")?;
+
+    let decision_logs = |store: &Store| -> Result<i64> {
+        Ok(store.conn.query_row(
+            "SELECT COUNT(*) FROM log WHERE tbl='human_decisions'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let pr_logs = |store: &Store| -> Result<i64> {
+        Ok(store
+            .conn
+            .query_row("SELECT COUNT(*) FROM log WHERE tbl='prs'", [], |row| {
+                row.get(0)
+            })?)
+    };
+
+    // First observation writes each matching row once (1 update per row, not 2).
+    let before_first = decision_logs(&store)?;
+    store.observe_needs_pr(&value)?;
+    assert_eq!(
+        decision_logs(&store)? - before_first,
+        3,
+        "initial observation should write each matching row once"
+    );
+
+    // Repeated unchanged observations must write zero `human_decisions` log rows
+    // (neither open nor resolved rows).
+    let before_noop = decision_logs(&store)?;
+    value["lastCheckedAt"] = json!("2099-01-01T00:00:00Z");
+    for _ in 0..3 {
+        store.observe_needs_pr(&value)?;
+    }
+    assert_eq!(
+        decision_logs(&store)?,
+        before_noop,
+        "unchanged PR observations must produce zero human_decisions log writes"
+    );
+
+    // Age persisted timestamps past OBSERVATION_LIFETIME (10m): claiming and
+    // re-observing the unchanged PR must produce zero log writes while keeping
+    // poll cadence and `readyToMerge` freshness accurate in memory.
+    let stale_ts = (chrono::Utc::now() - chrono::TimeDelta::minutes(15)).to_rfc3339();
+    store.conn.execute(
+        "UPDATE human_decisions SET body=json_set(body,'$.lastCheckedAt',?1,'$.pr.lastCheckedAt',?1) WHERE json_extract(body,'$.resolved') IS NOT 1",
+        [&stale_ts],
+    )?;
+    let before_claim = decision_logs(&store)?;
+    assert_eq!(
+        store.claim_decision_prs_to_refresh()?,
+        vec![(url.clone(), owner.clone())]
+    );
+    assert_eq!(
+        decision_logs(&store)?,
+        before_claim,
+        "claiming due decision PRs must not write to human_decisions/log"
+    );
+    assert!(
+        store.decision_prs_to_refresh()?.is_empty(),
+        "in-memory claim must hold poll cadence until REFRESH_INTERVAL elapses"
+    );
+    store.observe_needs_pr(&value)?;
+    assert_eq!(
+        decision_logs(&store)?,
+        before_claim,
+        "no-op re-observation after aging must still produce zero log writes"
+    );
+    let listed = store.needs_human(None)?;
+    let card = listed
+        .iter()
+        .find(|n| n.kind == NeedKind::PrApproval)
+        .context("approval card")?;
+    assert_eq!(card.action.as_deref(), Some("merge"));
+    assert_eq!(
+        card.pr.as_ref().unwrap()["readyToMerge"],
+        json!(true),
+        "in-memory observation freshness keeps an unchanged ready PR mergeable past OBSERVATION_LIFETIME"
+    );
+
+    // Simulating a daemon restart clears in-memory poll timestamps, so the stale
+    // DB row becomes due immediately on startup.
+    crate::needs_human::clear_poll_cache_for_host(&store.host);
+    assert_eq!(
+        store.decision_prs_to_refresh()?,
+        vec![(url.clone(), owner.clone())]
+    );
+
+    // A semantic change persists and replicates immediately.
+    let before_change = decision_logs(&store)?;
+    value["checks"] = json!("failed");
+    store.observe_needs_pr(&value)?;
+    assert_eq!(
+        decision_logs(&store)? - before_change,
+        2,
+        "semantic PR change updates the 2 unresolved rows and leaves the resolved row untouched"
+    );
+    let failed_card = store
+        .needs_human(None)?
+        .into_iter()
+        .find(|n| n.kind == NeedKind::PrApproval)
+        .context("failed card")?;
+    assert_eq!(failed_card.action.as_deref(), Some("checks failed"));
+
+    // Repeated identical poll errors must write once and produce zero log rows thereafter.
+    store.save_pr(&owner, value.clone())?;
+    let before_err_dec = decision_logs(&store)?;
+    let before_err_pr = pr_logs(&store)?;
+    store.record_decision_pr_error(&url, "gh: rate limited")?;
+    assert_eq!(decision_logs(&store)? - before_err_dec, 2);
+    assert_eq!(pr_logs(&store)? - before_err_pr, 1);
+
+    let after_first_dec = decision_logs(&store)?;
+    let after_first_pr = pr_logs(&store)?;
+    store.record_decision_pr_error(&url, "gh: rate limited")?;
+    assert_eq!(
+        decision_logs(&store)?,
+        after_first_dec,
+        "duplicate decision PR error must not rewrite human_decisions"
+    );
+    assert_eq!(
+        pr_logs(&store)?,
+        after_first_pr,
+        "duplicate decision PR error must not rewrite prs"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_record_pr_on_attached_pr_produces_zero_decision_log_writes_when_unchanged()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let owner = create(&mut store, root.path())?;
+    let mut raw = pr(702);
+    let url = raw["url"].as_str().unwrap().to_owned();
+    store.save_pr(&owner, raw.clone())?;
+    store.declare_needs(
+        &owner,
+        Some("n-attached"),
+        &[approval(&url, "Merge PR 702")],
+    )?;
+
+    let state = State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        store,
+        Default::default(),
+        None,
+    )?;
+    let (events, _) = tokio::sync::watch::channel(Value::Null);
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(DisplayedNeeds(events)),
+        Arc::new(NoopPlatform),
+    );
+    let decision_logs = || -> Result<i64> {
+        Ok(core.state.store.lock().conn.query_row(
+            "SELECT COUNT(*) FROM log WHERE tbl='human_decisions'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+
+    // First `workflow::record_pr` runs `observe_needs_pr(raw)` followed by
+    // `refresh_pr -> save_pr -> observe_needs_pr(enriched)`: normalizing away
+    // attachment-only fields ensures only 1 `human_decisions` write happens.
+    let before_first = decision_logs()?;
+    crate::workflow::record_pr(&core, &owner, raw.clone())?;
+    assert_eq!(
+        decision_logs()? - before_first,
+        1,
+        "first workflow::record_pr must write human_decisions once, not twice"
+    );
+
+    // Subsequent unchanged `workflow::record_pr` polls must produce zero
+    // `human_decisions` log rows across both raw and `save_pr`-enriched paths.
+    let before_noop = decision_logs()?;
+    for _ in 0..3 {
+        crate::workflow::record_pr(&core, &owner, raw.clone())?;
+    }
+    assert_eq!(
+        decision_logs()?,
+        before_noop,
+        "unchanged attached-PR refreshes through workflow::record_pr must write zero human_decisions log rows"
+    );
+
+    // A semantic change through `workflow::record_pr` still writes once (not twice).
+    let before_change = decision_logs()?;
+    raw["checks"] = json!("failed");
+    crate::workflow::record_pr(&core, &owner, raw.clone())?;
+    assert_eq!(
+        decision_logs()? - before_change,
+        1,
+        "changed attached-PR refresh through workflow::record_pr must write human_decisions once"
+    );
+
+    // Even when `human_decisions.pr` is newer than a retired thread's attached
+    // `prs` row, `listed_needs` still preserves `threadId` from the attachment.
+    {
+        let store = core.state.store.lock();
+        store.conn.execute(
+            "UPDATE prs SET body=json_set(body,'$.lastCheckedAt','2020-01-01T00:00:00Z') WHERE id=?1",
+            [&url],
+        )?;
+        let listed = store.needs_human(None)?;
+        let card = listed
+            .iter()
+            .find(|n| n.url == url)
+            .context("attached PR card")?;
+        assert_eq!(card.pr.as_ref().unwrap()["threadId"], json!(owner));
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_decision_timestamps_do_not_defeat_local_polling_cadence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let local_thread = create(&mut store, root.path())?;
+    let peer_thread = create(&mut store, root.path())?;
+
+    let value = pr(703);
+    let url = value["url"].as_str().unwrap().to_owned();
+    store.declare_needs(
+        &local_thread,
+        Some("n-local"),
+        &[approval(&url, "Merge PR 703")],
+    )?;
+    store.declare_needs(
+        &peer_thread,
+        Some("n-peer"),
+        &[approval(&url, "Peer PR 703")],
+    )?;
+    // Mark `peer_thread` as a replica owned by another host.
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.host','remote-peer') WHERE id=?1",
+        [&peer_thread],
+    )?;
+
+    // Initial observation populates both rows.
+    store.observe_needs_pr(&value)?;
+
+    // Age the local row past REFRESH_INTERVAL while giving the peer replica a
+    // strictly newer timestamp, then also test a NULL peer timestamp.
+    for (minutes_ago, peer_ts) in [(15, Some("2099-01-01T00:00:00Z")), (16, None)] {
+        let stale_local =
+            (chrono::Utc::now() - chrono::TimeDelta::minutes(minutes_ago)).to_rfc3339();
+        store.conn.execute(
+            "UPDATE human_decisions SET body=json_set(body,'$.lastCheckedAt',?1,'$.pr.lastCheckedAt',?1) WHERE thread_id=?2",
+            params![&stale_local, &local_thread],
+        )?;
+        match peer_ts {
+            Some(ts) => {
+                store.conn.execute(
+                    "UPDATE human_decisions SET body=json_set(body,'$.lastCheckedAt',?1) WHERE thread_id=?2",
+                    params![ts, &peer_thread],
+                )?;
+            }
+            None => {
+                store.conn.execute(
+                    "UPDATE human_decisions SET body=json_remove(body,'$.lastCheckedAt') WHERE thread_id=?1",
+                    [&peer_thread],
+                )?;
+            }
+        }
+
+        // Local row is due once; after claiming and observing unchanged state,
+        // the cached DB timestamp must match the local row so the PR is NOT
+        // immediately due again on the next 10s tick.
+        assert_eq!(
+            store.claim_decision_prs_to_refresh()?,
+            vec![(url.clone(), local_thread.clone())]
+        );
+        let before_logs: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM log WHERE tbl='human_decisions'",
+            [],
+            |row| row.get(0),
+        )?;
+        store.observe_needs_pr(&value)?;
+        let after_logs: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM log WHERE tbl='human_decisions'",
+            [],
+            |row| row.get(0),
+        )?;
+        if peer_ts.is_some() {
+            assert_eq!(
+                after_logs, before_logs,
+                "unchanged observation with newer peer timestamp must produce zero log writes"
+            );
+        }
+        assert!(
+            store.decision_prs_to_refresh()?.is_empty(),
+            "differing peer timestamp ({peer_ts:?}) must not defeat local polling cadence"
+        );
+    }
+    Ok(())
+}

@@ -982,6 +982,20 @@ pub fn lean(pr: Value) -> Value {
     pr
 }
 
+/// Whether two persisted PR observation JSON objects carry the same semantic
+/// state, ignoring polling-only timestamps (`lastCheckedAt`).
+pub(crate) fn same_observation(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    a.iter()
+        .filter(|(k, _)| k.as_str() != "lastCheckedAt")
+        .all(|(k, v)| b.get(k) == Some(v))
+        && b.iter()
+            .filter(|(k, _)| k.as_str() != "lastCheckedAt")
+            .all(|(k, v)| a.get(k) == Some(v))
+}
+
 pub(crate) fn draft_suffix(draft: bool) -> &'static str {
     if draft { " (draft)" } else { "" }
 }

@@ -171,6 +171,7 @@ internal fun ConversationComposer(
     sendOptionsOpen: Boolean = false,
     onQueueAfterTurn: (() -> Unit)? = null,
     composerFocus: FocusRequester = remember { FocusRequester() },
+    onFocusChange: (Boolean) -> Unit = {},
     attachments: @Composable () -> Unit = {},
 ) {
     LocalChatRecompositionObserver.current?.let { observer ->
@@ -225,7 +226,11 @@ internal fun ConversationComposer(
                             placeholder = placeholder,
                             shortHint = !writtenAnswer && onQueueAfterTurn != null,
                             padding = if (canFitTwoRows) composerPadding else PaddingValues(horizontal = 4.dp, vertical = 8.dp),
-                            onFocusChange = { focused = it },
+                            onFocusChange = { nowFocused ->
+                                val changed = nowFocused != focused
+                                focused = nowFocused
+                                if (changed) onFocusChange(nowFocused)
+                            },
                             modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
                         )
                     }

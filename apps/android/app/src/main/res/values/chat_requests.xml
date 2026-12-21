@@ -5,4 +5,19 @@
     <string name="request_previous">Previous request</string>
     <string name="request_next">Next request</string>
     <string name="request_approval_preview">Approve: %1$s</string>
+    <string name="question_previous">Previous question</string>
+    <string name="question_next_item">Next question</string>
+    <string name="question_snooze">Snooze</string>
+    <string name="question_snooze_1h">1 hour</string>
+    <string name="question_snooze_3h">3 hours</string>
+    <string name="question_snooze_tomorrow">Tomorrow, 9:00 AM</string>
+    <string name="question_unsnooze">Unsnooze</string>
+    <string name="question_unsnooze_all">Unsnooze all</string>
+    <string name="question_snoozed_until">Snoozed until %1$s</string>
+    <string name="question_snoozed_title">Snoozed questions</string>
+    <string name="question_snoozed_show">Show</string>
+    <plurals name="question_snoozed_bar">
+        <item quantity="one">%1$d snoozed question</item>
+        <item quantity="other">%1$d snoozed questions</item>
+    </plurals>
 </resources>

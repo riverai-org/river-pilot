@@ -10707,6 +10707,15 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
                         .is_err()
                 );
             }
+            "thread_answers" => {
+                let reply = call_peer(&fx.public_id, "thread_answers", json!({})).await?;
+                check_clean("thread_answers(public_id)", &reply);
+                assert!(
+                    call_peer(&fx.private_owner, "thread_answers", json!({}))
+                        .await
+                        .is_err()
+                );
+            }
             "warp" => {
                 let reply = call_peer(&fx.public_id, "warp", json!({"op": "list"})).await?;
                 check_clean("warp(list)", &reply);
@@ -10905,6 +10914,7 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
             | "update_brief"
             | "set_brief_state"
             | "set_brief_states"
+            | "set_answer_acks"
             | "export_artifact"
             | "update_plan"
             | "update_note"

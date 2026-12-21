@@ -877,6 +877,8 @@ impl Store {
                 answers: None,
                 needs: Vec::new(),
                 reply: false,
+                reply_to: None,
+                unacked: None,
                 scheduled: false,
                 to: None,
                 peer: None,

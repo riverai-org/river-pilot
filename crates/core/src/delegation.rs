@@ -1203,6 +1203,9 @@ impl Store {
             if flags_changed {
                 relog_owned_requests_for_flag_change(conn, &thread.id, &self.host)?;
             }
+            if flags_changed || thread.deleted {
+                crate::fork::invalidate_inherited_turns_conn(conn, &thread.id)?;
+            }
             let marked = if blocked_for_sharing {
                 crate::artifact_shares::mark_thread_shares_pending_revoke_conn(conn, &thread.id)?
             } else {
@@ -2580,6 +2583,8 @@ impl PeerEvent {
             answers: None,
             needs: Vec::new(),
             reply: false,
+            reply_to: None,
+            unacked: None,
             scheduled: false,
             to: None,
             peer: Some(PeerDelivery {

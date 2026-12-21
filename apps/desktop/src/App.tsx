@@ -2597,6 +2597,7 @@ export function App() {
         briefs: 'Briefs',
         prs: 'PRs',
         'thread-prs': 'PRs',
+        'thread-answers': 'Answers',
         instructions: 'Instructions',
         scratchpad: 'Scratchpad',
         daily: 'Daily',
@@ -3876,7 +3877,7 @@ export function App() {
         await listen<{ host?: string; threads?: string[] }>(
           'river-pilot-transcript-stale',
           ({ payload }) => {
-            if (payload?.threads?.length) transcripts.reread(payload.threads, true);
+            if (payload?.threads?.length) transcripts.reread(payload.threads, true, true);
           },
         ),
         await listen('river-pilot-rebase', () => {

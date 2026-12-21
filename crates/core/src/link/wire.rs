@@ -196,6 +196,12 @@ pub const DELTA_TOOL: &str = "delta_tool";
 /// `'rebuild'` refresh when handling `river-pilot-transcript-stale`.
 pub const TRANSCRIPT_STALE_REBUILD: &str = "transcript_stale_rebuild";
 
+/// Client capability indicating the attached window clears older cached pages
+/// and discards earlier in-flight reads on `river-pilot-transcript-stale`
+/// (required to receive surgical inherited-history invalidations instead of
+/// falling back to a full `Rebase`).
+pub const TRANSCRIPT_STALE_RESET: &str = "transcript_stale_reset";
+
 /// Client capability indicating the attached window tracks copying-fork state
 /// independently (pausing transcript reads while copying and rebuilding from
 /// `setup` clearing on completion), so its tail may omit bulk-copied fork items.
@@ -298,6 +304,11 @@ pub const THREAD_DIFF: &str = "thread_diff";
 /// A daemon capability: it runs the `thread_prs` workflow, so a window may
 /// show a thread's owned and recently mentioned pull requests in its PRs tab.
 pub const THREAD_PRS: &str = "thread_prs";
+
+/// A daemon capability: it runs the `thread_answers` and `set_answer_acks`
+/// workflows, so a window may show a thread's Answers tab and persist synced
+/// per-answer ack state.
+pub const THREAD_ANSWERS: &str = "thread_answers";
 
 /// A daemon capability: it runs the `resolved_decisions` workflow, returning a
 /// thread's resolved decision cards enriched with their recorded user answers.

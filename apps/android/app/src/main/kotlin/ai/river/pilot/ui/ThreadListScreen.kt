@@ -6,6 +6,7 @@ import ai.river.pilot.kit.Action
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.ImportantThreads
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.NewThreadOptions
 import ai.river.pilot.kit.Placement
@@ -375,6 +376,8 @@ fun ThreadListScreen(
         computers, placement, bottomClearance, rows, preferredHostId, pullRequests, busy,
         collapsed = model.collapsedWarps,
         foldIdle = placement == Placement.Active && model.foldIdleThreads,
+        important = model.importantThreads,
+        onToggleImportant = model::toggleImportant,
         onShowActive = onShowActive,
         onRefresh = model.store::resync,
         onReconnect = { model.reconnect(it); model.store.resync(it) },
@@ -464,6 +467,8 @@ internal fun ThreadListContent(
     busy: Set<ThreadKey>,
     collapsed: Set<String>,
     foldIdle: Boolean,
+    important: Set<ThreadKey> = emptySet(),
+    onToggleImportant: ((ThreadKey) -> Unit)? = null,
     onShowActive: () -> Unit,
     onRefresh: (String?) -> Unit,
     onReconnect: (String?) -> Unit,
@@ -484,6 +489,9 @@ internal fun ThreadListContent(
     val sections = remember(hosts, selected, preferredHostId, placement, pairedNames, computers.liveHosts) {
         if (unified) ThreadTriage.sections(hosts, null, placement, preferredHostId, pairedNames, computers.liveHosts)
         else host?.let { ThreadTriage.sections(hosts, it.id, placement, pairedHostNames = pairedNames, liveHosts = computers.liveHosts) }.orEmpty()
+    }
+    val importantRows = remember(sections, important, placement) {
+        ImportantThreads.rows(sections, important, placement)
     }
     val showHost = remember(sections) { sections.asSequence().flatMap { it.rows.asSequence() }.map { it.hostId }.toSet().size > 1 }
     var expanded by remember(selected, placement) { mutableStateOf(emptySet<String>()) }
@@ -553,6 +561,42 @@ internal fun ThreadListContent(
                     }
                 }
             } else {
+                if (importantRows.isNotEmpty()) {
+                    item(key = "space/important") { Spacer(Modifier.height(12.dp)) }
+                    item(key = "important") {
+                        SectionSurface(color = null, first = true, last = false) {
+                            ImportantHeader(importantRows, liveHosts)
+                        }
+                    }
+                    itemsIndexed(importantRows, key = { _, row -> "important/${row.id}" }) { index, row ->
+                        SectionSurface(
+                            color = null,
+                            first = false,
+                            last = index == importantRows.lastIndex,
+                        ) {
+                            SidebarThreadRow(
+                                row = row,
+                                depth = 0,
+                                showHost = showHost,
+                                showWarp = true,
+                                isImportant = true,
+                                showImportantFlag = false,
+                                rowTag = "important-thread-${row.thread.id}",
+                                initialMenu = false,
+                                placement = placement,
+                                computers = computers,
+                                owners = owners,
+                                fullRowIds = fullRowIds,
+                                pullRequests = pullRequests,
+                                busy = busy,
+                                rows = rows,
+                                onAction = onAction,
+                                onSetPlacement = onSetPlacement,
+                                onToggleImportant = onToggleImportant,
+                            )
+                        }
+                    }
+                }
                 for (section in sections) {
                     val fold = folds.getValue(section.id)
                     if (fold.members.isEmpty()) continue
@@ -591,49 +635,26 @@ internal fun ThreadListContent(
                     }
                     val memberContent: @Composable (ThreadTriage.Member) -> Unit = { member ->
                         val row = member.row
-                        val owner = owners[row.hostId]
-                        val online = row.hostId in liveHosts
-                        // Gate placement moves on having the owner's full thread row (which ThreadTriage.sections
-                        // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
-                        // can never bypass confirmation or pin rules.
-                        val hasFullRow = row.thread.id in fullRowIds[row.hostId].orEmpty()
-                        val capabilities = owner?.snapshot?.capabilities
-                        val reversible = capabilities?.placementUndo == true
-                        val canEditPlacement = online && hasFullRow && row.key !in busy && owner?.hasCurrentSnapshot == true &&
-                            (reversible || capabilities?.placementEdits == true)
-                        ThreadRowView(
+                        val isImportant = row.key in important
+                        SidebarThreadRow(
                             row = row,
-                            isSelected = rows.selected() == row.key,
-                            initialMenu = initialRowMenu == row.key,
-                            placement = placement,
-                            silentSince = computers.silentSince[row.hostId],
-                            connectionLabel = when {
-                                owner?.hubCopy == true -> stringResource(R.string.connection_hub_copy)
-                                online -> null
-                                owner == null && row.hostId !in pairedNames -> stringResource(R.string.conversation_host_not_paired_title)
-                                owner?.error != null -> stringResource(R.string.sync_banner_error)
-                                owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses) -> stringResource(R.string.connection_syncing)
-                                effectiveHostConnection(row.hostId, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting &&
-                                    !isBackgroundRetrying(row.hostId, hostConnections, pairingStatuses) -> stringResource(R.string.connection_connecting)
-                                // Only a mixed list needs to distinguish offline rows from live ones.
-                                unified && liveHosts.isNotEmpty() -> stringResource(R.string.connection_offline)
-                                else -> null
-                            },
-                            pullRequests = pullRequests[row.key].orEmpty(),
-                            waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
-                            waitingOn = owner?.snapshot?.waitingOn?.get(row.thread.id),
-                            syncing = owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses),
-                            onPeek = { rows.peek(row.key) },
-                            onNotifications = if (row.hostId in pairedNames) ({ rows.notifications(row.key) }) else null,
-                            onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ rows.rename(row.key) }) else null,
                             depth = member.depth,
                             showHost = showHost,
-                            online = online,
-                            canEditPlacement = canEditPlacement,
-                            pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
-                            onOpen = { rows.open(row.key) },
-                            onAction = { onAction(row.hostId, it) },
-                            onSetPlacement = { onSetPlacement(row, it, reversible) },
+                            showWarp = false,
+                            isImportant = isImportant,
+                            showImportantFlag = isImportant,
+                            rowTag = "thread-${row.thread.id}",
+                            initialMenu = initialRowMenu == row.key,
+                            placement = placement,
+                            computers = computers,
+                            owners = owners,
+                            fullRowIds = fullRowIds,
+                            pullRequests = pullRequests,
+                            busy = busy,
+                            rows = rows,
+                            onAction = onAction,
+                            onSetPlacement = onSetPlacement,
+                            onToggleImportant = onToggleImportant,
                         )
                     }
                     val quietButton: @Composable () -> Unit = {
@@ -744,6 +765,78 @@ private val listInset = 14.dp
 private val rowGap = 8.dp
 private fun threadIndent(depth: Int) = 18.dp * depth.coerceIn(0, 4)
 
+@Composable
+private fun SidebarThreadRow(
+    row: ThreadRow,
+    depth: Int,
+    showHost: Boolean,
+    showWarp: Boolean,
+    isImportant: Boolean,
+    showImportantFlag: Boolean,
+    rowTag: String,
+    initialMenu: Boolean,
+    placement: Placement,
+    computers: ThreadComputers,
+    owners: Map<String, HostState>,
+    fullRowIds: Map<String, Set<String>>,
+    pullRequests: Map<ThreadKey, List<DashboardPR>>,
+    busy: Set<ThreadKey>,
+    rows: ThreadRowActions,
+    onAction: (String, Action) -> Unit,
+    onSetPlacement: (ThreadRow, Placement, Boolean) -> Unit,
+    onToggleImportant: ((ThreadKey) -> Unit)?,
+) {
+    val owner = owners[row.hostId]
+    val online = row.hostId in computers.liveHosts
+    // Gate placement moves on having the owner's full thread row (which ThreadTriage.sections
+    // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
+    // can never bypass confirmation or pin rules.
+    val hasFullRow = row.thread.id in fullRowIds[row.hostId].orEmpty()
+    val capabilities = owner?.snapshot?.capabilities
+    val reversible = capabilities?.placementUndo == true
+    val canEditPlacement = online && hasFullRow && row.key !in busy && owner?.hasCurrentSnapshot == true &&
+        (reversible || capabilities?.placementEdits == true)
+    ThreadRowView(
+        row = row,
+        isSelected = rows.selected() == row.key,
+        initialMenu = initialMenu,
+        placement = placement,
+        silentSince = computers.silentSince[row.hostId],
+        connectionLabel = when {
+            owner?.hubCopy == true -> stringResource(R.string.connection_hub_copy)
+            online -> null
+            owner == null && row.hostId !in computers.pairedNames -> stringResource(R.string.conversation_host_not_paired_title)
+            owner?.error != null -> stringResource(R.string.sync_banner_error)
+            owner != null && isHostSyncing(owner, computers.connection, computers.hostConnections, computers.pairingStatuses) -> stringResource(R.string.connection_syncing)
+            effectiveHostConnection(row.hostId, computers.connection, computers.hostConnections, computers.pairingStatuses) == ConnectionState.Connecting &&
+                !isBackgroundRetrying(row.hostId, computers.hostConnections, computers.pairingStatuses) -> stringResource(R.string.connection_connecting)
+            // Only a mixed list needs to distinguish offline rows from live ones.
+            computers.unified && computers.liveHosts.isNotEmpty() -> stringResource(R.string.connection_offline)
+            else -> null
+        },
+        pullRequests = pullRequests[row.key].orEmpty(),
+        waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
+        waitingOn = owner?.snapshot?.waitingOn?.get(row.thread.id),
+        syncing = owner != null && isHostSyncing(owner, computers.connection, computers.hostConnections, computers.pairingStatuses),
+        onPeek = { rows.peek(row.key) },
+        onNotifications = if (row.hostId in computers.pairedNames) ({ rows.notifications(row.key) }) else null,
+        onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ rows.rename(row.key) }) else null,
+        depth = depth,
+        showHost = showHost,
+        showWarp = showWarp,
+        important = isImportant,
+        showImportantFlag = showImportantFlag,
+        rowTag = rowTag,
+        onToggleImportant = onToggleImportant?.let { toggle -> { toggle(row.key) } },
+        online = online,
+        canEditPlacement = canEditPlacement,
+        pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
+        onOpen = { rows.open(row.key) },
+        onAction = { onAction(row.hostId, it) },
+        onSetPlacement = { onSetPlacement(row, it, reversible) },
+    )
+}
+
 /** Paint the lazy items as one inset card so long projects still compose only their visible rows. */
 @Composable
 private fun SectionSurface(
@@ -787,6 +880,64 @@ private fun Modifier.warpReveal(progress: State<Float>) = clipToBounds().layout 
 
 private data class ProjectCount(val mark: ThreadMark, val count: Int)
 
+private fun sectionStatusCounts(
+    rows: List<ThreadRow>,
+    liveHosts: Set<String>,
+    includeUnread: Boolean = false,
+): List<ProjectCount> {
+    var running = 0
+    var waiting = 0
+    var failed = 0
+    var disconnected = 0
+    var unread = 0
+    for (row in rows) {
+        if (row.thread.delegation == "finished" || row.thread.placement == Placement.Retired) continue
+        when (row.thread.status) {
+            ThreadStatus.Running -> if (row.hostId in liveHosts) running++
+            ThreadStatus.Waiting -> waiting++
+            ThreadStatus.Failed -> failed++
+            ThreadStatus.Disconnected -> disconnected++
+            else -> if (includeUnread && row.thread.unread) unread++
+        }
+    }
+    return buildList {
+        if (running > 0) add(ProjectCount(ThreadMark.Running, running))
+        if (waiting > 0) add(ProjectCount(ThreadMark.Waiting, waiting))
+        if (failed > 0) add(ProjectCount(ThreadMark.Failed, failed))
+        if (disconnected > 0) add(ProjectCount(ThreadMark.Disconnected, disconnected))
+        if (unread > 0) add(ProjectCount(ThreadMark.Unread, unread))
+    }
+}
+
+@Composable
+internal fun ImportantHeader(rows: List<ThreadRow>, liveHosts: Set<String>) {
+    val counts = remember(rows, liveHosts) { sectionStatusCounts(rows, liveHosts) }
+    val largeType = LocalDensity.current.fontScale > 1.3f && counts.size > 1
+    Column(
+        Modifier.fillMaxWidth().testTag("important-section")
+            .heightIn(min = 40.dp)
+            .padding(horizontal = listInset),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ImportantGlyph(Modifier.size(16.dp))
+            Text(
+                stringResource(R.string.thread_important_section),
+                Modifier.weight(1f).semantics { heading() },
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = RiverPilotPalette.ink,
+                maxLines = if (largeType) Int.MAX_VALUE else 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!largeType && counts.isNotEmpty()) ProjectCounts(counts)
+        }
+        if (largeType && counts.isNotEmpty()) {
+            ProjectCounts(counts, Modifier.padding(start = 24.dp, bottom = 8.dp))
+        }
+    }
+}
+
 @Composable
 internal fun ProjectHeader(
     section: WarpSection,
@@ -801,28 +952,7 @@ internal fun ProjectHeader(
     arrange: () -> Unit,
 ) {
     val counts = remember(section.rows, liveHosts, collapsed) {
-        var running = 0
-        var waiting = 0
-        var failed = 0
-        var disconnected = 0
-        var unread = 0
-        for (row in section.rows) {
-            if (row.thread.delegation == "finished" || row.thread.placement == Placement.Retired) continue
-            when (row.thread.status) {
-                ThreadStatus.Running -> if (row.hostId in liveHosts) running++
-                ThreadStatus.Waiting -> waiting++
-                ThreadStatus.Failed -> failed++
-                ThreadStatus.Disconnected -> disconnected++
-                else -> if (collapsed && row.thread.unread) unread++
-            }
-        }
-        buildList {
-            if (running > 0) add(ProjectCount(ThreadMark.Running, running))
-            if (waiting > 0) add(ProjectCount(ThreadMark.Waiting, waiting))
-            if (failed > 0) add(ProjectCount(ThreadMark.Failed, failed))
-            if (disconnected > 0) add(ProjectCount(ThreadMark.Disconnected, disconnected))
-            if (unread > 0) add(ProjectCount(ThreadMark.Unread, unread))
-        }
+        sectionStatusCounts(section.rows, liveHosts, includeUnread = collapsed)
     }
     val largeType = LocalDensity.current.fontScale > 1.3f
     val titleColor = section.color?.let { StatusColors.warp(it) } ?: RiverPilotPalette.muted
@@ -1163,6 +1293,11 @@ internal fun ThreadRowView(
     initialMenu: Boolean = false,
     placement: Placement = row.thread.placement,
     silentSince: String? = null,
+    showWarp: Boolean = false,
+    important: Boolean = false,
+    showImportantFlag: Boolean = important,
+    rowTag: String = "thread-${row.thread.id}",
+    onToggleImportant: (() -> Unit)? = null,
 ) {
     val thread = row.thread
     val haptics = LocalHapticFeedback.current
@@ -1173,6 +1308,7 @@ internal fun ThreadRowView(
         action()
     }
     val peekLabel = stringResource(R.string.thread_peek_latest)
+    val importantLabel = stringResource(if (important) R.string.thread_unmark_important else R.string.thread_mark_important)
     val renameLabel = stringResource(R.string.thread_rename)
     val notificationLabel = stringResource(R.string.thread_alerts)
     val readLabel = if (thread.unread) "Mark as read" else "Mark as unread"
@@ -1191,7 +1327,7 @@ internal fun ThreadRowView(
     val state = listOfNotNull(
         if (!live && mark != ThreadMark.Cached) connectionLabel ?: stringResource(R.string.connection_offline) else null,
         label,
-        thread.badgeLabels(),
+        thread.badgeLabels(important),
         if (live) row.activity else null,
         pullRequest?.description,
         if (waiting > 0) pluralStringResource(R.plurals.threads_waiting, waiting, waiting) else null,
@@ -1205,6 +1341,7 @@ internal fun ThreadRowView(
     val detail = listOfNotNull(
         connectionLabel,
         if (thread.role?.kind == "reviewer") stringResource(R.string.thread_reviewer) else null,
+        row.warpName?.takeIf { showWarp && it.isNotBlank() },
         row.hostName.takeIf { showHost && it.isNotEmpty() },
         time.takeUnless { inlineTime },
     ).joinToString(" · ")
@@ -1220,16 +1357,17 @@ internal fun ThreadRowView(
                     onClick = onOpen,
                     onLongClickLabel = "Thread actions",
                     onLongClick =
-                        if (online || onPeek != null || onNotifications != null) ({
+                        if (online || onPeek != null || onNotifications != null || onToggleImportant != null) ({
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             menu = ThreadMenuPage.Actions
                         })
                         else null,
                 )
-                .testTag("thread-${thread.id}").semantics {
+                .testTag(rowTag).semantics {
                     stateDescription = state
                     customActions = buildList {
                         if (onPeek != null) add(CustomAccessibilityAction(peekLabel) { choose(onPeek); true })
+                        if (onToggleImportant != null) add(CustomAccessibilityAction(importantLabel) { choose(onToggleImportant); true })
                         if (onNotifications != null)
                             add(
                                 CustomAccessibilityAction(notificationLabel) {
@@ -1266,6 +1404,7 @@ internal fun ThreadRowView(
                 pullRequest = pullRequest,
                 waiting = waiting,
                 time = time,
+                showImportantFlag = showImportantFlag,
             )
         }
         ThreadHoldOverlay(
@@ -1292,11 +1431,21 @@ internal fun ThreadRowView(
                         pullRequest = pullRequest,
                         waiting = waiting,
                         time = time,
+                        showImportantFlag = showImportantFlag,
                     )
                 }
             },
         ) { choice, runAndDismiss ->
             if (onPeek != null) PilotMenuItem(ThreadGlyph.Peek, peekLabel) { runAndDismiss(onPeek) }
+            if (onToggleImportant != null) {
+                PilotMenuItem(
+                    if (important) ThreadGlyph.StarOff else ThreadGlyph.Star,
+                    importantLabel,
+                    modifier = Modifier.testTag("row-thread-important"),
+                ) {
+                    runAndDismiss(onToggleImportant)
+                }
+            }
             if (online) {
                 PilotMenuItem(if (thread.unread) ThreadGlyph.Read else ThreadGlyph.Unread, readLabel) {
                     runAndDismiss(changeRead)
@@ -1304,7 +1453,7 @@ internal fun ThreadRowView(
                 if (thread.isRunning) PilotMenuItem(ThreadGlyph.Stop, "Stop") { runAndDismiss(stop) }
             }
             if (choice != null || online && onRename != null) {
-                if (online || onPeek != null) PilotMenuDivider()
+                if (online || onPeek != null || onToggleImportant != null) PilotMenuDivider()
                 if (choice != null) ThreadNotificationMenuItem(choice, "row-thread-alerts") {
                     menu = ThreadMenuPage.Notifications
                 }
@@ -1335,6 +1484,7 @@ private fun ThreadRowBody(
     syncing: Boolean,
     waiting: Int,
     time: String?,
+    showImportantFlag: Boolean = false,
 ) {
     Row(
         Modifier.fillMaxWidth(),
@@ -1360,7 +1510,7 @@ private fun ThreadRowBody(
                     maxLines = if (inlineTime) 1 else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
-                ThreadFlags(thread)
+                ThreadFlags(thread, showImportantFlag)
             }
             if (detail.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
                 if (computer != null) ComputerMark(computer, online, syncing)

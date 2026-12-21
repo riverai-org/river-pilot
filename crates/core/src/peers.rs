@@ -1193,7 +1193,7 @@ pub fn shared_hosts(core: &Core) -> HashSet<String> {
 }
 
 /// What the user calls host `host`: its link's name, else its id.
-fn host_name(core: &Core, host: &str) -> String {
+pub(crate) fn host_name(core: &Core, host: &str) -> String {
     core.state
         .peers
         .get(host)
@@ -2090,6 +2090,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::CLOSE_IF_UNTITLED,
     link::THREAD_DIFF,
     link::THREAD_PRS,
+    link::THREAD_ANSWERS,
     link::RESOLVED_DECISIONS,
     link::APPROVE_FOR_THREAD,
     link::LINKED_SIGN_IN,
@@ -4416,7 +4417,9 @@ pub async fn owner_page(
         ms = started.elapsed().as_secs_f64() * 1000.0,
         "transcript page read from its owner"
     );
-    if let Some(newest) = replica::newest_seq(page["items"].as_array().into_iter().flatten()) {
+    if page["forkPreview"] != true
+        && let Some(newest) = replica::newest_seq(page["items"].as_array().into_iter().flatten())
+    {
         peer.passed(thread_id, newest);
     }
     Ok(Some(page))
@@ -4474,6 +4477,10 @@ fn refresh(core: &Core, peer: &Arc<Peer>) {
                         drop(_one_at_a_time);
                         if tailed.booted {
                             clear_link_catching_up(&core, &peer);
+                            if !tailed.stale_threads.is_empty() {
+                                let stale: Vec<String> = tailed.stale_threads.into_iter().collect();
+                                emit_transcript_stale(&core, &peer.host, &stale);
+                            }
                             if let Err(error) =
                                 core.emit_from(&peer.host, crate::session::RESYNC, Value::Null)
                             {
@@ -4728,6 +4735,7 @@ async fn tail_pass_with_limit(
                 "limitBytes": TAIL_PAGE,
                 "pagedExtra": true,
                 "pagedFlagged": true,
+                "inheritedInvalidation": true,
             }),
         )
         .await?;
@@ -4774,6 +4782,7 @@ async fn tail_pass_with_limit(
                     "refresh": &extra_ids,
                     "limitBytes": TAIL_PAGE,
                     "pagedExtra": true,
+                    "inheritedInvalidation": true,
                 }),
             )
             .await?;
@@ -5074,20 +5083,20 @@ async fn apply_tail(
             .context("joining a peer log apply")??;
     tailed.threads += threads;
     tailed.deferred += deferred;
-    if !tailed.booted {
-        tailed.stale_threads.extend(stale_threads);
-        if let Some((id, seq)) = shown_gap {
-            match &mut tailed.shown_gap {
-                Some((held_id, held_seq)) if held_id == &id => *held_seq = (*held_seq).max(seq),
-                _ => tailed.shown_gap = Some((id, seq)),
-            }
+    tailed.stale_threads.extend(stale_threads);
+    if !tailed.booted
+        && let Some((id, seq)) = shown_gap
+    {
+        match &mut tailed.shown_gap {
+            Some((held_id, held_seq)) if held_id == &id => *held_seq = (*held_seq).max(seq),
+            _ => tailed.shown_gap = Some((id, seq)),
         }
     }
     Ok(())
 }
 
 type ShownGap = (String, i64);
-type OpenItemsRow = (String, Vec<Value>, bool, Option<i64>);
+type OpenItemsRow = (String, Vec<Value>, bool, Option<i64>, bool);
 type TailApplied = (usize, usize, Vec<String>, Option<ShownGap>);
 type DeferredOpen = (usize, Vec<String>, Option<ShownGap>);
 
@@ -5148,6 +5157,7 @@ fn apply_tail_blocking(
                 open.clone(),
                 row["items"] == true,
                 row["maxItemSeq"].as_i64(),
+                row["inheritedChanged"] == true,
             ));
         }
     }
@@ -5410,7 +5420,8 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
     let selected = core.state.view.lock().selected.clone();
     let count = {
         let mut store = core.state.store.lock();
-        for (id, open, changed, max_item_seq) in items {
+        let mut recorded_inherited = false;
+        for (id, open, changed, max_item_seq, inherited_changed) in items {
             let Some(thread) = store
                 .find_thread(&id)?
                 .filter(|thread| thread.host == host && !thread.deleted)
@@ -5447,7 +5458,14 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
             if !stale.is_empty() && !is_selected {
                 discarded.push((id.clone(), stale));
             }
-            if !is_selected || !peer.selection_confirmed(&id) || settled {
+            if inherited_changed {
+                // Persist a durable replayable invalidation marker on this hub
+                // BEFORE `peer_cursors` advances so interrupted multi-page
+                // catch-ups and reconnecting desktop windows never miss a reset.
+                crate::fork::record_inheritance_cleared_conn(&store.conn, &id)?;
+                recorded_inherited = true;
+            }
+            if inherited_changed || !is_selected || !peer.selection_confirmed(&id) || settled {
                 notify.push(id.clone());
             } else if let Some(owner_max) = max_item_seq
                 && allows_proactive_stale_reconcile(core, &id)
@@ -5462,6 +5480,9 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
                 }
             }
             deferred.push((id, catch_up));
+        }
+        if recorded_inherited {
+            crate::store::sync_flag_schema_version_conn(&store.conn)?;
         }
         let count = deferred.len();
         store.replica_defer(deferred)?;
@@ -5494,6 +5515,7 @@ fn settle_read_through(
 ) -> Result<(Vec<String>, Option<ShownGap>)> {
     let selected = core.state.view.lock().selected.clone();
     let mut stale = Vec::new();
+    let mut inherited_reset = Vec::new();
     let mut shown_gap = None;
     let mut settled: Vec<Value> = Vec::new();
     let held_settled = replica::RECONCILE_OPEN_ITEMS_DELETE.replacen(
@@ -5503,13 +5525,16 @@ fn settle_read_through(
     );
     {
         let reader = core.state.reader.lock();
-        for (id, open, changed, max_item_seq) in items {
+        for (id, open, changed, max_item_seq, inherited_changed) in items {
             let Some(thread) = reader
                 .find_thread(&id)?
                 .filter(|thread| thread.host == peer.host && !thread.deleted)
             else {
                 continue;
             };
+            if inherited_changed {
+                inherited_reset.push(id.clone());
+            }
             let keep: Vec<&str> = open.iter().filter_map(|item| item["id"].as_str()).collect();
             let gone: Vec<Value> = crate::store::rows(
                 &reader.conn,
@@ -5526,7 +5551,12 @@ fn settle_read_through(
                 );
             let owed = !streams && peer.streamed.lock().remove(&id);
             if streams {
-                if changed || held {
+                if inherited_changed {
+                    // Ancestor edits, restrictions, or cleared inheritance do
+                    // not stream as live events under `id`, so force an
+                    // immediate transcript invalidation even during a turn.
+                    stale.push(id.clone());
+                } else if changed || held {
                     peer.streamed.lock().insert(id.clone());
                 }
                 if let Some(owner_max) = max_item_seq
@@ -5541,6 +5571,18 @@ fn settle_read_through(
                 settled.push(json!({"kind": "retry", "threadId": id, "discarded": gone}));
             }
         }
+    }
+    if !inherited_reset.is_empty() {
+        // Persist durable replayable invalidation markers BEFORE `peer_cursors`
+        // advances so interrupted multi-page catch-ups and desktop reconnects
+        // replay `TRANSCRIPT_STALE` (or `Rebase` for legacy windows).
+        let mut store = core.state.store.lock();
+        let tx = store.conn.write_transaction()?;
+        for tid in &inherited_reset {
+            crate::fork::record_inheritance_cleared_conn(&tx, tid)?;
+        }
+        crate::store::sync_flag_schema_version_conn(&tx)?;
+        tx.commit()?;
     }
     for result in replica::apply_runtime(core, &peer.host, settled) {
         result.with_context(|| format!("dropping {}'s settled open items", peer.host))?;
@@ -5702,6 +5744,10 @@ pub(crate) async fn tail_sync(core: &Core, peer: &Arc<Peer>, generation: u64) ->
         outbox_changed(core);
     }
     core.state.peers.outbox.notify_one();
+    if !tailed.stale_threads.is_empty() {
+        let stale: Vec<String> = tailed.stale_threads.iter().cloned().collect();
+        emit_transcript_stale(core, host, &stale);
+    }
     if tailed.booted {
         core.emit_from(host, crate::session::RESYNC, Value::Null)?;
     }

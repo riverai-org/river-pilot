@@ -70,6 +70,18 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         accessibleTarget(compose.onNodeWithTag("new-message"))
         row.performClick()
 
+        accessibleTarget(compose.onNodeWithTag("answer"))
+        accessibleTarget(compose.onNodeWithTag("snooze"))
+        accessibleTarget(compose.onNodeWithTag("skip"))
+        accessibleTarget(compose.onNodeWithTag("dismiss"))
+        compose.onNodeWithTag("read-question").assertDoesNotExist()
+        val card = compose.onNodeWithTag("docked-question").getBoundsInRoot()
+        val cardHeight = card.bottom - card.top
+        assertTrue(
+            "Two choices with inline answer field took $cardHeight",
+            cardHeight.value in 260f..370f,
+        )
+
         val field = compose.onNodeWithTag("composer")
         fun height() = field.getBoundsInRoot().let { (it.bottom - it.top).value }
         field.performTextReplacement("First")
@@ -85,16 +97,6 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         field.performTextReplacement((1..12).joinToString("\n") { "Line $it" })
         assertEquals("Long drafts should scroll within the six-line field", six, height(), 1f)
         accessibleTarget(compose.onNodeWithTag("send"))
-        accessibleTarget(compose.onNodeWithTag("answer"))
-        accessibleTarget(compose.onNodeWithTag("skip"))
-        accessibleTarget(compose.onNodeWithTag("dismiss"))
-        compose.onNodeWithTag("read-question").assertDoesNotExist()
-        val card = compose.onNodeWithTag("docked-question").getBoundsInRoot()
-        val cardHeight = card.bottom - card.top
-        assertTrue(
-            "Two choices with the keyboard-sized viewport took $cardHeight",
-            cardHeight.value in 220f..250f,
-        )
     }
 
     @Test
@@ -225,7 +227,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         row.performScrollTo()
         accessibleTarget(row)
         row.performClick()
-        for (tag in listOf("skip", "dismiss")) {
+        for (tag in listOf("skip", "snooze", "dismiss")) {
             val action = compose.onNodeWithTag(tag)
             action.performScrollTo()
             accessibleTarget(action)
@@ -236,7 +238,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val send = compose.onNodeWithTag("send")
         accessibleTarget(send)
         send.performClick()
-        settled { host.answers.isNotEmpty() }
+        settled { host.sends.isNotEmpty() }
     }
 
     @Test
@@ -256,7 +258,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val send = compose.onNodeWithTag("send")
         accessibleTarget(send)
         send.performClick()
-        settled { host.answers.isNotEmpty() }
+        settled { host.sends.isNotEmpty() }
     }
 
     @Test
@@ -269,8 +271,8 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         assertEquals(Role.RadioButton, option.fetchSemanticsNode().config[SemanticsProperties.Role])
         option.performClick()
         option.performClick()
-        compose.onNodeWithTag("composer").performTextInput("Use the roots")
-        compose.onNodeWithTag("send").performClick()
+        compose.onNodeWithTag("answer-text-q1").performScrollTo().performTextInput("Use the roots")
+        compose.onNodeWithTag("answer").performClick()
 
         settled { host.answers.isNotEmpty() }
         val frame = host.answers.element()
@@ -363,11 +365,12 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         accessibleTarget(compose.onNodeWithTag("needs-inbox-open"))
         compose.onNodeWithTag("thread-${host.waitingThread}").performScrollTo().performClick()
         compose
-            .onNodeWithTag("composer")
+            .onNodeWithTag("answer-text-q1")
+            .performScrollTo()
             .assertIsDisplayed()
             .performClick()
             .performTextInput("Readable")
-        compose.onNodeWithTag("send").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("answer").performScrollTo().assertIsDisplayed().performClick()
         settled { host.answers.isNotEmpty() }
         compose.runOnIdle { assertTrue(surfaceLuminance < 0.5f) }
     }

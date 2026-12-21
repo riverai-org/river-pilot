@@ -2154,6 +2154,10 @@ async fn serve_link(
         .capabilities
         .iter()
         .any(|c| c == river_pilot_core::link::wire::DELTA_TOOL);
+    inbound.stale_reset = hello
+        .capabilities
+        .iter()
+        .any(|c| c == river_pilot_core::link::TRANSCRIPT_STALE_RESET);
     info!(role = ?hello.role, client = %hello.client.0, peer = %hello.host, "link connection opened");
     let reply_shared = if client_only {
         shared

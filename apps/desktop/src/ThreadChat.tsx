@@ -383,7 +383,7 @@ export function ThreadChat({
   /** The thread a send was refused for, as its host never created it: said in the composer, never silently. */
   const [notSent, setNotSent] = useState<string>();
   const copyingFork = isCopyingFork(thread);
-  const history = useTranscript(transcripts, thread.id, controlItems, copyingFork);
+  const history = useTranscript(transcripts, thread.id, controlItems);
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   // A message in the transcript is one the host has taken: it records the
   // message's item as it takes the message off its queue. So the transcript's
@@ -444,9 +444,14 @@ export function ThreadChat({
   );
   // Placeholders appear only once a load has been slow for a beat, never
   // for the ordinary case where the page is cached or arrives at once.
-  // While a fork is still copying its history, `useTranscript` is paused;
-  // do not trip the message-load timeout or offer a no-op Retry button.
-  const copyingShown = useDelayedFlag(copyingFork && !history.loaded, 300);
+  // While a fork is copying its history, a current daemon immediately serves a
+  // `forkPreview` page from the source thread; against an older daemon that
+  // returns empty rows mid-copy, show "Copying history…" instead of tripping
+  // the 10 s message-load timeout.
+  const copyingShown = useDelayedFlag(
+    copyingFork && (!history.loaded || (!history.forkPreview && items.length === 0)),
+    300,
+  );
   const loadingShown = useDelayedFlag(!copyingFork && !history.loaded, 300);
   const waitingLong = useDelayedFlag(!copyingFork && !history.loaded, 10_000);
   const restoringShown = useDelayedFlag(restoring, 300);

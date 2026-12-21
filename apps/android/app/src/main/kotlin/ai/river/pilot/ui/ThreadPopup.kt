@@ -288,6 +288,10 @@ internal val Placement.menuGlyph: ThreadGlyph
 /** Outline glyphs share a 24-unit grid. Only navigation arrows mirror in RTL. */
 internal enum class ThreadGlyph(private val path: String, private val mirror: Boolean = false) {
     Peek("M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1 -6 0a3 3 0 1 1 6 0"),
+    Star("M12 2.6l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.4 6.2 20.5l1.1-6.5-4.7-4.6 6.5-.9Z"),
+    StarOff(
+        "M2 2l20 20 M10.4 5.9L12 2.6l2.9 5.9 6.5.9-3.3 3.2 M15.6 19.3L12 17.4 6.2 20.5l1.1-6.5-4.7-4.6 3.4-.5"
+    ),
     Read("M22 12a10 10 0 1 1 -20 0a10 10 0 1 1 20 0 M7.5 12l3 3 6-6"),
     Unread("M21 12a9 9 0 1 1 -9-9 M21 5a2 2 0 1 1 -4 0a2 2 0 1 1 4 0"),
     Bell("M10 20q2 3 4 0M6 10a6 6 0 0 1 12 0q0 4 2 6v1H4v-1q2-2 2-6M12 2v2"),

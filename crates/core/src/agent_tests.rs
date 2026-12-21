@@ -2354,3 +2354,150 @@ async fn deliver(core: &Core, thread: &str, message: &str) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(10), session).await??;
     Ok(())
 }
+
+#[test]
+fn unread_through_is_constant_time_across_thousands_of_intervening_tool_items() -> Result<()> {
+    use rusqlite::StatementStatus;
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let mut steps = Vec::new();
+    for gap in [10, 2_000] {
+        let thread = crate::stop_all_tests::create(&mut store, "Autonomous captain")?;
+        let mut items: Vec<(String, Value)> = vec![
+            (
+                "read".to_owned(),
+                json!({"kind":"user","awaitsRead":true,"readAt":"2026-12-18T00:00:00Z"}),
+            ),
+            ("steer".to_owned(), json!({"kind":"user","awaitsRead":true})),
+        ];
+        // Thousands of tool items *between* the previous read message and `target` —
+        // the exact autonomous-thread pattern that made the old backward scan O(N).
+        for n in 0..gap {
+            items.push((
+                format!("tool-{n}"),
+                json!({"kind":"tool","text":"x".repeat(1024)}),
+            ));
+        }
+        items.extend([
+            ("older-daemon".to_owned(), json!({"kind":"user"})),
+            (
+                "target".to_owned(),
+                json!({"kind":"user","awaitsRead":true}),
+            ),
+            ("later".to_owned(), json!({"kind":"user","awaitsRead":true})),
+        ]);
+        for (seq, (id, mut body)) in items.into_iter().enumerate() {
+            body["id"] = json!(id);
+            body["threadId"] = json!(thread);
+            store.conn.execute(
+                "INSERT INTO items VALUES(?1,?2,?3,?4)",
+                rusqlite::params![thread, id, body.to_string(), i64::try_from(seq)? + 1],
+            )?;
+        }
+        let run = |target: &str| -> Result<(Vec<Value>, i32, i32)> {
+            let mut query = store.conn.prepare(crate::agent::UNREAD_THROUGH)?;
+            let ids: Vec<Value> = query
+                .query_map(rusqlite::params![thread, target], |row| row.get(0))?
+                .map(|body: rusqlite::Result<String>| -> Result<Value> {
+                    Ok(serde_json::from_str::<Value>(&body?)?["id"].clone())
+                })
+                .collect::<Result<_>>()?;
+            let full = query.get_status(StatementStatus::FullscanStep);
+            let vm = query.get_status(StatementStatus::VmStep);
+            Ok((ids, full, vm))
+        };
+
+        let (unread, full, vm) = run("target")?;
+        assert_eq!(unread, [json!("steer"), json!("target")]);
+        assert_eq!(full, 0, "UNREAD_THROUGH must not full-scan");
+        steps.push(vm);
+
+        // Target without `awaitsRead` (older daemon message) is still returned alongside earlier awaiting.
+        let (legacy_target, legacy_full, _) = run("older-daemon")?;
+        assert_eq!(legacy_target, [json!("steer"), json!("older-daemon")]);
+        assert_eq!(legacy_full, 0);
+
+        // Missing target and already-read target with no earlier awaiting both return empty.
+        assert_eq!(run("nonexistent")?.0, Vec::<Value>::new());
+        assert_eq!(run("read")?.0, Vec::<Value>::new());
+    }
+    assert_eq!(
+        steps[0], steps[1],
+        "UNREAD_THROUGH VM steps {steps:?} must stay O(1) regardless of intervening tool items"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mark_read_falls_back_before_upgrade_backfill_and_uses_fast_path_after() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (thread_a, thread_b, a1, a2, b1, b2);
+    {
+        let mut store = Store::open(root.path())?;
+        let take = |store: &mut Store, thread: &str, text: &str| -> Result<String> {
+            let (message, _) = store.enqueue_request(
+                thread,
+                text.into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            store.claim_queued(thread, Some(&message.id))?;
+            store.event(&json!({"kind":"modelItem","threadId":thread,"item":{"type":"message","id":message.id,"role":"user","content":[{"type":"input_text","text":text}]}}))?;
+            let mut item = store.item(thread, &message.id)?.expect("stored");
+            item["awaitsRead"] = json!(true);
+            store.event(&json!({"kind":"item","threadId":thread,"item":item}))?;
+            Ok(message.id)
+        };
+        thread_a = crate::stop_all_tests::create(&mut store, "Pre-backfill")?;
+        thread_b = crate::stop_all_tests::create(&mut store, "Post-backfill")?;
+        crate::stop_all_tests::running(&mut store, &thread_a)?;
+        crate::stop_all_tests::running(&mut store, &thread_b)?;
+        a1 = take(&mut store, &thread_a, "a1")?;
+        a2 = take(&mut store, &thread_a, "a2")?;
+        b1 = take(&mut store, &thread_b, "b1")?;
+        b2 = take(&mut store, &thread_b, "b2")?;
+
+        // Simulate upgrading an existing DB without `thread_unread_items` populated yet.
+        store.conn.execute_batch(
+            "DROP TRIGGER IF EXISTS thread_unread_items_insert;
+             DROP TRIGGER IF EXISTS thread_unread_items_update;
+             DROP TRIGGER IF EXISTS thread_unread_items_delete;
+             DROP TABLE IF EXISTS thread_unread_items;
+             DELETE FROM maintenance WHERE task='thread_unread_items_backfill';",
+        )?;
+    }
+
+    let core = crate::stop_all_tests::core(root.path())?;
+    let read_at = |thread: &str, message: &str| -> Result<Value> {
+        let item = core.state.store.lock().item(thread, message)?;
+        Ok(item.expect("stored")["readAt"].clone())
+    };
+    assert!(
+        !core.state.store.lock().thread_unread_items_global_done()?,
+        "upgraded store starts with backfill pending"
+    );
+
+    // Before backfill completes, `mark_read` falls back cleanly and marks both a1 and a2 read.
+    deliver(&core, &thread_a, &a2).await?;
+    assert!(read_at(&thread_a, &a1)?.is_string());
+    assert!(read_at(&thread_a, &a2)?.is_string());
+
+    // Run online backfill to completion, then `mark_read` uses `thread_unread_items`.
+    let report = crate::app::backfill_online_indexes(&core).await?;
+    assert!(report.unread_items_chunks > 0);
+    assert!(core.state.store.lock().thread_unread_items_global_done()?);
+
+    deliver(&core, &thread_b, &b2).await?;
+    assert!(read_at(&thread_b, &b1)?.is_string());
+    assert!(read_at(&thread_b, &b2)?.is_string());
+    let remaining: i64 = core.state.store.lock().conn.query_row(
+        "SELECT count(*) FROM thread_unread_items WHERE thread_id=?1",
+        [&thread_b],
+        |row| row.get(0),
+    )?;
+    assert_eq!(remaining, 0);
+    Ok(())
+}

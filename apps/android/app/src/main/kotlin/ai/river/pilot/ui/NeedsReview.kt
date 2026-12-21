@@ -312,7 +312,14 @@ internal fun RequestBody(model: AppModel, row: InboxNeed, current: Boolean) {
     val details = row.need
     ThreadLinks(model, key) {
         if (details != null) NeedDetails(details)
-        if (item.kind == ItemKind.Question) QuestionCard(item, key.host, model.store, model.drafts)
+        if (item.kind == ItemKind.Question)
+            QuestionCard(
+                item,
+                key.host,
+                model.store,
+                model.drafts,
+                onSnooze = { preset -> model.snoozes.snooze(key.host, key.thread, item.id, preset) },
+            )
         else ApprovalCard(item, key.host, model.store)
     }
     if (details != null && !details.isRequest && !details.legacy) {

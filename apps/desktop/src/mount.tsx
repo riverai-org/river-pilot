@@ -8,6 +8,7 @@ import { reconcileStaleTaggedBrowserTabs } from './linkActions';
 import { startPerfProbe } from './perfProbe';
 import { listenForReload } from './reload';
 import { RenderFailure, reportCarriedFailure } from './RenderFailure';
+import { trackWindowVisibility } from './threadSpinner';
 import { refreshUserThemes } from './userThemes';
 import './style.css';
 import './turn.css';
@@ -39,6 +40,7 @@ import './userthemes.css';
 
 export function mount() {
   keepEscapeInApp();
+  trackWindowVisibility();
   startPerfProbe();
   trackInputModality();
   // The window opened in the theme it kept; the folder says whether that file is still there.

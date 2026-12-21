@@ -3,9 +3,9 @@
     reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
 )]
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{BTreeMap, HashSet},
-    io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -799,6 +799,16 @@ impl Store {
         )
     }
 
+    /// The PRs attached to thread `id`, newest first, with `body` removed and
+    /// closed/merged `checkDetails` cleared in SQL before deserialization, then
+    /// open PR `checkDetails` trimmed via [`crate::pr::lean`].
+    pub(crate) fn lean_prs(&self, id: &str) -> Result<Vec<Value>> {
+        Ok(rows(&self.conn, LEAN_PRS_SQL, [id])?
+            .into_iter()
+            .map(crate::pr::lean)
+            .collect())
+    }
+
     /// Everything recorded about a thread, for exports and archives.
     pub fn details(&self, id: &str) -> Result<Value> {
         self.details_filtered(id, &std::collections::HashSet::new())
@@ -847,11 +857,9 @@ impl Store {
             "SELECT body FROM milestones WHERE thread_id=?1 ORDER BY rowid DESC",
             [id]
         )?);
-        let prs = match scope {
-            RecordScope::Archive => self.prs(id)?,
-            RecordScope::Agent => self.prs(id)?.into_iter().map(crate::pr::lean).collect(),
-        };
-        details["prs"] = json!(prs);
+        if matches!(scope, RecordScope::Archive) {
+            details["prs"] = json!(self.prs(id)?);
+        }
         let journal_limit = match scope {
             RecordScope::Archive => 200_i64,
             RecordScope::Agent => READ_THREAD_JOURNAL_LIMIT as i64,
@@ -1008,14 +1016,7 @@ impl Store {
         milestone: Option<&str>,
         withheld: &std::collections::HashSet<String>,
     ) -> Result<Value> {
-        let prs: Vec<Value> = rows(
-            &self.conn,
-            "SELECT body FROM prs WHERE thread_id=?1 ORDER BY rowid DESC",
-            [id],
-        )?
-        .into_iter()
-        .map(crate::pr::lean)
-        .collect();
+        let prs = self.lean_prs(id)?;
         let reference_prs = if self.has_withheld_pr_context(id, withheld)? {
             crate::pr_report::PrContext::Unknown
         } else {
@@ -2914,11 +2915,17 @@ impl Store {
             .iter()
             .map(|item| required(item, "id"))
             .collect::<Result<_>>()?;
-        let local_ids: Vec<String> = self
-            .conn
-            .prepare("SELECT id FROM items WHERE thread_id=?1 ORDER BY seq")?
-            .query_map([&local.id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut local_ids: Vec<String> =
+            crate::fork::inherited_item_ids_and_seqs_conn(&self.conn, &local.id)?
+                .into_iter()
+                .map(|(item_id, _)| item_id)
+                .collect();
+        local_ids.extend(
+            self.conn
+                .prepare("SELECT id FROM items WHERE thread_id=?1 ORDER BY seq")?
+                .query_map([&local.id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?,
+        );
         let holds = incoming_ids.len() <= local_ids.len()
             && incoming_ids
                 .iter()
@@ -2953,11 +2960,14 @@ impl Store {
             .iter()
             .map(|item| required(item, "id"))
             .collect::<Result<_>>()?;
-        let local_items: Vec<(String, i64)> = self
-            .conn
-            .prepare("SELECT id,seq FROM items WHERE thread_id=?1 ORDER BY seq")?
-            .query_map([&local.id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut local_items: Vec<(String, i64)> =
+            crate::fork::inherited_item_ids_and_seqs_conn(&self.conn, &local.id)?;
+        local_items.extend(
+            self.conn
+                .prepare("SELECT id,seq FROM items WHERE thread_id=?1 ORDER BY seq")?
+                .query_map([&local.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, i64)>>>()?,
+        );
         let common = local_items
             .iter()
             .zip(&incoming_ids)
@@ -2976,8 +2986,21 @@ impl Store {
             let flags_changed = local.flags != incoming.flags;
             let mut thread = incoming;
             thread.moved_to = None;
+            // Materialize any dependent forks before replacing `thread.id`,
+            // since `insert_manifest` assigns fresh item sequences that would
+            // invalidate existing `fork_inheritance.inherited_before` cutoffs.
+            crate::fork::materialize_dependents_conn(&self.conn, &thread.id)?;
+            // Preserve a durable reconciliation marker when replacing a thread
+            // that previously held inherited history so replicas that cached
+            // the old inherited prefix still rebase after `delete_thread_rows`.
+            let had_inheritance = crate::fork::has_inheritance_conn(&self.conn, &thread.id)?
+                || crate::fork::inheritance_cleared_after_conn(&self.conn, &thread.id, 0)?;
             delete_thread_rows(&self.conn, &thread.id)?;
             let thread = self.insert_manifest(archive, thread, gate)?;
+            if had_inheritance {
+                crate::fork::record_inheritance_cleared_conn(&self.conn, &thread.id)?;
+                crate::store::sync_flag_schema_version_conn(&self.conn)?;
+            }
             if flags_changed {
                 crate::delegation::relog_owned_requests_for_flag_change(
                     &self.conn, &thread.id, &self.host,
@@ -3498,39 +3521,88 @@ impl Store {
         Ok(result)
     }
 
-    /// Thread `id`'s transcript as `transcript.jsonl` holds it, one item a
-    /// line, written under a temporary name in the archive `directory`. The
-    /// items go from the database to the file one at a time, so a thread's
+    /// Thread `id`'s transcript staged into temporary `transcript.jsonl` and
+    /// `transcript.md` files in the archive `directory` in a single pass. The
+    /// items go from the database to the files one at a time, so a thread's
     /// archive costs the memory of its largest item, not of its transcript.
     ///
-    /// This is the one archive file written while the caller's snapshot of
-    /// the database is open: it is the read of the transcript. The files
-    /// derived from it are written from this copy after the snapshot ends.
+    /// This is the one transcript read while the caller's snapshot of the
+    /// database is open; `write_archive` publishes both files and streams
+    /// `manifest.json` from the staged `transcript.jsonl` bytes after the
+    /// snapshot ends, without re-parsing the transcript.
     pub(crate) fn stage_transcript(&self, id: &str, directory: &Path) -> Result<StagedTranscript> {
         let space = river_pilot_harness::disk::Space::of(directory)?;
         river_pilot_harness::disk::ensure_room(space, directory, "the thread's archive")?;
         fs_err::create_dir_all(directory)?;
-        let staged = Staged::create(&directory.join("transcript.jsonl"))?;
-        let mut out = BufWriter::new(&staged.file);
+        let jsonl = Staged::create(&directory.join("transcript.jsonl"))?;
+        let markdown = Staged::create(&directory.join("transcript.md"))?;
+        let mut jsonl_out = BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, &jsonl.file);
+        let mut md_out = BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, &markdown.file);
+        let mut first = true;
+        let write_item = |item: &Value,
+                          first: &mut bool,
+                          jsonl_out: &mut BufWriter<&std::fs::File>,
+                          md_out: &mut BufWriter<&std::fs::File>|
+         -> Result<()> {
+            if !*first {
+                jsonl_out.write_all(b"\n")?;
+                md_out.write_all(b"\n")?;
+            }
+            *first = false;
+            serde_json::to_writer(&mut *jsonl_out, item)?;
+            write!(
+                md_out,
+                "## {} · {} · {}\n\n{}\n",
+                item["kind"].as_str().unwrap_or("item"),
+                item["id"].as_str().unwrap_or(""),
+                item["state"].as_str().unwrap_or(""),
+                item["text"].as_str().unwrap_or("")
+            )?;
+            Ok(())
+        };
+        for item in crate::fork::inherited_transcript_items_conn(&self.conn, id, None, false)? {
+            write_item(&item, &mut first, &mut jsonl_out, &mut md_out)?;
+        }
         let mut query = self.conn.prepare(TRANSCRIPT_ITEMS)?;
         let mut items = query.query([id])?;
-        let mut first = true;
         while let Some(row) = items.next()? {
-            // Parsed and written again, as the manifest's copy is: the stored
-            // text need not be in the form `serde_json` writes.
+            // Parsed once and written to both `transcript.jsonl` (in canonical
+            // compact form) and `transcript.md`: the stored text need not be in
+            // the form `serde_json` writes, and `manifest.json` later streams
+            // the already-canonical JSONL bytes without re-parsing.
             let item: Value = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
-            if !first {
-                out.write_all(b"\n")?;
-            }
-            first = false;
-            serde_json::to_writer(&mut out, &item)?;
+            write_item(&item, &mut first, &mut jsonl_out, &mut md_out)?;
         }
-        out.flush()
-            .with_context(|| format!("writing {}", staged.temporary.display()))?;
-        drop(out);
-        Ok(StagedTranscript(staged))
+        jsonl_out
+            .flush()
+            .with_context(|| format!("writing {}", jsonl.temporary.display()))?;
+        md_out
+            .flush()
+            .with_context(|| format!("writing {}", markdown.temporary.display()))?;
+        drop(jsonl_out);
+        drop(md_out);
+        Ok(StagedTranscript { jsonl, markdown })
     }
 }
+
+/// Lean PR rows for header/agent surfaces: strips `body` for every PR and
+/// clears `checkDetails` arrays on closed/merged PRs in SQLite before Rust
+/// deserializes the JSON. Open PR `checkDetails` are still trimmed by
+/// [`crate::pr::lean`].
+pub(crate) const LEAN_PRS_SQL: &str = "SELECT CASE \
+    WHEN json_extract(body, '$.state') IS NOT 'OPEN' \
+         AND json_type(body, '$.checkDetails') = 'array' \
+    THEN json_set(json_remove(body, '$.body'), '$.checkDetails', json('[]')) \
+    ELSE json_remove(body, '$.body') \
+    END \
+    FROM prs WHERE thread_id=?1 ORDER BY rowid DESC";
+
+/// A thread's `edit` and `command` activity events, oldest first.
+/// Explicitly uses `events_kind_thread` so SQLite does not scan every event
+/// (`item`, `modelItem`, etc.) of a large thread via `events_thread`.
+pub(crate) const ARCHIVE_ACTIVITY_SQL: &str = "SELECT json_object('at',at,'body',json(body)) FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('edit','command') ORDER BY seq";
+
+const ARCHIVE_IO_BUFFER_BYTES: usize = 64 * 1024;
 
 /// A thread's transcript items, oldest first.
 pub(crate) const TRANSCRIPT_ITEMS: &str = "SELECT body FROM items WHERE thread_id=?1 ORDER BY seq";
@@ -3582,27 +3654,8 @@ pub(crate) fn write_archive(
         ));
     }
     text(&directory.join("record.md"), &record)?;
-    transcript.0.publish(write)?;
-    let markdown = Staged::create(&directory.join("transcript.md"))?;
-    let mut out = BufWriter::new(&markdown.file);
-    for (index, item) in transcript.items()?.enumerate() {
-        let item = item?;
-        if index > 0 {
-            out.write_all(b"\n")?;
-        }
-        write!(
-            out,
-            "## {} · {} · {}\n\n{}\n",
-            item["kind"].as_str().unwrap_or("item"),
-            item["id"].as_str().unwrap_or(""),
-            item["state"].as_str().unwrap_or(""),
-            item["text"].as_str().unwrap_or("")
-        )?;
-    }
-    out.flush()
-        .with_context(|| format!("writing {}", markdown.temporary.display()))?;
-    drop(out);
-    markdown.publish(write)?;
+    transcript.jsonl.publish(write)?;
+    transcript.markdown.publish(write)?;
     text(
         &directory.join("history.jsonl"),
         &manifest["history"]
@@ -3614,13 +3667,11 @@ pub(crate) fn write_archive(
             .join("\n"),
     )?;
     let whole = Staged::create(&directory.join("manifest.json"))?;
-    let mut out = BufWriter::new(&whole.file);
-    serde_json::to_writer_pretty(
+    let mut out = BufWriter::with_capacity(ARCHIVE_IO_BUFFER_BYTES, &whole.file);
+    write_manifest_with_transcript(
         &mut out,
-        &WithTranscript {
-            manifest: manifest.as_object().context("archive manifest")?,
-            items: RefCell::new(Some(transcript.items()?)),
-        },
+        manifest.as_object().context("archive manifest")?,
+        transcript,
     )
     .with_context(|| format!("writing {}", whole.temporary.display()))?;
     out.flush()
@@ -3637,7 +3688,10 @@ impl Store {
     /// what `restore_archive` and `import_thread` read.
     pub fn manifest(&self, id: &str) -> Result<Value> {
         let mut manifest = self.manifest_around(id)?;
-        manifest["transcript"] = Value::Array(rows(&self.conn, TRANSCRIPT_ITEMS, [id])?);
+        let mut transcript =
+            crate::fork::inherited_transcript_items_conn(&self.conn, id, None, false)?;
+        transcript.extend(rows(&self.conn, TRANSCRIPT_ITEMS, [id])?);
+        manifest["transcript"] = Value::Array(transcript);
         Ok(manifest)
     }
 
@@ -3751,7 +3805,7 @@ impl Store {
         Ok(
             json!({"schemaVersion":schema_version,"archivedAt":self.now()?,"details":details,"warp":warp,"transcript":Value::Null,"history":history,"fullHistory":full_history,
             "dismissedNeeds":self.archived_need_dismissals(id)?,
-            "activity":rows(&self.conn,"SELECT json_object('at',at,'body',json(body)) FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('edit','command') ORDER BY seq",[id])?,
+            "activity":rows(&self.conn, ARCHIVE_ACTIVITY_SQL, [id])?,
             "artifactRevisions":rows(&self.conn,"SELECT body FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1) ORDER BY id,revision",[id])?,
             "milestoneRevisions":rows(&self.conn,"SELECT body FROM milestone_revisions WHERE id IN (SELECT id FROM milestones WHERE thread_id=?1) ORDER BY id,revision",[id])?}),
         )
@@ -3805,6 +3859,22 @@ impl Store {
         )?;
         fingerprint.push('|');
         fingerprint.push_str(&serde_json::to_string(&self.archived_need_dismissals(id)?)?);
+        let inherited_chain = crate::fork::inherited_chain_conn(&self.conn, id)?;
+        if !inherited_chain.is_empty() {
+            fingerprint.push_str("|inherited=");
+            for (ancestor_id, upper, _) in inherited_chain {
+                let ancestor_changes: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT coalesce(changes, 0) FROM items_changes WHERE thread_id=?1",
+                        [&ancestor_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                fingerprint.push_str(&format!("{ancestor_id}:{upper}:{ancestor_changes},"));
+            }
+        }
         let has_flags: bool = self.conn.query_row(
             "SELECT coalesce(json_array_length(json_extract(body,'$.flags')), 0) > 0 FROM threads WHERE id=?1",
             [id],
@@ -3892,12 +3962,20 @@ impl Store {
         let Some(thread) = self.find_thread(id)?.filter(archivable) else {
             return Ok(false);
         };
-        let recent = self
-            .archived_at
-            .get(id)
-            .is_some_and(|at| at.elapsed() < min_age);
-        if recent && thread.placement != crate::model::Placement::Retired {
-            return Ok(false);
+        if !min_age.is_zero()
+            && thread.placement != crate::model::Placement::Retired
+            && let Some(at) = self.archived_at.get(id)
+        {
+            let elapsed = at.elapsed();
+            if elapsed < min_age {
+                return Ok(false);
+            }
+            let manifest_bytes = fs_err::metadata(self.archive_dir(id).join("manifest.json"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if elapsed < archive_min_age(min_age, manifest_bytes) {
+                return Ok(false);
+            }
         }
         let fingerprint = self.archive_fingerprint(id)?;
         if self.archive_current(id, &fingerprint) {
@@ -4712,7 +4790,23 @@ pub(crate) const ARCHIVE_SWEEP_BYTES_PER_SECOND: u64 = 20_000_000;
 /// threads the sweep wrote over 100 MB/s. A retired thread's archive, and
 /// one exported on request, are still written at once.
 pub(crate) const ARCHIVE_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Existing `manifest.json` sizes at which background archive rewrites slow
+/// down for active threads: rewriting 10–200 MB every 15 minutes burns SSD
+/// and CPU while SQLite already holds the live record. Retired threads and
+/// explicit exports still archive immediately.
+pub(crate) const LARGE_ARCHIVE_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const HUGE_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024;
 const PACE_POLL: Duration = Duration::from_millis(100);
+
+pub(crate) fn archive_min_age(base: Duration, manifest_bytes: u64) -> Duration {
+    if manifest_bytes >= HUGE_ARCHIVE_BYTES {
+        base.saturating_mul(16)
+    } else if manifest_bytes >= LARGE_ARCHIVE_BYTES {
+        base.saturating_mul(4)
+    } else {
+        base
+    }
+}
 
 pub(crate) fn pace(bytes: u64) -> Duration {
     Duration::from_micros(bytes.saturating_mul(1_000_000) / ARCHIVE_SWEEP_BYTES_PER_SECOND)
@@ -4892,6 +4986,25 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
             if has_fork_copy_log {
                 conn.execute("DELETE FROM fork_copy_log WHERE thread_id=?1", [id])?;
             }
+            let has_fork_inheritance: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_fork_inheritance {
+                conn.execute("DELETE FROM fork_inheritance WHERE thread_id=?1", [id])?;
+            }
+            let has_fork_inheritance_cleared: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance_cleared')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_fork_inheritance_cleared {
+                conn.execute(
+                    "DELETE FROM fork_inheritance_cleared WHERE thread_id=?1",
+                    [id],
+                )?;
+            }
             let flags = crate::store::row_flags_for_delete(conn, id)?;
             let was_flagged = !flags.is_empty();
             let owner_host: Option<String> = conn
@@ -4945,6 +5058,25 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
             )?;
             if has_thread_latest_items {
                 conn.execute("DELETE FROM thread_latest_items WHERE thread_id=?1", [id])?;
+            }
+            let has_thread_answers_items: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_answers_items')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_thread_answers_items {
+                conn.execute("DELETE FROM thread_answers_items WHERE thread_id=?1", [id])?;
+            }
+            let has_thread_answers_through: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_answers_through')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_thread_answers_through {
+                conn.execute(
+                    "DELETE FROM thread_answers_through WHERE thread_id=?1",
+                    [id],
+                )?;
             }
             // Its archived events (`crate::events_archive`) are no longer its
             // history: a thread imported under the same id starts without them,
@@ -5100,68 +5232,69 @@ impl Drop for Staged {
     }
 }
 
-/// A thread's transcript as `transcript.jsonl` holds it (`Store::stage_transcript`).
-pub(crate) struct StagedTranscript(Staged);
+/// A thread's transcript staged as `transcript.jsonl` and `transcript.md`
+/// (`Store::stage_transcript`).
+pub(crate) struct StagedTranscript {
+    jsonl: Staged,
+    markdown: Staged,
+}
 
 impl StagedTranscript {
-    /// The items, oldest first, read from the file one at a time. The file
-    /// stays readable through this handle after it is published.
-    fn items(&self) -> Result<impl Iterator<Item = Result<Value>> + '_> {
-        let mut file = &self.0.file;
+    /// Streams the staged `transcript.jsonl` lines into `out` as comma-separated
+    /// compact JSON array elements. Each line was written by `serde_json::to_writer`
+    /// in compact form, so `b'\n'` appears strictly between items and never inside
+    /// an item; substituting `b'\n'` -> `b','` avoids re-parsing the transcript.
+    /// The file stays readable through this handle after it is published.
+    fn write_json_array_elements(&self, out: &mut impl Write) -> Result<()> {
+        let mut file = &self.jsonl.file;
         file.seek(SeekFrom::Start(0))
-            .with_context(|| format!("reading {}", self.0.temporary.display()))?;
-        Ok(BufReader::new(file)
-            .split(b'\n')
-            .map(|line| Ok(serde_json::from_slice(&line?)?)))
-    }
-}
-
-/// A manifest written with its transcript taken from `items` one at a time:
-/// what `manifest` with the items in the place of its `transcript` would
-/// serialize as, key for key in the manifest's own order.
-struct WithTranscript<'a, I> {
-    manifest: &'a serde_json::Map<String, Value>,
-    items: RefCell<Option<I>>,
-}
-
-impl<I: Iterator<Item = Result<Value>>> serde::Serialize for WithTranscript<'_, I> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.manifest.len()))?;
-        for (key, value) in self.manifest {
-            if key == "transcript" {
-                map.serialize_entry(key, &Items(&self.items))?;
-            } else {
-                map.serialize_entry(key, value)?;
+            .with_context(|| format!("reading {}", self.jsonl.temporary.display()))?;
+        let mut buf = vec![0_u8; ARCHIVE_IO_BUFFER_BYTES];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {}", self.jsonl.temporary.display()))?;
+            if n == 0 {
+                break;
             }
+            for byte in &mut buf[..n] {
+                if *byte == b'\n' {
+                    *byte = b',';
+                }
+            }
+            out.write_all(&buf[..n])?;
         }
-        map.end()
+        Ok(())
     }
 }
 
-struct Items<'a, I>(&'a RefCell<Option<I>>);
-
-impl<I: Iterator<Item = Result<Value>>> serde::Serialize for Items<'_, I> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::{Error, SerializeSeq};
-        let items = self
-            .0
-            .borrow_mut()
-            .take()
-            .ok_or_else(|| S::Error::custom("the archive transcript was already written"))?;
-        let mut sequence = serializer.serialize_seq(None)?;
-        for item in items {
-            let item = item.map_err(|error| S::Error::custom(format!("{error:#}")))?;
-            sequence.serialize_element(&item)?;
+/// Writes `manifest` as compact JSON with `transcript` streamed straight from
+/// `transcript.jsonl`'s already-canonical compact lines, key for key in the
+/// manifest's own order.
+fn write_manifest_with_transcript(
+    out: &mut impl Write,
+    manifest: &serde_json::Map<String, Value>,
+    transcript: &StagedTranscript,
+) -> Result<()> {
+    out.write_all(b"{")?;
+    let mut first = true;
+    for (key, value) in manifest {
+        if !first {
+            out.write_all(b",")?;
         }
-        sequence.end()
+        first = false;
+        serde_json::to_writer(&mut *out, key)?;
+        out.write_all(b":")?;
+        if key == "transcript" {
+            out.write_all(b"[")?;
+            transcript.write_json_array_elements(&mut *out)?;
+            out.write_all(b"]")?;
+        } else {
+            serde_json::to_writer(&mut *out, value)?;
+        }
     }
+    out.write_all(b"}")?;
+    Ok(())
 }
 
 pub(crate) fn ensure_dir(path: &Path) -> Result<()> {

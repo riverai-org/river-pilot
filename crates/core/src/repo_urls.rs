@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::StreamExt;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -15,6 +16,54 @@ use crate::{app::Core, credentials::Operation, store::Store};
 
 const LOOKUPS: usize = 4;
 static REFRESHES: Semaphore = Semaphore::const_new(LOOKUPS);
+
+const REPO_REFRESH_MINUTES: i64 = 5;
+const REPO_MAX_BACKOFF_SHIFT: u32 = 6;
+
+/// In-memory poll cadence for `repo_urls`, so routine no-op claims and
+/// unchanged lookups do not write `checkedAt`-only rows to the replicated
+/// `repo_urls` table and its change `log`.
+#[derive(Clone, Debug)]
+struct RepoPollState {
+    checked_at: DateTime<Utc>,
+    /// The `$.checkedAt` string persisted in `repo_urls` when `checked_at`
+    /// was recorded. If the database row's `$.checkedAt` changes out-of-band
+    /// (for example in a test or after another write), the database timestamp
+    /// takes precedence.
+    db_checked_at: Option<String>,
+}
+
+static REPO_POLLS: LazyLock<parking_lot::Mutex<HashMap<(String, String), RepoPollState>>> =
+    LazyLock::new(Default::default);
+
+fn repo_backoff(failures: i64, backoff: bool) -> TimeDelta {
+    let shift = if backoff {
+        failures.clamp(0, i64::from(REPO_MAX_BACKOFF_SHIFT)) as u32
+    } else {
+        0
+    };
+    TimeDelta::minutes(REPO_REFRESH_MINUTES * (1_i64 << shift))
+}
+
+fn parse_utc(at: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+#[derive(Clone, Debug)]
+struct StoredRepoRow {
+    url: Option<String>,
+    remote_url: Option<String>,
+    checked_at: Option<String>,
+    error: Option<String>,
+    failures: Option<i64>,
+}
+
+#[cfg(test)]
+pub(crate) fn clear_poll_cache_for_host(host: &str) {
+    REPO_POLLS.lock().retain(|(h, _), _| h != host);
+}
 
 /// How long a `remote_url -> canonical_url` answer from `gh repo view` stays
 /// fresh in memory before re-checking GitHub for a repository rename or transfer.
@@ -215,11 +264,18 @@ impl Store {
     /// failure, up to 64 times. A workspace used only by retired threads stops
     /// periodic re-sweeps once it has a cached URL, while unresolved or
     /// interrupted rows keep retrying with the normal TTL and backoff.
+    ///
+    /// Poll timestamps for already-known rows are tracked in memory rather than
+    /// rewritten to `repo_urls`, keeping routine sweeps out of the replicated
+    /// change `log`.
     pub(crate) fn claim_stale_repos(&mut self, cwd: Option<&str>) -> Result<Vec<String>> {
-        let tx = self.conn.write_transaction()?;
+        let now = Utc::now();
+        let backoff = cwd.is_none();
         let mut stale = Vec::new();
+        let mut new_rows = Vec::new();
+        let mut memory_claims = Vec::new();
         {
-            let mut query = tx.prepare(
+            let mut query = self.conn.prepare(
                 "SELECT json_extract(body,'$.cwd'), \
                  MAX(CASE WHEN coalesce(json_extract(body,'$.placement'),'')!='retired' THEN 1 ELSE 0 END) \
                  FROM threads \
@@ -230,33 +286,85 @@ impl Store {
                    AND (?1 IS NULL OR json_extract(body,'$.cwd')=?1) \
                  GROUP BY json_extract(body,'$.cwd')",
             )?;
-            let mut due = tx.prepare(
-                "SELECT NOT EXISTS(SELECT 1 FROM repo_urls WHERE id=?1 AND julianday(json_extract(body,'$.checkedAt'))>julianday('now',printf('-%d minutes',5*CASE WHEN ?2 THEN 1<<min(coalesce(json_extract(body,'$.failures'),0),6) ELSE 1 END)))",
+            let mut lookup_row = self.conn.prepare(
+                "SELECT json_extract(body,'$.url'), json_extract(body,'$.checkedAt'), json_extract(body,'$.failures') FROM repo_urls WHERE id=?1",
             )?;
-            let mut resolved = tx.prepare(
-                "SELECT EXISTS(SELECT 1 FROM repo_urls WHERE id=?1 AND json_extract(body,'$.url') IS NOT NULL)",
-            )?;
-            let mut claim = tx.prepare(
-                "INSERT INTO repo_urls VALUES(?1,json_object('checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'))) ON CONFLICT(id) DO UPDATE SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-            )?;
-            let backoff = cwd.is_none();
+            let polls = REPO_POLLS.lock();
             let mut rows = query.query(params![cwd, &self.host])?;
             while let Some(row) = rows.next()? {
                 let cwd: String = row.get(0)?;
                 let has_live: i64 = row.get(1)?;
                 let key = key(&cwd);
+                let existing: Option<(Option<String>, Option<String>, Option<i64>)> = lookup_row
+                    .query_row([&key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
                 let skip_retired = backoff
                     && has_live == 0
-                    && resolved.query_row([&key], |r| r.get::<_, bool>(0))?;
-                if !skip_retired
-                    && due.query_row(params![&key, backoff], |r| r.get::<_, bool>(0))?
-                {
-                    claim.execute([&key])?;
+                    && existing.as_ref().is_some_and(|(url, _, _)| url.is_some());
+                if skip_retired {
+                    continue;
+                }
+                let db_checked_at = existing
+                    .as_ref()
+                    .and_then(|(_, checked_at, _)| checked_at.clone());
+                let failures = existing
+                    .as_ref()
+                    .and_then(|(_, _, failures)| *failures)
+                    .unwrap_or(0);
+                let db_dt = db_checked_at.as_deref().and_then(parse_utc);
+                let effective = match polls.get(&(self.host.clone(), key.clone())) {
+                    Some(entry) if entry.db_checked_at == db_checked_at => {
+                        Some(db_dt.map_or(entry.checked_at, |db| db.max(entry.checked_at)))
+                    }
+                    _ => db_dt,
+                };
+                let wait = repo_backoff(failures, backoff);
+                if effective.is_none_or(|at| now.signed_duration_since(at) >= wait) {
+                    if existing.is_none() {
+                        new_rows.push(key);
+                    } else {
+                        memory_claims.push((key, db_checked_at));
+                    }
                     stale.push(cwd);
                 }
             }
         }
-        tx.commit()?;
+        if !new_rows.is_empty() {
+            let now_str = self.now()?;
+            let now_dt = parse_utc(&now_str).unwrap_or(now);
+            let tx = self.conn.write_transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT OR IGNORE INTO repo_urls VALUES(?1,json_object('checkedAt',?2))",
+                )?;
+                for key in &new_rows {
+                    insert.execute(params![key, &now_str])?;
+                }
+            }
+            tx.commit()?;
+            let mut polls = REPO_POLLS.lock();
+            for key in new_rows {
+                polls.insert(
+                    (self.host.clone(), key),
+                    RepoPollState {
+                        checked_at: now_dt,
+                        db_checked_at: Some(now_str.clone()),
+                    },
+                );
+            }
+        }
+        if !memory_claims.is_empty() {
+            let mut polls = REPO_POLLS.lock();
+            for (key, db_checked_at) in memory_claims {
+                polls.insert(
+                    (self.host.clone(), key),
+                    RepoPollState {
+                        checked_at: now,
+                        db_checked_at,
+                    },
+                );
+            }
+        }
         Ok(stale)
     }
 
@@ -306,32 +414,147 @@ impl Store {
         &mut self,
         lookups: &[(String, Result<ResolvedRepo>)],
     ) -> Result<()> {
-        let tx = self.conn.write_transaction()?;
+        if lookups.is_empty() {
+            return Ok(());
+        }
+        enum RepoWrite<'a> {
+            Resolved {
+                key: String,
+                url: &'a str,
+                remote_url: Option<&'a str>,
+            },
+            Failed {
+                key: String,
+                error: String,
+                failures: i64,
+            },
+        }
+        let now_str = self.now()?;
+        let now = parse_utc(&now_str).unwrap_or_else(Utc::now);
+        let mut writes = Vec::new();
+        let mut poll_updates: Vec<(String, Option<String>)> = Vec::with_capacity(lookups.len());
         {
-            let mut resolved_with_remote = tx.prepare(
-                "UPDATE repo_urls SET body=json_remove(json_set(body,'$.url',?2,'$.remoteUrl',?3,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')),'$.error','$.failures') WHERE id=?1",
-            )?;
-            let mut resolved_without_remote = tx.prepare(
-                "UPDATE repo_urls SET body=json_remove(json_set(body,'$.url',?2,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')),'$.remoteUrl','$.error','$.failures') WHERE id=?1",
-            )?;
-            let mut failed = tx.prepare(
-                "UPDATE repo_urls SET body=json_set(body,'$.error',?2,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'),'$.failures',coalesce(json_extract(body,'$.failures'),0)+1) WHERE id=?1",
+            let mut existing_stmt = self.conn.prepare(
+                "SELECT json_extract(body,'$.url'), json_extract(body,'$.remoteUrl'), json_extract(body,'$.checkedAt'), json_extract(body,'$.error'), json_extract(body,'$.failures') FROM repo_urls WHERE id=?1",
             )?;
             for (cwd, result) in lookups {
+                let key = key(cwd);
+                let existing: Option<StoredRepoRow> = existing_stmt
+                    .query_row([&key], |row| {
+                        Ok(StoredRepoRow {
+                            url: row.get(0)?,
+                            remote_url: row.get(1)?,
+                            checked_at: row.get(2)?,
+                            error: row.get(3)?,
+                            failures: row.get(4)?,
+                        })
+                    })
+                    .optional()?;
                 match result {
-                    Ok(ResolvedRepo {
-                        url,
-                        remote_url: Some(remote_url),
-                    }) => resolved_with_remote.execute(params![key(cwd), url, remote_url])?,
-                    Ok(ResolvedRepo {
-                        url,
-                        remote_url: None,
-                    }) => resolved_without_remote.execute(params![key(cwd), url])?,
-                    Err(error) => failed.execute(params![key(cwd), format!("{error:#}")])?,
-                };
+                    Ok(ResolvedRepo { url, remote_url }) => {
+                        let unchanged = existing.as_ref().is_some_and(|row| {
+                            row.url.as_deref() == Some(url.as_str())
+                                && row.remote_url.as_deref() == remote_url.as_deref()
+                                && row.error.is_none()
+                                && row.failures.is_none()
+                                && row.checked_at.is_some()
+                        });
+                        if unchanged {
+                            poll_updates.push((key, existing.and_then(|row| row.checked_at)));
+                        } else {
+                            poll_updates.push((key.clone(), Some(now_str.clone())));
+                            writes.push(RepoWrite::Resolved {
+                                key,
+                                url: url.as_str(),
+                                remote_url: remote_url.as_deref(),
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let error_text = format!("{error:#}");
+                        let prev_failures =
+                            existing.as_ref().and_then(|row| row.failures).unwrap_or(0);
+                        let max_failures = i64::from(REPO_MAX_BACKOFF_SHIFT);
+                        let max_backoff = repo_backoff(max_failures, true);
+                        let db_fresh = existing
+                            .as_ref()
+                            .and_then(|row| row.checked_at.as_deref())
+                            .and_then(parse_utc)
+                            .is_some_and(|at| now.signed_duration_since(at) < max_backoff);
+                        let unchanged = prev_failures >= max_failures
+                            && db_fresh
+                            && existing.as_ref().is_some_and(|row| {
+                                row.error.as_deref() == Some(error_text.as_str())
+                            });
+                        if unchanged {
+                            poll_updates.push((key, existing.and_then(|row| row.checked_at)));
+                        } else {
+                            let failures = prev_failures.saturating_add(1).min(max_failures);
+                            poll_updates.push((key.clone(), Some(now_str.clone())));
+                            writes.push(RepoWrite::Failed {
+                                key,
+                                error: error_text,
+                                failures,
+                            });
+                        }
+                    }
+                }
             }
         }
-        tx.commit()?;
+        if !writes.is_empty() {
+            let tx = self.conn.write_transaction()?;
+            {
+                let mut resolved_with_remote = tx.prepare(
+                    "INSERT INTO repo_urls VALUES(?1,json_object('url',?2,'remoteUrl',?3,'checkedAt',?4)) \
+                     ON CONFLICT(id) DO UPDATE SET body=json_remove(json_set(body,'$.url',?2,'$.remoteUrl',?3,'$.checkedAt',?4),'$.error','$.failures')",
+                )?;
+                let mut resolved_without_remote = tx.prepare(
+                    "INSERT INTO repo_urls VALUES(?1,json_object('url',?2,'checkedAt',?3)) \
+                     ON CONFLICT(id) DO UPDATE SET body=json_remove(json_set(body,'$.url',?2,'$.checkedAt',?3),'$.remoteUrl','$.error','$.failures')",
+                )?;
+                let mut failed = tx.prepare(
+                    "INSERT INTO repo_urls VALUES(?1,json_object('error',?2,'checkedAt',?3,'failures',?4)) \
+                     ON CONFLICT(id) DO UPDATE SET body=json_set(body,'$.error',?2,'$.checkedAt',?3,'$.failures',?4)",
+                )?;
+                for write in writes {
+                    match write {
+                        RepoWrite::Resolved {
+                            key,
+                            url,
+                            remote_url: Some(remote_url),
+                        } => {
+                            resolved_with_remote
+                                .execute(params![key, url, remote_url, &now_str])?;
+                        }
+                        RepoWrite::Resolved {
+                            key,
+                            url,
+                            remote_url: None,
+                        } => {
+                            resolved_without_remote.execute(params![key, url, &now_str])?;
+                        }
+                        RepoWrite::Failed {
+                            key,
+                            error,
+                            failures,
+                        } => {
+                            failed.execute(params![key, error, &now_str, failures])?;
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        let mut polls = REPO_POLLS.lock();
+        for (key, db_checked_at) in poll_updates {
+            polls.insert(
+                (self.host.clone(), key),
+                RepoPollState {
+                    checked_at: now,
+                    db_checked_at,
+                },
+            );
+        }
         Ok(())
     }
 }

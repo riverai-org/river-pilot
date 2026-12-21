@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_BUDGET,
   applyTranscriptEvent,
   createTranscriptCache,
+  itemSize,
   mergeItems,
   shouldStartupPrefetch,
   type TranscriptPage,
@@ -394,6 +396,63 @@ describe('transcript cache', () => {
     expect(cache.get('b').loaded).toBe(true);
   });
 
+  it('counts tool output, tool arguments, peer status, and attachments in byte eviction and tightens default budget', async () => {
+    expect(DEFAULT_BUDGET).toEqual({ threads: 16, bytes: 32 * 1024 * 1024 });
+
+    const heavyTool = item(1, {
+      kind: 'tool',
+      text: '',
+      tool: {
+        name: 'bash',
+        arguments: { command: 'cat log.txt', nested: ['a'.repeat(300)] },
+        output: 'o'.repeat(500),
+      },
+      peer: { kind: 'message', prStatus: 'p'.repeat(100) },
+      attachments: [{ path: '/tmp/a.png', name: 'a.png', mediaType: 'image/png' }],
+    });
+    expect(itemSize(heavyTool)).toBeGreaterThanOrEqual(900);
+
+    // Circular structures in arguments never throw or hang.
+    const cyclic: Record<string, unknown> = { payload: 'x'.repeat(200) };
+    cyclic.self = cyclic;
+    const cyclicItem = item(2, {
+      kind: 'tool',
+      text: '',
+      tool: { name: 'custom', arguments: cyclic },
+    });
+    expect(itemSize(cyclicItem)).toBeGreaterThanOrEqual(200);
+
+    // Evicts idle threads whose footprint is entirely tool output + arguments (empty item.text).
+    const cache = createTranscriptCache(
+      async (threadId) =>
+        page(
+          [
+            item(1, {
+              threadId,
+              kind: 'tool',
+              text: '',
+              tool: {
+                name: 'bash',
+                arguments: { command: 'x'.repeat(300) },
+                output: 'y'.repeat(400),
+              },
+            }),
+          ],
+          null,
+          threadId,
+        ),
+      { threads: 10, bytes: 1000 },
+    );
+    for (const threadId of ['a', 'b']) {
+      const stop = cache.subscribe(threadId, vi.fn());
+      await cache.ensure(threadId);
+      stop();
+      await Promise.resolve();
+    }
+    expect(cache.get('a').loaded).toBe(false);
+    expect(cache.get('b').loaded).toBe(true);
+  });
+
   it('prefetches cold threads a few at a time and skips warm ones', async () => {
     const pending = new Map<string, ReturnType<typeof deferred<TranscriptPage>>>();
     const fetch = vi.fn((threadId: string) => {
@@ -762,7 +821,7 @@ describe('transcript cache', () => {
       pending.set(threadId, next);
       return next.promise;
     });
-    const cache = createTranscriptCache(fetch);
+    const cache = createTranscriptCache(fetch, { threads: 20, bytes: 1 << 20 });
     const ids = Array.from({ length: 20 }, (_, i) => `t-${i}`);
     for (const threadId of ids) {
       const loading = cache.ensure(threadId);
@@ -2256,6 +2315,39 @@ describe('transcript cache', () => {
     expect(fetchPage).toHaveBeenCalledTimes(2);
     expect(cache.get('peer-fork').before).toBe(50);
   });
+
+  it('shows a forkPreview page immediately and replaces source seqs once copying finishes', async () => {
+    const preview = [item(50, { threadId: 'fork', text: 'Source latest' })];
+    const copied = [item(500, { threadId: 'fork', text: 'Copied latest' })];
+    const fetchPage = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce({ ...page(preview, null, 'fork'), forkPreview: true })
+      .mockResolvedValueOnce(page(copied, 490, 'fork'));
+    const cache = createTranscriptCache(fetchPage);
+    const readyFork = {
+      id: 'fork',
+      forkedFrom: { threadId: 'source', eventSeq: 50 },
+    } as Thread;
+
+    // Even if the cache has not seen the copying thread row yet, forkPreview renders immediately
+    // with before: null so earlier-page pagination stays disabled until completion.
+    await cache.ensure('fork');
+    expect(cache.get('fork').forkPreview).toBe(true);
+    expect(cache.get('fork').before).toBeNull();
+    expect(cache.get('fork').items.map((entry) => entry.seq)).toEqual([50]);
+    await cache.earlier('fork');
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+
+    // When the fork finishes copying, rebuildFork replaces the source-seq preview cleanly
+    // and restores the fork's own before cursor.
+    cache.apply({ kind: 'thread', threadId: 'fork', thread: readyFork });
+    await vi.waitFor(() =>
+      expect(cache.get('fork').items.map((entry) => entry.seq)).toEqual([500]),
+    );
+    expect(cache.get('fork').forkPreview).toBeUndefined();
+    expect(cache.get('fork').before).toBe(490);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('transcript item merge', () => {
@@ -2330,5 +2422,76 @@ describe('startup metadata', () => {
     });
     expect(state.alerts).toEqual({ a: 1 });
     expect(state.items).toHaveLength(3);
+  });
+
+  it('drops older cached inherited pages and discards in-flight earlier pages on resetCache reread', async () => {
+    const owned = Array.from({ length: 100 }, (_, index) => item(index + 101));
+    const earlierPending = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn()
+      // Initial latest page (100 owned items, cursor pointing into inherited parent)
+      .mockResolvedValueOnce(page(owned, 101, 'fork'))
+      // Loaded older inherited page (parent seqs 1..2)
+      .mockResolvedValueOnce(page([item(1, { text: 'secret-parent' }), item(2)], null, 'fork'))
+      // Rebuild after resetCache: latest page overlaps readThrough, parent now private/deleted (before: null)
+      .mockResolvedValueOnce(page(owned, null, 'fork'))
+      // Next test: initial latest page with cursor
+      .mockResolvedValueOnce(page(owned, 101, 'fork2'))
+      // In-flight earlier() request carrying revoked parent items
+      .mockReturnValueOnce(earlierPending.promise)
+      // Queued rebuild after resetCache while earlier() was in flight
+      .mockResolvedValueOnce(page(owned, null, 'fork2'));
+    const cache = createTranscriptCache(fetch);
+    const stop = cache.subscribe('fork', vi.fn());
+
+    // 1. Multi-page cache: >100 items loaded across fork + parent; resetCache drops parent items.
+    await cache.ensure('fork');
+    await cache.earlier('fork');
+    expect(
+      cache
+        .get('fork')
+        .items.map((entry) => entry.seq)
+        .slice(0, 2),
+    ).toEqual([1, 2]);
+    cache.reread(['fork'], true, true);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    expect(cache.get('fork').items.map((entry) => entry.seq)).toEqual(owned.map((i) => i.seq));
+    expect(cache.get('fork').before).toBeNull();
+    stop();
+
+    // 2. In-flight earlier() request is discarded when resetCache fires before it resolves.
+    const stop2 = cache.subscribe('fork2', vi.fn());
+    await cache.ensure('fork2');
+    const inFlight = cache.earlier('fork2');
+    await Promise.resolve();
+    cache.reread(['fork2'], true, true);
+    earlierPending.resolve(page([item(1, { text: 'revoked-in-flight' })], null, 'fork2'));
+    await inFlight;
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(6));
+    expect(cache.get('fork2').items.some((entry) => entry.text === 'revoked-in-flight')).toBe(
+      false,
+    );
+    expect(cache.get('fork2').items.map((entry) => entry.seq)).toEqual(owned.map((i) => i.seq));
+    expect(cache.get('fork2').before).toBeNull();
+    stop2();
+
+    // 3. Outstanding latest-page request started before resetCache is discarded
+    //    even if the queued rebuild fails, so revoked ancestor content is never shown.
+    const latestPending = deferred<TranscriptPage>();
+    const fetch3 = vi
+      .fn()
+      .mockReturnValueOnce(latestPending.promise)
+      .mockRejectedValueOnce(new Error('offline during rebuild'));
+    const cache3 = createTranscriptCache(fetch3);
+    const stop3 = cache3.subscribe('fork3', vi.fn());
+    const initialLoad = cache3.ensure('fork3');
+    await Promise.resolve();
+    cache3.reread(['fork3'], true, true);
+    latestPending.resolve(page([item(1, { text: 'revoked-latest' }), item(2)], null, 'fork3'));
+    await initialLoad;
+    await vi.waitFor(() => expect(fetch3).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(cache3.get('fork3').items.some((entry) => entry.text === 'revoked-latest')).toBe(false);
+    stop3();
   });
 });

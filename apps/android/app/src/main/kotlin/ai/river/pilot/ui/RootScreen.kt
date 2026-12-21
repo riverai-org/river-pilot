@@ -399,8 +399,13 @@ private fun RootTabsShell(
     }
     val waitingCount = remember(fleet) { fleet.count { it.attention == Attention.Waiting } }
     val needs = model.store.needs.collectAsStateWithLifecycle()
+    val snoozed = model.snoozes.state.collectAsStateWithLifecycle()
     // A refresh that only changes request details need not invalidate the shell.
-    val requests by remember(hosts, needs) { derivedStateOf { NeedsInbox.openCount(hosts, needs.value) } }
+    val requests by remember(hosts, needs, snoozed) {
+        derivedStateOf {
+            NeedsInbox.openCount(hosts, needs.value, snoozed.value, model.snoozeNowMillis())
+        }
+    }
     val chiefHost = if (ThreadGrouping.isAllHosts(model.orderingHost)) model.preferredComputer(hosts) else model.orderingHost
     val chief = remember(fleet, chiefHost) {
         ThreadTriage.chief(fleet, chiefHost)

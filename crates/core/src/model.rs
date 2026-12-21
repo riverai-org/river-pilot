@@ -719,6 +719,13 @@ pub struct Item {
     /// The final reply to a human-addressed request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reply: bool,
+    /// User message ID this reply or notification answered, when recorded by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Whether this human-facing answer has not yet been acknowledged by the user.
+    /// Absent on pre-upgrade items (treated as acknowledged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unacked: Option<bool>,
     /// A prompt River Pilot's scheduler wrote (a tick or reminder), not the user.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scheduled: bool,

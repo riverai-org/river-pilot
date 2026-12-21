@@ -167,6 +167,7 @@ pub async fn feed(
     skip_fork_items: bool,
     delta_rev: bool,
     delta_tool: bool,
+    stale_reset: bool,
     shared_client: bool,
 ) -> Result<()> {
     let mut out = Outgoing::default();
@@ -188,7 +189,7 @@ pub async fn feed(
             wake = Box::pin(log::COMMITTED.notified());
             wake.as_mut().enable();
             stale = false;
-            match read(&core, from.clone(), turns, skip_fork_items).await? {
+            match read(&core, from.clone(), turns, skip_fork_items, stale_reset).await? {
                 Read::Batch(next, _) if next.through == from.after => {}
                 Read::Batch(next, completed) if next.entries.is_empty() && completed.is_empty() => {
                     at = Some(Cursor {
@@ -214,6 +215,7 @@ pub async fn feed(
                                     hear(
                                         &line,
                                         &host,
+                                        stale_reset,
                                         &mut out,
                                         &mut live,
                                         &mut totals,
@@ -287,7 +289,15 @@ pub async fn feed(
                         && super::serve::allow_share_event(shared_client, &line)
                     {
                         let queued = out.queue.len();
-                        hear(&line, &host, &mut out, &mut live, &mut totals, &mut peers)?;
+                        hear(
+                            &line,
+                            &host,
+                            stale_reset,
+                            &mut out,
+                            &mut live,
+                            &mut totals,
+                            &mut peers,
+                        )?;
                         stale |= at.is_some() && out.queue.len() > queued;
                     }
                 }
@@ -311,15 +321,17 @@ pub async fn feed(
 }
 
 /// `take`, failing once the app has left more events unread than it may.
+#[allow(clippy::too_many_arguments)]
 fn hear(
     line: &str,
     host: &str,
+    stale_reset: bool,
     out: &mut Outgoing,
     live: &mut Live,
     totals: &mut Totals,
     peers: &mut Encoder,
 ) -> Result<()> {
-    take(line, host, out, live, totals, peers);
+    take(line, host, stale_reset, out, live, totals, peers);
     if out.overflowed() {
         bail!(
             "an app's tail held {QUEUED} events it could not send; its connection closes so the app reconnects and reloads"
@@ -339,7 +351,13 @@ enum Read {
     Rebase,
 }
 
-async fn read(core: &Core, from: Cursor, turns: bool, skip_fork_items: bool) -> Result<Read> {
+async fn read(
+    core: &Core,
+    from: Cursor,
+    turns: bool,
+    skip_fork_items: bool,
+    stale_reset: bool,
+) -> Result<Read> {
     let reading = core.clone();
     core.runtime()
         .spawn_blocking(move || {
@@ -350,29 +368,124 @@ async fn read(core: &Core, from: Cursor, turns: bool, skip_fork_items: bool) -> 
             if !log::holds(&reader.conn, &from.generation, from.after.0, head.0)? {
                 return Ok(Read::Rebase);
             }
-            // Replayable fork-completion invalidation for `FORK_COPY_FILTER`
-            // clients: derived from the cursor range so both live clients and
-            // clients reconnecting after missing the broadcast rebuild cleanly.
-            let completed = if skip_fork_items && batch.through > from.after {
-                reader
-                    .conn
-                    .prepare_cached(
-                        "SELECT thread_id FROM fork_copy_log
-                         WHERE through>?1 AND through<=?2 AND through<?3
-                         ORDER BY through, thread_id",
-                    )?
-                    .query_map(
-                        rusqlite::params![from.after.0, batch.through.0, i64::MAX],
-                        |row| row.get(0),
-                    )?
-                    .collect::<rusqlite::Result<Vec<String>>>()?
-            } else {
-                Vec::new()
-            };
-            Ok(Read::Batch(batch, completed))
+            let stale = stale_forks_in_batch(&reader.conn, &batch, from.after, skip_fork_items)?;
+            // Older desktop windows without `TRANSCRIPT_STALE_RESET` preserve
+            // overlapping older cached pages on `river-pilot-transcript-stale`,
+            // so fall back to `Rebase` (`transcripts.reset()`) whenever an
+            // inherited fork prefix changed or lost authorization.
+            if !stale_reset && !stale.inherited.is_empty() {
+                return Ok(Read::Rebase);
+            }
+            Ok(Read::Batch(batch, stale.into_all()))
         })
         .await
         .context("joining a tail read")?
+}
+
+/// Fork thread IDs whose open desktop transcript cache must reload for one
+/// window-tail batch, split between normal fork-copy completions and
+/// inherited-prefix invalidations so older windows without
+/// `TRANSCRIPT_STALE_RESET` fall back to `DataMsg::Rebase`.
+pub(crate) struct StaleForks {
+    pub(crate) copy_completed: Vec<String>,
+    pub(crate) inherited: Vec<String>,
+}
+
+impl StaleForks {
+    pub(crate) fn into_all(mut self) -> Vec<String> {
+        let mut seen: std::collections::HashSet<String> =
+            self.copy_completed.iter().cloned().collect();
+        for id in self.inherited {
+            if seen.insert(id.clone()) {
+                self.copy_completed.push(id);
+            }
+        }
+        self.copy_completed
+    }
+}
+
+pub(crate) fn stale_forks_in_batch(
+    conn: &Connection,
+    batch: &log::Batch,
+    after: Seq,
+    skip_fork_items: bool,
+) -> Result<StaleForks> {
+    let mut copy_completed: Vec<String> = Vec::new();
+    let mut seen_copy: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if skip_fork_items && batch.through > after {
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id FROM fork_copy_log
+             WHERE through>?1 AND through<=?2 AND through<?3
+             ORDER BY through, thread_id",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![after.0, batch.through.0, i64::MAX],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let id = row?;
+            if seen_copy.insert(id.clone()) {
+                copy_completed.push(id);
+            }
+        }
+    }
+    let mut inherited: Vec<String> = Vec::new();
+    let mut seen_inherited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_inherited = |id: String| {
+        if seen_inherited.insert(id.clone()) {
+            inherited.push(id);
+        }
+    };
+    if batch.through > after {
+        let has_cleared: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_inheritance_cleared')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_cleared {
+            let mut stmt = conn.prepare_cached(
+                "SELECT thread_id FROM fork_inheritance_cleared
+                 WHERE cleared_seq>?1 AND cleared_seq<=?2
+                 ORDER BY cleared_seq, thread_id",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![after.0, batch.through.0], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                push_inherited(row?);
+            }
+        }
+    }
+    let mut seeds: Vec<String> = Vec::new();
+    let mut thread_changed: Vec<String> = Vec::new();
+    for entry in &batch.entries {
+        match entry.tbl.as_str() {
+            "threads" => {
+                seeds.push(entry.key.clone());
+                thread_changed.push(entry.key.clone());
+            }
+            "items" => {
+                if let Some(tid) = &entry.thread {
+                    seeds.push(tid.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seeds.is_empty() {
+        for dep_id in crate::fork::dependent_forks_conn(conn, seeds)? {
+            push_inherited(dep_id);
+        }
+    }
+    for tid in thread_changed {
+        if crate::fork::has_inheritance_conn(conn, &tid)? {
+            push_inherited(tid);
+        }
+    }
+    Ok(StaleForks {
+        copy_completed,
+        inherited,
+    })
 }
 
 /// The next batch of an app's tail, with `turns` rows when it holds them.
@@ -400,9 +513,11 @@ fn app_batch_for(
     Ok(batch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn take(
     line: &str,
     host: &str,
+    stale_reset: bool,
     out: &mut Outgoing,
     live: &mut Live,
     totals: &mut Totals,
@@ -459,6 +574,14 @@ fn take(
             "river-pilot-phones" | "river-pilot-notices" | crate::provider_billing::VERSION_EVENT
         ) && frame.from.is_some())
     {
+        return;
+    }
+    // Older desktop windows without `TRANSCRIPT_STALE_RESET` preserve
+    // overlapping older cached pages on `river-pilot-transcript-stale`, so
+    // translate forwarded stale notices (including remote hub invalidations)
+    // into `DataMsg::Rebase` (`transcripts.reset()`).
+    if event == crate::peers::TRANSCRIPT_STALE && !stale_reset {
+        out.push(None, encode(&Line::Msg(DataMsg::Rebase)).into());
         return;
     }
     if let Some(line) = data_line_plain(line) {
@@ -872,6 +995,7 @@ mod tests {
         take(
             frame,
             "mac",
+            true,
             &mut out,
             &mut Live::default(),
             &mut Totals::default(),
@@ -978,7 +1102,15 @@ mod tests {
         let mut peers = Encoder::default();
         for rev in 1..=3 {
             let frame = format!(r#"{{"event":"river-pilot-phones","payload":{{"rev":{rev}}}}}"#);
-            take(&frame, "mac", &mut out, &mut live, &mut totals, &mut peers);
+            take(
+                &frame,
+                "mac",
+                true,
+                &mut out,
+                &mut live,
+                &mut totals,
+                &mut peers,
+            );
         }
         // First snapshot goes immediately; rev 2 and rev 3 arrive inside SETTLE
         // and coalesce in place so only rev 3 is held.
@@ -1242,14 +1374,51 @@ mod tests {
             r#"{{"event":"{}","payload":{{"host":"remote","threads":["t2"]}},"from":"remote"}}"#,
             crate::peers::TRANSCRIPT_STALE
         );
-        take(&first, "mac", &mut out, &mut live, &mut totals, &mut peers);
-        take(&second, "mac", &mut out, &mut live, &mut totals, &mut peers);
+        take(
+            &first,
+            "mac",
+            true,
+            &mut out,
+            &mut live,
+            &mut totals,
+            &mut peers,
+        );
+        take(
+            &second,
+            "mac",
+            true,
+            &mut out,
+            &mut live,
+            &mut totals,
+            &mut peers,
+        );
         let one = out.pop().expect("first transcript-stale batch forwarded");
         let two = out
             .pop()
             .expect("second transcript-stale batch must not coalesce away");
         assert!(one.contains(r#""threads":["t1"]"#), "{one}");
         assert!(two.contains(r#""threads":["t2"]"#), "{two}");
+        assert!(out.pop().is_none());
+
+        // Older windows without `TRANSCRIPT_STALE_RESET` receive `Rebase` for
+        // forwarded `TRANSCRIPT_STALE` notices so overlapping older cached pages
+        // and earlier in-flight requests are dropped.
+        take(
+            &first,
+            "mac",
+            false,
+            &mut out,
+            &mut live,
+            &mut totals,
+            &mut peers,
+        );
+        let legacy = out
+            .pop()
+            .expect("legacy window receives Rebase on forwarded transcript-stale");
+        assert!(
+            legacy.contains(r#""msg":"rebase""#),
+            "expected DataMsg::Rebase for legacy window, got {legacy}"
+        );
         assert!(out.pop().is_none());
     }
 }

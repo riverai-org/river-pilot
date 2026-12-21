@@ -104,6 +104,8 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("commit", Replay::Unsafe),
     ("thread_diff", Replay::Safe),
     ("thread_prs", Replay::Safe),
+    ("thread_answers", Replay::Safe),
+    ("set_answer_acks", Replay::Unsafe),
     ("ui", Replay::Unsafe),
     ("create_plan", Replay::Unsafe),
     ("create_brief", Replay::Unsafe),
@@ -1371,41 +1373,56 @@ async fn execute_inner(
             }
         }
         "details" if input["view"] == "full" => {
-            let (details, captured) = {
-                let store = state.store.lock();
-                let captured = match peer_policy {
+            let run_state = state.clone();
+            let thread_id = id.to_owned();
+            let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
+            let (details, captured) = tokio::task::spawn_blocking(move || {
+                let reader = run_state.reader.lock();
+                let _snapshot = read_snapshot(&reader.conn)?;
+                let captured = match &peer_ctx {
                     Some((pa, pp)) => {
-                        Some(crate::session::peer_withheld_threads(&store, pa, pp)?.0)
+                        Some(crate::session::peer_withheld_threads(&reader, pa, pp)?.0)
                     }
                     None => None,
                 };
                 let empty = std::collections::HashSet::new();
-                let details = store.details_filtered(id, captured.as_ref().unwrap_or(&empty))?;
-                (details, captured)
-            };
+                let details =
+                    reader.details_filtered(&thread_id, captured.as_ref().unwrap_or(&empty))?;
+                Ok::<_, anyhow::Error>((details, captured))
+            })
+            .await
+            .context("Joining details read")??;
             if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
                 *slot = Some(w);
             }
             from_replica(core, id, details)
         }
         "details" => {
-            let (details, captured) = {
-                let store = state.store.lock();
-                let captured = match peer_policy {
+            let run_state = state.clone();
+            let thread_id = id.to_owned();
+            let newest = input["milestones"] == "newest";
+            let milestone = input["milestone"].as_str().map(str::to_owned);
+            let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
+            let (details, captured) = tokio::task::spawn_blocking(move || {
+                let reader = run_state.reader.lock();
+                let _snapshot = read_snapshot(&reader.conn)?;
+                let captured = match &peer_ctx {
                     Some((pa, pp)) => {
-                        Some(crate::session::peer_withheld_threads(&store, pa, pp)?.0)
+                        Some(crate::session::peer_withheld_threads(&reader, pa, pp)?.0)
                     }
                     None => None,
                 };
                 let empty = std::collections::HashSet::new();
-                let details = store.header_details_filtered(
-                    id,
-                    input["milestones"] == "newest",
-                    input["milestone"].as_str(),
+                let details = reader.header_details_filtered(
+                    &thread_id,
+                    newest,
+                    milestone.as_deref(),
                     captured.as_ref().unwrap_or(&empty),
                 )?;
-                (details, captured)
-            };
+                Ok::<_, anyhow::Error>((details, captured))
+            })
+            .await
+            .context("Joining details read")??;
             if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
                 *slot = Some(w);
             }
@@ -2443,6 +2460,20 @@ async fn execute_inner(
             }
             serde_json::to_value(reply)?
         }
+        "thread_answers" => {
+            let limit = input["limit"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(crate::thread_answers::DEFAULT_LIMIT);
+            let before_seq = input["beforeSeq"].as_i64();
+            let (reply, captured) =
+                crate::thread_answers::read(core, id, limit, before_seq, peer_policy).await?;
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
+            serde_json::to_value(reply)?
+        }
+        "set_answer_acks" => crate::thread_answers::set_acks(core, id, input).await?,
         "ui" => {
             let action: crate::action::AgentAction =
                 serde_json::from_value(input.clone()).context("invalid ui action")?;
@@ -3556,6 +3587,8 @@ async fn execute_inner(
         "worktree_defaults",
         "thread_diff",
         "thread_prs",
+        "thread_answers",
+        "set_answer_acks",
         "resolved_decisions",
         "share_providers",
         "share_list",

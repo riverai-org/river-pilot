@@ -597,6 +597,13 @@ pub struct ReplicaArgs {
     /// Continuation cursor from the previous reply's `flaggedNext`.
     #[serde(default)]
     pub flagged_after: Option<String>,
+    /// When true, the hub honors `inheritedChanged: true` on `thread` entries
+    /// (invalidating transcripts even while a selected peer fork is streaming).
+    /// Older `PEER_TAIL` hubs omit this field and receive `{"rebase": true}`
+    /// whenever an inherited fork invalidation occurs so they never retain
+    /// edited or revoked ancestor content.
+    #[serde(default)]
+    pub inherited_invalidation: bool,
 }
 
 /// What a hub's copies of this host's threads need, as entries a peer's
@@ -706,7 +713,9 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
         let mut last_id = None;
         let mut next = None;
         for id in &ids {
-            let thread = thread_entry(store, id, views.get(id), true, false)?;
+            let inherited_changed = crate::fork::has_inheritance_conn(&tx, id)?
+                || crate::fork::inheritance_cleared_after_conn(&tx, id, 0)?;
+            let thread = thread_entry(store, id, views.get(id), true, false, inherited_changed)?;
             let queue = queue_entries(store, id, false)?;
             let inbox = inbox_entry(store, id, false)?;
             let cand = entry_bytes(&thread)
@@ -888,6 +897,43 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
             }
         }
     }
+    // Propagate ancestor item/visibility changes and own-flag changes on
+    // inherited forks into live peer sync (`sync::replica`) so connected peers
+    // invalidate cached transcripts before advancing their cursors.
+    let mut inherited_stale: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !changes.is_empty() {
+        let mut extra: Vec<(i64, String)> = Vec::new();
+        for (seq, _, id, _) in &changes {
+            for dep_id in crate::fork::dependent_forks_conn(&tx, [id.clone()])? {
+                inherited_stale.insert(dep_id.clone());
+                match wanted.get_mut(&dep_id) {
+                    Some(changed) => *changed = true,
+                    None => {
+                        wanted.insert(dep_id.clone(), true);
+                        extra.push((*seq, dep_id));
+                    }
+                }
+            }
+        }
+        for (id, changed) in &mut wanted {
+            if crate::fork::has_inheritance_conn(&tx, id)?
+                || crate::fork::inheritance_cleared_after_conn(&tx, id, after)?
+            {
+                *changed = true;
+                inherited_stale.insert(id.clone());
+            }
+        }
+        if !extra.is_empty() {
+            first.extend(extra);
+            first.sort_by_key(|(seq, _)| *seq);
+        }
+    }
+    // Older `PEER_TAIL` hubs that do not advertise `inheritedInvalidation`
+    // ignore `inheritedChanged` and suppress transcript refresh while a
+    // selected fork streams; fall back to `rebase: true` so they resync cleanly.
+    if !args.inherited_invalidation && !inherited_stale.is_empty() {
+        return Ok(json!({"rebase": true}));
+    }
     let mut more = cut.is_some();
     let ids: Vec<String> = first.iter().map(|(_, id)| id.clone()).collect();
     let changed = views(store, &ids)?;
@@ -932,8 +978,14 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
     // `next_seq - 1` always advances `through > after`. Baseline `full` tables
     // carry no seq and intentionally leave this false.
     let mut committed_any = false;
-    for (seq, id) in &first {
-        while touch_idx < small_touches.len() && small_touches[touch_idx].0 < *seq {
+    let mut idx = 0usize;
+    while idx < first.len() {
+        let seq = first[idx].0;
+        let mut group_end = idx + 1;
+        while group_end < first.len() && first[group_end].0 == seq {
+            group_end += 1;
+        }
+        while touch_idx < small_touches.len() && small_touches[touch_idx].0 < seq {
             let (tseq, tbl, tid) = &small_touches[touch_idx];
             let plan = budget.plan_small_touch(tbl, tid.as_deref())?;
             if committed_any && plan.projected + extra_budget.bytes().min(extra_cap) > limit {
@@ -949,16 +1001,42 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
         if stopped_early {
             break;
         }
-        let plan = budget.plan_thread(id, changed.get(id), wanted[id])?;
-        if committed_any && plan.projected + extra_budget.bytes_without(id).min(extra_cap) > limit {
-            through = seq - 1;
-            more = true;
-            stopped_early = true;
-            break;
+        // Threads sharing `seq` (an ancestor and its expanded dependent forks)
+        // commit as one atomic group so cutting on the byte budget never stops
+        // at `seq - 1` after committing part of the group and always advances
+        // `through >= seq > after`.
+        if committed_any {
+            let mut group_projected = budget.bytes;
+            let mut group_extra = extra_budget.bytes();
+            for (_, id) in &first[idx..group_end] {
+                let plan = budget.plan_thread(
+                    id,
+                    changed.get(id),
+                    wanted[id],
+                    inherited_stale.contains(id),
+                )?;
+                group_projected += plan.projected.saturating_sub(budget.bytes);
+                group_extra = group_extra.min(extra_budget.bytes_without(id));
+            }
+            if group_projected + group_extra.min(extra_cap) > limit {
+                through = seq - 1;
+                more = true;
+                stopped_early = true;
+                break;
+            }
         }
-        budget.commit_thread(plan);
-        committed_any = true;
-        extra_budget.resolve(id);
+        for (_, id) in &first[idx..group_end] {
+            let plan = budget.plan_thread(
+                id,
+                changed.get(id),
+                wanted[id],
+                inherited_stale.contains(id),
+            )?;
+            budget.commit_thread(plan);
+            committed_any = true;
+            extra_budget.resolve(id);
+        }
+        idx = group_end;
     }
     if !stopped_early {
         while touch_idx < small_touches.len() {
@@ -1000,7 +1078,7 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
                 extra_remaining.push(id.clone());
                 continue;
             }
-            let plan = budget.plan_thread(id, views_chunk.get(id), false)?;
+            let plan = budget.plan_thread(id, views_chunk.get(id), false, false)?;
             if args.paged_extra
                 && (committed_any || !budget.added.is_empty())
                 && plan.projected + extra_budget.bytes_without(id).min(extra_cap) > limit
@@ -1039,7 +1117,7 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
                     extra_remaining.push(id.clone());
                     continue;
                 }
-                let plan = budget.plan_thread(id, views_chunk.get(id), false)?;
+                let plan = budget.plan_thread(id, views_chunk.get(id), false, false)?;
                 if args.paged_extra
                     && (committed_any || !budget.added.is_empty())
                     && plan.projected + extra_budget.bytes_without(id).min(extra_cap) > limit
@@ -1144,7 +1222,7 @@ fn emit_paged_flagged(
                 last_cursor.clone_from(id);
                 continue;
             }
-            let plan = budget.plan_thread(id, views_batch.get(id), false)?;
+            let plan = budget.plan_thread(id, views_batch.get(id), false, false)?;
             let next_overhead = if has_trailing { FLAGGED_NEXT_BYTES } else { 0 };
             if committed && plan.projected + next_overhead > limit {
                 return Ok(Some(last_cursor));
@@ -1453,6 +1531,7 @@ impl<'a> ReplicaBudget<'a> {
             Some(&view),
             false,
             self.asked.contains(id),
+            false,
         )?))
     }
 
@@ -1514,8 +1593,16 @@ impl<'a> ReplicaBudget<'a> {
         id: &str,
         view: Option<&crate::model::Thread>,
         items: bool,
+        inherited_changed: bool,
     ) -> Result<PlannedThread> {
-        let entry = thread_entry(self.store, id, view, items, self.asked.contains(id))?;
+        let entry = thread_entry(
+            self.store,
+            id,
+            view,
+            items,
+            self.asked.contains(id),
+            inherited_changed,
+        )?;
         let mut projected = self.bytes + entry_bytes(&entry);
         if let Some(existing) = self.named_threads.get(id) {
             projected -= entry_bytes(existing);
@@ -1735,6 +1822,7 @@ fn thread_entry(
     view: Option<&crate::model::Thread>,
     items: bool,
     refreshed: bool,
+    inherited_changed: bool,
 ) -> Result<Value> {
     let mut row = json!({});
     match view {
@@ -1743,6 +1831,9 @@ fn thread_entry(
             row["thread"] = json!(view);
             if items {
                 row["items"] = json!(true);
+                if inherited_changed {
+                    row["inheritedChanged"] = json!(true);
+                }
                 let max_seq: Option<i64> = store
                     .conn
                     .query_row(

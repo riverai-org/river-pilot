@@ -1030,3 +1030,140 @@ fn sweep_skips_replicas_deleted_threads_and_resolved_retired_workspaces() -> Res
     assert_eq!(urls[&retired_new], "https://github.com/o/new");
     Ok(())
 }
+
+#[test]
+fn unchanged_repo_polls_produce_zero_log_writes_while_changes_replicate() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let log_count = |store: &Store| -> Result<i64> {
+        Ok(store.conn.query_row(
+            "SELECT COUNT(*) FROM log WHERE tbl='repo_urls'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+
+    create(&mut store, "/work/stable")?;
+    create(&mut store, "/work/dead")?;
+
+    // Initial discovery writes the row once on claim and once on first resolution.
+    let mut first = store.claim_stale_repos(None)?;
+    first.sort();
+    assert_eq!(first, ["/work/dead", "/work/stable"]);
+    store.record_repo_lookups(&[
+        (
+            "/work/stable".into(),
+            Ok("https://github.com/o/stable".into()),
+        ),
+        ("/work/dead".into(), Err(anyhow::anyhow!("directory gone"))),
+    ])?;
+
+    // Age `/work/stable` past the 5-minute TTL: claiming and re-recording the
+    // exact same URL must produce zero `repo_urls` log rows.
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')) WHERE id=?1",
+        [r#"[null,"/work/stable"]"#],
+    )?;
+    let before_noop = log_count(&store)?;
+    assert_eq!(store.claim_stale_repos(None)?, ["/work/stable"]);
+    assert_eq!(
+        log_count(&store)?,
+        before_noop,
+        "claiming an already-known workspace must not write to repo_urls/log"
+    );
+    assert!(
+        store.claim_stale_repos(None)?.is_empty(),
+        "in-memory poll state must suppress immediate re-claim"
+    );
+    store.record_repo_lookups(&[(
+        "/work/stable".into(),
+        Ok("https://github.com/o/stable".into()),
+    )])?;
+    assert_eq!(
+        log_count(&store)?,
+        before_noop,
+        "recording an unchanged URL must produce zero repo_urls log rows"
+    );
+    assert!(
+        store.claim_stale_repos(None)?.is_empty(),
+        "in-memory poll state stays fresh after an unchanged lookup"
+    );
+
+    // A genuine URL change must persist and write a `log` row immediately.
+    store.record_repo_lookups(&[(
+        "/work/stable".into(),
+        Ok("https://github.com/o/renamed".into()),
+    )])?;
+    assert_eq!(
+        log_count(&store)?,
+        before_noop + 1,
+        "semantic URL change must persist and replicate immediately"
+    );
+    assert_eq!(
+        store.repo_urls()?.values().next().map(String::as_str),
+        Some("https://github.com/o/renamed")
+    );
+
+    // Failure backoff persists up to max shift (6) so restarts stay backed off,
+    // skips writes for repeated identical errors within the 320-minute window,
+    // and refreshes durable retry timing when a capped retry fails after 320m.
+    for _ in 0..5 {
+        store.record_repo_lookups(&[(
+            "/work/dead".into(),
+            Err(anyhow::anyhow!("directory gone")),
+        )])?;
+    }
+    let at_max = log_count(&store)?;
+    store.record_repo_lookups(&[("/work/dead".into(), Err(anyhow::anyhow!("directory gone")))])?;
+    assert_eq!(
+        log_count(&store)?,
+        at_max,
+        "repeated identical failure within the capped backoff window must produce zero log rows"
+    );
+
+    // After 320 minutes, the 7th identical failure refreshes durable `checkedAt`
+    // so an immediate daemon restart still respects the full 320-minute delay.
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-325 minutes')) WHERE id=?1",
+        [r#"[null,"/work/dead"]"#],
+    )?;
+    let before_seventh_claim = log_count(&store)?;
+    assert_eq!(store.claim_stale_repos(None)?, ["/work/dead"]);
+    assert_eq!(
+        log_count(&store)?,
+        before_seventh_claim,
+        "claiming a due capped failure must still produce zero log rows"
+    );
+    store.record_repo_lookups(&[("/work/dead".into(), Err(anyhow::anyhow!("directory gone")))])?;
+    assert_eq!(
+        log_count(&store)?,
+        before_seventh_claim + 1,
+        "a capped failure past 320m refreshes persisted checkedAt once"
+    );
+
+    // Simulating a restart immediately after the 7th failure must keep the full
+    // 320-minute backoff (not due immediately, not due at 319m, due at 321m).
+    crate::repo_urls::clear_poll_cache_for_host(&store.host);
+    assert!(
+        store.claim_stale_repos(None)?.is_empty(),
+        "restart immediately after 7th failure must respect the 320-minute delay"
+    );
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-319 minutes')) WHERE id=?1",
+        [r#"[null,"/work/dead"]"#],
+    )?;
+    assert!(
+        store.claim_stale_repos(None)?.is_empty(),
+        "still backed off at 319 minutes after 7th failure"
+    );
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-321 minutes')) WHERE id=?1",
+        [r#"[null,"/work/dead"]"#],
+    )?;
+    assert_eq!(
+        store.claim_stale_repos(None)?,
+        ["/work/dead"],
+        "due again once 320 minutes have elapsed after 7th failure"
+    );
+    Ok(())
+}

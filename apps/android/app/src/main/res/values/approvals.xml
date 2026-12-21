@@ -48,6 +48,11 @@
         <item quantity="one">Dismissed (%1$d)</item>
         <item quantity="other">Dismissed (%1$d)</item>
     </plurals>
+    <string name="needs_hide_snoozed">Hide snoozed</string>
+    <plurals name="needs_snoozed">
+        <item quantity="one">Snoozed (%1$d)</item>
+        <item quantity="other">Snoozed (%1$d)</item>
+    </plurals>
     <plurals name="needs_truncated">
         <item quantity="one">%1$s has %2$d item; the first %3$d are shown.</item>
         <item quantity="other">%1$s has %2$d items; the first %3$d are shown.</item>

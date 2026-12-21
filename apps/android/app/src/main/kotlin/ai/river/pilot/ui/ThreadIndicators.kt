@@ -131,8 +131,9 @@ private fun wakeTime(at: String): String =
         .getOrDefault(at)
 
 @Composable
-internal fun RiverPilotThread.badgeLabels(): String? =
+internal fun RiverPilotThread.badgeLabels(important: Boolean = false): String? =
     listOfNotNull(
+            if (important) stringResource(R.string.thread_important) else null,
             if (delegate == true) stringResource(R.string.sidebar_chief) else null,
             if (indicator?.privateThread == true) stringResource(R.string.thread_private) else null,
             if (indicator?.published == true) stringResource(R.string.thread_published) else null,
@@ -144,11 +145,21 @@ internal fun RiverPilotThread.badgeLabels(): String? =
         .ifEmpty { null }
 
 @Composable
-internal fun ThreadFlags(thread: RiverPilotThread) {
+internal fun ThreadFlags(thread: RiverPilotThread, important: Boolean = false) {
+    if (important) ImportantGlyph(Modifier.padding(end = 4.dp).size(15.dp))
     if (thread.delegate == true) ChiefGlyph(Modifier.padding(end = 5.dp).size(17.dp))
     val icon = Modifier.padding(end = 4.dp).size(15.dp)
     if (thread.indicator?.privateThread == true) ThreadIcon(lock, icon)
     if (thread.indicator?.published == true) ThreadIcon(broadcast, icon)
+}
+
+@Composable
+internal fun ImportantGlyph(modifier: Modifier) {
+    val color = RiverPilotPalette.needsYouMark
+    val glyph = remember { PathParser().parsePathString(star).toPath() }
+    Canvas(modifier) {
+        scale(size.minDimension / 16f, pivot = Offset.Zero) { drawPath(glyph, color) }
+    }
 }
 
 /** Every computer is remote from the phone. The slash distinguishes offline without colour. */
@@ -194,6 +205,8 @@ internal fun ThreadIcon(path: String, modifier: Modifier) {
     }
 }
 
+private const val star =
+    "M8 1.2l2.06 4.18 4.61.67-3.34 3.25.79 4.59L8 11.72 3.88 13.89l.79-4.59L1.33 6.05l4.61-.67Z"
 private const val lock =
     "M5 7V5a3 3 0 0 1 6 0v2h1a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 12 15H4a1.5 1.5 0 0 1-1.5-1.5v-5A1.5 1.5 0 0 1 4 7h1ZM6.5 7h3V5a1.5 1.5 0 0 0-3 0v2ZM7.4 11.58a1.15 1.15 0 1 1 1.2 0v1.52h-1.2v-1.52Z"
 private const val broadcast =

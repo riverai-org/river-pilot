@@ -19,6 +19,12 @@ use crate::{
     store::Store,
 };
 
+/// Size of `State::reader`, the shared read-only SQLite connection pool.
+/// Leaves 4 headroom connections above `warps::READER_PERMITS` (4) so
+/// interactive UI `tail` / `transcript_page` reads never stall behind
+/// concurrent `warp wait` or agent reads.
+pub(crate) const READER_POOL_SIZE: usize = 8;
+
 pub struct State {
     /// This daemon's host id (`Store::host`), fixed when the store opens:
     /// read here, not through `store`, so a lookup never queues behind a
@@ -176,7 +182,7 @@ impl State {
         end_reads_at_shutdown(&mut archive, &agent)?;
         let mut archiver = store.archive_reader()?;
         end_reads_at_shutdown(&mut archiver, &agent)?;
-        let reader = crate::store_lock::Readers::open(&store, 4)?;
+        let reader = crate::store_lock::Readers::open(&store, READER_POOL_SIZE)?;
         let accounts = crate::providers::Accounts::default();
         #[cfg(river_pilot_chatgpt_sign_in)]
         let chatgpt = Arc::new(crate::chatgpt::Session::open(&install.root)?);
@@ -924,6 +930,15 @@ pub fn start(core: &Core) {
             );
         }
     });
+    let answers_backfill = core.clone();
+    core.runtime().spawn(async move {
+        if let Err(error) = crate::thread_answers::backfill_background(&answers_backfill).await {
+            error!(
+                error = format!("{error:#}"),
+                "backfilling thread answers index"
+            );
+        }
+    });
     let online_backfill = core.clone();
     core.runtime().spawn(async move {
         if let Err(error) = backfill_online_indexes(&online_backfill).await {
@@ -1596,6 +1611,9 @@ pub struct OnlineBackfillReport {
     pub latest_items_chunks: u64,
     pub latest_items_elapsed: std::time::Duration,
     pub latest_items_max_lock_hold: std::time::Duration,
+    pub unread_items_chunks: u64,
+    pub unread_items_elapsed: std::time::Duration,
+    pub unread_items_max_lock_hold: std::time::Duration,
     pub thread_stats_chunks: u64,
     pub thread_stats_elapsed: std::time::Duration,
     pub thread_stats_max_lock_hold: std::time::Duration,
@@ -1663,7 +1681,8 @@ pub(crate) async fn repair_dirty_latest_items(
 }
 
 /// Runs one-time online backfills (`log_latest_backfill`,
-/// `thread_latest_items_backfill` + dirty repair, and `thread_stats_backfill`)
+/// `thread_latest_items_backfill` + dirty repair, `thread_unread_items_backfill`,
+/// and `thread_stats_backfill`)
 /// after the store is already serving. Heavy reads for `log` and `items` run on
 /// the read-only `state.archive` connection off `store.lock()`, and only tiny
 /// aggregated deltas commit under `store.lock_fair` with polite pauses between
@@ -1820,6 +1839,62 @@ pub async fn backfill_online_indexes(core: &Core) -> Result<OnlineBackfillReport
             elapsed_ms = report.latest_items_elapsed.as_millis(),
             max_lock_ms = report.latest_items_max_lock_hold.as_millis(),
             "completed online latest-items backfill"
+        );
+    }
+
+    // 2b. Backfill `thread_unread_items` so `mark_read` never scans `items_thread_seq`.
+    let unread_started = std::time::Instant::now();
+    while !core.state.agent.shutting_down() {
+        let worker = core.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || -> Result<Option<(bool, std::time::Duration)>> {
+                let chunk = {
+                    let archive = worker.state.archive.lock();
+                    crate::store::read_unread_items_backfill_chunk(
+                        &archive.conn,
+                        Some(items_target),
+                        ITEMS_BATCH,
+                        ITEMS_BYTE_BUDGET,
+                        READ_BUDGET,
+                    )?
+                };
+                let Some(chunk) = chunk else {
+                    return Ok(None);
+                };
+                let mut lock_hold = std::time::Duration::ZERO;
+                let done = worker.state.store.lock_fair(|store| {
+                    let held = std::time::Instant::now();
+                    let res =
+                        crate::store::apply_unread_items_backfill_chunk(&mut store.conn, &chunk);
+                    lock_hold = held.elapsed();
+                    res
+                })?;
+                Ok(Some((done, lock_hold)))
+            })
+            .await
+            .context("Joining online unread-items backfill")?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) if is_shutdown_interrupt(&error, core) => return Ok(report),
+            Err(error) => return Err(error),
+        };
+        let Some((done, lock_hold)) = outcome else {
+            break;
+        };
+        report.unread_items_chunks += 1;
+        report.unread_items_max_lock_hold = report.unread_items_max_lock_hold.max(lock_hold);
+        if done {
+            break;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    if report.unread_items_chunks > 0 && !core.state.agent.shutting_down() {
+        report.unread_items_elapsed = unread_started.elapsed();
+        info!(
+            chunks = report.unread_items_chunks,
+            elapsed_ms = report.unread_items_elapsed.as_millis(),
+            max_lock_ms = report.unread_items_max_lock_hold.as_millis(),
+            "completed online unread-items backfill"
         );
     }
 

@@ -67,6 +67,73 @@ pub fn headers(conn: &Connection, args: ItemsArgs) -> Result<Value> {
 /// host lists it: a linked host's thread, as this host holds its items.
 pub(crate) fn stored_headers(conn: &Connection, args: ItemsArgs) -> Result<Value> {
     let limit = bytes(args.limit_bytes);
+    let mut items = Vec::new();
+    let mut held = 0;
+    let mut next = None;
+    for (ancestor_id, upper, nearer_ids) in
+        crate::fork::inherited_chain_conn(conn, &args.thread_id)?
+    {
+        if upper <= args.from {
+            continue;
+        }
+        let ceiling = args.through.min(upper.saturating_sub(1));
+        if ceiling < args.from {
+            continue;
+        }
+        let nearer_json = serde_json::to_string(&nearer_ids)?;
+        let mut statement = conn.prepare_cached(
+            "SELECT seq, CASE
+                    WHEN NOT json_valid(body) THEN 'null'
+                    WHEN json_type(body,'$.tool.output')='text' THEN json_set(
+                        json_remove(body,'$.request','$.tool.output','$.text'),
+                        '$.threadId',?4,
+                        '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                        '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                            THEN 'resolved' ELSE json_extract(body,'$.state') END,
+                        '$.tool.outputBytes', length(CAST(json_extract(body,'$.tool.output') AS BLOB)))
+                    ELSE json_set(
+                        json_remove(body,'$.request'),
+                        '$.threadId',?4,
+                        '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                        '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                            THEN 'resolved' ELSE json_extract(body,'$.state') END) END
+                FROM items
+                WHERE thread_id=?1 AND seq>=?2 AND seq<=?3
+                  AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                    OR json_extract(body,'$.notification')=1)
+                  AND NOT EXISTS(
+                      SELECT 1 FROM json_each(?5) AS n
+                      JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                        AND own.id=items.id
+                        AND own.seq<json_extract(n.value,'$[1]')
+                  )
+                ORDER BY seq",
+        )?;
+        let mut rows = statement.query(params![
+            &ancestor_id,
+            args.from,
+            ceiling,
+            &args.thread_id,
+            nearer_json
+        ])?;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            if held >= limit {
+                next = Some(seq);
+                return Ok(json!({"threadId": args.thread_id, "items": items, "next": next}));
+            }
+            let body: String = row.get(1)?;
+            let item = serde_json::from_str(&body).with_context(|| {
+                format!(
+                    "decoding the inherited item at seq {seq} of thread {}",
+                    args.thread_id
+                )
+            })?;
+            let header = turns::entry(item, seq);
+            held += header.to_string().len();
+            items.push(header);
+        }
+    }
     let mut statement = conn.prepare_cached(
         "SELECT seq, CASE
                 WHEN NOT json_valid(body) THEN 'null'
@@ -77,9 +144,6 @@ pub(crate) fn stored_headers(conn: &Connection, args: ItemsArgs) -> Result<Value
             FROM items WHERE thread_id=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq",
     )?;
     let mut rows = statement.query(params![args.thread_id, args.from, args.through])?;
-    let mut items = Vec::new();
-    let mut held = 0;
-    let mut next = None;
     while let Some(row) = rows.next()? {
         let seq: i64 = row.get(0)?;
         if held >= limit {
@@ -111,7 +175,7 @@ pub fn body(conn: &Connection, args: BodyArgs) -> Result<Value> {
         Part::Text => "$.text",
         Part::Output => "$.tool.output",
     };
-    let whole: Option<Option<String>> = conn
+    let mut whole: Option<Option<String>> = conn
         .query_row(
             "SELECT iif(json_valid(body),json_extract(body,?3),NULL) FROM items
                 WHERE thread_id=?1 AND id=?2",
@@ -119,6 +183,26 @@ pub fn body(conn: &Connection, args: BodyArgs) -> Result<Value> {
             |row| row.get(0),
         )
         .optional()?;
+    if whole.is_none() {
+        for (ancestor_id, upper, _) in crate::fork::inherited_chain_conn(conn, &args.thread_id)?
+            .into_iter()
+            .rev()
+        {
+            whole = conn
+                .query_row(
+                    "SELECT iif(json_valid(body),json_extract(body,?3),NULL) FROM items
+                        WHERE thread_id=?1 AND id=?2 AND seq<?4
+                          AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                            OR json_extract(body,'$.notification')=1)",
+                    params![&ancestor_id, &args.item_id, path, upper],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if whole.is_some() {
+                break;
+            }
+        }
+    }
     let Some(whole) = whole else {
         bail!("Thread {} has no item {}", args.thread_id, args.item_id);
     };

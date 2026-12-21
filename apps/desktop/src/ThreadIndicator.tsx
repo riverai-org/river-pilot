@@ -161,6 +161,7 @@ export function ThreadIndicator({
     review,
     subthreads: waiting || undefined,
   });
+  const workingOrIdle = shape === 'arc' || shape === 'ring' || shape === 'dot';
   const arc = useThreadSpinner(shape === 'arc');
   return (
     <span
@@ -171,6 +172,32 @@ export function ThreadIndicator({
       aria-label={label}
       title={nativeTooltip ? label : undefined}
     >
+      {workingOrIdle && (
+        // Working and idle swap by visibility, so a turn starting or ending
+        // repaints the row without replacing its glyphs. Rotating a 16x16 <svg>
+        // CSS box keeps transform-origin at 50% 50% across WebKit zoom levels
+        // and promotes rotation to the GPU compositor.
+        <svg
+          ref={arc}
+          className="thread-status-glyph thread-spinner-arc"
+          data-indicator="spinner"
+          data-visible={shape === 'arc'}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          aria-hidden="true"
+        >
+          <circle
+            cx="8"
+            cy="8"
+            r="5"
+            strokeWidth="2"
+            strokeLinecap="round"
+            pathLength="100"
+            strokeDasharray="75 25"
+          />
+        </svg>
+      )}
       <svg
         viewBox="0 0 16 16"
         fill="none"
@@ -178,23 +205,8 @@ export function ThreadIndicator({
         strokeWidth="1.5"
         aria-hidden="true"
       >
-        {shape === 'arc' || shape === 'ring' || shape === 'dot' ? (
-          // Working and idle swap by visibility, so a turn starting or ending
-          // repaints the row without replacing its glyphs.
+        {workingOrIdle ? (
           <>
-            <circle
-              ref={arc}
-              className="thread-status-glyph thread-spinner-arc"
-              data-indicator="spinner"
-              data-visible={shape === 'arc'}
-              cx="8"
-              cy="8"
-              r="5"
-              strokeWidth="2"
-              strokeLinecap="round"
-              pathLength="100"
-              strokeDasharray="75 25"
-            />
             <circle
               className="thread-status-glyph"
               data-indicator="idle"

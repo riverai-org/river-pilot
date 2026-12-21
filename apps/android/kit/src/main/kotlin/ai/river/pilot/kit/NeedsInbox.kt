@@ -61,12 +61,17 @@ class InboxNeed internal constructor(val question: InboxQuestion?, val card: Nee
         }
 }
 
-class NeedsInbox private constructor(val requests: List<InboxNeed>, val dismissed: List<NeedCard>) {
+class NeedsInbox
+private constructor(
+    val requests: List<InboxNeed>,
+    val dismissed: List<NeedCard>,
+    val snoozed: List<InboxNeed> = emptyList(),
+) {
     val openCount
         get() = requests.size
 
     val isEmpty
-        get() = requests.isEmpty() && dismissed.isEmpty()
+        get() = requests.isEmpty() && snoozed.isEmpty() && dismissed.isEmpty()
 
     private val counts = requests.groupingBy { it.filter }.eachCount()
 
@@ -77,23 +82,84 @@ class NeedsInbox private constructor(val requests: List<InboxNeed>, val dismisse
 
     companion object {
         /** The shell uses the same join without parsing dates or sorting the results. */
-        fun openCount(hosts: List<HostState>, needs: Map<String, NeedsList>): Int {
+        fun openCount(
+            hosts: List<HostState>,
+            needs: Map<String, NeedsList>,
+            snoozed: SnoozedRequests = SnoozedRequests(),
+            nowMillis: Long = System.currentTimeMillis(),
+        ): Int {
             var count = 0
-            visit(hosts, needs, open = { _, _ -> count++ }, dismissed = {})
+            visit(
+                hosts,
+                needs,
+                open = { row, _ ->
+                    if (
+                        row == null ||
+                            !snoozed.isSnoozed(
+                                row.threadKey.host,
+                                row.threadKey.thread,
+                                row.item.id,
+                                nowMillis,
+                            )
+                    ) {
+                        count++
+                    }
+                },
+                dismissed = {},
+            )
             return count
         }
 
-        fun of(hosts: List<HostState>, needs: Map<String, NeedsList>): NeedsInbox {
+        fun of(
+            hosts: List<HostState>,
+            needs: Map<String, NeedsList>,
+            snoozed: SnoozedRequests = SnoozedRequests(),
+            nowMillis: Long = System.currentTimeMillis(),
+        ): NeedsInbox {
             val open = mutableListOf<InboxNeed>()
+            val snoozedRows = mutableListOf<InboxNeed>()
             val dismissed = mutableListOf<NeedCard>()
-            visit(hosts, needs, { row, card -> open.add(InboxNeed(row, card)) }, dismissed::add)
-            open.sortWith(
+            visit(
+                hosts,
+                needs,
+                { row, card ->
+                    val entry = InboxNeed(row, card)
+                    if (
+                        row != null &&
+                            snoozed.isSnoozed(
+                                row.threadKey.host,
+                                row.threadKey.thread,
+                                row.item.id,
+                                nowMillis,
+                            )
+                    ) {
+                        snoozedRows.add(entry)
+                    } else {
+                        open.add(entry)
+                    }
+                },
+                dismissed::add,
+            )
+            val comparator =
                 compareBy<InboxNeed> { it.priority }
                     .thenBy(nullsLast()) { it.time }
                     .thenBy { it.id }
+            open.sortWith(comparator)
+            snoozedRows.sortWith(
+                compareBy<InboxNeed> { row ->
+                        row.item?.let {
+                            snoozed.untilMillis(
+                                row.threadKey.host,
+                                row.threadKey.thread,
+                                it.id,
+                                nowMillis,
+                            )
+                        } ?: Long.MAX_VALUE
+                    }
+                    .then(comparator)
             )
             dismissed.sortWith(compareBy({ it.need.since }, { it.id }))
-            return NeedsInbox(open, dismissed)
+            return NeedsInbox(open, dismissed, snoozedRows)
         }
 
         private fun visit(

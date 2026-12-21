@@ -22,6 +22,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -160,5 +161,40 @@ class AppModelBackgroundFlushTest {
             "Expected background flush well before 2.5s streaming debounce, took ${elapsedMs}ms",
             elapsedMs < 1_500,
         )
+    }
+
+    @Test
+    fun foregroundingOfflinePrunesExpiredSnoozeWithoutHostUpdate() {
+        var now = 1_000_000L
+        val model =
+            AppModel(
+                app,
+                network = {},
+                routes = {
+                    object : DirectRoute {
+                        override val hasConnectDeadline = false
+
+                        override suspend fun admit(
+                            request: RelayRequest,
+                            claim: PairingClaim?,
+                            confirm: (digits: String) -> Unit,
+                        ): Admission = throw IOException("offline")
+                    }
+                },
+                timing = fastRelayTiming,
+                snoozeNowMillis = { now },
+                autoDirectPair = false,
+            )
+        models.add(model)
+        model.snoozes.snooze("host-a", "chief", "q1", untilEpochMillis = now + 3_600_000L)
+        assertTrue(model.snoozes.isSnoozed("host-a", "chief", "q1"))
+
+        // Device sleeps past the deadline while offline; no host snapshot or looper time advances.
+        model.backgrounded()
+        now += 3_600_000L + 1_000L
+        model.foregrounded()
+
+        assertFalse(model.snoozes.isSnoozed("host-a", "chief", "q1"))
+        assertTrue(model.snoozes.state.value.until.isEmpty())
     }
 }

@@ -57,6 +57,9 @@ function dragOnto(from, to, where, pill = false) {
         ? document.querySelector(`.split-pill[data-pill-thread="${window.CSS.escape(from)}"]`)
         : row(from);
       const start = source.getBoundingClientRect();
+      // WebKitGTK's mouse uses id 1. A native move between dragOnto and release
+      // must not move this synthetic drag off the highlighted row.
+      const pointerId = 2;
       const pointer = (type, y, node) =>
         node.dispatchEvent(
           new PointerEvent(type, {
@@ -64,7 +67,7 @@ function dragOnto(from, to, where, pill = false) {
             button: 0,
             clientX: start.left + 20,
             clientY: y,
-            pointerId: 1,
+            pointerId,
           }),
         );
       const aim = () => {
@@ -88,7 +91,7 @@ function dragOnto(from, to, where, pill = false) {
       }
       y = aim();
       pointer('pointermove', y, window);
-      return y;
+      return { pointerId, clientY: y };
     },
     from,
     to,
@@ -119,13 +122,11 @@ function hover(rule, selector) {
   );
 }
 
-function release(y) {
+function release(pointer) {
   return browser.execute(
-    (clientY) =>
-      window.dispatchEvent(
-        new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 1, clientY }),
-      ),
-    y,
+    (pointer) =>
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, ...pointer })),
+    pointer,
   );
 }
 

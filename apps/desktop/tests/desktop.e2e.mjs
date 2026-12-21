@@ -329,7 +329,12 @@ describe('River Pilot desktop', () => {
       await browser.waitUntil(
         () =>
           browser.execute(
-            (thread) => thread.getAnimations({ subtree: true }).length === 0,
+            (thread) =>
+              thread
+                .getAnimations({ subtree: true })
+                .filter(
+                  (animation) => animation.effect?.getComputedTiming().iterations !== Infinity,
+                ).length === 0,
             control,
           ),
         { timeout: 5000, timeoutMsg: 'Thread indicator transition did not settle' },
@@ -382,8 +387,27 @@ describe('River Pilot desktop', () => {
     assert.equal(working.label, 'Working');
     assert.equal(working.animation, 'none');
     const arc = $('.thread-select .thread-spinner-arc');
-    const offset = await arc.getAttribute('stroke-dashoffset');
-    await browser.waitUntil(async () => (await arc.getAttribute('stroke-dashoffset')) !== offset);
+    assert.equal(await arc.getAttribute('data-spinning'), 'true');
+    assert.equal(await arc.getAttribute('stroke-dashoffset'), null);
+    const arcMotion = await browser.execute(
+      (el) => {
+        const style = window.getComputedStyle(el);
+        return {
+          tagName: el.tagName.toLowerCase(),
+          animationName: style.animationName,
+          animationPlayState: style.animationPlayState,
+          transform: style.transform,
+        };
+      },
+      await arc,
+    );
+    assert.equal(arcMotion.tagName, 'svg');
+    assert.equal(arcMotion.animationName, 'spinner-turn');
+    assert.equal(arcMotion.animationPlayState, 'running');
+    await browser.waitUntil(async () => {
+      const next = await browser.execute((el) => window.getComputedStyle(el).transform, await arc);
+      return next !== arcMotion.transform;
+    });
     assert.deepEqual(working.geometry, idle.geometry);
     assert.equal(await thinking.getAttribute('open'), null, 'active reasoning starts collapsed');
     assert.ok(!(await thinking.$('.reasoning-text').isExisting()));

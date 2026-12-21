@@ -142,7 +142,8 @@ class ChatContextTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("docked-question").assertDoesNotExist()
         compose.onNodeWithTag("composer").assertTextContains(model.messageDraft(key).text)
         compose.onNodeWithTag("request-toggle-${question.id}").performClick()
-        compose.onNodeWithTag("composer").assertTextContains(pending.text)
+        compose.onNodeWithTag("answer-text-$id").assertTextContains(pending.text)
+        compose.onNodeWithTag("composer").assertTextContains(model.messageDraft(key).text)
         assertTrue(host.sends.isEmpty() && host.answers.isEmpty())
     }
 
