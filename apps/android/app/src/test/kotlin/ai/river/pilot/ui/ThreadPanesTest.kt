@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -64,8 +65,11 @@ class ThreadPanesTest : RiverPilotJourneyBase() {
         val before = list.getUnclippedBoundsInRoot().width
         divider.performTouchInput { swipe(center, center + Offset(100f, 0f)) }
         assertTrue(list.getUnclippedBoundsInRoot().width > before + 50.dp)
+        assertTrue(haptics.isEmpty())
         divider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1000f)) }
         detail.assertWidthIsEqualTo(360.dp)
+        divider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(!it(1000f)) }
+        assertEquals(listOf(HapticFeedbackType.SegmentTick), haptics)
         divider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(0f)) }
         list.assertWidthIsEqualTo(340.dp)
         divider.performSemanticsAction(SemanticsActions.RequestFocus)

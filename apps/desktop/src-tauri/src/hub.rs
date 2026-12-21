@@ -2008,35 +2008,47 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn another_build_that_is_slow_to_answer_still_ends_the_wait() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dirs = dirs(root.path());
         // Each answer takes longer than a passing look waits, so most
-        // looks find the daemon silent.
-        let listener = UnixListener::bind(&dirs.socket)?;
-        let daemon = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            while let Ok((mut stream, _)) = listener.accept().await {
-                connections.spawn(async move {
-                    tokio::time::sleep(Asked::LOOK * 3).await;
-                    let answer = format!("{}\n", json!({"version": "daemon old"}));
-                    stream.write_all(answer.as_bytes()).await.ok();
-                });
-            }
-        });
-        for _ in 0..5 {
+        // looks find the daemon silent. Varying the delay deterministically
+        // exercises both a silent deadline look (finished by `patience`)
+        // and an answer landing strictly inside the deadline look (47 ms
+        // replies at 104 ms during the 87..107 ms look).
+        for delay in [
+            Asked::LOOK * 2,
+            Asked::LOOK * 5 / 2 - Duration::from_millis(3),
+            Asked::LOOK * 3,
+            Asked::LOOK * 4,
+        ] {
+            let root = tempfile::tempdir()?;
+            let dirs = dirs(root.path());
+            let listener = UnixListener::bind(&dirs.socket)?;
+            let daemon = tokio::spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    connections.spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let answer = format!("{}\n", json!({"version": "daemon old"}));
+                        stream.write_all(answer.as_bytes()).await.ok();
+                    });
+                }
+            });
             let mut start = Start::new(TIMEOUT);
             let error = finish(&mut start, &dirs).await?.unwrap_err();
-            assert!(!start.starting);
-            assert!(format!("{error:#}").contains("daemon old"), "{error:#}");
+            assert!(!start.starting, "{delay:?}");
+            assert!(
+                format!("{error:#}").contains("daemon old"),
+                "{delay:?}: {error:#}"
+            );
             assert!(
                 start.began.elapsed() < TIMEOUT * 3,
-                "{:?}",
+                "{delay:?}: {:?}",
                 start.began.elapsed()
             );
+            daemon.abort();
+            let _ = daemon.await;
         }
-        daemon.abort();
         Ok(())
     }
 

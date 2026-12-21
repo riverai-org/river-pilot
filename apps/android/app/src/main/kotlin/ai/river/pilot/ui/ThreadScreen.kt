@@ -76,7 +76,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.ui.focus.FocusRequester
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -84,8 +83,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -115,10 +112,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -445,13 +443,17 @@ fun ThreadScreen(
     }
 }
 
+// The visible controls sit inside adjacent 48 dp tap targets. Each joined edge
+// contributes half the seam, so there is no dead space between the actions.
+internal val headerControlSize = 44.dp
+internal val headerInset = (RiverPilotMetrics.touchTarget - headerControlSize) / 2
+internal val headerMargin = 16.dp - headerInset
+
 internal enum class HeaderSlot(val shape: Shape) {
     Single(CircleShape),
-    Start(RoundedCornerShape(RiverPilotMetrics.touchTarget / 2, 8.dp, 8.dp, RiverPilotMetrics.touchTarget / 2)),
-    End(RoundedCornerShape(8.dp, RiverPilotMetrics.touchTarget / 2, RiverPilotMetrics.touchTarget / 2, 8.dp)),
+    Start(RoundedCornerShape(headerControlSize / 2, 8.dp, 8.dp, headerControlSize / 2)),
+    End(RoundedCornerShape(8.dp, headerControlSize / 2, headerControlSize / 2, 8.dp)),
 }
-
-internal val headerButtonGap = 2.dp
 
 @Composable
 internal fun HeaderButton(
@@ -466,18 +468,18 @@ internal fun HeaderButton(
     val pressed by interactions.collectIsPressedAsState()
     val focused by interactions.collectIsFocusedAsState()
     val scale by animateFloatAsState(if (pressed && enabled) 1.08f else 1f, label = "headerPress")
-    val dark = RiverPilotPalette.tabHeader.luminance() < 0.5f
-    val fill = when {
-        !dark -> androidx.compose.ui.graphics.Color.White
-        RiverPilotPalette.tabHeader == RiverPilotPalette.inset -> RiverPilotPalette.card
-        else -> RiverPilotPalette.inset
-    }
     Box(
         modifier.size(RiverPilotMetrics.touchTarget)
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .background(if (focused) RiverPilotPalette.colors.selected else fill, slot.shape)
             .clickable(interactionSource = interactions, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
-            .testTag(tag),
+            .testTag(tag)
+            .padding(
+                start = if (slot == HeaderSlot.End) 1.dp else headerInset,
+                end = if (slot == HeaderSlot.Start) 1.dp else headerInset,
+                top = headerInset,
+                bottom = headerInset,
+            )
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .background(if (focused) RiverPilotPalette.colors.selected else RiverPilotPalette.headerControl, slot.shape),
         contentAlignment = Alignment.Center,
     ) { content() }
 }
@@ -497,10 +499,10 @@ internal fun ConversationScaffold(
         topBar = {
             BoxWithConstraints(Modifier.fillMaxWidth().windowInsetsPadding(TopAppBarDefaults.windowInsets)) {
                 val stack = reconnecting && maxWidth < 360.dp * LocalDensity.current.fontScale
-                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = headerMargin)) {
                     Row(Modifier.heightIn(min = 64.dp).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         HeaderButton("back", HeaderSlot.Single, onBack) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back))
+                            Icon(painterResource(R.drawable.ic_header_back), stringResource(R.string.inbox_back))
                         }
                         Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
                             if (!stack) title()
@@ -539,9 +541,8 @@ internal fun ConversationMenu(
     extraActions: @Composable (dismiss: () -> Unit) -> Unit,
 ) {
     HeaderButton("find-in-thread", HeaderSlot.Start, onFind) {
-        Icon(Icons.Filled.Search, stringResource(R.string.find_in_thread))
+        Icon(painterResource(R.drawable.ic_header_search), stringResource(R.string.find_in_thread))
     }
-    Spacer(Modifier.size(headerButtonGap))
     var menu by rememberSaveable(key.host, key.thread) { mutableStateOf(initialMenu) }
     Box {
         HeaderButton(
@@ -551,7 +552,7 @@ internal fun ConversationMenu(
             if (changingReadState) {
                 val label = stringResource(R.string.conversation_updating_read_status)
                 CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
-            } else Icon(Icons.Filled.MoreVert, stringResource(R.string.conversation_options))
+            } else Icon(painterResource(R.drawable.ic_more_horiz), stringResource(R.string.conversation_options), Modifier.rotate(90f))
         }
         ThreadPopup(menu, notifications, { menu = it }) { choice ->
             HistoryMenu(navigation, host.snapshot?.capabilities?.documents == true) { menu = null }
@@ -1733,7 +1734,7 @@ private fun TranscriptWorkRow(
         if (!expanded && !list.canScrollForward && !list.isScrollInProgress) scroll.follow.value = true
         collapsed = false
     }
-    val toggle: () -> Unit = {
+    val toggle = foldClick(expanded) {
         collapsed = expanded
         expanded = !expanded
         if (expanded) scroll.follow.value = false

@@ -33,7 +33,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -109,6 +108,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -126,8 +126,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 
-private val rootControlSize = 34.dp
-private val rootControlInset = (RiverPilotMetrics.touchTarget - rootControlSize) / 2
+private val rootControlSize = 38.dp
+private val rootControlInset = (headerControlSize - rootControlSize) / 2
 private val bodyRadius = 28.dp
 
 @Composable
@@ -305,8 +305,7 @@ private fun ColumnScope.PairedShell(model: AppModel) {
             model.closeAddComputer()
             model.showSettings = false
         }
-        PilotSheet(done, dismissOnBack = false) {
-            BackHandler(onBack = done)
+        PilotSheet(done, dismissOnBack = false, containerColor = RiverPilotPalette.page) {
             SettingsScreen(model, onDone = done)
         }
     } else if (model.showAddComputer) {
@@ -460,7 +459,6 @@ private fun RootTabsShell(
                 val shortcut = chief?.takeIf { placement == Placement.Active }
                 if (shortcut != null) {
                     ChiefButton(shortcut.thread.unread, joined = true) { model.selectThread(shortcut.key) }
-                    Spacer(Modifier.width(headerButtonGap))
                 }
                 Box {
                     SidebarOptions(model, shortcut != null, placement, onPlacement, onQuestions) {
@@ -520,7 +518,7 @@ internal fun RootTabsFrame(
             Box(
                 Modifier.fillMaxWidth().background(pageColor).windowInsetsPadding(TopAppBarDefaults.windowInsets)
                     .heightIn(min = 64.dp)
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = headerMargin),
                 contentAlignment = Alignment.Center,
             ) {
                 val stacked = tab != AppTab.Threads && density.fontScale >= 1.4f
@@ -1034,20 +1032,23 @@ internal fun ConnectionStatusButton(
             return
         }
         Surface(
-            onClick = if (offline) onOffline else onSettings,
-            modifier = target.height(RiverPilotMetrics.touchTarget),
+            modifier = target.height(RiverPilotMetrics.touchTarget)
+                .clip(CircleShape)
+                .clickable(role = Role.Button, onClick = if (offline) onOffline else onSettings)
+                .padding(headerInset),
             shape = CircleShape,
-            color = RiverPilotPalette.card,
-            border = BorderStroke(0.5.dp, RiverPilotPalette.border),
+            color = RiverPilotPalette.headerControl,
         ) {
             Row(
                 Modifier.padding(start = rootControlInset, end = if (compact) rootControlInset else 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(Modifier.size(rootControlSize).background(RiverPilotPalette.ink, CircleShape), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(R.drawable.ic_river_pilot_mark), null, Modifier.size(18.dp), tint = RiverPilotPalette.page)
-                    Spacer(Modifier.align(Alignment.BottomEnd).offset(x = 1.dp, y = 1.dp)
-                        .size(13.dp).background(RiverPilotPalette.card, CircleShape).padding(2.dp).background(dot, CircleShape))
+                    Icon(painterResource(R.drawable.ic_river_pilot_mark), null, Modifier.size(22.dp), tint = RiverPilotPalette.page)
+                    // Keep the status ring inside the curved edge of the icon-only pill.
+                    val dotOffset = if (compact) (-2).dp else 1.dp
+                    Spacer(Modifier.align(Alignment.BottomEnd).offset(x = dotOffset, y = dotOffset)
+                        .size(13.dp).background(RiverPilotPalette.headerControl, CircleShape).padding(2.dp).background(dot, CircleShape))
                 }
                 if (!compact) {
                     Spacer(Modifier.width(8.dp))

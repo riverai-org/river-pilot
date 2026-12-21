@@ -111,6 +111,11 @@ class ConnectDirectlyTest {
         models.clear()
     }
 
+    private fun openComputers(model: AppModel) {
+        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        compose.onNodeWithTag("settings-computers").performClick()
+    }
+
     private fun track(model: AppModel): AppModel = model.also { models.add(it) }
 
     private fun settled(check: () -> Boolean) =
@@ -302,7 +307,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
 
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
         compose.runOnIdle { model.chooseOrderingHost(peerId) }
@@ -407,7 +412,7 @@ class ConnectDirectlyTest {
             )
         compose.runOnUiThread { model.store.start() }
         settled { model.store.hosts.value.count { it.hasCurrentSnapshot } == 2 }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         fun request(): Long {
             var id: Long? = null
             settled {
@@ -513,7 +518,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
 
         settled { model.store.hosts.value.count { it.online && it.snapshot != null } == 4 }
         compose.waitForIdle()
@@ -571,7 +576,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
 
         // (a) reply.host != targetHostId rejected before dialing.
@@ -676,7 +681,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
 
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
@@ -744,7 +749,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
 
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
@@ -837,7 +842,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
 
         // (a) RPC error (e.g. phones off / revoked) shows inline error, never store.error, zero
@@ -919,7 +924,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
 
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
@@ -985,7 +990,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
 
         // First trigger a direct-pair error on peerId.
@@ -1096,7 +1101,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
         val firstHub = synchronized(hubConnections) { hubConnections.single() }
 
@@ -2669,7 +2674,7 @@ class ConnectDirectlyTest {
                 )
             )
         compose.runOnUiThread { model1.store.start() }
-        compose.setContent { RiverPilotTheme { SettingsScreen(model1, onDone = {}) } }
+        openComputers(model1)
         settled {
             rpcStartedA1.isCompleted &&
                 model1.directPairingHost == vmA &&

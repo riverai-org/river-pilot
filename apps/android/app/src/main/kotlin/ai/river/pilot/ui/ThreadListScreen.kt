@@ -101,7 +101,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -277,7 +276,7 @@ internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) ->
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             if (state is SyncBannerState.SyncError && onRetry != null) {
-                TextButton(onClick = { onRetry(state.hostId) }, modifier = Modifier.testTag("sync-banner-retry")) {
+                TextButton(onClick = hapticClick { onRetry(state.hostId) }, modifier = Modifier.testTag("sync-banner-retry")) {
                     Text("Retry")
                 }
             }
@@ -289,7 +288,7 @@ internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) ->
 internal fun PlacementHeading(label: Int, onShowActive: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(label), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-        TextButton(onClick = onShowActive, modifier = Modifier.testTag("show-active")) { Text(stringResource(R.string.sidebar_show_active)) }
+        TextButton(onClick = hapticClick(action = onShowActive), modifier = Modifier.testTag("show-active")) { Text(stringResource(R.string.sidebar_show_active)) }
     }
 }
 
@@ -408,7 +407,7 @@ fun ThreadListScreen(
             val drafts by model.recoveredDrafts.collectAsStateWithLifecycle()
             if (drafts.isNotEmpty()) {
                 TextButton(
-                    onClick = { model.showSettings = true },
+                    onClick = { model.settingsEntry = SettingsPage.Drafts },
                     modifier = Modifier.padding(horizontal = listInset).testTag("open-saved-drafts"),
                 ) { Text(stringResource(R.string.draft_saved_drafts)) }
             }
@@ -542,11 +541,11 @@ internal fun ThreadListContent(
                             Unavailable(stringResource(R.string.threads_connecting), Modifier.testTag("threads-loading"))
                         is ThreadListEmptyState.Unavailable ->
                             Unavailable("Threads unavailable", Modifier.testTag("threads-unavailable"), "Try loading this sidebar again.") {
-                                Button(onClick = { onRefresh(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
+                                Button(onClick = hapticClick { onRefresh(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
                             }
                         is ThreadListEmptyState.Offline ->
                             Unavailable(stringResource(if (shownHosts.size > 1) R.string.threads_offline_many else R.string.threads_offline), Modifier.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail)) {
-                                Button(onClick = { onReconnect(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
+                                Button(onClick = hapticClick { onReconnect(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
                             }
                         ThreadListEmptyState.Empty ->
                             if (placement == Placement.Backlog) {
@@ -627,10 +626,10 @@ internal fun ThreadListContent(
                                 owners[row.hostId]?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0
                             },
                             canArrange = available && capabilities?.warpEdits == true,
-                            onStart = if (canStart) ({ onStart(section.hostId, section.warpId) }) else null,
-                            onRename = if (ownsWarp) ({ onArrange(section.hostId, section.warpId) }) else null,
+                            onStart = if (canStart) hapticClick { onStart(section.hostId, section.warpId) } else null,
+                            onRename = if (ownsWarp) hapticClick(HapticFeedbackType.SegmentTick) { onArrange(section.hostId, section.warpId) } else null,
                             initialMenu = initialWarpMenu == section.warpId,
-                            arrange = { onArrange(section.hostId, null) },
+                            arrange = hapticClick(HapticFeedbackType.SegmentTick) { onArrange(section.hostId, null) },
                         )
                     }
                     val memberContent: @Composable (ThreadTriage.Member) -> Unit = { member ->
@@ -746,7 +745,7 @@ private fun QuietThreadsButton(id: String, count: Int, expanded: Boolean, toggle
     val titleInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
     Row(
         Modifier.fillMaxWidth().testTag("fold-quiet-$id")
-            .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = toggle)
+            .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = foldClick(expanded, toggle))
             .heightIn(min = RiverPilotMetrics.touchTarget).padding(start = titleInset, end = listInset),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -964,7 +963,6 @@ internal fun ProjectHeader(
     val arrangeLabel = stringResource(R.string.thread_warp_arrange)
     val startLabel = "New thread in ${section.title}"
     val hasMenu = canArrange || onStart != null
-    val haptics = LocalHapticFeedback.current
     var menu by remember(section.id, section.hostId, hasMenu) { mutableStateOf(initialMenu && hasMenu) }
     var anchor by remember(section.id, section.hostId) { mutableStateOf<HoldOverlayAnchor?>(null) }
     Box(Modifier.fillMaxWidth()) {
@@ -994,14 +992,9 @@ internal fun ProjectHeader(
                         interactionSource = null, indication = null,
                         role = Role.Button,
                         onClickLabel = if (collapsed) "Expand warp" else "Collapse warp",
-                        onClick = onToggle,
+                        onClick = foldClick(expanded = !collapsed, toggle = onToggle),
                         onLongClickLabel = if (hasMenu) stringResource(R.string.thread_warp_options, section.title) else null,
-                        onLongClick =
-                            if (hasMenu) ({
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                menu = true
-                            })
-                            else null,
+                        onLongClick = if (hasMenu) ({ menu = true }) else null,
                     ),
         )
         if (hasMenu) {
@@ -1300,7 +1293,6 @@ internal fun ThreadRowView(
     onToggleImportant: (() -> Unit)? = null,
 ) {
     val thread = row.thread
-    val haptics = LocalHapticFeedback.current
     var menu by remember(row.key) { mutableStateOf(ThreadMenuPage.Actions.takeIf { initialMenu }) }
     var anchor by remember(row.key) { mutableStateOf<HoldOverlayAnchor?>(null) }
     fun choose(action: () -> Unit) {
@@ -1354,11 +1346,10 @@ internal fun ThreadRowView(
                 .combinedClickable(
                     interactionSource = null, indication = null,
                     role = Role.Button,
-                    onClick = onOpen,
+                    onClick = hapticClick(action = onOpen),
                     onLongClickLabel = "Thread actions",
                     onLongClick =
                         if (online || onPeek != null || onNotifications != null || onToggleImportant != null) ({
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             menu = ThreadMenuPage.Actions
                         })
                         else null,

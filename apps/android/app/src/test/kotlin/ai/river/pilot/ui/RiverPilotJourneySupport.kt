@@ -23,7 +23,10 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -62,6 +65,14 @@ abstract class RiverPilotJourneyBase {
     @get:Rule val compose = createComposeRule()
     protected lateinit var host: MobileFixtureHost
     protected val fontScale = mutableFloatStateOf(1f)
+
+    protected val haptics = mutableListOf<HapticFeedbackType>()
+    private val feedback =
+        object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                haptics.add(hapticFeedbackType)
+            }
+        }
 
     protected var surfaceLuminance = 1f
 
@@ -103,6 +114,7 @@ abstract class RiverPilotJourneyBase {
             val density = LocalDensity.current.density
             CompositionLocalProvider(
                 LocalDensity provides Density(density, fontScale.floatValue),
+                LocalHapticFeedback provides feedback,
                 LocalLifecycleOwner provides (owner ?: LocalLifecycleOwner.current),
             ) {
                 RiverPilotTheme {

@@ -193,7 +193,7 @@ internal fun ChiefButton(unread: Boolean, joined: Boolean = false, onClick: () -
     HeaderButton(
         "chief-card",
         if (joined) HeaderSlot.Start else HeaderSlot.Single,
-        onClick,
+        hapticClick(action = onClick),
         modifier =
             Modifier.semantics {
                 contentDescription = label

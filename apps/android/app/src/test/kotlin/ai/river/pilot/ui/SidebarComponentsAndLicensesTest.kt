@@ -379,6 +379,7 @@ class SidebarComponentsAndLicensesTest {
             // Open Settings and turn Fold idle threads OFF.
             compose.runOnUiThread { model.showSettings = true }
             compose.waitForIdle()
+            compose.onNodeWithTag("settings-threads").performScrollTo().performClick()
             compose
                 .onNodeWithTag("fold-idle-threads")
                 .performScrollTo()

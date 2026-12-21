@@ -29,6 +29,34 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 
 @Composable
+internal fun notificationSummary(model: AppModel): String {
+    val alerts = model.alerts
+    if (!alerts.enabled) return stringResource(R.string.settings_notifications_off)
+    var allowed by remember(alerts) { mutableStateOf(alerts.allowed()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { allowed = alerts.allowed() }
+    return notificationSummary(alerts.active, allowed, alerts.needsYou, alerts.finishedReplies)
+}
+
+@Composable
+internal fun notificationSummary(
+    active: Boolean,
+    allowed: Boolean,
+    needsYou: Boolean,
+    replies: Boolean,
+): String {
+    return stringResource(
+        when {
+            !active -> R.string.settings_notifications_off
+            !allowed -> R.string.settings_notifications_blocked
+            !needsYou && !replies -> R.string.settings_notifications_overrides
+            needsYou && !replies -> R.string.thread_alerts_needs_you
+            replies && !needsYou -> R.string.thread_alerts_finished_replies
+            else -> R.string.settings_notifications_on
+        }
+    )
+}
+
+@Composable
 internal fun ThreadNotificationSettings(model: AppModel) {
     val context = LocalContext.current
     val alerts = model.alerts

@@ -180,10 +180,24 @@ the conversation. On a separating fold, the divider follows the hinge if both
 panes fit. Narrower windows show one screen at a time. Choosing another row
 keeps the previous draft.
 
-In Settings, preview the palette and text size. Text size scales relative to
-Android’s system setting. **Pure black** affects dark mode only. Check the
-**Waiting to send** count before clearing saved conversations. Clearing the
-local cache keeps queued messages and paired computers.
+In **Settings → Appearance**, preview the palette and text size. Text size
+scales relative to Android’s system setting. **Pure black** affects dark mode
+only.
+
+## Settings
+
+- **Computers** shows the current computer. Tap its name to switch computers,
+  reconnect or forget a pairing. **Usage** opens the selected paired computer’s
+  account limits when supported. **Add a computer** starts pairing.
+- **Preferences** groups notification, appearance and thread controls.
+  **Saved drafts** appears when there are drafts to recover or a scan to retry.
+- **App** contains **Storage & diagnostics** and **About River Pilot**. Check the
+  **Waiting to send** count before clearing saved conversations. Clearing the
+  local cache keeps queued messages and paired computers. Copy the diagnostics
+  report or reconnect here. Open **Connection details** for each computer’s
+  address, connection path, encryption and last failure.
+
+Use the back arrow or Android Back to return to the previous screen.
 
 Use the [iOS type roles and layout metrics](../ios/RiverPilot/Views/Theme.swift) as
 the reference for new screens. The [Android theme](app/src/main/kotlin/ai/river/pilot/ui/Common.kt)
@@ -198,7 +212,7 @@ On the phone, download
 Open the file and allow your browser to install apps when Android asks.
 
 Once installed, signed release builds check `river-pilot-android/latest`
-automatically in the background (and on demand under **Settings → Updates**).
+automatically in the background (and on demand under **Settings → About River Pilot → Updates**).
 When a newer release is available, the app shows an update banner, downloads
 the APK into private cache, verifies its SHA-256 against `SHA256SUMS` and its
 signing certificate against the installed build, and hands it to Android's
@@ -296,13 +310,13 @@ included, and can be dispatched by hand; `SHA256SUMS` and the notes stay on
 the numbered release.
 
 The version code is the workflow's run number, so each release installs over the
-one before. It is also the version the app shows in **Settings → Advanced → Build** and
+one before. It is also the version the app shows in **Settings → About River Pilot → Version** and
 Android shows in the app's info; a build from a checkout shows `dev`. A failed run can be run again: it keeps an APK it already published
 and finishes the rest. Rerunning an older run publishes its release but does not
 move `river-pilot-android/latest` back.
 
 A release build carries `THIRD-PARTY-NOTICES.txt` as an asset, and
-**Settings → Third-party licenses** shows it; a debug build carries none, and
+**Settings → About River Pilot → Third-party licenses** shows it; a debug build carries none, and
 says so. The Gradle task `thirdPartyNotices` lists the libraries of the release
 runtime classpath with their jars and POMs, and
 `../../scripts/third-party-notices.py --app android` writes the file from them
@@ -490,7 +504,7 @@ certificate are refused.
 
 ## Differences from iOS
 
-- **Local notifications.** Turn on **Thread notifications** in Settings to hear
+- **Local notifications.** Turn on alerts in **Settings → Notifications** to hear
   about new requests and finished replies while the app is in the background.
   Choose either category independently. In a thread’s menu, **Mute** silences
   both and **Always notify** also covers turns that end without a reply. Neither
@@ -550,7 +564,7 @@ certificate are refused.
   running is left to finish.
 - **Why River Pilot is unreachable.** The message names the step that failed: the
   name did not resolve, there is no route, or River Pilot did not answer in time.
-  Settings → Advanced keeps the last failure and when it happened. The thread
+  **Storage & diagnostics → Connection details** shows when it failed. The thread
   shows whether messages are reconnecting, loading, or up to date.
 - **Pairing codes are scanned in the app.** Android's camera apps do not open
   `river-pilot://` links reliably, so the app scans the code itself with ZXing

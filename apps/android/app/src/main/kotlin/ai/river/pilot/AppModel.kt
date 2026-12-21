@@ -53,6 +53,7 @@ import ai.river.pilot.kit.displayPairingName
 import ai.river.pilot.kit.endpointAfter
 import ai.river.pilot.kit.sameRiverPilotAs
 import ai.river.pilot.kit.unpairOnce
+import ai.river.pilot.ui.SettingsPage
 import ai.river.pilot.ui.trimPictureCache
 import android.app.Application
 import android.content.Context
@@ -471,7 +472,10 @@ class AppModel(
     }
 
     /** Settings covers every other screen, so opening a thread closes it. */
-    var showSettings by mutableStateOf(false)
+    internal var settingsEntry by mutableStateOf<SettingsPage?>(null)
+    var showSettings: Boolean
+        get() = settingsEntry != null
+        set(value) { settingsEntry = if (value) SettingsPage.Overview else null }
     /** Whether the Add a computer pairing screen is shown (from Settings or an unpaired thread). */
     var showAddComputer by mutableStateOf(false)
         private set
@@ -712,7 +716,7 @@ class AppModel(
         }
     }
 
-    /** Live Iroh endpoint diagnostics for one paired computer, for Advanced Settings. */
+    /** Live Iroh endpoint diagnostics for one paired computer in Storage & diagnostics. */
     fun endpointDiagnostics(hostId: String): IrohDiagnostics? {
         val ep = pairingFor(hostId)?.iroh?.endpointId ?: return null
         return iroh.diagnostics(ep)
@@ -1414,6 +1418,7 @@ class AppModel(
     internal fun saveNavigation() = Bundle().apply {
         putString("tab", selectedTab.name)
         putBoolean("settings", showSettings)
+        settingsEntry?.let { putString("settingsEntry", it.name) }
         putBoolean("addComputer", showAddComputer)
         pairingTarget?.let { target ->
             putString("pairingTargetHostId", target.hostId)
@@ -1477,7 +1482,9 @@ class AppModel(
             }
         }
         selectedTab = AppTab.entries.firstOrNull { it.name == state.getString("tab") } ?: AppTab.Threads
-        showSettings = state.getBoolean("settings")
+        settingsEntry = if (state.getBoolean("settings")) {
+            SettingsPage.entries.firstOrNull { it.name == state.getString("settingsEntry") } ?: SettingsPage.Overview
+        } else null
         showAddComputer = state.getBoolean("addComputer")
         pairingTarget =
             if (showAddComputer) {

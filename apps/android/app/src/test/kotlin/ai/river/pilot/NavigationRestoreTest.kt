@@ -1,6 +1,7 @@
 package ai.river.pilot
 
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.ui.SettingsPage
 import android.app.Application
 import android.os.Parcel
 import kotlinx.coroutines.runBlocking
@@ -29,6 +30,23 @@ class NavigationRestoreTest {
             assertEquals(null, model.currentRoute)
             model.select(AppTab.Docs)
             assertEquals(AppRoute.Plan("two", "plan"), model.currentRoute)
+        } finally {
+            runBlocking { model.close() }
+        }
+    }
+
+    @Test
+    fun settingsRestoresTheDraftsShortcutAndAcceptsOlderOverviewState() {
+        val model = AppModel(RuntimeEnvironment.getApplication())
+        try {
+            model.settingsEntry = SettingsPage.Drafts
+            val state = model.saveNavigation()
+            model.showSettings = false
+            model.restoreNavigation(state)
+            assertEquals(SettingsPage.Drafts, model.settingsEntry)
+            state.remove("settingsEntry")
+            model.restoreNavigation(state)
+            assertEquals(SettingsPage.Overview, model.settingsEntry)
         } finally {
             runBlocking { model.close() }
         }

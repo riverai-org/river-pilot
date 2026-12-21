@@ -52,7 +52,7 @@ internal enum class HostActionStyle {
 /**
  * A button for one call to the host. It reads `pending` while the call is on its way, and
  * "Retry …" after a call the host refused or that did not reach it; the reason is in
- * Settings → Advanced.
+ * Settings → Storage & diagnostics → Connection details.
  */
 @Composable
 internal fun HostActionButton(

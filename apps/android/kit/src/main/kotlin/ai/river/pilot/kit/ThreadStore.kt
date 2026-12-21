@@ -64,6 +64,8 @@ data class HostState(
     val savedOrder: List<SidebarPosition>? = null,
     /** A reconnect hasn't confirmed this computer's cached rows on the new route yet. */
     internal val reconnecting: Boolean = false,
+    /** Time of the last successful live snapshot, never a cached or relayed offline copy. */
+    val lastLiveSyncMillis: Long? = null,
 ) {
     val hasSidebarOrder: Boolean get() = savedOrder?.isNotEmpty() ?: !snapshot?.sidebarThreads.isNullOrEmpty()
 
@@ -1470,6 +1472,7 @@ class ThreadStore(
                 repoUrls = live?.repoUrls ?: snapshot.repoUrls.orEmpty(),
                 error = null,
                 syncGeneration = host.syncGeneration + 1,
+                lastLiveSyncMillis = if (live != null) now() else host.lastLiveSyncMillis,
                 syncing = false,
                 online = live != null,
                 hubCopy = live == null,

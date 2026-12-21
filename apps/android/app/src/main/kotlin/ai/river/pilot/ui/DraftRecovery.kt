@@ -77,12 +77,14 @@ internal fun DraftRecoveryContent(
 ) {
     var selected by rememberSaveable { mutableStateOf(initialSelection) }
     Column {
-        Text(
-            stringResource(
-                if (visible == null) R.string.draft_saved_drafts else R.string.draft_saved_edits
-            ),
-            style = MaterialTheme.typography.titleSmall,
-        )
+        if (thread != null) {
+            Text(
+                stringResource(
+                    if (visible == null) R.string.draft_saved_drafts else R.string.draft_saved_edits
+                ),
+                style = MaterialTheme.typography.titleSmall,
+            )
+        }
         for (record in rows) {
             val type =
                 stringResource(

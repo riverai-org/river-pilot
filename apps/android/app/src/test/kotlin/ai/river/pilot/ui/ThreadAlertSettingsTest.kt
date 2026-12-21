@@ -68,6 +68,7 @@ class ThreadAlertSettingsTest : RiverPilotJourneyBase() {
         resume()
         connect(owner = owner)
         compose.onNodeWithTag("settings").performClick()
+        compose.onNodeWithTag("settings-notifications").performScrollTo().performClick()
         val master = compose.onNodeWithTag("thread-alerts")
         val blocked = app.getString(R.string.settings_alerts_not_allowed)
         val fix = compose.onNodeWithText(app.getString(R.string.thread_alerts_blocked))
@@ -92,11 +93,34 @@ class ThreadAlertSettingsTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun overviewDistinguishesNoCategoriesFromThreadOverrides() {
+        val app = RuntimeEnvironment.getApplication() as Application
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        connect()
+        val key = open(host.runningThread)
+        compose.runOnIdle {
+            model.back()
+            model.alerts.choose(true)
+            model.alerts.categories(false, false)
+            model.showSettings = true
+        }
+        val summary = compose.onNodeWithTag("settings-notifications")
+        summary.assertTextContains(app.getString(R.string.settings_notifications_off))
+        backOnTheSheet()
+        compose.runOnIdle {
+            model.alerts.choose(key, ThreadAlertChoice.Always)
+            model.showSettings = true
+        }
+        summary.assertTextContains(app.getString(R.string.settings_notifications_overrides))
+    }
+
+    @Test
     fun defaultsCanBeChangedIndependentlyAndSurviveTurningOffTheMaster() {
         shadowOf(RuntimeEnvironment.getApplication() as Application)
             .grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         connect()
         compose.runOnIdle { model.showSettings = true }
+        compose.onNodeWithTag("settings-notifications").performScrollTo().performClick()
         val master = compose.onNodeWithTag("thread-alerts")
         val needs = compose.onNodeWithTag("notify-needs-you")
         val replies = compose.onNodeWithTag("notify-replies")

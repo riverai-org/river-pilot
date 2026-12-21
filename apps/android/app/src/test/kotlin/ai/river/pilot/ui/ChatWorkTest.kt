@@ -7,6 +7,7 @@ import ai.river.pilot.kit.ToolCall
 import android.app.Application
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -159,7 +160,11 @@ class ChatWorkTest : RiverPilotJourneyBase() {
         }
         host.publishItem(key.thread, "end", "assistant", "Done", 105)
         waitFor("assistant-end")
-        compose.onNodeWithTag("work-trace").performClick()
+        val work = compose.onNodeWithTag("work-trace")
+        work.performClick()
+        work.performClick()
+        assertEquals(listOf(HapticFeedbackType.ToggleOn, HapticFeedbackType.ToggleOff), haptics)
+        work.performClick()
         val preview = compose.onNodeWithTag("inline-reasoning-trace")
         accessibleTarget(preview)
         compose.onNodeWithText(reasoning).assertDoesNotExist()

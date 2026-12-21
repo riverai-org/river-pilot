@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -38,6 +39,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -145,14 +147,20 @@ internal fun ThreadPanes(
                 }
             }
             if (adjustable) {
+                val feedback = LocalHapticFeedback.current
+                fun resize(next: Float) {
+                    if (next == width()) return
+                    if (next == range.start || next == range.endInclusive) {
+                        feedback.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    }
+                    preferredWidth.floatValue = next
+                }
                 SplitDivider(
                     width(),
                     range,
                     rtl,
-                    onResize = { preferredWidth.floatValue = it },
-                    onDrag = { delta ->
-                        preferredWidth.floatValue = (width() + delta).coerceIn(range)
-                    },
+                    onResize = ::resize,
+                    onDrag = { delta -> resize((width() + delta).coerceIn(range)) },
                 )
             } else if (split && seam != null) {
                 Spacer(Modifier.width(seam.gap))

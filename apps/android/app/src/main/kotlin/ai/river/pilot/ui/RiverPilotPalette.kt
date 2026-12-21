@@ -162,6 +162,15 @@ internal object RiverPilotPalette {
     val tabHeader: Color
         @Composable get() = if (page == colors.canvas) inset else page
 
+    val headerControl: Color
+        @Composable
+        get() =
+            when {
+                tabHeader.luminance() >= 0.5f -> Color.White
+                tabHeader == inset -> card
+                else -> inset
+            }
+
     val tabBody: Color
         @Composable get() = if (dark) colors.canvas else lerp(page, colors.canvas, 0.72f)
 

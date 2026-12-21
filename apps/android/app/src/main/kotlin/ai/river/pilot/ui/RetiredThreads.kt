@@ -273,7 +273,7 @@ internal fun RetiredThreadList(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(
                                 Modifier.weight(1f)
-                                    .clickable { rows.open(key) }
+                                    .clickable(onClick = hapticClick { rows.open(key) })
                                     .semantics {
                                         selected = chosen
                                         stateDescription = label
@@ -366,7 +366,9 @@ internal fun RetiredThreadList(
                 }
             }
             if (matches.orEmpty().size > limit)
-                item { TextButton(onClick = { limit += PAGE_SIZE }) { Text("Load more") } }
+                item {
+                    TextButton(onClick = hapticClick { limit += PAGE_SIZE }) { Text("Load more") }
+                }
         }
     }
 }

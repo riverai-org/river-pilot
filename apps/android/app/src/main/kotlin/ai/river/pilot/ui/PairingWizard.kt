@@ -643,7 +643,7 @@ private fun PairingScanStep(
         when (val reading = entry.readScan(text)) {
             is PairingScans.Reading.Link -> {
                 wrongCode = false
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
                 onPair(reading.value)
             }
             PairingScans.Reading.NotPairing -> wrongCode = true

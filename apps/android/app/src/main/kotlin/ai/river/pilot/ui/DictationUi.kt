@@ -62,9 +62,15 @@ internal fun DictationButton(voice: DictationControls) {
             .clip(CircleShape)
             .testTag(if (current == null) "dictate" else "dictation-done")
             .clickable(enabled = enabled, role = Role.Button) {
-                if (current == null) voice.begin()
-                else {
+                if (current == null) {
+                    val canRecord = voice.canPress(context)
+                    voice.begin()
+                    if (canRecord && voice.session != null) {
+                        haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                    }
+                } else {
                     voice.doneTapAt = SystemClock.uptimeMillis()
+                    haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
                     current.finish()
                 }
             }
@@ -86,7 +92,7 @@ internal fun DictationButton(voice: DictationControls) {
                         return@awaitEachGesture
                     voice.begin(pressed = true)
                     val session = voice.session ?: return@awaitEachGesture
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
                     while (true) {
                         val change =
                             awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
@@ -99,11 +105,13 @@ internal fun DictationButton(voice: DictationControls) {
                         }
                         change.consume()
                         if (!change.pressed) {
-                            session.release(
-                                held =
-                                    change.uptimeMillis - down.uptimeMillis >=
-                                        viewConfiguration.longPressTimeoutMillis
-                            )
+                            val held =
+                                change.uptimeMillis - down.uptimeMillis >=
+                                    viewConfiguration.longPressTimeoutMillis
+                            if (held && voice.session === session && session.canFinish) {
+                                haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                            }
+                            session.release(held)
                             break
                         }
                     }
@@ -156,7 +164,7 @@ internal fun DictationProblem(problem: Int, voice: DictationControls) {
 internal fun DictationPreview(session: Recording, compact: Boolean) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(
-            onClick = { session.cancel() },
+            onClick = hapticClick(HapticFeedbackType.Reject) { session.cancel() },
             modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("dictation-cancel"),
         ) {
             Icon(Icons.Filled.Close, stringResource(R.string.dictation_cancel))

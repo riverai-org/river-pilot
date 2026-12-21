@@ -38,7 +38,7 @@
     <string name="picture_saved">Image saved</string>
     <string name="picture_save_failed">Couldn’t save image. Try again.</string>
 
-    <string name="settings_advanced">Advanced</string>
+    <string name="settings_advanced">Storage &amp; diagnostics</string>
     <string name="settings_cache">Cache</string>
     <string name="settings_cache_usage">%1$s of %2$s</string>
     <string name="settings_copy_diagnostics">Copy diagnostics</string>

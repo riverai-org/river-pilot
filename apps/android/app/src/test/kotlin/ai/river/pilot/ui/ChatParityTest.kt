@@ -212,6 +212,25 @@ class ChatParityTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun compactHeadersKeepDistinctFullSizeTapTargets() {
+        connect()
+        fun target(tag: String) =
+            compose.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot().also {
+                assertTrue("$tag width: $it", it.right - it.left >= 48.dp)
+                assertTrue("$tag height: $it", it.bottom - it.top >= 48.dp)
+            }
+        val computer = target("settings")
+        val options = target("sidebar-options")
+        assertTrue(computer.right <= options.left)
+        open(host.runningThread)
+        val back = target("back")
+        val search = target("find-in-thread")
+        val menu = target("thread-menu")
+        assertTrue(back.right <= search.left)
+        assertEquals(search.right, menu.left)
+    }
+
+    @Test
     fun olderHostsKeepPlacementInTheListAndSettingsInChat() {
         connect()
         open(host.runningThread)

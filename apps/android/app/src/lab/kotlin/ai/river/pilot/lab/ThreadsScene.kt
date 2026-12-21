@@ -34,7 +34,6 @@ import ai.river.pilot.ui.ThreadListContent
 import ai.river.pilot.ui.ThreadNotificationOptions
 import ai.river.pilot.ui.ThreadPanes
 import ai.river.pilot.ui.ThreadRowActions
-import ai.river.pilot.ui.headerButtonGap
 import ai.river.pilot.ui.retiredIndex
 import ai.river.pilot.ui.retiredMatches
 import androidx.compose.foundation.layout.Box
@@ -295,7 +294,6 @@ private fun RowScope.ThreadControls(
         computers.hosts.first().thread("chief")?.takeIf { samples.placement == Placement.Active }
     if (chief != null) {
         ChiefButton(chief.unread, joined = true) { open("chief") }
-        Spacer(Modifier.width(headerButtonGap))
     }
     Box {
         SidebarOptionsContent(

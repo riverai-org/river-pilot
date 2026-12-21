@@ -175,7 +175,7 @@ class MultiComputerSettingsTest {
         compose.setContent {
             RiverPilotTheme(dark = dark.value) {
                 PilotSheet(onDismiss = {}) {
-                    SettingsScaffold(false, {}, {}) { modifier ->
+                    SettingsScaffold(SettingsPage.Overview, {}) { modifier ->
                         Column(modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
                             ComputersContent(
                                 hosts = listOf(computer),
@@ -188,6 +188,7 @@ class MultiComputerSettingsTest {
                                 onConnect = {},
                                 onForget = {},
                                 onReconnect = {},
+                                openDetails = {},
                                 limits = { _, host ->
                                     AccountLimitsRow(host.name, true) {
                                         calls++
@@ -490,6 +491,7 @@ class MultiComputerSettingsTest {
         compose.onNodeWithText(app.getString(R.string.offline_retry)).assertDoesNotExist()
         val row = compose.onNodeWithText(pairingA.hostName)
         row.assertTextContains(app.getString(R.string.connection_offline))
+        compose.onNodeWithTag("settings-computers").performClick()
         offline.set(false)
         compose.onNodeWithTag("settings-reconnect").assertIsDisplayed().performClick()
         settled { model.store.host(pairingA.hostId)?.hasCurrentSnapshot == true }
@@ -578,6 +580,8 @@ class MultiComputerSettingsTest {
         assertFalse(connB.closed)
 
         // Forget computer A from Settings: B stays connected and A is pruned from hosts.
+        compose.onNodeWithTag("forget-computer-host-a").assertDoesNotExist()
+        compose.onNodeWithTag("settings-computers").performClick()
         compose.onNodeWithTag("forget-computer-host-a").performClick()
         compose.onNodeWithText("Forget Ada's Mac?").assertExists()
         compose.onNodeWithTag("forget-computer-confirm").performClick()

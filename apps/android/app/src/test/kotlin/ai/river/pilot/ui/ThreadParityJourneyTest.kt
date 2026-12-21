@@ -8,6 +8,7 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.cleanHostDisplayName
 import android.app.Application
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -31,6 +33,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -75,6 +78,7 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         connect()
         waitFor("needs-inbox-open")
         compose.runOnIdle { model.showSettings = true }
+        compose.onNodeWithTag("settings-threads").performScrollTo().performClick()
         val setting = compose.onNodeWithTag("settings-show-request-pill")
         setting.performScrollTo().assertIsOn().performClick()
         setting.assertIsOff()
@@ -84,6 +88,7 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("show-request-pill").performScrollTo().assertIsOff().performClick()
         waitFor("needs-inbox-open")
         compose.runOnIdle { model.showSettings = true }
+        compose.onNodeWithTag("settings-threads").performScrollTo().performClick()
         setting.performScrollTo().assertIsOn()
     }
 
@@ -132,6 +137,29 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         settled { model.store.host(host.id)?.online == false }
         compose.onNodeWithTag("thread-alert-Mute").performClick()
         assertEquals(ThreadAlertChoice.Mute, model.alerts.choice(key))
+    }
+
+    @Test
+    fun threadTapTicksOnceAndRemoteUpdatesAreSilent() {
+        connect()
+        val thread = host.runningThread
+        val row = compose.onNodeWithTag("thread-$thread").performScrollTo()
+        assertTrue(haptics.isEmpty())
+        row.performClick()
+        waitFor("thread-heading")
+        host.publishItem(thread, "incoming", "assistant", "Updated", 101)
+        waitFor("assistant-incoming")
+        assertEquals(listOf(HapticFeedbackType.VirtualKey), haptics)
+    }
+
+    @Test
+    fun holdingAThreadPlaysOnlyTheLongPressAndDoesNotOpenIt() {
+        connect()
+        val row = compose.onNodeWithTag("thread-${host.runningThread}").performScrollTo()
+        row.performTouchInput { longClick() }
+        waitFor("row-thread-alerts")
+        assertEquals(listOf(HapticFeedbackType.LongPress), haptics)
+        assertNull(model.route)
     }
 
     @Test
@@ -198,6 +226,8 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         compose.mainClock.autoAdvance = true
         header.performClick()
         assertEquals(full, height(), 1f)
+        val cycle = listOf(HapticFeedbackType.ToggleOff, HapticFeedbackType.ToggleOn)
+        assertEquals(cycle + cycle, haptics)
     }
 
     @Test

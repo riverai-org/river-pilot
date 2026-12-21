@@ -70,10 +70,23 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         accessibleTarget(compose.onNodeWithTag("new-message"))
         row.performClick()
 
-        accessibleTarget(compose.onNodeWithTag("answer"))
-        accessibleTarget(compose.onNodeWithTag("snooze"))
-        accessibleTarget(compose.onNodeWithTag("skip"))
-        accessibleTarget(compose.onNodeWithTag("dismiss"))
+        fun checkQuestionActions() {
+            for (tag in listOf("answer", "snooze", "skip", "dismiss")) {
+                accessibleTarget(compose.onNodeWithTag(tag))
+            }
+        }
+
+        // A fast prefetch can skip the sync strip. Check the controls with it present, then
+        // measure the question only after the temporary “Up to date” line has gone.
+        host.holdSnapshots = true
+        compose.runOnIdle { model.store.resync(host.id) }
+        waitFor("sync-status")
+        checkQuestionActions()
+        accessibleTarget(compose.onNodeWithTag("send"))
+        host.releaseSnapshots()
+        waitFor("sync-status", present = false)
+
+        checkQuestionActions()
         compose.onNodeWithTag("read-question").assertDoesNotExist()
         val card = compose.onNodeWithTag("docked-question").getBoundsInRoot()
         val cardHeight = card.bottom - card.top
@@ -156,7 +169,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         composer.performTextInput("Follow up")
         options.performClick()
         compose.onNodeWithText("Settings").performClick()
-        compose.onNodeWithText("Done").performClick()
+        compose.onNodeWithTag("settings-back").performClick()
         settled { model.messageDraft(key).ready }
         composer.assertTextContains("Follow up")
         age.assertIsDisplayed()
@@ -722,7 +735,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
             host.publishItem(key.thread, "win-$seq", "assistant", "Windowed reply $seq", seq)
         }
         settled { model.store.transcript(key).items.any { it.id == "win-350" } }
-        compose.onNodeWithText("Done").performClick()
+        compose.onNodeWithTag("settings-back").performClick()
         compose.waitForIdle()
         val midTopAfter = midRow.assertIsDisplayed().getBoundsInRoot().top.value
         assertEquals(midTopBefore, midTopAfter, 4f)
@@ -733,7 +746,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         settled { model.store.transcript(key).shown.any { it.id == "win-51" } }
         compose.onNodeWithContentDescription("Thread options").performClick()
         compose.onNodeWithText("Settings").performClick()
-        compose.onNodeWithText("Done").performClick()
+        compose.onNodeWithTag("settings-back").performClick()
         settled { model.messageDraft(key).ready }
         assertTrue(model.store.transcript(key).shown.any { it.id == "win-51" })
 

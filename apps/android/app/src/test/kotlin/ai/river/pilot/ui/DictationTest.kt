@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
@@ -228,6 +229,10 @@ class DictationTest : RiverPilotJourneyBase() {
         preview.assertTextEquals("Transcribing…")
         compose.runOnIdle { listening.triggerOnResults(result("these changes")) }
         field.assertTextContains("Keep these changes")
+        assertEquals(
+            listOf(HapticFeedbackType.GestureThresholdActivate, HapticFeedbackType.GestureEnd),
+            haptics,
+        )
         assertTrue(listening.isDestroyed)
         assertTrue(host.sends.isEmpty())
         field.performTextReplacement("Keep these changes, please")
@@ -295,6 +300,10 @@ class DictationTest : RiverPilotJourneyBase() {
             up()
         }
         field.assertTextContains("Untouched")
+        assertEquals(
+            listOf(HapticFeedbackType.GestureThresholdActivate, HapticFeedbackType.Reject),
+            haptics,
+        )
         assertTrue(first.isDestroyed)
         waitFor("dictate")
         mic.performClick()

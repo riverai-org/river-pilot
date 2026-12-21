@@ -1212,6 +1212,7 @@ class AppUpdaterUiAndControllerTest {
 
         compose.runOnUiThread { model.showSettings = true }
         compose.waitForIdle()
+        compose.onNodeWithTag("settings-about").performScrollTo().performClick()
         compose.onNodeWithTag("updates-auto-check").performScrollTo().assertIsDisplayed()
         compose
             .onNodeWithTag("settings-install-update")
@@ -1240,6 +1241,7 @@ class AppUpdaterUiAndControllerTest {
             )
         compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
         compose.waitForIdle()
+        compose.onNodeWithTag("settings-about").performScrollTo().performClick()
 
         assertEquals(UpdateState.Unsupported, model.updates.state.value)
         assertEquals("Dev builds must not eagerly instantiate update client", 0, created)
@@ -1298,6 +1300,7 @@ class AppUpdaterUiAndControllerTest {
             model.showSettings = true
         }
         compose.waitForIdle()
+        compose.onNodeWithTag("settings-about").performScrollTo().performClick()
         compose.onNodeWithTag("settings-install-update").performScrollTo()
         compose.waitForIdle()
         val settingsLight = captureAndCheck("settings-updates-light.png")

@@ -3,13 +3,18 @@ package ai.river.pilot.ui
 import ai.river.pilot.AppModel
 import ai.river.pilot.PairingPreferences
 import ai.river.pilot.kit.Capabilities
+import ai.river.pilot.kit.ConnectionFailure
+import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.HostedPR
+import ai.river.pilot.kit.IrohDiagnostics
+import ai.river.pilot.kit.IrohPath
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.QueuedMessage
 import ai.river.pilot.kit.RelayClient
@@ -28,12 +33,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -211,15 +219,31 @@ class ParityFixesTest {
     }
 
     @Test
-    fun advancedSettingsAlwaysShowsDiagnosticsReconnectCopyAndCacheBudget() {
+    fun storageCanCopyDiagnosticsBeforePairing() {
+        val model = track(AppModel(app, relayClient = quietRelay()))
+        assertTrue(model.pairings.isEmpty())
+        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        compose.onNodeWithTag("settings-storage").performScrollTo().performClick()
+        compose.onNodeWithTag("copy-diagnostics").performScrollTo().performClick()
+        compose.waitForIdle()
+        val clipboard = checkNotNull(app.getSystemService(ClipboardManager::class.java))
+        assertEquals(
+            model.diagnosticsReport(),
+            clipboard.primaryClip?.getItemAt(0)?.text?.toString(),
+        )
+    }
+
+    @Test
+    fun storageKeepsActionsVisibleAndMovesConnectionFieldsIntoDetails() {
         PairingPreferences(app).saveAll(listOf(pairingA))
         val model = track(AppModel(app, relayClient = quietRelay()))
         compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
-        compose.onNodeWithText("Advanced").performClick()
+        compose.onNodeWithText("Storage & diagnostics").performScrollTo().performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("Nothing has gone wrong.").assertExists()
-        compose.onNodeWithTag("advanced-reconnect").assertExists()
-        compose.onNodeWithTag("copy-diagnostics").assertExists().performClick()
+        compose.onNodeWithTag("cache-usage").assertIsDisplayed()
+        compose.onNodeWithText("Endpoint").assertDoesNotExist()
+        compose.onNodeWithTag("advanced-reconnect").assertIsDisplayed()
+        compose.onNodeWithTag("copy-diagnostics").assertIsDisplayed().performClick()
         compose.waitForIdle()
         val copied =
             app.getSystemService(ClipboardManager::class.java)
@@ -229,6 +253,63 @@ class ParityFixesTest {
                 ?.toString()
                 .orEmpty()
         assertTrue(copied.contains("Paired with: Ada's Mac (host-a)"))
+        compose.onNodeWithTag("connection-details").performClick()
+        compose.onNodeWithTag("clear-cache").assertDoesNotExist()
+        compose.onNodeWithText("Ada's Mac").assertIsDisplayed()
+        compose.onNodeWithText(epA.endpointId.take(16) + "…").assertIsDisplayed()
+        compose.onNodeWithText("Nothing has gone wrong.").assertIsDisplayed()
+        compose.onNodeWithTag("settings-back").performClick()
+        compose.onNodeWithTag("clear-cache").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h560dp")
+    fun connectionDetailsKeepRoutesAndFailuresReadableAcrossPairedComputers() {
+        val second =
+            DirectPairing(
+                "wss://second.example:9000/client",
+                ByteArray(32),
+                "host-b",
+                "Second",
+                "phone",
+            )
+        val relay = "https://remote-relay.example.com/"
+        val failure =
+            PairingConnectionStatus(
+                ConnectionState.Offline("Unavailable"),
+                ConnectionFailure("Timed out", 0L),
+            )
+        compose.setContent {
+            RiverPilotTheme(readingPercent = 130) {
+                ConnectionDetailsContent(
+                    pairedList = listOf(pairingA, second),
+                    connection = ConnectionState.Open,
+                    lastFailure = null,
+                    pairingStatuses = mapOf(second.hostId to failure),
+                    irohPaths =
+                        mapOf(epA.endpointId to IrohPath(IrohPath.Kind.Direct, "192.0.2.14:7800")),
+                    endpointDiagnostics = { IrohDiagnostics(it, relay, "Relay changed") },
+                    diagnostics = listOf("Could not refresh the dashboard"),
+                    now = 90_000L,
+                )
+            }
+        }
+        val list = compose.onNodeWithTag("connection-details-list")
+        for (value in
+            listOf(
+                "Iroh, direct (192.0.2.14:7800)",
+                relay,
+                "Relay changed",
+                "QUIC with TLS 1.3",
+                "second.example:9000",
+                "Offline — Unavailable",
+                "Timed out",
+                "TLS, pinned",
+                "Could not refresh the dashboard",
+            )) {
+            list.performScrollToNode(hasText(value, substring = true))
+            compose.onNodeWithText(value, substring = true).performScrollTo().assertIsDisplayed()
+        }
     }
 
     @Test

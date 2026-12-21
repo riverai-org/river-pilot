@@ -7,6 +7,7 @@ import ai.river.pilot.PaletteChoice
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.GitHubCliStatus
+import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.IrohPath
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.ProviderLimits
@@ -18,6 +19,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -80,7 +82,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -100,34 +106,56 @@ internal fun SettingsForm(
     model: AppModel,
     modifier: Modifier,
     scroll: ScrollState,
+    page: SettingsPage,
+    onOpen: (SettingsPage) -> Unit,
     onAddComputer: () -> Unit,
-    onAdvanced: () -> Unit,
     onLicenses: () -> Unit,
 ) {
     val pending by model.store.pending.collectAsStateWithLifecycle()
+    val records by model.recoveredDrafts.collectAsStateWithLifecycle()
+    val failed by model.messageDrafts.recoveryScanFailed.collectAsStateWithLifecycle()
+    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val entries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
+    val selected = resolveRootHostId(model.orderingHost, hosts, model.pairings).orEmpty()
     SettingsFormContent(
         modifier = modifier,
         scroll = scroll,
-        onAdvanced = onAdvanced,
+        page = page,
+        onOpen = onOpen,
+        draftCount = records.size,
+        scanFailed = failed,
+        alertSummary = { notificationSummary(model) },
+        lastSync = entries.firstOrNull { it.id == selected }?.lastLiveSyncMillis,
         onLicenses = onLicenses,
         notice = model.notice,
         waiting = pending.values.sumOf { it.size },
         drafts = { DraftRecovery(model) },
-        computers = { ComputersSection(model, onAddComputer) },
+        computers = { ComputersSection(model, entries, selected, onAddComputer, it) },
         alerts = { ThreadNotificationSettings(model) },
         updates = { UpdatesSettingsRows(model.updates) },
+        storage = { open -> StorageSettings(model, entries, open) },
+        connectionDetails = { ConnectionDetails(model) },
         appearance = model.appearance,
-        onAppearance = model::chooseAppearance,
-        pureBlack = model.pureBlack,
-        onPureBlack = model::choosePureBlack,
-        palette = model.palette,
-        onPalette = model::choosePalette,
-        readingPercent = model.readingPercent,
-        onReadingPercent = model::chooseReadingPercent,
-        showRequestPill = model.showRequestPill,
-        onRequestPill = model::chooseRequestPill,
-        foldIdleThreads = model.foldIdleThreads,
-        onFoldIdleThreads = model::chooseFoldIdleThreads,
+        display = {
+            AppearanceSection(
+                model.appearance,
+                model::chooseAppearance,
+                model.pureBlack,
+                model::choosePureBlack,
+                model.palette,
+                model::choosePalette,
+                model.readingPercent,
+                model::chooseReadingPercent,
+            )
+        },
+        threads = {
+            ThreadSettingsSection(
+                model.showRequestPill,
+                model::chooseRequestPill,
+                model.foldIdleThreads,
+                model::chooseFoldIdleThreads,
+            )
+        },
     )
 }
 
@@ -135,14 +163,71 @@ internal fun SettingsForm(
 internal fun SettingsFormContent(
     modifier: Modifier,
     scroll: ScrollState,
-    onAdvanced: () -> Unit,
+    page: SettingsPage,
+    onOpen: (SettingsPage) -> Unit,
+    draftCount: Int,
+    scanFailed: Boolean,
+    alertSummary: @Composable () -> String,
+    lastSync: Long?,
     onLicenses: () -> Unit,
     notice: String?,
     waiting: Int,
     drafts: @Composable () -> Unit,
-    computers: @Composable () -> Unit,
+    computers: @Composable (openDetails: (() -> Unit)?) -> Unit,
     alerts: @Composable () -> Unit,
     updates: @Composable () -> Unit,
+    storage: @Composable (onDetails: () -> Unit) -> Unit,
+    connectionDetails: @Composable () -> Unit,
+    appearance: Appearance,
+    display: @Composable () -> Unit,
+    threads: @Composable () -> Unit,
+) {
+    // Connection details owns a LazyColumn. Keep the storage scroll position for Back.
+    val layout =
+        if (page == SettingsPage.ConnectionDetails) modifier
+        else modifier.verticalScroll(scroll).padding(horizontal = 16.dp, vertical = 12.dp)
+    Column(layout.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        if (notice != null && (page == SettingsPage.Overview || page == SettingsPage.Computers)) {
+            SettingsSection {
+                SettingsRow {
+                    Text(
+                        notice,
+                        color = StatusColors.waiting,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        }
+        when (page) {
+            SettingsPage.Overview ->
+                SettingsOverview(
+                    computers = { computers { onOpen(SettingsPage.Computers) } },
+                    open = onOpen,
+                    alertSummary = alertSummary(),
+                    appearance = appearance.label,
+                    drafts = draftCount,
+                    scanFailed = scanFailed,
+                    waiting = waiting,
+                    lastSync = lastSync,
+                )
+            SettingsPage.Computers -> computers(null)
+            SettingsPage.Notifications -> alerts()
+            SettingsPage.Drafts ->
+                SettingsSection {
+                    if (draftCount > 0 || scanFailed) Column(Modifier.padding(16.dp)) { drafts() }
+                    else SettingsRow { Text(stringResource(R.string.settings_empty_drafts)) }
+                }
+            SettingsPage.Storage -> storage { onOpen(SettingsPage.ConnectionDetails) }
+            SettingsPage.ConnectionDetails -> connectionDetails()
+            SettingsPage.Appearance -> display()
+            SettingsPage.Threads -> threads()
+            SettingsPage.About -> AboutSection(updates, onLicenses)
+        }
+    }
+}
+
+@Composable
+internal fun AppearanceSection(
     appearance: Appearance,
     onAppearance: (Appearance) -> Unit,
     pureBlack: Boolean,
@@ -151,108 +236,91 @@ internal fun SettingsFormContent(
     onPalette: (PaletteChoice) -> Unit,
     readingPercent: Int,
     onReadingPercent: (Int) -> Unit,
+    appearanceInitiallyOpen: Boolean = false,
+) {
+    SettingsSection {
+        AppearancePicker(appearance, onAppearance, appearanceInitiallyOpen)
+        SettingsDivider()
+        SettingsRow(
+            Modifier.testTag("pure-black")
+                .toggleable(value = pureBlack, role = Role.Switch, onValueChange = onPureBlack)
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.settings_pure_black))
+                Text(
+                    stringResource(R.string.settings_pure_black_detail),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(checked = pureBlack, onCheckedChange = null)
+        }
+        SettingsDivider()
+        PalettePicker(palette, pureBlack, onPalette)
+        SettingsDivider()
+        ReadingSizePicker(readingPercent, onReadingPercent)
+    }
+}
+
+@Composable
+internal fun ThreadSettingsSection(
     showRequestPill: Boolean,
     onRequestPill: (Boolean) -> Unit,
     foldIdleThreads: Boolean,
     onFoldIdleThreads: (Boolean) -> Unit,
-    appearanceInitiallyOpen: Boolean = false,
 ) {
-    Column(
-        modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp),
-    ) {
-        drafts()
-        if (notice != null) {
-            SettingsSection {
-                SettingsRow {
-                    Text(notice, color = StatusColors.waiting, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-        computers()
-        SettingsSection {
-            SettingsRow(Modifier.clickable(role = Role.Button, onClick = onAdvanced)) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.settings_advanced))
-                    Text(
-                        stringResource(R.string.settings_advanced_detail),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (waiting > 0) {
-                        Text(stringResource(R.string.settings_pending_count, waiting), style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        alerts()
-        SettingsSection("Appearance") {
-            AppearancePicker(appearance, onAppearance, appearanceInitiallyOpen)
-            SettingsDivider()
-            SettingsRow(
-                Modifier.testTag("pure-black").toggleable(
-                    value = pureBlack,
+    SettingsSection {
+        SettingsRow(
+            Modifier.testTag("settings-show-request-pill")
+                .toggleable(
+                    value = showRequestPill,
                     role = Role.Switch,
-                    onValueChange = onPureBlack,
-                ),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.settings_pure_black))
-                    Text(
-                        stringResource(R.string.settings_pure_black_detail),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(checked = pureBlack, onCheckedChange = null)
-            }
-            SettingsDivider()
-            PalettePicker(palette, pureBlack, onPalette)
-            SettingsDivider()
-            ReadingSizePicker(readingPercent, onReadingPercent)
+                    onValueChange = onRequestPill,
+                )
+        ) {
+            Text(stringResource(R.string.sidebar_show_requests), Modifier.weight(1f))
+            Switch(checked = showRequestPill, onCheckedChange = null)
         }
-        SettingsSection(stringResource(R.string.tab_threads)) {
-            SettingsRow(
-                Modifier.testTag("settings-show-request-pill")
-                    .toggleable(
-                        value = showRequestPill,
-                        role = Role.Switch,
-                        onValueChange = onRequestPill,
-                    )
-            ) {
-                Text(stringResource(R.string.sidebar_show_requests), Modifier.weight(1f))
-                Switch(checked = showRequestPill, onCheckedChange = null)
+        SettingsDivider()
+        SettingsRow(
+            Modifier.testTag("fold-idle-threads")
+                .toggleable(
+                    value = foldIdleThreads,
+                    role = Role.Switch,
+                    onValueChange = onFoldIdleThreads,
+                )
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Fold idle threads")
+                Text(
+                    "Hides quiet threads unused for an hour once a group has more than four.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            SettingsDivider()
-            SettingsRow(
-                Modifier.testTag("fold-idle-threads")
-                    .toggleable(
-                        value = foldIdleThreads,
-                        role = Role.Switch,
-                        onValueChange = onFoldIdleThreads,
-                    ),
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Fold idle threads")
-                    Text(
-                        "Hides quiet threads unused for an hour once a group has more than four.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(checked = foldIdleThreads, onCheckedChange = null)
-            }
+            Switch(checked = foldIdleThreads, onCheckedChange = null)
         }
-        SettingsSection(stringResource(R.string.settings_about)) {
-            SettingsValue("Version", BuildConfig.VERSION_NAME)
-            SettingsDivider()
-            updates()
-            SettingsDivider()
-            SettingsRow(Modifier.testTag("third-party-licenses").clickable(role = Role.Button, onClick = onLicenses)) {
-                Text("Third-party licenses", Modifier.weight(1f))
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+    }
+}
+
+@Composable
+private fun AboutSection(updates: @Composable () -> Unit, onLicenses: () -> Unit) {
+    SettingsSection {
+        SettingsValue(stringResource(R.string.settings_version), BuildConfig.VERSION_NAME)
+        SettingsDivider()
+        updates()
+        SettingsDivider()
+        SettingsRow(
+            Modifier.testTag("third-party-licenses")
+                .clickable(role = Role.Button, onClick = onLicenses)
+        ) {
+            Text("Third-party licenses", Modifier.weight(1f))
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                null,
+                Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -291,7 +359,7 @@ internal fun SettingsValue(label: String, value: String) {
 }
 
 @Composable
-internal fun SettingsDivider() = HorizontalDivider(Modifier.padding(start = 16.dp), thickness = Dp.Hairline)
+internal fun SettingsDivider(start: Dp = 16.dp) = HorizontalDivider(Modifier.padding(start = start), thickness = Dp.Hairline)
 
 /** An online computer can be reached through another computer while its own link is down. */
 internal fun settingsConnectionType(paired: Boolean, directState: ConnectionState?, path: IrohPath.Kind?): Int = when {
@@ -317,13 +385,46 @@ internal data class SettingsComputer(
 )
 
 @Composable
-private fun ComputersSection(model: AppModel, onAddComputer: () -> Unit) {
-    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+internal fun SettingsComputer.detail(now: Long): AnnotatedString {
+    if (!online)
+        return AnnotatedString(
+            when {
+                state == ConnectionState.Connecting -> stringResource(R.string.threads_connecting)
+                lastSeen > 0 ->
+                    stringResource(
+                        R.string.offline_last_seen,
+                        ThreadGrouping.timeAgo(lastSeen, now),
+                    )
+                else -> stringResource(R.string.connection_offline)
+            }
+        )
+    val label = stringResource(R.string.settings_online)
+    val route = stringResource(settingsConnectionType(paired, directState, path))
+    val count = activeThreads?.let { pluralStringResource(R.plurals.settings_thread_count, it, it) }
+    val separator = stringResource(R.string.conversation_detail_separator)
+    val color = RiverPilotPalette.colors.success
+    return buildAnnotatedString {
+        withStyle(SpanStyle(color = color)) { append(label) }
+        append(separator + route)
+        if (count != null) append(separator + count)
+    }
+}
+
+internal fun HostState.onlineInSettings(state: ConnectionState) =
+    online && state == ConnectionState.Open && !hubCopy
+
+@Composable
+private fun ComputersSection(
+    model: AppModel,
+    entries: List<HostState>,
+    selected: String,
+    onAddComputer: () -> Unit,
+    openDetails: (() -> Unit)?,
+) {
     val statuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val paths by model.irohPaths.collectAsStateWithLifecycle()
-    val entries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
     val connecting = model.directPairingHost?.takeUnless { model.directPairIsAutomatic }
     ComputersContent(
         hosts = entries.map { host ->
@@ -333,7 +434,7 @@ private fun ComputersSection(model: AppModel, onAddComputer: () -> Unit) {
                 id = host.id,
                 name = host.name,
                 state = state,
-                online = host.online && state == ConnectionState.Open && !host.hubCopy,
+                online = host.onlineInSettings(state),
                 lastSeen = host.lastSeen,
                 activeThreads = remember(host.snapshot?.threads) {
                     host.snapshot?.threads?.count { it.placement == Placement.Active }
@@ -349,7 +450,8 @@ private fun ComputersSection(model: AppModel, onAddComputer: () -> Unit) {
             )
         },
         now = System.currentTimeMillis(),
-        selected = model.orderingHost.ifEmpty { entries.firstOrNull()?.id.orEmpty() },
+        selected = selected,
+        openDetails = openDetails,
         connectingId = connecting,
         busy = connecting != null || model.pairingState is AppModel.PairingState.Pairing,
         onSelect = model::chooseOrderingHost,
@@ -388,10 +490,7 @@ internal fun AccountLimitsRow(computer: String, available: Boolean, load: suspen
         return
     }
     var showing by remember { mutableStateOf(false) }
-    SettingsRow(Modifier.clickable(role = Role.Button) { showing = true }) {
-        Text(stringResource(R.string.settings_account_limits), Modifier.weight(1f).padding(start = 18.dp))
-        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+    SettingsLink(R.drawable.ic_settings_usage, R.string.settings_account_limits, "settings-usage") { showing = true }
     if (showing) AccountUsageSheet(computer, load, onDismiss = { showing = false })
 }
 
@@ -559,12 +658,31 @@ internal fun ComputersContent(
     onConnect: (String) -> Unit,
     onForget: (String) -> Unit,
     onReconnect: (() -> Unit)?,
+    openDetails: (() -> Unit)? = null,
     initiallyForgetting: String? = null,
     limits: @Composable (Int, SettingsComputer) -> Unit = { _, _ -> },
 ) {
+    if (openDetails != null) {
+        SettingsSection(stringResource(R.string.settings_computers)) {
+            if (hosts.isNotEmpty()) {
+                val index = hosts.indexOfFirst { it.id == selected }
+                val current = hosts.getOrNull(index)
+                ComputerSummary(hosts, current, now, openDetails)
+                if (current != null && current.paired) limits(index, current)
+            }
+            SettingsLink(
+                R.drawable.ic_settings_add,
+                R.string.settings_add_computer,
+                "add-computer",
+                divider = hosts.isNotEmpty(),
+                onClick = onAddComputer,
+            )
+        }
+        return
+    }
     var forgettingId by rememberSaveable { mutableStateOf(initiallyForgetting) }
     val forgettingName = hosts.firstOrNull { it.id == forgettingId }?.name
-    SettingsSection("Computers", "Threads shows the list from the selected computer.".takeIf { hosts.size > 1 }) {
+    SettingsSection(footer = "Threads shows the list from the selected computer.".takeIf { hosts.size > 1 }) {
         if (hosts.isEmpty()) {
             SettingsRow {
                 Text("Open River Pilot on a paired computer to connect.", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -582,33 +700,27 @@ internal fun ComputersContent(
                         state == ConnectionState.Connecting -> RiverPilotPalette.subtle
                         else -> MaterialTheme.colorScheme.outline
                     }
-                SettingsRow(Modifier.testTag("settings-computer-${host.id}").selectable(selected == host.id, role = Role.RadioButton, onClick = { onSelect(host.id) })) {
-                    Spacer(Modifier.size(8.dp).background(dotColor, CircleShape))
-                    Column(Modifier.weight(1f)) {
-                        Text(host.name, style = MaterialTheme.typography.bodyLarge)
-                        val detail =
-                            when {
-                                online -> {
-                                    listOfNotNull(
-                                        stringResource(R.string.settings_online),
-                                        stringResource(settingsConnectionType(direct, host.directState, host.path)),
-                                        host.activeThreads?.let { pluralStringResource(R.plurals.settings_thread_count, it, it) },
-                                    ).joinToString(stringResource(R.string.conversation_detail_separator))
-                                }
-                                state == ConnectionState.Connecting -> stringResource(R.string.threads_connecting)
-                                host.lastSeen > 0 -> stringResource(R.string.offline_last_seen, ThreadGrouping.timeAgo(host.lastSeen, now))
-                                else -> stringResource(R.string.connection_offline)
-                            }
-                        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (selected == host.id && hosts.size > 1) Icon(Icons.Filled.Check, null, Modifier.size(18.dp))
-                    if (direct) {
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val stack = maxWidth < 270.dp * LocalDensity.current.fontScale
+                    val forget: @Composable () -> Unit = {
                         TextButton(
                             onClick = { forgettingId = host.id },
                             modifier = Modifier.testTag("forget-computer-${host.id}"),
-                        ) {
-                            Text("Forget", color = MaterialTheme.colorScheme.error)
+                        ) { Text("Forget", color = MaterialTheme.colorScheme.error) }
+                    }
+                    Column {
+                        SettingsRow(Modifier.testTag("settings-computer-${host.id}").selectable(
+                            selected == host.id, role = Role.RadioButton, onClick = { onSelect(host.id) },
+                        )) {
+                            Spacer(Modifier.size(8.dp).background(dotColor, CircleShape))
+                            Column(Modifier.weight(1f)) {
+                                Text(host.name, style = MaterialTheme.typography.bodyLarge)
+                                Text(host.detail(now), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (selected == host.id && hosts.size > 1) Icon(Icons.Filled.Check, null, Modifier.size(18.dp))
+                            if (direct && !stack) forget()
                         }
+                        if (direct && stack) Box(Modifier.padding(start = 16.dp)) { forget() }
                     }
                 }
                 if (selected == host.id && host.paired) limits(index, host)
@@ -642,7 +754,7 @@ internal fun ComputersContent(
         }
         if (hosts.isNotEmpty()) SettingsDivider()
         SettingsRow(Modifier.testTag("add-computer").clickable(role = Role.Button, onClick = onAddComputer)) {
-            Text("Add a computer", Modifier.weight(1f))
+            Text(stringResource(R.string.settings_add_computer), Modifier.weight(1f))
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (onReconnect != null) {
