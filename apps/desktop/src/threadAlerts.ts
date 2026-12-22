@@ -1,3 +1,4 @@
+import { isBlankReply } from './transcriptView';
 import type { Item } from './types';
 
 /** Whether `item` is an undismissed system alert. */
@@ -42,7 +43,7 @@ export function lastVisibleTranscriptItemId(
   if (pendingCount > 0) return undefined;
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
-    if (item.id === 'welcome') continue;
+    if (item.id === 'welcome' || isBlankReply(item)) continue;
     if (item.kind === 'system' && item.state === 'resolved') continue;
     if ((item.kind === 'approval' || item.kind === 'question') && item.state === 'pending')
       continue;

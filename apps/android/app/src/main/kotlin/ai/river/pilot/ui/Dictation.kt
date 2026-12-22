@@ -75,6 +75,7 @@ internal interface Recording {
 internal class Dictation(
     private val support: MutableMap<String, String?>,
     private val locale: Locale,
+    private val onStarted: () -> Unit = {},
 ) : DictationControls {
     override val ready
         get() = prepared != null
@@ -220,7 +221,10 @@ internal class Dictation(
 
         override fun onReadyForSpeech(params: Bundle?) {
             segmentReady = true
-            if (startedAt == null) startedAt = SystemClock.elapsedRealtime()
+            if (startedAt == null) {
+                startedAt = SystemClock.elapsedRealtime()
+                if (session === this && listening) onStarted()
+            }
         }
 
         override fun onBeginningOfSpeech() = onReadyForSpeech(null)
@@ -260,6 +264,8 @@ internal class Dictation(
             if (session !== this || finalText != null) return
             val words = transcript(results)
             if (words.isEmpty()) return onError(SpeechRecognizer.ERROR_NO_MATCH)
+            // Some recognizers deliver only the final result, with no ready or partial callback.
+            onReadyForSpeech(null)
             completed = joined(words)
             // An ordinary pause ends an utterance on Android. Continue only for a finger
             // still holding the mic, and only after the previous request has terminated.
@@ -311,13 +317,15 @@ internal class Dictation(
 @Composable
 internal fun rememberDictation(
     support: MutableMap<String, String?>,
+    onStarted: () -> Unit,
     onFinal: (String) -> Unit,
 ): Dictation? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val locale = LocalConfiguration.current.locales[0]
-    val voice = remember(lifecycle, context, locale) { Dictation(support, locale) }
+    val started by rememberUpdatedState(onStarted)
+    val voice = remember(lifecycle, context, locale) { Dictation(support, locale) { started() } }
     BindDictation(voice, onFinal)
     return voice
 }

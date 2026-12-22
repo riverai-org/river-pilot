@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { invoke } from '@tauri-apps/api/core';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -228,6 +229,7 @@ async function chord(init: KeyboardEventInit) {
 }
 
 it('quotes the selection on its shortcut and lets the chord pass without one', async () => {
+  vi.mocked(invoke).mockClear();
   const input = await mount('shortcut', 'Thanks.');
   expect(await chord({ key: 'e', metaKey: true })).toBe(false);
   expect(input.value).toBe('Thanks.');
@@ -248,6 +250,17 @@ it('quotes the selection on its shortcut and lets the chord pass without one', a
   expect(document.getSelection()?.isCollapsed ?? true).toBe(true);
   expect(quoteButton()).toBeNull();
   expect(fail).not.toHaveBeenCalled();
+  // Counted for usage analytics once, where it quoted; the chord that passed is not.
+  const counted = vi
+    .mocked(invoke)
+    .mock.calls.filter(
+      ([command, args]) =>
+        command === 'usage_track' &&
+        (args as { event: { event: string } }).event.event === 'command_run',
+    );
+  expect(counted.map(([, args]) => args)).toEqual([
+    { event: { event: 'command_run', command: 'quote_selection', via: 'key' } },
+  ]);
 });
 
 it('quotes on the rebound chord and leaves the old one alone', async () => {

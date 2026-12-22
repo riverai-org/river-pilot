@@ -86,6 +86,9 @@ const thread: Thread = {
 const otherThread: Thread = { ...thread, id: 'b', title: 'Thread B' };
 const preview: FilePreview = { kind: 'binary', path: '/repo/result.bin' };
 const fail = vi.fn();
+/** The calls that reached the backend's workflows, apart from any other the window made. */
+const workflowCalls = () =>
+  vi.mocked(invoke).mock.calls.filter(([command]) => command === 'workflow');
 let container: HTMLDivElement;
 let root: Root;
 
@@ -279,11 +282,17 @@ describe('workspace navigation and backend document requests', () => {
         .querySelector('.plan-session')!
         .dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })),
     );
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('workflow', {
-      threadId: thread.id,
-      operation: 'create_plan',
-      input: expect.objectContaining({ plan: expect.any(String) }),
-    });
+    // The save shortcut is also counted for usage analytics, on a call of its own.
+    expect(workflowCalls()).toEqual([
+      [
+        'workflow',
+        {
+          threadId: thread.id,
+          operation: 'create_plan',
+          input: expect.objectContaining({ plan: expect.any(String) }),
+        },
+      ],
+    ]);
     await act(async () =>
       container.querySelector<HTMLButtonElement>('[aria-label="Close Instructions"]')!.click(),
     );
@@ -336,11 +345,17 @@ describe('workspace navigation and backend document requests', () => {
           .querySelector('.plan-session')!
           .dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })),
       );
-      expect(invoke).toHaveBeenCalledExactlyOnceWith('workflow', {
-        threadId: thread.id,
-        operation: 'create_plan',
-        input: expect.objectContaining({ plan: expect.any(String) }),
-      });
+      // The save shortcut is also counted for usage analytics, on a call of its own.
+      expect(workflowCalls()).toEqual([
+        [
+          'workflow',
+          {
+            threadId: thread.id,
+            operation: 'create_plan',
+            input: expect.objectContaining({ plan: expect.any(String) }),
+          },
+        ],
+      ]);
       await act(async () => history.navigate({ thread: otherThread.id, document: scratchpad }));
       if (returnToThread)
         await act(async () => history.navigate({ thread: thread.id, document: scratchpad }));

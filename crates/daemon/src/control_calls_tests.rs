@@ -178,6 +178,7 @@ async fn item_row(core: &Core, thread_id: &str, item_id: &str) -> Result<Option<
             thread_id: thread_id.to_owned(),
             before: None,
             allow_stale: false,
+            lean: false,
         },
     )
     .await?;

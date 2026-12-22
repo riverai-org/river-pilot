@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ThreadChat } from '../src/ThreadChat';
-import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
+import { createTranscriptCache, rereadStale, type TranscriptPage } from '../src/transcripts';
 import { defaultConfig, type Thread } from '../src/types';
 
 vi.mock('../src/compose', () => ({
@@ -98,17 +98,20 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-async function render(fetchPage: (threadId: string) => Promise<TranscriptPage>) {
+async function render(
+  fetchPage: (threadId: string) => Promise<TranscriptPage>,
+  shown: Thread = thread,
+) {
   const transcripts = createTranscriptCache(fetchPage);
   await act(async () =>
     root.render(
       <ThreadChat
-        thread={thread}
+        thread={shown}
         transcripts={transcripts}
         controlItems={[]}
         queued={[]}
         detailsError=""
-        save={vi.fn(async () => thread)}
+        save={vi.fn(async () => shown)}
         fail={fail}
         fork={vi.fn(async () => {})}
         config={defaultConfig}
@@ -231,7 +234,7 @@ it('reconciles composer busy state and keeps Send enabled immediately when the d
 
   // 2. Daemon restarts mid-turn: store resets (`transcripts.reset()`), daemon reports the
   // thread is now `status: 'idle'` (`activeTurn: false`), while `transcript_page` is held
-  // behind post-restart bulk sync (`postRestartPage.promise` unresolved, `loaded === false`).
+  // behind post-restart bulk sync (`postRestartPage.promise` unresolved).
   await act(async () => transcripts.reset());
   const idleAfterRestart: Thread = { ...thread, status: 'idle', draft: '' };
   await act(async () =>
@@ -252,7 +255,8 @@ it('reconciles composer busy state and keeps Send enabled immediately when the d
   );
   await flush();
 
-  expect(transcripts.get(thread.id).loaded).toBe(false);
+  expect(fetchPage).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain('Hi.');
   expect(container.querySelector('button[aria-label="Stop"]')).toBeNull();
 
   // 3. Entering text in the prompt immediately enables Send and dispatches `compose_send`
@@ -283,3 +287,90 @@ it('reconciles composer busy state and keeps Send enabled immediately when the d
   await flush();
   expect(transcripts.get(thread.id).loaded).toBe(true);
 });
+
+const forkedFrom = { threadId: 'parent', eventSeq: 1 };
+for (const [name, open] of [
+  ['idle', { status: 'idle' }],
+  ['running', { status: 'running' }],
+  ['idle forked', { status: 'idle', forkedFrom }],
+] as [string, Partial<Thread>][])
+  for (const [cause, readAgain] of [
+    [
+      'its host marks its page stale',
+      (cache: Cache, shown: Thread) =>
+        rereadStale(cache, [shown], { threads: [shown.id], inherited: [] }),
+    ],
+    [
+      'an older daemon marks its page stale without saying why',
+      (cache: Cache, shown: Thread) => rereadStale(cache, [shown], { threads: [shown.id] }),
+    ],
+    ['the store is replaced', (cache: Cache) => cache.reset()],
+  ] as [string, (cache: Cache, shown: Thread) => void][])
+    it(`an open ${name} thread stays on screen when ${cause}, until the new page lands`, async () => {
+      const lost = deferred<TranscriptPage>();
+      const fetchPage = vi
+        .fn<(threadId: string) => Promise<TranscriptPage>>()
+        .mockImplementationOnce(async (threadId) => page(threadId))
+        .mockImplementationOnce(() => lost.promise)
+        .mockImplementation(async (threadId) => ({
+          ...page(threadId),
+          items: [{ ...page(threadId).items[0], text: 'Hi again.' }],
+        }));
+      const shown: Thread = { ...thread, id: `${name} ${cause}`, draft: '', ...open };
+      const transcripts = await render(fetchPage, shown);
+      await flush();
+      const stays = () => {
+        expect(container.querySelector('.thread-starters')).toBeNull();
+        expect(container.textContent).toContain('Hi.');
+      };
+      stays();
+
+      await act(async () => readAgain(transcripts, shown));
+      await flush();
+      expect(fetchPage).toHaveBeenCalledTimes(2);
+      stays();
+
+      await act(async () => lost.reject(dropped));
+      await flush();
+      stays();
+
+      await resync(transcripts);
+      expect(fetchPage).toHaveBeenCalledTimes(3);
+      expect(container.textContent).toContain('Hi again.');
+    });
+
+for (const [name, own] of [
+  ['its own messages', true],
+  ['the message list, never the starter card,', false],
+] as const)
+  it(`a fork whose parent is restricted drops the parent's messages at once and keeps ${name} though the reread fails`, async () => {
+    const lost = deferred<TranscriptPage>();
+    const fetchPage = vi
+      .fn<(threadId: string) => Promise<TranscriptPage>>()
+      .mockImplementationOnce(async (threadId) => ({
+        ...page(threadId),
+        items: [
+          { ...page(threadId).items[0], id: 'parent', text: 'Secret.', originThreadId: 'parent' },
+          ...(own ? [{ ...page(threadId).items[0], seq: 2 }] : []),
+        ],
+      }))
+      .mockImplementationOnce(() => lost.promise);
+    const shown: Thread = { ...thread, id: `restricted ${own}`, draft: '', forkedFrom };
+    const transcripts = await render(fetchPage, shown);
+    await flush();
+    expect(container.textContent).toContain('Secret.');
+
+    const settled = () => {
+      expect(container.textContent).not.toContain('Secret.');
+      expect(container.textContent?.includes('Hi.')).toBe(own);
+      expect(container.querySelector('.thread-starters')).toBeNull();
+    };
+    await act(async () =>
+      rereadStale(transcripts, [shown], { threads: [shown.id], inherited: [shown.id] }),
+    );
+    settled();
+    await act(async () => lost.reject(dropped));
+    await flush();
+    settled();
+    expect(container.textContent).toContain('Could not load messages');
+  });

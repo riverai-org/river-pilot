@@ -30,12 +30,14 @@ import ai.river.pilot.ui.RetiredThreadList
 import ai.river.pilot.ui.RiverPilotPalette
 import ai.river.pilot.ui.RootTabsFrame
 import ai.river.pilot.ui.SidebarOptionsContent
+import ai.river.pilot.ui.TabSearch
 import ai.river.pilot.ui.ThreadListContent
 import ai.river.pilot.ui.ThreadNotificationOptions
 import ai.river.pilot.ui.ThreadPanes
 import ai.river.pilot.ui.ThreadRowActions
 import ai.river.pilot.ui.retiredIndex
 import ai.river.pilot.ui.retiredMatches
+import ai.river.pilot.ui.syncLabel
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -76,9 +78,12 @@ internal fun threadsReady(id: String): String =
         "move-backlog",
         "retire" -> "placement-bar"
         "placement-review" -> "placement-moves"
+        "threads-empty",
         "backlog" -> "threads-empty"
+        "threads-offline" -> "threads-retry"
         "retired" -> "restore-sweep"
         "retired-match" -> "restore-tokenizer"
+        "retired-none",
         "retired-empty" -> "archive-empty"
         "warp" -> "collapse-training"
         "warp-menu" -> "warp-rename-training"
@@ -109,7 +114,12 @@ internal fun ThreadsScene(id: String) {
 @Composable internal fun ThreadsPane() = ThreadHome("threads")
 
 @Composable
-private fun LabDock(tab: AppTab, newScene: String = "new", waiting: Int = 4) {
+private fun LabDock(
+    tab: AppTab,
+    newScene: String = "new",
+    waiting: Int = 4,
+    unreadBriefs: Int = 3,
+) {
     val open = LocalOpenScene.current
     FloatingDock(
         tab,
@@ -125,7 +135,7 @@ private fun LabDock(tab: AppTab, newScene: String = "new", waiting: Int = 4) {
             )
         },
         onNewMessage = { open(newScene) },
-        unreadBriefs = 3,
+        unreadBriefs = unreadBriefs,
     )
 }
 
@@ -135,14 +145,17 @@ internal fun LabTab(
     hosts: List<HostState> = emptyList(),
     owner: String? = null,
     onSelect: (String?) -> Unit = {},
-    content: @Composable (Dp, (Boolean) -> Unit) -> Unit,
+    search: TabSearch? = null,
+    offline: Boolean = false,
+    unreadBriefs: Int = 3,
+    content: @Composable (Dp) -> Unit,
 ) {
     val open = LocalOpenScene.current
-    var scrolled by remember { mutableStateOf(false) }
     RootTabsFrame(
         tab,
-        scrolled,
         remember { SnackbarHostState() },
+        search = search,
+        searchesDocuments = true,
         pillCount = 0,
         onQuestions = { open("inbox") },
         controls = {
@@ -155,8 +168,8 @@ internal fun LabTab(
                     hosts.firstOrNull { it.id == owner }?.name
                         ?: if (multiple) stringResource(R.string.sidebar_all_computers)
                         else "Studio Mac",
-                    connected = true,
-                    offline = false,
+                    connected = !offline,
+                    offline = offline,
                     syncing = false,
                     showHost = true,
                     compact = multiple,
@@ -174,16 +187,16 @@ internal fun LabTab(
                             onSelect = {
                                 onSelect(it.takeUnless { id -> ThreadGrouping.isAllHosts(id) })
                             },
+                            onSettings = { open("settings") },
                             connections = { { ConnectionState.Open } },
                         )
                     }
                 }
             }
         },
-        dock = { LabDock(tab) },
-    ) { clearance ->
-        content(clearance) { scrolled = it }
-    }
+        dock = { LabDock(tab, unreadBriefs = unreadBriefs) },
+        content = content,
+    )
 }
 
 @Composable
@@ -192,7 +205,7 @@ private fun ThreadHome(id: String) {
     val longText = LocalLongText.current
     val samples = remember(id, longText) { ThreadSamples(id, longText) }
     val studio = samples.hosts.first()
-    val waiting = if (studio.snapshot == null) 0 else 4
+    val waiting = if (studio.snapshot?.items.isNullOrEmpty()) 0 else 4
     var showPill by remember { mutableStateOf(true) }
     val batch = samples.moves.takeIf { samples.movesVisible }.orEmpty()
     val newScene =
@@ -203,7 +216,6 @@ private fun ThreadHome(id: String) {
         }
     RootTabsFrame(
         AppTab.Threads,
-        headerScrolled = false,
         notices = remember { SnackbarHostState() },
         pillCount = if (showPill && batch.isEmpty()) waiting else 0,
         onQuestions = { open("inbox") },
@@ -253,6 +265,7 @@ private fun RowScope.ThreadControls(
             connected = online && host?.syncing != true && host?.error == null,
             offline = !online && id != "disconnect-grace",
             syncing = host?.syncing == true,
+            activity = computers.activity?.let { syncLabel(it) },
             showHost = true,
             compact = hasPicker,
             onSettings = { open(if (online) "settings" else "settings-offline") },
@@ -284,6 +297,7 @@ private fun RowScope.ThreadControls(
                     host?.id,
                     computers.pairedNames::get,
                     onSelect = { samples.selected = it },
+                    onSettings = { open("settings") },
                     initiallyOpen = id == "host-picker",
                     connections = { { computers.connection } },
                 )

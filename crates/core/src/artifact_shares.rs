@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::future::join_all;
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode};
 use parking_lot::{Mutex, MutexGuard};
 use river_pilot_harness::{Class, policy::ProtectedDirs, tools::BoxFuture};
 use rusqlite::{OptionalExtension, params};
@@ -860,7 +860,7 @@ pub struct PreflightArtifact {
 }
 
 struct ActiveWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: crate::dir_watch::DirWatcher,
     thread_id: Option<String>,
     target_kind: ShareTargetKind,
     target_ref: String,
@@ -1056,7 +1056,8 @@ impl Shares {
     }
 
     pub fn stop_watcher(&self, share_id: &str) {
-        self.watchers.lock().remove(share_id);
+        let removed = self.watchers.lock().remove(share_id);
+        drop(removed);
         self.cancel_live_sync_retry(share_id);
         self.live_sync_paused.lock().remove(share_id);
     }
@@ -1067,15 +1068,19 @@ impl Shares {
         match_retry: impl Fn(&LiveSyncRetryEntry) -> bool,
     ) {
         let mut watchers = self.watchers.lock();
-        let removed: Vec<String> = watchers
+        let removed_ids: Vec<String> = watchers
             .iter()
             .filter(|(_, w)| match_watcher(w))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &removed {
-            watchers.remove(id);
+        let mut removed_watchers = Vec::with_capacity(removed_ids.len());
+        for id in &removed_ids {
+            if let Some(watcher) = watchers.remove(id) {
+                removed_watchers.push(watcher);
+            }
         }
         drop(watchers);
+        drop(removed_watchers);
 
         let mut retries = self.live_sync_retries.lock();
         let cancelled: Vec<String> = retries
@@ -1091,7 +1096,7 @@ impl Shares {
         drop(retries);
 
         let mut paused = self.live_sync_paused.lock();
-        for id in removed.iter().chain(cancelled.iter()) {
+        for id in removed_ids.iter().chain(cancelled.iter()) {
             paused.remove(id);
         }
     }
@@ -1111,7 +1116,8 @@ impl Shares {
     }
 
     pub fn stop_all_watchers(&self) {
-        self.watchers.lock().clear();
+        let removed: Vec<ActiveWatcher> = self.watchers.lock().drain().map(|(_, w)| w).collect();
+        drop(removed);
         for (_, entry) in self.live_sync_retries.lock().drain() {
             entry.cancel.store(true, Ordering::Release);
         }
@@ -4756,32 +4762,33 @@ pub(crate) fn start_file_watcher(core: &Core, share: &ShareRecord) -> Result<()>
     let watched_parent = parent.clone();
     let cb_stop = stop.clone();
     let cb_wake = wake.clone();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if cb_stop.load(Ordering::Acquire) {
-            return;
-        }
-        match event {
-            Ok(event) => {
-                if !should_wake_watcher_for_event_kind(event.kind) {
-                    return;
-                }
-                if !event.need_rescan()
-                    && !event.paths.is_empty()
-                    && !event
-                        .paths
-                        .iter()
-                        .any(|path| path == &watched || path == &watched_parent)
-                {
-                    return;
-                }
-                cb_wake.notify_one();
+    let mut watcher =
+        crate::dir_watch::DirWatcher::new(move |event: notify::Result<notify::Event>| {
+            if cb_stop.load(Ordering::Acquire) {
+                return;
             }
-            Err(_) => {
-                cb_wake.notify_one();
+            match event {
+                Ok(event) => {
+                    if !should_wake_watcher_for_event_kind(event.kind) {
+                        return;
+                    }
+                    if !event.need_rescan()
+                        && !event.paths.is_empty()
+                        && !event
+                            .paths
+                            .iter()
+                            .any(|path| path == &watched || path == &watched_parent)
+                    {
+                        return;
+                    }
+                    cb_wake.notify_one();
+                }
+                Err(_) => {
+                    cb_wake.notify_one();
+                }
             }
-        }
-    })
-    .with_context(|| format!("Creating live-sync watcher for {}", canonical.display()))?;
+        })
+        .with_context(|| format!("Creating live-sync watcher for {}", canonical.display()))?;
     watcher
         .watch(&parent, RecursiveMode::NonRecursive)
         .with_context(|| format!("Watching parent directory {}", parent.display()))?;
@@ -4796,7 +4803,7 @@ pub(crate) fn start_file_watcher(core: &Core, share: &ShareRecord) -> Result<()>
         return Ok(());
     }
 
-    core.state.shares.watchers.lock().insert(
+    let replaced = core.state.shares.watchers.lock().insert(
         share.id.clone(),
         ActiveWatcher {
             _watcher: watcher,
@@ -4807,6 +4814,7 @@ pub(crate) fn start_file_watcher(core: &Core, share: &ShareRecord) -> Result<()>
             wake: wake.clone(),
         },
     );
+    drop(replaced);
 
     let still_active_after = {
         let reader = core.state.reader.lock();

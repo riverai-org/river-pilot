@@ -38,6 +38,14 @@ and one after a request River Pilot sent itself stay ordinary messages. Nothing
 guesses which messages are questions: a message the agent did not answer with
 `notify_user` keeps its ordinary look.
 
+On a Mac, clicking an alert opens what it is about in the copy of River Pilot that
+posted it, launching that copy if it is closed. This holds when several renamed
+copies run side by side; each of them needs a build that records which copy
+posted an alert, or a click may open another copy. A copy started on a profile
+of its own (`RIVER_PILOT_HOME` and the like) gets its clicks only while it runs.
+Two windows of one app on different profiles are not told apart: either may get
+the other's clicks.
+
 **When an agent finishes or sends a notification** controls both kinds of alerts.
 Input requests and failures keep their separate settings. Nothing alerts, on the
 desktop or a phone, for the thread you are looking at: the selected thread

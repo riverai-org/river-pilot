@@ -47,6 +47,7 @@ export const SETTINGS_INDEX = [
       'Shared with providers',
       'Updates',
       'Where your data goes',
+      'Usage analytics',
       'Data on this machine',
       'Delete',
     ],

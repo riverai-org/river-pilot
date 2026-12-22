@@ -193,6 +193,9 @@ describe('threadAlerts pure helpers', () => {
       ),
     ).toBe('a1');
     expect(lastVisibleTranscriptItemId([alert], 1)).toBeUndefined();
+    expect(lastVisibleTranscriptItemId([alert, message('t', 11, { text: '\u2063' })], 0)).toBe(
+      alert.id,
+    );
     expect(lastVisibleTranscriptItemId([alert, message('t', 11)], 0)).toBe('item-11');
   });
 

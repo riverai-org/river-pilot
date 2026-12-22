@@ -6,9 +6,10 @@
     <string name="docs_filter_all">All %1$d</string>
     <string name="docs_filter_unread">Unread %1$d</string>
     <string name="docs_filter_archived">Archived %1$d</string>
-    <string name="docs_all_archived">Every brief is archived.</string>
-    <string name="docs_all_read">You’ve read every brief.</string>
-    <string name="docs_no_archived">No archived briefs.</string>
+    <string name="docs_all_archived">All briefs are archived</string>
+    <string name="docs_all_archived_detail">Choose Archived to see them.</string>
+    <string name="docs_all_read">No unread briefs</string>
+    <string name="docs_no_archived">No archived briefs</string>
     <string name="docs_archive">Archive</string>
     <string name="docs_unarchive">Unarchive</string>
     <string name="docs_brief_actions">Actions for %1$s</string>
@@ -26,7 +27,7 @@
     <string name="brief_body_markdown">Markdown</string>
     <string name="brief_previous">Previous brief</string>
     <string name="brief_next">Next brief</string>
-    <string name="brief_position">%1$d of %2$d</string>
+    <string name="reader_position">%1$d of %2$d</string>
     <string name="brief_updated">Updated %1$s</string>
 
     <string name="search_scope">Threads, briefs, plans, pull requests and results.</string>

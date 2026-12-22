@@ -76,7 +76,7 @@ pub async fn backend(params: &Value) -> Result<Value, String> {
 
 #[cfg(target_os = "macos")]
 fn click(
-    open: impl Fn(String) + 'static,
+    open: impl Fn(String) + Send + Sync + 'static,
     shown: &Shown,
     target: Option<String>,
 ) -> Result<Value, String> {

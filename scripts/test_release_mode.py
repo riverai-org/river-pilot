@@ -399,6 +399,12 @@ class ReleaseModeTests(unittest.TestCase):
             by_name["Build and sign"]["env"]["RIVER_PILOT_KOTLIN_BINDING"],
             "${{ runner.temp }}/kotlin-binding",
         )
+        # Only the signed step receives the same optional project as iOS and desktop.
+        setting = "RIVER_PILOT_MIXPANEL_TOKEN"
+        supplied = by_name["Build and sign"]["env"].pop(setting)
+        assert supplied == "${{ vars." + setting + " }}"
+        assert setting not in str(android)
+        assert "RIVER_PILOT_ANDROID_MIXPANEL_TOKEN" not in str(android)
         # Never skip signing silently or fall back to an unsigned/debug APK.
         secret_names = (
             "RIVER_PILOT_ANDROID_KEYSTORE_BASE64",
@@ -534,6 +540,21 @@ class ReleaseModeTests(unittest.TestCase):
                 "RIVER_PILOT_ANDROID_KEY_PASSWORD": "kpw",
             }
 
+            usage = "RIVER_PILOT_MIXPANEL_TOKEN"
+            base_env[usage] = ""
+            for bad in ("zz" * 16, "a" * 31, "a" * 33, "a" * 16 + "\n" + "b" * 16):
+                refused = subprocess.run(
+                    [str(scripts_dir / "android-release.sh"), "42"],
+                    env={**base_env, usage: bad},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert refused.returncode == 2
+                assert usage in refused.stderr
+                assert bad not in refused.stderr
+                assert not gradle_log.exists()
+
             # Local mode (no prebuilt dirs): passes only version code.
             res = subprocess.run(
                 [str(scripts_dir / "android-release.sh"), "42"],
@@ -553,6 +574,7 @@ class ReleaseModeTests(unittest.TestCase):
             # CI mode (prebuilt dirs): passes both Gradle properties.
             ci_env = {
                 **base_env,
+                usage: " " + "aF" * 16 + "\n",
                 "RIVER_PILOT_RUST_LIBRARIES": str(rust_libs),
                 "RIVER_PILOT_KOTLIN_BINDING": str(kotlin_binding),
             }

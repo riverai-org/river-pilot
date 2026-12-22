@@ -1,4 +1,12 @@
-import { type ReactNode, useContext, useEffect, useId, useState } from 'react';
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useState,
+} from 'react';
 import { fileReference } from './fileReference';
 import {
   FileHost,
@@ -17,10 +25,81 @@ import { InlineDiff } from './InlineDiff';
 import { FileLink, Markdown } from './Markdown';
 import { ReadOutput } from './ReadOutput';
 import { localTimestamp } from './Timestamp';
+import {
+  cachedToolOutput,
+  fetchToolOutput,
+  needsToolOutput,
+  toolOutputCacheKey,
+  type ToolOutputFetcher,
+} from './transcripts';
 import stripAnsi from 'strip-ansi';
 import { parse, Allow } from 'partial-json';
 import type { Item } from './types';
 import { followThreadReference } from './ThreadReference';
+
+/** Optional override for lazy tool-output loading (defaults to daemon `tool_output` RPC). */
+export const ToolOutputLoader = createContext<ToolOutputFetcher | undefined>(undefined);
+
+function useLazyToolOutput(
+  item: Item,
+  active: boolean,
+): {
+  output: string | undefined;
+  loading: boolean;
+  error: string | undefined;
+  retry: () => void;
+} {
+  const loader = useContext(ToolOutputLoader);
+  const hasInline = item.tool?.output !== undefined;
+  const needsFetch = !hasInline && needsToolOutput(item);
+  const cacheKey = needsFetch ? toolOutputCacheKey(item) : '';
+  const cached = needsFetch ? cachedToolOutput(item) : undefined;
+  const [fetched, setFetched] = useState<{
+    key: string;
+    output?: string;
+    error?: string;
+  }>();
+  const [attempt, setAttempt] = useState(0);
+
+  const resolvedOutput = hasInline
+    ? item.tool?.output
+    : cached !== undefined
+      ? cached
+      : fetched?.key === cacheKey
+        ? fetched.output
+        : undefined;
+  const error =
+    resolvedOutput === undefined && fetched?.key === cacheKey ? fetched.error : undefined;
+  const shouldFetch = active && needsFetch && resolvedOutput === undefined && error === undefined;
+
+  useEffect(() => {
+    if (!shouldFetch) return;
+    let cancelled = false;
+    void fetchToolOutput(item, loader).then(
+      (output) => {
+        if (!cancelled) setFetched({ key: cacheKey, output });
+      },
+      (err: unknown) => {
+        if (!cancelled) setFetched({ key: cacheKey, error: String(err) });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldFetch, cacheKey, attempt, item, loader]);
+
+  const retry = useCallback(() => {
+    setFetched(undefined);
+    setAttempt((value) => value + 1);
+  }, []);
+
+  return {
+    output: resolvedOutput,
+    loading: shouldFetch,
+    error,
+    retry,
+  };
+}
 
 type Tool = NonNullable<Item['tool']>;
 
@@ -563,6 +642,7 @@ function CallStop({ item, label }: { item: Item; label: string }) {
 export function RunBlock({ item }: { item: Item }) {
   const tool = toolOf(item);
   const [open, setOpen] = useState(false);
+  const lazy = useLazyToolOutput(item, true);
   const a = args(tool);
   const command = preview(a.command);
   const running = item.state === 'running' || item.state === 'pending';
@@ -571,14 +651,15 @@ export function RunBlock({ item }: { item: Item }) {
   const title = commandTitle(tool, running);
   const folder = str(a.cwd) || str(a.workdir);
   const used = programs(command);
-  const output = stripAnsi(tool.output ?? '').trimEnd();
+  const rawOutput = lazy.output ?? tool.output;
+  const output = stripAnsi(rawOutput ?? '').trimEnd();
   const lines = output ? output.split('\n') : [];
   const tail = lines.slice(-PREVIEW_LINES).join('\n');
   const exit = failedExit(item);
   return (
     <div
       className={`trace run-block ${open ? 'open' : ''}`}
-      aria-busy={running}
+      aria-busy={running || lazy.loading}
       data-call-id={item.id}
       data-described={!!description || undefined}
     >
@@ -612,8 +693,21 @@ export function RunBlock({ item }: { item: Item }) {
       <CallStop item={item} label={title} />
       {!open && description && line && <code className="run-line">{line.slice(0, 200)}</code>}
       {open && command && <pre className="run-command">{command}</pre>}
-      {(open ? output : tail) && (
-        <pre className={`run-output ${open ? '' : 'preview'}`}>{open ? output : tail}</pre>
+      {lazy.loading ? (
+        <pre className={`run-output ${open ? '' : 'preview'} muted`} role="status">
+          Loading output…
+        </pre>
+      ) : lazy.error ? (
+        <div className="run-output preview muted" role="status">
+          <span>Output unavailable.</span>{' '}
+          <button type="button" className="text-button" onClick={lazy.retry}>
+            Retry
+          </button>
+        </div>
+      ) : (
+        (open ? output : tail) && (
+          <pre className={`run-output ${open ? '' : 'preview'}`}>{open ? output : tail}</pre>
+        )
       )}
     </div>
   );
@@ -672,10 +766,31 @@ export function ToolLine({
   const titles = useContext(ThreadTitles);
   const openThread = useContext(OpenThread);
   const tool = toolOf(item);
+  const isShell = !nested && (tool.name === 'bash' || tool.name === 'shell');
+  const initialUrl = isShell ? '' : prUrl(tool);
+  const lazy = useLazyToolOutput(item, !isShell && !initialUrl && expanded);
+  const resolvedTool =
+    lazy.output !== undefined && tool.output === undefined
+      ? { ...tool, output: lazy.output }
+      : tool;
+  const resolvedItem =
+    lazy.output !== undefined && item.tool && item.tool.output === undefined
+      ? { ...item, tool: { ...item.tool, output: lazy.output } }
+      : item;
+  const url = isShell ? '' : initialUrl || prUrl(resolvedTool);
   const targets = waitTargets(tool);
-  if (!nested && (tool.name === 'bash' || tool.name === 'shell')) return <RunBlock item={item} />;
-  const url = prUrl(tool);
-  if (url) return <PrToolLine item={item} tool={tool} url={url} nested={nested} />;
+  if (isShell) return <RunBlock item={item} />;
+  if (url) {
+    return (
+      <PrToolLine
+        item={resolvedItem}
+        tool={resolvedTool}
+        url={url}
+        nested={nested}
+        defaultOpen={!initialUrl && expanded}
+      />
+    );
+  }
   const { verb, object, detail } = subject(tool, item.state);
   const running = item.state === 'running' || item.state === 'pending';
   const paths = namedPaths(tool);
@@ -684,7 +799,7 @@ export function ToolLine({
       className={`trace tool-line ${nested ? 'nested' : ''}`}
       open={expanded}
       onToggle={(event) => setExpanded(event.currentTarget.open)}
-      aria-busy={running}
+      aria-busy={running || lazy.loading}
       data-call-id={item.id}
     >
       <summary title={localTimestamp(item.at)}>
@@ -724,8 +839,14 @@ export function ToolLine({
         {!readOnly(tool) && <Elapsed items={[item]} />}
         <CallStop item={item} label={[verb, object].filter(Boolean).join(' ')} />
       </summary>
-      <ToolBody tool={tool} highlight={expanded} />
-      {expanded && <CapturedImage item={item} />}
+      <ToolBody
+        tool={resolvedTool}
+        highlight={expanded}
+        outputLoading={lazy.loading}
+        outputError={lazy.error}
+        onRetryOutput={lazy.retry}
+      />
+      {expanded && <CapturedImage item={resolvedItem} />}
     </details>
   );
 }
@@ -737,7 +858,7 @@ function prUrl(tool: Tool): string {
     )
   )
     return '';
-  let value = str(args(tool).url);
+  let value = str(args(tool).url) || str(tool.prUrl);
   if (!value && tool.output) {
     try {
       const output = JSON.parse(tool.output);
@@ -761,14 +882,21 @@ function PrToolLine({
   tool,
   url,
   nested,
+  defaultOpen = false,
 }: {
   item: Item;
   tool: Tool;
   url: string;
   nested?: boolean;
+  defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [error, setError] = useState('');
+  const lazy = useLazyToolOutput(item, open);
+  const resolvedTool =
+    lazy.output !== undefined && tool.output === undefined
+      ? { ...tool, output: lazy.output }
+      : tool;
   const thread = useContext(FileThread);
   const prDefaultBrowser = useContext(KeyConfig).prLinks?.defaultBrowser === true;
   const bodyId = useId();
@@ -779,7 +907,7 @@ function PrToolLine({
   return (
     <div
       className={`trace tool-line pr-tool-line ${nested ? 'nested' : ''}`}
-      aria-busy={running}
+      aria-busy={running || lazy.loading}
       data-call-id={item.id}
     >
       <div className="pr-tool-header">
@@ -826,13 +954,30 @@ function PrToolLine({
       </div>
       {error && <div role="alert">{error}</div>}
       <div id={bodyId} hidden={!open}>
-        <ToolBody tool={tool} />
+        <ToolBody
+          tool={resolvedTool}
+          outputLoading={lazy.loading}
+          outputError={lazy.error}
+          onRetryOutput={lazy.retry}
+        />
       </div>
     </div>
   );
 }
 
-function ToolBody({ tool, highlight = false }: { tool: Tool; highlight?: boolean }) {
+function ToolBody({
+  tool,
+  highlight = false,
+  outputLoading = false,
+  outputError,
+  onRetryOutput,
+}: {
+  tool: Tool;
+  highlight?: boolean;
+  outputLoading?: boolean;
+  outputError?: string;
+  onRetryOutput?: () => void;
+}) {
   return (
     <div className="trace-body">
       {highlight &&
@@ -850,15 +995,36 @@ function ToolBody({ tool, highlight = false }: { tool: Tool; highlight?: boolean
           <pre>{value}</pre>
         </div>
       ))}
-      {tool.output !== undefined && (
+      {outputLoading ? (
         <div className="trace-field">
           <span>output</span>
-          {tool.name === 'read_file' && highlight ? (
-            <ReadOutput path={str(args(tool).path)} text={stripAnsi(tool.output)} />
-          ) : (
-            <pre>{stripAnsi(tool.output)}</pre>
-          )}
+          <p className="muted" role="status">
+            Loading output…
+          </p>
         </div>
+      ) : outputError ? (
+        <div className="trace-field">
+          <span>output</span>
+          <p className="muted" role="status">
+            Output unavailable.{' '}
+            {onRetryOutput && (
+              <button type="button" className="text-button" onClick={onRetryOutput}>
+                Retry
+              </button>
+            )}
+          </p>
+        </div>
+      ) : (
+        tool.output !== undefined && (
+          <div className="trace-field">
+            <span>output</span>
+            {tool.name === 'read_file' && highlight ? (
+              <ReadOutput path={str(args(tool).path)} text={stripAnsi(tool.output)} />
+            ) : (
+              <pre>{stripAnsi(tool.output)}</pre>
+            )}
+          </div>
+        )
       )}
     </div>
   );

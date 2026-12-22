@@ -28,6 +28,8 @@ import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageSink
 import ai.river.pilot.kit.Warp
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.base64Url
@@ -2498,6 +2500,7 @@ class ConnectDirectlyTest {
 
     @Test
     fun autoDirectPairBackgroundCancelsCleanlyAllowsPauseAndForegroundCompletes() {
+        val events = mutableListOf<UsageEvent>()
         PairingPreferences(app).saveAll(listOf(hubPairing))
         val hubConnections = mutableListOf<ScriptedConnection>()
         val dialStarted = CompletableDeferred<Unit>()
@@ -2566,9 +2569,13 @@ class ConnectDirectlyTest {
                     parseLink = { validPeerLink },
                     backgroundPauseDelayMillis = 100L,
                     timing = fastRelayTiming,
+                    createUsage = { UsageSink { events.add(it) } },
                 )
             )
-        compose.runOnUiThread { model.store.start() }
+        compose.runOnUiThread {
+            model.store.start()
+            model.foregrounded()
+        }
         settled {
             dialStarted.isCompleted &&
                 model.directPairingHost == peerId &&
@@ -2587,6 +2594,7 @@ class ConnectDirectlyTest {
         assertNull(model.store.error.value)
         assertFalse(model.isDirectlyPaired(peerId))
 
+        assertEquals(listOf(UsageEvent.AppOpened), events)
         // Foregrounding resumes hub and completes the auto-upgrade for the previously
         // interrupted host.
         allowPeer.set(true)
@@ -2594,6 +2602,14 @@ class ConnectDirectlyTest {
         settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
         assertTrue(model.directPairErrors.isEmpty())
         assertNull(model.notice)
+        assertEquals(
+            listOf(
+                UsageEvent.AppOpened,
+                UsageEvent.AppForegrounded,
+                UsageEvent.ComputerPaired(true),
+            ),
+            events,
+        )
     }
 
     @Test

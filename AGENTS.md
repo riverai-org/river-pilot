@@ -27,13 +27,22 @@ River Pilot must stay self-sustainable. Do not add a dependency (a crate, packag
 
 - The OAuth sign-ins River Pilot already implements: the hosted sign-in preset, OpenAI, Anthropic, and the others already in place. A new OAuth provider is not among them.
 - Iroh, which is community-driven.
-- Usage analytics in the iPhone app: names, counts and flags only, sent to the publisher's Mixpanel project by a build that names one.
+- Usage analytics in the desktop and iPhone apps: names, counts and flags only, sent to the publisher's Mixpanel project by a build that names one.
 
 Anything else that needs a third-party service needs the maintainer's approval first.
 
 ## Telemetry
 
-The desktop app, the daemon and the Android app send no telemetry or usage analytics. Do not add analytics, OTLP export, crash reporting, or identifier-carrying pings to them, and add no crash reporting or OTLP export anywhere.
+Do not add telemetry, usage analytics or identifier-carrying pings to the daemon or the Android app. Do not add crash reporting or OTLP export anywhere.
+
+Android has one maintainer-approved exception: signed, versioned releases configured with `RIVER_PILOT_MIXPANEL_TOKEN` report the 12 mobile events in `docs/privacy.md` to the publisher’s Mixpanel project. Reporting starts on first foreground, without a prompt or switch. Keep the typed iPhone allowlist, including the approval `allow` flag. Delivery metadata is limited to the project token, random per-install and per-event IDs, time, OS and app version. No user content, other identifiers, SDK, event logs or persistent queue. Other builds must not create an analytics ID, queue or send events. Changes to this scope require separate maintainer approval; the daemon has no exception.
+
+The desktop app reports which pages are shown and which commands and actions are taken to a Mixpanel project (`apps/desktop/src-tauri/src/usage.rs`, `apps/desktop/src/usage.ts`). `docs/privacy.md` lists every event; keep it current.
+
+- The first-launch card asks, with the box already checked, and nothing is sent until it is answered; then on until the user turns it off in Settings → Privacy, which also deletes the install id. A full reset starts over as a first launch. A build without a project makes, queues and stores nothing and shows no switch; a test build never reports.
+- The app's own process sends, never the window (its content security policy allows no outside request) and never the daemon. The host reports what it does itself (a send, an answer, an approval, a new thread); the window hands it only page and command names through `usage_track`.
+- Send only names from a type in `usage.rs` or a key of `keybindings.json`, with counts and flags. Never send a title, message text, path, host name, id, or anything typed. The one exception is `model_used`, which names a provider and model only where `ModelUsed::of` finds both public (a hosted preset's id, still at the preset's own address, and a model name compiled into the build) and sends `other` for anything else. A new event or value goes into `usage.rs`, `usageAllowlist.json` (`UPDATE_USAGE_ALLOWLIST=1 cargo test -p river-pilot --lib usage`), `usage.ts` and `docs/privacy.md` in the same change; `usage_tests.rs` and `tests/usage.test.ts` hold them to each other.
+- No Mixpanel SDK and no package for it. `track` returns at once and nothing on an interaction path waits for it. Errors go to the debug log, never to the screen.
 
 The iPhone app reports which pages are shown and which actions are taken to a Mixpanel project (`apps/ios/RiverPilotKit/Sources/RiverPilotKit/Usage`). `docs/privacy.md` lists every event; keep it, the App Store privacy answers and `PrivacyInfo.xcprivacy` current.
 

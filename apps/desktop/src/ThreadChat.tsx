@@ -66,7 +66,7 @@ import { useBriefSummaries, usePlanReference } from './planStore';
 import { briefIdFromPagePath } from './pageBridge';
 import { rememberable } from './Memory';
 import { RememberDialog } from './RememberDialog';
-import { groupPeers, latestPeerReplyId, peerExchange, type PeerRow } from './peerRows';
+import { createPeerGrouper, latestPeerReplyId, peerExchange, type PeerRow } from './peerRows';
 import { openInReader, readerTitle } from './readerStore';
 import {
   attachmentMediaType,
@@ -191,12 +191,12 @@ import {
   type Availability,
 } from './model-availability';
 import { ProviderSetup, setupError } from './SetupPrompt';
-import { groupWork, threadTotals, workDone, WorkContent } from './WorkBlock';
+import { createWorkGrouper, threadTotals, workDone, WorkContent } from './WorkBlock';
 import { TurnImages } from './TurnImages';
 import { useDevServerOpener } from './devServer';
 import { localTimestamp } from './Timestamp';
 import {
-  collapseUpdates,
+  createUpdateCollapser,
   CutText,
   fromTurns,
   turnConclusions,
@@ -266,16 +266,19 @@ import {
   useComposerDraft,
   useComposerPosition,
 } from './composerDrafts';
+import { peerThreadsStore, rowsStore } from './rows';
 import {
   OPEN_MACHINE_FILE,
   OPEN_WORKSPACE_DOCUMENT,
   workspacePath,
   type WorkspaceDocumentRequest,
 } from './workspace';
+import { track } from './usage';
 import type {
   Attachment,
   Config,
   Item,
+  NeedsHuman,
   QueuedMessage,
   OutstandingRequest,
   Thread,
@@ -314,34 +317,7 @@ function useSame<T>(value: T): T {
   return value;
 }
 
-export function ThreadChat({
-  thread,
-  details,
-  detailsError,
-  transcripts,
-  controlItems,
-  queued,
-  save,
-  fail,
-  fork,
-  config,
-  openPalette,
-  outstandingRequests = [],
-  blockedThreads = none,
-  hasOpenNeed = false,
-  fileDrop,
-  threadDrop,
-  reveal: requestedReveal,
-  revealNeed,
-  revealLatest = false,
-  repoUrl,
-  stopping = false,
-  focused = true,
-  autoFocus = true,
-  discard,
-  devDebug = false,
-  openNextMessageDebug,
-}: ThreadProps & {
+type ThreadChatProps = ThreadProps & {
   /** A transcript item to open at and highlight, from a search match or Needs you. */
   reveal?: string;
   revealNeed?: string;
@@ -377,7 +353,42 @@ export function ThreadChat({
   /** True only in dev builds; gates optional inline Tab debug pill. */
   devDebug?: boolean;
   openNextMessageDebug?(): void;
-}) {
+};
+
+// Keep a thin memo shell around the inner function component so internal
+// hooks/subscriptions stay on a regular FunctionComponent fiber in React 19.
+export const ThreadChat = memo(function ThreadChat(props: ThreadChatProps) {
+  return <ThreadChatInner {...props} />;
+});
+
+function ThreadChatInner({
+  thread,
+  details,
+  detailsError,
+  transcripts,
+  controlItems,
+  queued,
+  save,
+  fail,
+  fork,
+  config,
+  openPalette,
+  outstandingRequests = [],
+  blockedThreads = none,
+  hasOpenNeed = false,
+  fileDrop,
+  threadDrop,
+  reveal: requestedReveal,
+  revealNeed,
+  revealLatest = false,
+  repoUrl,
+  stopping = false,
+  focused = true,
+  autoFocus = true,
+  discard,
+  devDebug = false,
+  openNextMessageDebug,
+}: ThreadChatProps) {
   // A thread its host has not confirmed is asked nothing of its host: its
   // transcript is loaded and empty from the start (`transcripts.created`).
   const provisional = !!thread.provisional;
@@ -741,7 +752,19 @@ export function ThreadChat({
             text: `${attachmentLink(image.name, image.path)} `,
           })),
           ...matchThreads(
-            directory,
+            (() => {
+              const local = rowsStore.get().threads;
+              const peers = peerThreadsStore.get();
+              const peerById = peers.length
+                ? new Map(peers.map((entry) => [entry.id, entry.lastUsedAt]))
+                : undefined;
+              return directory.map((candidate) => {
+                const live = local.get(candidate.id)?.lastUsedAt ?? peerById?.get(candidate.id);
+                return live !== undefined && live !== candidate.lastUsedAt
+                  ? { ...candidate, lastUsedAt: live }
+                  : candidate;
+              });
+            })(),
             query,
             thread.id,
             files.length || matchingBriefs.length ? 5 : 8,
@@ -1587,7 +1610,11 @@ export function ThreadChat({
   );
   const appendSuggestion = useRef<((text: string) => boolean) | null>(null);
   const insertSuggestion = () =>
-    suggestion.accept((text) => appendSuggestion.current?.(text) ?? false);
+    suggestion.accept((text) => {
+      const inserted = appendSuggestion.current?.(text) ?? false;
+      if (inserted) track({ event: 'suggestion_accepted' });
+      return inserted;
+    });
   const suggestionId = useId();
   const acceptedTabDown = useRef(false);
   const sendNow = (delivery: 'steer' | 'queue', check?: string, sent?: () => void) =>
@@ -1660,6 +1687,19 @@ export function ThreadChat({
     }
     sent?.();
     try {
+      // Which provider and model the message goes to, where those are public names: the
+      // host names them only for a built-in provider still at its own address. A linked
+      // host's providers' addresses are not known here, so its models are not named.
+      track({
+        event: 'model_used',
+        model: {
+          reference: model,
+          baseUrl: modelHost
+            ? ''
+            : ((config.providers ?? []).find(({ id }) => id === model.split('/', 1)[0])?.baseUrl ??
+              ''),
+        },
+      });
       // Shown at once; on a thread its host has not confirmed, it goes once the host does.
       await submit(
         {
@@ -2558,6 +2598,22 @@ export const Transcript = memo(function Transcript({
 }) {
   const heldAnswers = useHeldAnswers(threadId);
   const [openedPreviews] = useState<OpenedPreviews>(() => new Map());
+  const [pipeline, setPipeline] = useState(() => ({
+    threadId,
+    groupWork: createWorkGrouper(),
+    groupPeers: createPeerGrouper(),
+    collapseUpdates: createUpdateCollapser(),
+  }));
+  let activePipeline = pipeline;
+  if (pipeline.threadId !== threadId) {
+    activePipeline = {
+      threadId,
+      groupWork: createWorkGrouper(),
+      groupPeers: createPeerGrouper(),
+      collapseUpdates: createUpdateCollapser(),
+    };
+    setPipeline(activePipeline);
+  }
   const toolFiles = useMemo(() => ({ cwd, open: openDocument }), [cwd, openDocument]);
   const references = useContext(ThreadRepositories);
   const briefs = useContext(DecisionBriefs);
@@ -2646,8 +2702,11 @@ export const Transcript = memo(function Transcript({
     (item.kind !== 'approval' || item.state !== 'pending') &&
     !inQuestion(item) &&
     (item.kind !== 'system' || item.state !== 'resolved');
-  const entries = groupPeers(
-    groupWork(withSends(answersLast(items.filter(visible)), pending), status === 'running'),
+  const entries = activePipeline.groupPeers(
+    activePipeline.groupWork(
+      withSends(answersLast(items.filter(visible)), pending),
+      status === 'running',
+    ),
   );
   const conclusions = turnConclusions(entries, busy);
   const read = useMemo(() => readMessages(items), [items]);
@@ -2662,7 +2721,7 @@ export const Transcript = memo(function Transcript({
         answersLast(listed.filter((row) => row.kind === 'collapsed' || visible(row))),
         pending,
       )
-    : collapseUpdates(entries, busy);
+    : activePipeline.collapseUpdates(entries, busy);
   const latestReply = latestPeerReplyId(rows);
   const links = answerLinks(rows);
   const answeredBy = (id: string) => {
@@ -2731,98 +2790,32 @@ export const Transcript = memo(function Transcript({
         unwritten={awaited.has(entry.answerTo ?? '')}
       />
     ) : entry.kind === 'tool' && CREATED_DOCUMENTS[entry.tool?.name ?? ''] ? (
-      <article key={entry.id} className="message" data-item-id={entry.id}>
-        <CreatedPlan item={entry} openDocument={openDocument} />
-        <MessageMeta item={entry} fail={fail} fork={fork} />
-      </article>
-    ) : (
-      <article
+      <CreatedDocumentRow
         key={entry.id}
-        id={`message-${entry.id}`}
-        data-item-id={entry.id}
-        data-rememberable={rememberable(entry) || undefined}
-        data-answer-ids={shownAnswers.get(entry.id)?.join(' ')}
-        tabIndex={-1}
-        className={`message ${entry.kind}${entry.kind === 'question' ? ' decision' : ''}${conclusions.has(entry.id) ? ' conclusion' : ''}${links.answers.has(entry.id) ? ' answer-card' : ''}`}
-        data-live-tasks={entry.id === liveTasks || undefined}
-      >
-        {links.answers.has(entry.id) && <AnswerLabel link={links.answers.get(entry.id)!} />}
-        {entry.kind !== 'assistant' && (
-          <div className="message-label">
-            <span
-              className={
-                entry.state === 'running' || entry.state === 'pending' ? 'shimmer' : undefined
-              }
-            >
-              {entry.kind === 'system'
-                ? 'RIVER PILOT'
-                : entry.kind === 'question'
-                  ? 'DECISION'
-                  : entry.kind.toUpperCase()}
-            </span>
-            {entry.kind === 'system' && <DismissAlert item={entry} fail={fail} />}
-          </div>
-        )}
-        {entry.kind === 'question' ? (
-          <Recommendation
-            value={briefs.get(entry.id) ? recommendedOptions(briefs.get(entry.id)) : undefined}
-          >
-            <DecisionBrief
-              need={briefs.get(entry.id)}
-              cwd={cwd}
-              references={references}
-              openDocument={openDocument}
-            />
-            <QuestionCard
-              item={entry}
-              cwd={cwd}
-              openDocument={openDocument}
-              fail={fail}
-              alwaysOpen
-            />
-          </Recommendation>
-        ) : entry.kind === 'approval' ? (
-          <p className="muted">{entry.text}</p>
-        ) : (
-          <div className="markdown" dir={dir}>
-            <LiveTasks.Provider value={entry.id === liveTasks}>
-              <Markdown
-                text={entry.text}
-                at={entry.at}
-                cwd={cwd}
-                // River Pilot's and the agent's words link their references; a person's stay as typed.
-                {...(entry.kind === 'assistant' || entry.kind === 'system' ? references : {})}
-                streaming={entry.state === 'running' || entry.state === 'pending'}
-                openDocument={openDocument}
-              />
-            </LiveTasks.Provider>
-          </div>
-        )}
-        {totals && entry.id === latest && conclusions.has(entry.id) && (
-          <p className="turn-totals">{totals}</p>
-        )}
-        {!!entry.needs?.length && (
-          <ul className="notification-needs" aria-label="Declared needs">
-            {[
-              ...new Map(
-                entry.needs.map((need) => [declaredNeedId(entry.threadId, need), need]),
-              ).entries(),
-            ].map(([id, need]) => (
-              <li key={id} data-need-id={id}>
-                {withoutCitationMarkers(need.title)}
-              </li>
-            ))}
-          </ul>
-        )}
-        <MessageMeta
-          item={entry}
-          text={entry.kind === 'question' ? questionCopyText(entry) : entry.text}
-          forkAt={shownAnswers.get(entry.id)?.at(-1)}
-          openInReader={openInReader}
-          fail={fail}
-          fork={fork}
-        />
-      </article>
+        item={entry}
+        openDocument={openDocument}
+        fail={fail}
+        fork={fork}
+      />
+    ) : (
+      <TranscriptMessageRow
+        key={entry.id}
+        entry={entry}
+        cwd={cwd}
+        dir={dir}
+        references={references}
+        decisionNeed={entry.kind === 'question' ? briefs.get(entry.id) : undefined}
+        answerIds={shownAnswers.get(entry.id)?.join(' ')}
+        forkAt={shownAnswers.get(entry.id)?.at(-1)}
+        isConclusion={conclusions.has(entry.id)}
+        answerLink={links.answers.get(entry.id)}
+        isLiveTasks={entry.id === liveTasks}
+        totals={totals && entry.id === latest && conclusions.has(entry.id) ? totals : undefined}
+        openDocument={openDocument}
+        openInReader={openInReader}
+        fail={fail}
+        fork={fork}
+      />
     );
   return (
     <CutText.Provider value={!!listed}>
@@ -2839,7 +2832,7 @@ export const Transcript = memo(function Transcript({
                     span={row}
                     cwd={cwd}
                     references={references}
-                    liveTasks={liveTasks}
+                    liveTasks={spanContainsId(row, liveTasks) ? liveTasks : undefined}
                     openDocument={openDocument}
                     fail={fail}
                     fork={fork}
@@ -2861,6 +2854,177 @@ export const Transcript = memo(function Transcript({
     </CutText.Provider>
   );
 });
+
+function spanContainsId(span: CollapsedSpan, id: string | undefined): boolean {
+  if (!id) return false;
+  return span.entries.some((entry) =>
+    entry.kind === 'work' || entry.kind === 'peers'
+      ? entry.items.some((item) => item.id === id)
+      : entry.id === id,
+  );
+}
+
+const CreatedDocumentRow = memo(function CreatedDocumentRow({
+  item,
+  openDocument,
+  fail,
+  fork,
+}: {
+  item: Item;
+  openDocument(document: string): void;
+  fail: ThreadProps['fail'];
+  fork: ThreadProps['fork'];
+}) {
+  return (
+    <article className="message" data-item-id={item.id}>
+      <CreatedPlan item={item} openDocument={openDocument} />
+      <MessageMeta item={item} fail={fail} fork={fork} />
+    </article>
+  );
+});
+
+function sameAnswerLink(a: AnswerLink | undefined, b: AnswerLink | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.answer === b.answer && a.question === b.question && a.adjacent === b.adjacent;
+}
+
+const TranscriptMessageRow = memo(
+  function TranscriptMessageRow({
+    entry,
+    cwd,
+    dir,
+    references,
+    decisionNeed,
+    answerIds,
+    forkAt,
+    isConclusion,
+    answerLink,
+    isLiveTasks,
+    totals,
+    openDocument,
+    openInReader,
+    fail,
+    fork,
+  }: {
+    entry: Item;
+    cwd: string;
+    dir: ReturnType<typeof chatDir>;
+    references: ReferenceRepositories;
+    decisionNeed?: NeedsHuman;
+    answerIds?: string;
+    forkAt?: string;
+    isConclusion: boolean;
+    answerLink?: AnswerLink;
+    isLiveTasks: boolean;
+    totals?: string;
+    openDocument(document: string): void;
+    openInReader?(item: Item): void;
+    fail: ThreadProps['fail'];
+    fork: ThreadProps['fork'];
+  }) {
+    return (
+      <article
+        id={`message-${entry.id}`}
+        data-item-id={entry.id}
+        data-rememberable={rememberable(entry) || undefined}
+        data-answer-ids={answerIds}
+        tabIndex={-1}
+        className={`message ${entry.kind}${entry.kind === 'question' ? ' decision' : ''}${isConclusion ? ' conclusion' : ''}${answerLink ? ' answer-card' : ''}`}
+        data-live-tasks={isLiveTasks || undefined}
+      >
+        {answerLink && <AnswerLabel link={answerLink} />}
+        {entry.kind !== 'assistant' && (
+          <div className="message-label">
+            <span
+              className={
+                entry.state === 'running' || entry.state === 'pending' ? 'shimmer' : undefined
+              }
+            >
+              {entry.kind === 'system'
+                ? 'RIVER PILOT'
+                : entry.kind === 'question'
+                  ? 'DECISION'
+                  : entry.kind.toUpperCase()}
+            </span>
+            {entry.kind === 'system' && <DismissAlert item={entry} fail={fail} />}
+          </div>
+        )}
+        {entry.kind === 'question' ? (
+          <Recommendation value={decisionNeed ? recommendedOptions(decisionNeed) : undefined}>
+            <DecisionBrief
+              need={decisionNeed}
+              cwd={cwd}
+              references={references}
+              openDocument={openDocument}
+            />
+            <QuestionCard
+              item={entry}
+              cwd={cwd}
+              openDocument={openDocument}
+              fail={fail}
+              alwaysOpen
+            />
+          </Recommendation>
+        ) : entry.kind === 'approval' ? (
+          <p className="muted">{entry.text}</p>
+        ) : (
+          <div className="markdown" dir={dir}>
+            <LiveTasks.Provider value={isLiveTasks}>
+              <Markdown
+                text={entry.text}
+                at={entry.at}
+                cwd={cwd}
+                // River Pilot's and the agent's words link their references; a person's stay as typed.
+                {...(entry.kind === 'assistant' || entry.kind === 'system' ? references : {})}
+                streaming={entry.state === 'running' || entry.state === 'pending'}
+                openDocument={openDocument}
+              />
+            </LiveTasks.Provider>
+          </div>
+        )}
+        {totals && <p className="turn-totals">{totals}</p>}
+        {!!entry.needs?.length && (
+          <ul className="notification-needs" aria-label="Declared needs">
+            {[
+              ...new Map(
+                entry.needs.map((need) => [declaredNeedId(entry.threadId, need), need]),
+              ).entries(),
+            ].map(([id, need]) => (
+              <li key={id} data-need-id={id}>
+                {withoutCitationMarkers(need.title)}
+              </li>
+            ))}
+          </ul>
+        )}
+        <MessageMeta
+          item={entry}
+          text={entry.kind === 'question' ? questionCopyText(entry) : entry.text}
+          forkAt={forkAt}
+          openInReader={openInReader}
+          fail={fail}
+          fork={fork}
+        />
+      </article>
+    );
+  },
+  (previous, next) =>
+    previous.entry === next.entry &&
+    previous.cwd === next.cwd &&
+    previous.dir === next.dir &&
+    previous.references === next.references &&
+    previous.decisionNeed === next.decisionNeed &&
+    previous.answerIds === next.answerIds &&
+    previous.forkAt === next.forkAt &&
+    previous.isConclusion === next.isConclusion &&
+    previous.isLiveTasks === next.isLiveTasks &&
+    previous.totals === next.totals &&
+    previous.openDocument === next.openDocument &&
+    previous.openInReader === next.openInReader &&
+    previous.fail === next.fail &&
+    previous.fork === next.fork &&
+    sameAnswerLink(previous.answerLink, next.answerLink),
+);
 
 /**
  * The transcript's items with this window's sends not in it yet, so a send
@@ -3217,17 +3381,18 @@ const CollapsedUpdates = memo(
     previous.fork === next.fork &&
     previous.references === next.references &&
     previous.liveTasks === next.liveTasks &&
-    previous.span.id === next.span.id &&
-    previous.span.events === next.span.events &&
-    previous.span.active === next.span.active &&
-    previous.span.startAt === next.span.startAt &&
-    previous.span.endAt === next.span.endAt &&
-    previous.span.lastTool === next.span.lastTool &&
-    previous.span.lastCall === next.span.lastCall &&
-    previous.span.itemId === next.span.itemId &&
-    previous.span.seqs?.seq === next.span.seqs?.seq &&
-    previous.span.seqs?.through === next.span.seqs?.through &&
-    sameSpanEntries(previous.span.entries, next.span.entries),
+    (previous.span === next.span ||
+      (previous.span.id === next.span.id &&
+        previous.span.events === next.span.events &&
+        previous.span.active === next.span.active &&
+        previous.span.startAt === next.span.startAt &&
+        previous.span.endAt === next.span.endAt &&
+        previous.span.lastTool === next.span.lastTool &&
+        previous.span.lastCall === next.span.lastCall &&
+        previous.span.itemId === next.span.itemId &&
+        previous.span.seqs?.seq === next.span.seqs?.seq &&
+        previous.span.seqs?.through === next.span.seqs?.through &&
+        sameSpanEntries(previous.span.entries, next.span.entries))),
 );
 
 const NoticeMessage = memo(function NoticeMessage({

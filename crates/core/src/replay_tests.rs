@@ -119,9 +119,10 @@ const NOW_SAFE: [&str; 7] = [
 
 /// Backend methods added since every method declared its replay, which no
 /// earlier daemon answered; each only reads, so each is safe.
-const ADDED_SAFE: [&str; 11] = [
+const ADDED_SAFE: [&str; 12] = [
     "list_dir",
     "waiting",
+    "tool_output",
     "host_iroh_status",
     "host_iroh_probe",
     "provider_offer",
@@ -235,6 +236,7 @@ fn requests() -> Vec<Request> {
             thread_id: "t".into(),
             before: None,
             allow_stale: false,
+            lean: false,
         },
         Request::ItemsSince {
             thread_id: "t".into(),

@@ -128,6 +128,8 @@ class QueueAfterTurnTest {
                 storageDirectory = directory,
                 responder = responder(capable) { FakeHost.error(it, "send refused") },
             )
+        val events = mutableListOf<UsageEvent>()
+        first.store.usage = UsageSink { events += it }
         first.connect(this)
         val files = listOf(Attachment("/attachments/a.png", "a.png", "image/png"))
         first.store.send(key.host, key.thread, "wait", "id", Delivery.QueueAfterTurn, files).join()
@@ -142,10 +144,12 @@ class QueueAfterTurnTest {
         runCurrent()
 
         val resumed = Harness(this, storageDirectory = directory, responder = responder(capable))
+        resumed.store.usage = first.store.usage
         resumed.connect(this)
         assertTrue(resumed.calls("command").isEmpty())
         assertNotNull(resumed.store.retryPending(key, "id")).join()
         runCurrent()
+        assertEquals(listOf<UsageEvent>(UsageEvent.MessageSent(1, true)), events)
         val retried = resumed.calls("command").single()
         val original = attempted.getValue("command").jsonObject
         val renewed = retried.getValue("command").jsonObject

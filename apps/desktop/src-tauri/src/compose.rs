@@ -235,6 +235,15 @@ pub async fn compose_send(
         page.validate().map_err(|error| format!("{error:#}"))?;
     }
     let host = owner(&app, &message.thread_id).await?;
+    // A send carried over from an older build was counted when it was made.
+    let sent = message
+        .failed
+        .is_none()
+        .then(|| crate::usage::UsageEvent::MessageSent {
+            attachments: message.attachments.len(),
+            delivery: message.delivery.into(),
+        });
+    let usage = app.state::<crate::usage::Usage>().inner().clone();
     let prompt = match &message.page {
         Some(page) => page.display_text(),
         None => message.prompt,
@@ -254,7 +263,12 @@ pub async fn compose_send(
         unconfirmed: false,
         page: message.page,
     };
-    blocking(app, move |compose| compose.send(outgoing, cleared_rev)).await
+    blocking(app, move |compose| compose.send(outgoing, cleared_rev)).await?;
+    // Counted once it is in the outbox: one that failed is sent again.
+    if let Some(sent) = sent {
+        usage.track(sent);
+    }
+    Ok(())
 }
 
 /// An answer to a question. Its thread is marked for the window's registry
@@ -274,6 +288,7 @@ pub struct AnswerMessage {
 #[tauri::command]
 pub async fn compose_answer(app: AppHandle, answer: AnswerMessage) -> Result<(), String> {
     let host = owner(&app, &answer.thread_id).await?;
+    let usage = app.state::<crate::usage::Usage>().inner().clone();
     let outgoing = OutgoingAnswer {
         id: answer.id,
         host,
@@ -283,7 +298,9 @@ pub async fn compose_answer(app: AppHandle, answer: AnswerMessage) -> Result<(),
         created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         failed: None,
     };
-    blocking(app, move |compose| compose.answer(outgoing)).await
+    blocking(app, move |compose| compose.answer(outgoing)).await?;
+    usage.track(crate::usage::UsageEvent::QuestionAnswered);
+    Ok(())
 }
 
 #[tauri::command]

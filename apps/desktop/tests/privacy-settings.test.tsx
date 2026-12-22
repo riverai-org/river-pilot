@@ -2,7 +2,9 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { act as action, backend } from '../src/api';
+import { USAGE_DISCLOSURE } from '../src/PrivacySettings';
 import { Settings } from '../src/Settings';
 import { defaultConfig, type Config } from '../src/types';
 import type { Updates } from '../src/UpdateControls';
@@ -105,6 +107,38 @@ it('shows no telemetry or usage controls, even when an older daemon sends teleme
   expect(container.textContent).not.toMatch(/Mixpanel|telemetry|usage analytics|Usage data/i);
 });
 
+it('shows the usage analytics switch in a build that reports, and turns them off through the host', async () => {
+  vi.mocked(invoke).mockImplementation((command, args) =>
+    Promise.resolve(
+      command === 'usage_state'
+        ? { available: true, on: true, asked: true }
+        : command === 'usage_set'
+          ? { available: true, on: (args as { on: boolean }).on, asked: true }
+          : undefined,
+    ),
+  );
+  await show(defaultConfig);
+  const group = [...container.querySelectorAll('.settings-group')].find((each) =>
+    each.textContent?.includes('Share usage analytics'),
+  )!;
+  expect(group.textContent).toContain(USAGE_DISCLOSURE);
+  const box = group.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(box.checked).toBe(true);
+  await act(async () => box.click());
+  expect(invoke).toHaveBeenCalledWith('usage_set', { on: false, prompt: false });
+  expect(box.checked).toBe(false);
+});
+
+it('shows no usage analytics switch in a build that names no project', async () => {
+  vi.mocked(invoke).mockImplementation((command) =>
+    Promise.resolve(
+      command === 'usage_state' ? { available: false, on: false, asked: false } : undefined,
+    ),
+  );
+  await show(defaultConfig);
+  expect(container.textContent).not.toMatch(/Mixpanel|usage analytics/i);
+});
+
 it('lists phones where data goes and what pairing keeps on this machine', async () => {
   await show(defaultConfig);
   const flows = [...container.querySelectorAll('.privacy-flows dt')].map((dt) => dt.textContent);
@@ -168,4 +202,28 @@ it('offers a full reset, behind its own confirmation, asked with its scope', asy
   expect(dialog!.textContent).toContain('gets a new identity');
   await act(async () => button('Cancel', dialog!).click());
   expect(container.querySelector('[aria-labelledby="delete-history-title"]')).toBeNull();
+});
+
+it('says so in the group when the host could not save the usage analytics choice', async () => {
+  let on = true;
+  vi.mocked(invoke).mockImplementation((command) => {
+    if (command === 'usage_state') return Promise.resolve({ available: true, on, asked: true });
+    if (command === 'usage_set') {
+      // The host reports nothing for the rest of the run when it cannot keep the choice.
+      on = false;
+      return Promise.reject(new Error('usage.json could not be saved'));
+    }
+    return Promise.resolve(undefined);
+  });
+  await show(defaultConfig);
+  const group = [...container.querySelectorAll('.settings-group')].find((each) =>
+    each.textContent?.includes('Share usage analytics'),
+  )!;
+  const box = group.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  await act(async () => box.click());
+  expect(group.querySelector('[role="alert"]')!.textContent).toContain(
+    'could not save this choice',
+  );
+  expect(box.checked).toBe(false);
+  expect(fail).not.toHaveBeenCalled();
 });

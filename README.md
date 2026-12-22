@@ -78,9 +78,10 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
 - **Your phone.** The iPhone and Android apps connect straight to your
   computer over Tailscale, a VPN or your Wi-Fi, with no relay.
 - **Private by default.** Your threads stay on your machines. River Pilot talks to
-  the model providers you choose and to GitHub for updates, and sends no
-  telemetry. The iPhone app reports which of its pages and actions you
-  use ([Privacy](docs/privacy.md#usage-analytics-in-the-iphone-app)).
+  the model providers you choose and to GitHub for updates. The published
+  desktop, iPhone and Android apps report which pages and actions you use,
+  never your work. The desktop app asks at first launch and has a switch for
+  it ([Privacy](docs/privacy.md#usage-analytics-in-the-desktop-app)).
 - **Open source.** Apache-2.0, built in Rust and React.
 
 ## Install

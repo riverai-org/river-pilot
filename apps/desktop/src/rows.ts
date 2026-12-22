@@ -198,6 +198,7 @@ export function applyBatch(
   let inbox: Map<string, string> | undefined;
   let turns: Map<string, ReadonlyMap<number, TurnEntry[]>> | undefined;
   const copied = new Map<string, Map<number, TurnEntry[]>>();
+  let touchedThreads: Set<string> | undefined;
   for (const { tbl, key, thread, seq, row } of batch.entries) {
     if (tbl === 'turns' && !rows.turns.has(turnKey(key).threadId)) continue;
     if (held && tbl !== 'events') {
@@ -221,51 +222,74 @@ export function applyBatch(
     changes.keys.set(tbl, keys);
     switch (tbl) {
       case 'threads': {
-        threads ??= new Map(rows.threads);
         if (row && (row.body as Thread).deleted) markDeleted(key);
         if (row && !wasDeleted(key)) {
+          threads ??= new Map(rows.threads);
           const body = row.body as Thread;
           threads.set(key, body);
+          (touchedThreads ??= new Set()).add(key);
           changes.threads.push(body);
         } else {
-          threads.delete(key);
+          if ((threads ?? rows.threads).has(key)) {
+            threads ??= new Map(rows.threads);
+            threads.delete(key);
+            (touchedThreads ??= new Set()).add(key);
+          }
           changes.deletedThreads.push(key);
         }
         break;
       }
       case 'items': {
-        items ??= new Map(rows.items);
         const at = itemKey(key);
         const id = `${at.threadId}\0${at.id}`;
         if (row) {
           const item = itemOf(row);
           changes.items.push(item);
-          if (isOpenItem(item)) items.set(id, item);
-          else items.delete(id);
+          if (isOpenItem(item)) {
+            items ??= new Map(rows.items);
+            items.set(id, item);
+          } else if ((items ?? rows.items).has(id)) {
+            items ??= new Map(rows.items);
+            items.delete(id);
+          }
         } else {
-          items.delete(id);
+          if ((items ?? rows.items).has(id)) {
+            items ??= new Map(rows.items);
+            items.delete(id);
+          }
           changes.deletedItems.push(at);
         }
         break;
       }
       case 'queued_messages': {
-        queued ??= new Map(rows.queued);
         if (row) {
+          queued ??= new Map(rows.queued);
           queued.set(key, { ...(row.body as QueuedMessage), order: row.rowid as number });
           changes.queued.push(row.body as QueuedMessage);
-        } else queued.delete(key);
+        } else if ((queued ?? rows.queued).has(key)) {
+          queued ??= new Map(rows.queued);
+          queued.delete(key);
+        }
         break;
       }
       case 'warps': {
-        warps ??= new Map(rows.warps);
-        if (row) warps.set(key, row.body as Warp);
-        else warps.delete(key);
+        if (row) {
+          warps ??= new Map(rows.warps);
+          warps.set(key, row.body as Warp);
+        } else if ((warps ?? rows.warps).has(key)) {
+          warps ??= new Map(rows.warps);
+          warps.delete(key);
+        }
         break;
       }
       case 'peer_inbox': {
-        inbox ??= new Map(rows.inbox);
-        if (row && row.consumed === 0) inbox.set(key, row.recipient as string);
-        else inbox.delete(key);
+        if (row && row.consumed === 0) {
+          inbox ??= new Map(rows.inbox);
+          inbox.set(key, row.recipient as string);
+        } else if ((inbox ?? rows.inbox).has(key)) {
+          inbox ??= new Map(rows.inbox);
+          inbox.delete(key);
+        }
         break;
       }
       case 'events': {
@@ -323,9 +347,11 @@ export function applyBatch(
       }
     }
   }
+  const nextThreads = threads ?? rows.threads;
+  if (threads && touchedThreads) advanceThreadIndex(rows.threads, threads, touchedThreads);
   const nextRows: Rows = {
     through: Math.max(rows.through, batch.through),
-    threads: threads ?? rows.threads,
+    threads: nextThreads,
     items: items ?? rows.items,
     queued: queued ?? rows.queued,
     warps: warps ?? rows.warps,
@@ -348,6 +374,24 @@ export function selector<T>(select: (rows: Rows) => T): (rows: Rows) => T {
   };
 }
 
+/** A selector cached per state value, preserving the previous result reference while `equals` holds. */
+export function memoSelector<S, T>(
+  select: (state: S) => T,
+  equals: (a: T, b: T) => boolean = Object.is,
+): (state: S) => T {
+  let last: { state: S; value: T } | undefined;
+  return (state) => {
+    if (last && last.state === state) return last.value;
+    const next = select(state);
+    if (last && equals(last.value, next)) {
+      last = { state, value: last.value };
+      return last.value;
+    }
+    last = { state, value: next };
+    return next;
+  };
+}
+
 function memoMap<K, V, T>(derive: (map: ReadonlyMap<K, V>) => T) {
   let last: { map: ReadonlyMap<K, V>; value: T } | undefined;
   return (map: ReadonlyMap<K, V>) => {
@@ -356,9 +400,253 @@ function memoMap<K, V, T>(derive: (map: ReadonlyMap<K, V>) => T) {
   };
 }
 
-const threadList = memoMap((threads: ReadonlyMap<string, Thread>) =>
-  [...threads.values()].sort((a, b) => a.position - b.position || a.id.localeCompare(b.id)),
-);
+function compareThreads(a: Thread, b: Thread): number {
+  return a.position - b.position || a.id.localeCompare(b.id);
+}
+
+function sameRole(a: Thread['role'], b: Thread['role']): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.kind === b.kind && (a.kind !== 'reviewer' || b.kind !== 'reviewer' || a.author === b.author)
+  );
+}
+
+/**
+ * Whether replacing `previous` with `next` affects sidebar sort order or tree structure
+ * (`position`, `placement`, `warp`, `parent`, `delegation`, `role`, creation, or deletion).
+ */
+export function threadOrderAffected(
+  previous: Thread | undefined,
+  next: Thread | undefined,
+): boolean {
+  if (!previous || !next) return true;
+  return (
+    previous.position !== next.position ||
+    previous.placement !== next.placement ||
+    previous.warp !== next.warp ||
+    previous.parent !== next.parent ||
+    previous.delegation !== next.delegation ||
+    !sameRole(previous.role, next.role)
+  );
+}
+
+interface ThreadIndex {
+  mapId: number;
+  prevMapId?: number;
+  /** Thread IDs patched in place from `prevMapId` with no change to `posVersion`. */
+  updatedIds?: readonly string[];
+  /** Monotonic version incremented only on thread add, delete, or `position` change. */
+  posVersion: number;
+  /** Monotonic version incremented when any sort/tree-affecting field changes. */
+  structureVersion: number;
+  /** Non-retired threads sorted by `compareThreads`. */
+  live: Thread[];
+  livePos: Map<string, number>;
+  /** Retired threads sorted by `compareThreads`. */
+  retired: Thread[];
+  retiredPos: Map<string, number>;
+}
+
+const threadIndexCache = new WeakMap<ReadonlyMap<string, Thread>, ThreadIndex>();
+let nextMapId = 1;
+let nextPosVersion = 1;
+let nextStructureVersion = 1;
+
+function buildPositions(list: readonly Thread[]): Map<string, number> {
+  const pos = new Map<string, number>();
+  for (let i = 0; i < list.length; i++) pos.set(list[i].id, i);
+  return pos;
+}
+
+function mergeSortedThreads(a: readonly Thread[], b: readonly Thread[]): Thread[] {
+  if (!a.length) return b.length ? [...b] : [];
+  if (!b.length) return [...a];
+  const merged = new Array<Thread>(a.length + b.length);
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  while (i < a.length && j < b.length) {
+    merged[k++] = compareThreads(a[i], b[j]) <= 0 ? a[i++] : b[j++];
+  }
+  while (i < a.length) merged[k++] = a[i++];
+  while (j < b.length) merged[k++] = b[j++];
+  return merged;
+}
+
+function indexThreads(threads: ReadonlyMap<string, Thread>): ThreadIndex {
+  const cached = threadIndexCache.get(threads);
+  if (cached) return cached;
+  const live: Thread[] = [];
+  const retired: Thread[] = [];
+  for (const thread of threads.values()) {
+    if (thread.placement === 'retired') retired.push(thread);
+    else live.push(thread);
+  }
+  live.sort(compareThreads);
+  retired.sort(compareThreads);
+  const built: ThreadIndex = {
+    mapId: nextMapId++,
+    posVersion: nextPosVersion++,
+    structureVersion: nextStructureVersion++,
+    live,
+    livePos: buildPositions(live),
+    retired,
+    retiredPos: buildPositions(retired),
+  };
+  threadIndexCache.set(threads, built);
+  return built;
+}
+
+function advanceThreadIndex(
+  prevMap: ReadonlyMap<string, Thread>,
+  nextMap: ReadonlyMap<string, Thread>,
+  touchedIds: ReadonlySet<string>,
+): void {
+  const prev = threadIndexCache.get(prevMap);
+  if (!prev) return;
+  let liveNeedsSort = false;
+  let retiredNeedsSort = false;
+  let anyPosChanged = false;
+  let structureChanged = false;
+  const liveInPlace: string[] = [];
+  const retiredInPlace: string[] = [];
+  for (const id of touchedIds) {
+    const before = prevMap.get(id);
+    const after = nextMap.get(id);
+    const wasRetired = before?.placement === 'retired';
+    const isRetired = after?.placement === 'retired';
+    const posChanged = !before || !after || before.position !== after.position;
+    if (posChanged || wasRetired !== isRetired) anyPosChanged = true;
+    if (threadOrderAffected(before, after)) structureChanged = true;
+    if (before && after && !posChanged && wasRetired === isRetired) {
+      if (isRetired) retiredInPlace.push(id);
+      else liveInPlace.push(id);
+    } else {
+      if (before) {
+        if (wasRetired) retiredNeedsSort = true;
+        else liveNeedsSort = true;
+      }
+      if (after) {
+        if (isRetired) retiredNeedsSort = true;
+        else liveNeedsSort = true;
+      }
+    }
+  }
+  let live = prev.live;
+  let livePos = prev.livePos;
+  if (liveNeedsSort) {
+    live = [];
+    for (const thread of nextMap.values()) {
+      if (thread.placement !== 'retired') live.push(thread);
+    }
+    live.sort(compareThreads);
+    livePos = buildPositions(live);
+  } else if (liveInPlace.length) {
+    live = prev.live.slice();
+    for (const id of liveInPlace) {
+      const idx = prev.livePos.get(id);
+      const entry = nextMap.get(id);
+      if (idx !== undefined && entry) live[idx] = entry;
+    }
+  }
+  let retired = prev.retired;
+  let retiredPos = prev.retiredPos;
+  if (retiredNeedsSort) {
+    retired = [];
+    for (const thread of nextMap.values()) {
+      if (thread.placement === 'retired') retired.push(thread);
+    }
+    retired.sort(compareThreads);
+    retiredPos = buildPositions(retired);
+  } else if (retiredInPlace.length) {
+    retired = prev.retired.slice();
+    for (const id of retiredInPlace) {
+      const idx = prev.retiredPos.get(id);
+      const entry = nextMap.get(id);
+      if (idx !== undefined && entry) retired[idx] = entry;
+    }
+  }
+  const posVersion = anyPosChanged ? nextPosVersion++ : prev.posVersion;
+  const structureVersion = structureChanged ? nextStructureVersion++ : prev.structureVersion;
+  const updatedIds = anyPosChanged ? undefined : [...liveInPlace, ...retiredInPlace];
+  threadIndexCache.set(nextMap, {
+    mapId: nextMapId++,
+    prevMapId: anyPosChanged ? undefined : prev.mapId,
+    updatedIds,
+    posVersion,
+    structureVersion,
+    live,
+    livePos,
+    retired,
+    retiredPos,
+  });
+}
+
+let lastAll:
+  | {
+      map: ReadonlyMap<string, Thread>;
+      mapId: number;
+      posVersion: number;
+      all: Thread[];
+      allPos: Map<string, number>;
+    }
+  | undefined;
+
+function threadList(threads: ReadonlyMap<string, Thread>): Thread[] {
+  if (lastAll && lastAll.map === threads) return lastAll.all;
+  const idx = indexThreads(threads);
+  if (lastAll && lastAll.posVersion === idx.posVersion && lastAll.all.length === threads.size) {
+    if (idx.prevMapId === lastAll.mapId && idx.updatedIds) {
+      const all = lastAll.all.slice();
+      for (const id of idx.updatedIds) {
+        const pos = lastAll.allPos.get(id);
+        const entry = threads.get(id);
+        if (pos !== undefined && entry) all[pos] = entry;
+      }
+      lastAll = {
+        map: threads,
+        mapId: idx.mapId,
+        posVersion: idx.posVersion,
+        all,
+        allPos: lastAll.allPos,
+      };
+      return all;
+    }
+    const all = new Array<Thread>(lastAll.all.length);
+    for (const [id, entry] of threads) {
+      const pos = lastAll.allPos.get(id);
+      if (pos !== undefined) all[pos] = entry;
+    }
+    lastAll = {
+      map: threads,
+      mapId: idx.mapId,
+      posVersion: idx.posVersion,
+      all,
+      allPos: lastAll.allPos,
+    };
+    return all;
+  }
+  const all = mergeSortedThreads(idx.live, idx.retired);
+  const allPos = buildPositions(all);
+  lastAll = { map: threads, mapId: idx.mapId, posVersion: idx.posVersion, all, allPos };
+  return all;
+}
+
+/** Non-retired threads sorted by position, cached without touching retired threads. */
+export function liveThreadsOf(rows: Rows): Thread[] {
+  return indexThreads(rows.threads).live;
+}
+
+/** Retired threads sorted by position, keeping its reference while retired threads are untouched. */
+export function retiredThreadsOf(rows: Rows): Thread[] {
+  return indexThreads(rows.threads).retired;
+}
+
+/** Monotonic version incremented only when sort/tree-affecting thread fields change. */
+export function threadStructureVersionOf(rows: Rows): number {
+  return indexThreads(rows.threads).structureVersion;
+}
 const openItems = memoMap((items: ReadonlyMap<string, Item>) =>
   [...items.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)),
 );
@@ -581,6 +869,27 @@ export function peersOf(
   };
 }
 
+const sortedPeerThreads = new WeakMap<readonly Thread[], Thread[]>();
+
+function peerThreadList(threads: readonly Thread[]): Thread[] {
+  let sorted = sortedPeerThreads.get(threads);
+  if (!sorted) {
+    sorted = [...threads].sort(compareThreads);
+    sortedPeerThreads.set(threads, sorted);
+  }
+  return sorted;
+}
+
+let lastShown:
+  | {
+      localMapId: number;
+      localPosVersion: number;
+      peerThreads: readonly Thread[];
+      merged: Thread[];
+      mergedPos: Map<string, number>;
+    }
+  | undefined;
+
 /** What the window shows: this host's rows and the peer threads beside them. */
 export function shownOf(
   rows: Rows,
@@ -588,13 +897,60 @@ export function shownOf(
   activity: Record<string, ThreadActivity>,
 ): Pick<Snapshot, 'threads' | 'items' | 'queued' | 'alerts' | 'inboxPending' | 'activity'> {
   const local = snapshotOf(rows);
-  const threads = peers.threads.filter((thread) => !rows.threads.has(thread.id));
+  if (!peers.threads.length) return { ...local, activity: { ...activity, ...peers.activity } };
+  const peerSorted = peerThreadList(peers.threads);
+  const threads = peerSorted.filter((thread) => !rows.threads.has(thread.id));
   if (!threads.length) return { ...local, activity: { ...activity, ...peers.activity } };
   const ids = new Set(threads.map((thread) => thread.id));
+  const localIdx = indexThreads(rows.threads);
+  let merged: Thread[];
+  if (
+    lastShown &&
+    lastShown.localPosVersion === localIdx.posVersion &&
+    lastShown.peerThreads === peers.threads
+  ) {
+    if (localIdx.mapId === lastShown.localMapId) {
+      merged = lastShown.merged;
+    } else if (localIdx.prevMapId === lastShown.localMapId && localIdx.updatedIds) {
+      merged = lastShown.merged.slice();
+      for (const id of localIdx.updatedIds) {
+        const pos = lastShown.mergedPos.get(id);
+        const entry = rows.threads.get(id);
+        if (pos !== undefined && entry) merged[pos] = entry;
+      }
+      lastShown = {
+        localMapId: localIdx.mapId,
+        localPosVersion: localIdx.posVersion,
+        peerThreads: peers.threads,
+        merged,
+        mergedPos: lastShown.mergedPos,
+      };
+    } else {
+      merged = lastShown.merged.slice();
+      for (const [id, entry] of rows.threads) {
+        const pos = lastShown.mergedPos.get(id);
+        if (pos !== undefined) merged[pos] = entry;
+      }
+      lastShown = {
+        localMapId: localIdx.mapId,
+        localPosVersion: localIdx.posVersion,
+        peerThreads: peers.threads,
+        merged,
+        mergedPos: lastShown.mergedPos,
+      };
+    }
+  } else {
+    merged = mergeSortedThreads(local.threads, threads);
+    lastShown = {
+      localMapId: localIdx.mapId,
+      localPosVersion: localIdx.posVersion,
+      peerThreads: peers.threads,
+      merged,
+      mergedPos: buildPositions(merged),
+    };
+  }
   return {
-    threads: [...local.threads, ...threads].sort(
-      (a, b) => a.position - b.position || a.id.localeCompare(b.id),
-    ),
+    threads: merged,
     items: [...local.items, ...peers.items.filter((item) => ids.has(item.threadId))],
     queued: [...local.queued, ...peers.queued.filter((message) => ids.has(message.threadId))],
     alerts: { ...peers.alerts, ...local.alerts },
@@ -604,7 +960,8 @@ export function shownOf(
 }
 
 export function useRows<T>(select: (rows: Rows) => T): T {
-  return useSyncExternalStore(rowsStore.subscribe, () => select(rowsStore.get()));
+  const getSnapshot = () => select(rowsStore.get());
+  return useSyncExternalStore(rowsStore.subscribe, getSnapshot, getSnapshot);
 }
 
 /** How long a view waits after the last change to its rows before it refetches. */

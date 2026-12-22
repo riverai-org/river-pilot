@@ -18,11 +18,21 @@ import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WebSocketConnection
 import android.app.Application
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot as ComposeSnapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -210,6 +220,42 @@ class SyncUiTest {
         )
 
     @Test
+    fun anEmptyDashboardRequiresFreshEvidenceFromEachSelectedComputer() {
+        val snapshot =
+            snapshotWithThread("one", "First").copy(capabilities = Capabilities(dashboard = true))
+        val mac = HostState("mac", "Desk", true, 0, snapshot, syncGeneration = 2)
+        val vm = mac.copy(id = vmId, name = "Build VM")
+        val hosts = listOf(mac, vm)
+        val generations = mapOf(mac.id to 2, vm.id to 2)
+        val current = currentDashboards(hosts, generations.keys, generations)
+        val stale = currentDashboards(hosts, generations.keys, generations + (vm.id to 1))
+        assertEquals(
+            PRListState.Ready,
+            prListState(hosts, current, emptySet(), ConnectionState.Open),
+        )
+        assertEquals(
+            PRListState.Loading,
+            prListState(hosts, stale, emptySet(), ConnectionState.Open),
+        )
+        assertEquals(
+            PRListState.Availability,
+            prListState(hosts, stale, setOf(vm.id), ConnectionState.Open),
+        )
+        assertEquals(
+            PRListState.Failed,
+            prListState(listOf(vm), stale, setOf(vm.id), ConnectionState.Open),
+        )
+        assertEquals(
+            PRListState.Ready,
+            prListState(listOf(mac), stale, setOf(vm.id), ConnectionState.Open),
+        )
+        assertEquals(
+            PRListState.Offline,
+            prListState(hosts, current, emptySet(), ConnectionState.Offline("Disconnected")),
+        )
+    }
+
+    @Test
     fun connectionStatusStaysSyncingPastEightSecondsWhileOpenAndActivelySyncing() {
         PairingPreferences(app).saveAll(listOf(vmPairing))
         val neverFinishes = CompletableDeferred<Snapshot?>()
@@ -262,6 +308,10 @@ class SyncUiTest {
                 syncing = true,
             )
         assertTrue(isHostReachable(syncingHost, ConnectionState.Open))
+        val cached =
+            syncingHost.copy(hubCopy = true, snapshot = snapshotWithThread("cache", "Cached"))
+        assertTrue(isHostSyncing(cached, ConnectionState.Open))
+        assertFalse(isHostSyncing(cached.copy(syncing = false), ConnectionState.Open))
         assertFalse(isHostConnected(syncingHost, ConnectionState.Open))
         assertFalse(isHostReachable(syncingHost, ConnectionState.Connecting))
         assertFalse(isHostReachable(syncingHost, ConnectionState.Offline("dropped")))
@@ -483,8 +533,9 @@ class SyncUiTest {
         )
 
         // End-to-end UI check: while open & syncing with snapshot == null, shows only the empty
-        // state "Syncing threads…" (NO duplicate sync-banner and NO "No threads"); once synced with
-        // 0 threads, shows "No threads".
+        // state "Syncing threads…" (NO duplicate sync-banner and NO "No active threads"); once
+        // synced with
+        // 0 threads, shows "No active threads".
         PairingPreferences(app).saveAll(listOf(vmPairing))
         val gate = CompletableDeferred<Snapshot?>()
         val model =
@@ -503,19 +554,69 @@ class SyncUiTest {
         compose.onNodeWithTag("threads-loading").assertIsDisplayed()
         compose.onNodeWithText("Syncing threads…").assertIsDisplayed()
         compose.onNodeWithTag("sync-banner").assertDoesNotExist()
-        compose.onNodeWithText("No threads").assertDoesNotExist()
+        compose.onNodeWithText("No active threads").assertDoesNotExist()
         compose.onNodeWithTag("threads-empty").assertDoesNotExist()
 
         gate.complete(Snapshot(emptyList(), emptyList(), emptyList(), emptyMap()))
         settled { model.store.host(vmId)?.hasCurrentSnapshot == true }
         compose.waitForIdle()
         compose.onNodeWithTag("threads-empty").assertIsDisplayed()
-        compose.onNodeWithText("No threads").assertIsDisplayed()
+        compose.onNodeWithText("No active threads").assertIsDisplayed()
         compose.onNodeWithTag("sync-banner").assertDoesNotExist()
     }
 
     @Test
-    fun cachedThreadsRenderImmediatelyWithSyncBannerWhileSyncingAndClearWhenSynced() {
+    fun completionOnlyFollowsSuccessfulSyncInTheSameScope() {
+        val activity = mutableStateOf<String?>(null)
+        val current = mutableStateOf(true)
+        val host = mutableStateOf("desk")
+        compose.setContent {
+            RiverPilotTheme {
+                Box(Modifier.fillMaxSize().padding(top = 64.dp).pilotBody().testTag("chat-body")) {
+                    key(host.value) { SyncActivityLine(activity.value, current.value) }
+                }
+            }
+        }
+        val done = compose.onNodeWithTag("sync-complete")
+        val line = compose.onNodeWithTag("sync-status")
+        done.assertDoesNotExist()
+        compose.mainClock.autoAdvance = false
+        fun update(busy: Boolean, synced: Boolean, owner: String = "desk") {
+            ComposeSnapshot.withMutableSnapshot {
+                host.value = owner
+                current.value = synced
+                activity.value = if (busy) "Syncing" else null
+            }
+            compose.mainClock.advanceTimeBy(64)
+            compose.waitForIdle()
+        }
+        try {
+            update(true, false)
+            line.assertIsDisplayed()
+            val body = compose.onNodeWithTag("chat-body").fetchSemanticsNode().boundsInRoot
+            val sweep = line.fetchSemanticsNode().boundsInRoot
+            assertEquals(body.left, sweep.left, 1f)
+            assertEquals(body.right, sweep.right, 1f)
+            assertEquals(body.top, sweep.top, 1f)
+            update(false, false)
+            line.assertDoesNotExist()
+            done.assertDoesNotExist()
+            update(true, false)
+            update(false, true, "laptop")
+            done.assertDoesNotExist()
+            update(true, false)
+            update(false, true)
+            done.assertIsDisplayed()
+            assertEquals(sweep, done.fetchSemanticsNode().boundsInRoot)
+            compose.mainClock.advanceTimeBy(1200)
+            done.assertDoesNotExist()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    fun cachedThreadsKeepTheirPositionWhileOnlyTheComputerRingShowsSyncActivity() {
         PairingPreferences(app).saveAll(listOf(vmPairing))
         val cachedSnapshot = snapshotWithThread("t-cached", "Cached VM task")
         val first =
@@ -536,8 +637,7 @@ class SyncUiTest {
             }
         }
 
-        // Session 2 holds the live snapshot in flight: cached thread AND Syncing banner show
-        // together immediately.
+        // Keep the cached row visible while the header indicates an in-flight snapshot.
         val gate = CompletableDeferred<Snapshot?>()
         val second =
             track(
@@ -555,14 +655,51 @@ class SyncUiTest {
         }
         compose.waitForIdle()
         compose.onNodeWithText("Cached VM task").assertIsDisplayed()
-        compose.onNodeWithTag("sync-banner").assertIsDisplayed()
-        compose.onNodeWithText("Syncing…").assertIsDisplayed()
+        compose
+            .onNodeWithText("Syncing", substring = true, useUnmergedTree = true)
+            .assertDoesNotExist()
+        val cachedRow = compose.onNodeWithTag("thread-t-cached").fetchSemanticsNode()
+        val cachedHeight = cachedRow.boundsInRoot.height
+        val rowState = cachedRow.config[SemanticsProperties.StateDescription]
+        assertFalse(rowState.contains("Syncing"))
+        assertFalse(rowState.contains("Offline"))
+        val list = compose.onNodeWithTag("thread-list")
+        val original = list.fetchSemanticsNode().boundsInRoot
+        val settings = compose.onNodeWithTag("settings")
+        assertEquals(
+            "Syncing…",
+            settings.fetchSemanticsNode().config[SemanticsProperties.StateDescription],
+        )
+        compose.onNodeWithTag("sync-status").assertDoesNotExist()
+        compose.onNodeWithTag("sync-banner").assertDoesNotExist()
         compose.onNodeWithTag("threads-empty").assertDoesNotExist()
 
+        val ring = compose.onNodeWithTag("computer-sync-ring", useUnmergedTree = true)
+        ring.assertIsDisplayed()
+        compose.onNodeWithTag("tab-Docs").performClick()
+        ring.assertIsDisplayed()
+        compose.onNodeWithTag("sync-status").assertDoesNotExist()
+        val pill = settings.fetchSemanticsNode().boundsInRoot
+        assertTrue(pill.contains(ring.fetchSemanticsNode().boundsInRoot.center))
+        compose.onNodeWithTag("tab-Threads").performClick()
+        ring.assertIsDisplayed()
+        compose.onNodeWithTag("sync-status").assertDoesNotExist()
         gate.complete(snapshotWithThread("t-live", "Live VM task"))
         settled { second.store.host(vmId)?.hasCurrentSnapshot == true }
         compose.waitForIdle()
         compose.onNodeWithText("Live VM task").assertIsDisplayed()
+        assertEquals(
+            cachedHeight,
+            compose.onNodeWithTag("thread-t-live").fetchSemanticsNode().boundsInRoot.height,
+            1f,
+        )
+        compose.onNodeWithTag("sync-status").assertDoesNotExist()
+        compose.onNodeWithTag("sync-complete").assertDoesNotExist()
+        ring.assertDoesNotExist()
+        assertEquals(original, list.fetchSemanticsNode().boundsInRoot)
+        compose.onNodeWithTag("tab-Docs").performClick()
+        ring.assertDoesNotExist()
+        assertEquals(pill, settings.fetchSemanticsNode().boundsInRoot)
         compose.onNodeWithTag("sync-banner").assertDoesNotExist()
     }
 

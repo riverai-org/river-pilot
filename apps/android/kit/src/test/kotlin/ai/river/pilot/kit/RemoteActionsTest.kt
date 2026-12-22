@@ -355,6 +355,42 @@ class RemoteActionsTest {
         }
 
     @Test
+    fun forgottenNeedsReadCannotFinishOrRestartItsReplacementsRefresh() =
+        runTest {
+            val held = ArrayList<JsonObject>()
+            val harness = Harness(this, responder = { frame ->
+                when (frame.getValue("call").jsonPrimitive.content) {
+                    "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
+                    "needs" -> if (frame.getValue("host").jsonPrimitive.content == Fixtures.MAC) null.also { held += frame }
+                        else FakeHost.result(frame, needs())
+                    else -> FakeHost.responder()(frame)
+                }
+            })
+            harness.connect(this)
+            val store = harness.store
+            val old = held.single()
+            store.forgetHosts(setOf(Fixtures.MAC))
+            store.apply(RelayUpdate.Hosts(Fixtures.hosts()))
+            runCurrent()
+            assertEquals(2, held.size)
+            val replacement = held.last()
+            harness.socket.deliver(FakeHost.result(old, needs()))
+            runCurrent()
+            assertTrue(Fixtures.MAC in store.needsLoading.value)
+            assertFalse(Fixtures.MAC in store.needsCurrent.value)
+            harness.socket.deliver(FakeHost.event(JsonObject(emptyMap()), event = "river-pilot-needs-changed"))
+            runCurrent()
+            assertEquals(2, held.size)
+            harness.socket.deliver(FakeHost.result(replacement, needs()))
+            runCurrent()
+            assertEquals(3, held.size)
+            harness.socket.deliver(FakeHost.result(held.last(), needs()))
+            runCurrent()
+            assertTrue(Fixtures.MAC in store.needsCurrent.value)
+            assertFalse(Fixtures.MAC in store.needsLoading.value)
+        }
+
+    @Test
     fun aMacRolledBackToABuildWithoutTheListShowsNoneOfItsOldOne() =
         runTest {
             val capable = Fixtures.snapshotJson()

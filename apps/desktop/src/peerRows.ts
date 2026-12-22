@@ -101,6 +101,68 @@ function preferred(current: Item, candidate: Item): Item {
   return current.peer?.kind === 'watch' && candidate.peer?.kind !== 'watch' ? candidate : current;
 }
 
+/**
+ * Incremental version of `groupPeers` that reuses settled prefix entries by
+ * reference identity when only the tail changes.
+ */
+export function createPeerGrouper<Entry extends Item | WorkRun>() {
+  let prevEntries: readonly Entry[] = [];
+  let prevResult: (Entry | PeerRow)[] = [];
+  let prevEnd: number[] = [];
+
+  return (entries: Entry[]): (Entry | PeerRow)[] => {
+    let common = 0;
+    const minLen = Math.min(prevEntries.length, entries.length);
+    while (common < minLen && prevEntries[common] === entries[common]) common++;
+
+    if (common === entries.length && common === prevEntries.length) {
+      return prevResult;
+    }
+
+    let split = 0;
+    while (split < prevResult.length && prevEnd[split] <= common) split++;
+    while (split > 0 && prevResult[split - 1].kind === 'peers') split--;
+
+    const startIndex = split > 0 ? prevEnd[split - 1] : 0;
+    const result: (Entry | PeerRow)[] = split > 0 ? prevResult.slice(0, split) : [];
+    const end: number[] = split > 0 ? prevEnd.slice(0, split) : [];
+
+    for (let i = startIndex; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.kind !== 'peer' || !entry.from) {
+        result.push(entry);
+        end.push(i + 1);
+        continue;
+      }
+      const row = result.at(-1);
+      if (
+        row?.kind === 'peers' &&
+        row.from === entry.from &&
+        covers(peerText(row.shown), peerText(entry))
+      ) {
+        row.items.push(entry);
+        row.shown = preferred(row.shown, entry);
+        end[end.length - 1] = i + 1;
+        continue;
+      }
+      const fresh: PeerRow = {
+        kind: 'peers',
+        id: entry.id,
+        from: entry.from,
+        items: [entry],
+        shown: entry,
+      };
+      result.push(fresh);
+      end.push(i + 1);
+    }
+
+    prevEntries = entries;
+    prevResult = result;
+    prevEnd = end;
+    return result;
+  };
+}
+
 export function groupPeers<Entry extends Item | WorkRun>(entries: Entry[]): (Entry | PeerRow)[] {
   const result: (Entry | PeerRow)[] = [];
   for (const entry of entries) {

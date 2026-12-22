@@ -406,3 +406,129 @@ it('caps warmDetails and useDetails cached entries to an LRU of DETAILS_CACHE_LI
     vi.unstubAllGlobals();
   }
 });
+
+it('deduplicates details RPCs and shares live updates across concurrent consumers of the same thread', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  resetWarmDetailsForTest();
+  pending.requests.length = 0;
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  function Consumer({ label }: { label: string }) {
+    const { details } = useDetails('shared-thread');
+    return <span data-consumer={label}>{details?.stats.usage?.used ?? 'none'}</span>;
+  }
+  try {
+    await act(async () =>
+      root.render(
+        <>
+          <Consumer label="chat" />
+          <Consumer label="pane" />
+          <Consumer label="status" />
+        </>,
+      ),
+    );
+    // Three simultaneous consumers share exactly one details RPC.
+    expect(pending.requests).toHaveLength(1);
+    await act(async () =>
+      pending.requests.shift()!({
+        stats: { usage: { used: 1200, window: 200_000 }, context: null },
+      } as unknown as ThreadDetails),
+    );
+    expect(container.querySelector('[data-consumer="chat"]')?.textContent).toBe('1200');
+    expect(container.querySelector('[data-consumer="pane"]')?.textContent).toBe('1200');
+    expect(container.querySelector('[data-consumer="status"]')?.textContent).toBe('1200');
+    // Live usage updates fan out to all consumers without issuing another RPC.
+    await event({ threadId: 'shared-thread', kind: 'usage', used: 2400, window: 200_000 });
+    expect(container.querySelector('[data-consumer="chat"]')?.textContent).toBe('2400');
+    expect(container.querySelector('[data-consumer="pane"]')?.textContent).toBe('2400');
+    expect(pending.requests).toHaveLength(0);
+  } finally {
+    pending.requests.length = 0;
+    await act(async () => root.unmount());
+    resetWarmDetailsForTest();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('rejects stale replies from an earlier acquisition so A -> B -> A never overwrites fresher details', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  resetWarmDetailsForTest();
+  pending.requests.length = 0;
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  function Probe({ id }: { id: string }) {
+    const { details } = useDetails(id);
+    return <span>{details?.stats.compactions ?? 'none'}</span>;
+  }
+  try {
+    await act(async () => root.render(<Probe id="reacquire-a" />));
+    const staleReplyA = pending.requests.shift()!;
+    await act(async () => root.render(<Probe id="reacquire-b" />));
+    pending.requests.shift()!({ stats: { compactions: 1 } } as ThreadDetails);
+    await act(async () => root.render(<Probe id="reacquire-a" />));
+    const freshReplyA = pending.requests.shift()!;
+
+    // Newer acquisition resolves first with compactions = 9.
+    await act(async () => freshReplyA({ stats: { compactions: 9 } } as ThreadDetails));
+    expect(container.textContent).toBe('9');
+
+    // Older acquisition resolves late with compactions = 2 — must be dropped, not written to warmDetails.
+    await act(async () => staleReplyA({ stats: { compactions: 2 } } as ThreadDetails));
+    expect(container.textContent).toBe('9');
+
+    // A subsequent live event must keep the fresh details (compactions = 9), not the dropped stale reply.
+    await event({ threadId: 'reacquire-a', kind: 'usage', used: 500, window: 200_000 });
+    expect(container.textContent).toBe('9');
+  } finally {
+    pending.requests.length = 0;
+    await act(async () => root.unmount());
+    resetWarmDetailsForTest();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('never evicts an actively subscribed thread from warmDetails when visiting more than DETAILS_CACHE_LIMIT other threads', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  resetWarmDetailsForTest();
+  pending.requests.length = 0;
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  function Split({ other }: { other: string }) {
+    const pinned = useDetails('pinned-pane');
+    const visiting = useDetails(other);
+    return (
+      <span data-pinned={pinned.details?.stats.usage?.used ?? 'none'}>
+        {visiting.details?.stats.compactions ?? 'cold'}
+      </span>
+    );
+  }
+  try {
+    await act(async () => root.render(<Split other="visit-0" />));
+    await act(async () =>
+      pending.requests.shift()!({
+        stats: { usage: { used: 111, window: 200_000 }, compactions: 1 },
+      } as unknown as ThreadDetails),
+    );
+    await act(async () =>
+      pending.requests.shift()!({ stats: { compactions: 10 } } as ThreadDetails),
+    );
+
+    // Visit DETAILS_CACHE_LIMIT + 4 distinct threads in the other pane while pinned-pane stays mounted.
+    for (let i = 1; i <= DETAILS_CACHE_LIMIT + 4; i++) {
+      await act(async () => root.render(<Split other={`visit-${i}`} />));
+      await act(async () =>
+        pending.requests.shift()!({ stats: { compactions: 10 + i } } as ThreadDetails),
+      );
+    }
+
+    // Pinned pane still holds its details and still receives live usage events.
+    expect(container.querySelector('span')?.getAttribute('data-pinned')).toBe('111');
+    await event({ threadId: 'pinned-pane', kind: 'usage', used: 222, window: 200_000 });
+    expect(container.querySelector('span')?.getAttribute('data-pinned')).toBe('222');
+  } finally {
+    pending.requests.length = 0;
+    await act(async () => root.unmount());
+    resetWarmDetailsForTest();
+    vi.unstubAllGlobals();
+  }
+});

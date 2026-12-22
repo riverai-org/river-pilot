@@ -37,6 +37,8 @@ const accepted = new Set([
   'set_window_corner_radius',
   'tail_from',
   'unwatch_document',
+  'usage_reset',
+  'usage_track',
   'watch_document',
   'workflow bind',
   'workflow dismiss_question',

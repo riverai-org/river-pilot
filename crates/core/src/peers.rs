@@ -4321,7 +4321,10 @@ pub const PEER_HEAD: &str = "river-pilot-peer-head";
 
 /// The event a hub sends attached windows when `PEER_TAIL` defers one or
 /// more replicated threads' transcripts to their next incremental read:
-/// `{"host": "<owner>", "threads": ["<threadId>", ...]}`.
+/// `{"host": "<owner>", "threads": ["<threadId>", ...], "inherited": [...]}`.
+/// `inherited` names the forks among them whose parent's history was edited or
+/// is no longer theirs to show, which a window drops at once; the window tail
+/// sends those (`link::tail::StaleForks`), so here it is empty.
 pub const TRANSCRIPT_STALE: &str = "river-pilot-transcript-stale";
 
 pub(crate) fn emit_transcript_stale(core: &Core, host: &str, threads: &[String]) {
@@ -4331,7 +4334,7 @@ pub(crate) fn emit_transcript_stale(core: &Core, host: &str, threads: &[String])
     if let Err(error) = core.emit_from(
         host,
         TRANSCRIPT_STALE,
-        json!({"host": host, "threads": threads}),
+        json!({"host": host, "threads": threads, "inherited": []}),
     ) {
         warn!(%host, error = %format!("{error:#}"), "emitting stale transcript notice");
     }
@@ -4385,6 +4388,15 @@ pub async fn owner_page(
     thread_id: &str,
     before: Option<i64>,
 ) -> Result<Option<Value>> {
+    owner_page_with_options(core, thread_id, before, false).await
+}
+
+pub(crate) async fn owner_page_with_options(
+    core: &Core,
+    thread_id: &str,
+    before: Option<i64>,
+    lean: bool,
+) -> Result<Option<Value>> {
     let Owner::Peer(host) = owner(core, thread_id) else {
         return Ok(None);
     };
@@ -4409,6 +4421,7 @@ pub async fn owner_page(
             thread_id: thread_id.to_owned(),
             before,
             allow_stale: false,
+            lean,
         })
         .await?;
     debug!(

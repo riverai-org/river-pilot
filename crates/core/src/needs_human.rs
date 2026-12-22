@@ -732,8 +732,14 @@ impl Store {
             UPDATE human_decisions SET id='pr_approval:' || substr(id,10),body=json_set(body,'$.id','pr_approval:' || substr(id,10))
                 WHERE json_extract(body,'$.declaredKind')='pr_approval' AND id LIKE 'decision:%';
             CREATE INDEX IF NOT EXISTS human_decisions_pr ON human_decisions(json_extract(body,'$.prUrl'));
+            CREATE INDEX IF NOT EXISTS prs_lower_url ON prs(lower(json_extract(body,'$.url')));
             CREATE TABLE IF NOT EXISTS completed_needs(id TEXT PRIMARY KEY, declaration TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS human_decisions_open ON human_decisions(id) WHERE json_extract(body,'$.resolved') IS NOT 1;
+            CREATE INDEX IF NOT EXISTS human_decisions_resolved_thread ON human_decisions(thread_id, json_extract(body,'$.resolvedAt') DESC) WHERE json_extract(body,'$.resolved')=1;
+            CREATE INDEX IF NOT EXISTS human_decisions_resolved_at ON human_decisions(json_extract(body,'$.resolvedAt') DESC) WHERE json_extract(body,'$.resolved')=1;
+            CREATE INDEX IF NOT EXISTS human_decisions_question ON human_decisions(json_extract(body,'$.questionId'), thread_id) WHERE json_extract(body,'$.questionId') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS human_decisions_brief_ref ON human_decisions(id) WHERE body LIKE '%brief:%' AND json_extract(body,'$.questionId') IS NOT NULL AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' AND json_extract(body,'$.declaredAction') IS NOT 1;
+            CREATE INDEX IF NOT EXISTS human_decisions_resolved_legacy_no_question ON human_decisions(json_extract(body,'$.resolvedAt') DESC) WHERE json_extract(body,'$.resolved')=1 AND json_extract(body,'$.questionId') IS NULL AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' AND json_extract(body,'$.declaredAction') IS NOT 1;
             CREATE TABLE IF NOT EXISTS memory_dream_read(thread_id TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS memory_proposal_cards(memory TEXT PRIMARY KEY, need_id TEXT NOT NULL, thread_id TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS memory_proposal_cards_need ON memory_proposal_cards(need_id);
@@ -769,7 +775,8 @@ impl Store {
                 )?;
             }
         }
-        restore_dropped_decisions(conn)
+        restore_dropped_decisions(conn)?;
+        backfill_brief_links(conn)
     }
 
     /// Resolves again every open card whose declaration the user marked
@@ -802,7 +809,7 @@ impl Store {
     /// `peers::merged_needs`, with the dismissals the owner keeps.
     pub(crate) fn listed_needs(&self, thread: Option<&str>) -> Result<Vec<NeedsHuman>> {
         let mut owners: HashMap<String, Option<Thread>> = HashMap::new();
-        let family = thread.map(|id| self.family(id)).transpose()?;
+        let family = thread.map(|id| self.family_ids(id)).transpose()?;
         let includes = |id: &str, via: Option<&str>| {
             family.as_ref().is_none_or(|family| {
                 family.contains(id) || via.is_some_and(|via| family.contains(via))
@@ -873,6 +880,10 @@ impl Store {
             ),
             [],
         )? {
+            let row_thread_id = value["threadId"].as_str().unwrap_or_default();
+            if !includes(row_thread_id, None) {
+                continue;
+            }
             let question_id = value["questionId"].as_str();
             let mut need: NeedsHuman = serde_json::from_value(value.clone())?;
             if need.recommendations.is_empty()
@@ -892,9 +903,6 @@ impl Store {
                 .pop();
             } else {
                 need.legacy = need.declared_kind == Some(DeclaredKind::Decision);
-            }
-            if !includes(&need.thread_id, None) {
-                continue;
             }
             let Some(owner) = self.owned_live_thread(&mut owners, &need.thread_id)? else {
                 continue;
@@ -986,6 +994,15 @@ impl Store {
         });
         needs.sort_by(|a, b| (&a.since, &a.id).cmp(&(&b.since, &b.id)));
         Ok(needs)
+    }
+
+    /// `owner` and every transitive descendant through `threads_parent`,
+    /// without reading unrelated threads.
+    fn family_ids(&self, owner: &str) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(FAMILY_IDS_SQL)?;
+        stmt.query_map([owner], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(Into::into)
     }
 
     fn owned_live_thread<'a>(
@@ -1476,14 +1493,19 @@ impl Store {
     /// lean shape, without first resolving settled ones; safe on a read-only
     /// connection.
     pub(crate) fn listed_resolutions(&self, thread: Option<&str>) -> Result<Vec<Value>> {
-        rows(
-            &self.conn,
-            "SELECT body FROM human_decisions WHERE (?1 IS NULL OR thread_id=?1) AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC, rowid DESC LIMIT ?2",
-            params![thread, RESOLVED_NEEDS_LIMIT as i64],
-        )?
-        .into_iter()
-        .map(|row| self.compact_resolved_need(row))
-        .collect()
+        let limit = RESOLVED_NEEDS_LIMIT as i64;
+        let fetched = match thread {
+            Some(thread_id) => rows(
+                &self.conn,
+                LISTED_RESOLUTIONS_THREAD_SQL,
+                params![thread_id, limit],
+            )?,
+            None => rows(&self.conn, LISTED_RESOLUTIONS_ALL_SQL, [limit])?,
+        };
+        fetched
+            .into_iter()
+            .map(|row| self.compact_resolved_need(row))
+            .collect()
     }
 
     /// The newest resolved needs belonging to `thread_ids`, in lean shape;
@@ -1520,44 +1542,48 @@ impl Store {
         thread: &str,
         brief: Option<&str>,
     ) -> Result<Vec<Value>> {
-        const RESOLVED_DECISION: &str = "json_extract(body,'$.resolved')=1 \
-               AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' \
-               AND json_extract(body,'$.declaredAction') IS NOT 1";
-        let mut items = rows(
-            &self.conn,
-            &format!(
-                "SELECT body FROM human_decisions WHERE thread_id=?1 AND {RESOLVED_DECISION} \
-                 ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100"
-            ),
-            [thread],
-        )?;
+        let mut items = rows(&self.conn, RESOLVED_DECISIONS_THREAD_SQL, [thread])?;
         let brief = brief
             .filter(|brief| !brief.is_empty())
             .map(str::to_ascii_lowercase);
         if let Some(brief) = &brief {
-            // The `LIKE` (ASCII case-insensitive) over the raw body comes first:
-            // it skips the JSON parsing of every card that cannot name the brief.
+            let matches_brief = |need: &Value| {
+                ["/url", "/context", "/declaration/context"]
+                    .iter()
+                    .filter_map(|field| need.pointer(field).and_then(Value::as_str))
+                    .any(|text| names_brief(text, brief))
+            };
             // Each host answers for its own threads only; a linked host's are
-            // that host's to answer for.
-            items.extend(
-                rows(
-                    &self.conn,
-                    &format!(
-                        "SELECT body FROM human_decisions \
-                         WHERE thread_id<>?1 AND body LIKE '%' || ?2 || '%' AND {RESOLVED_DECISION} \
-                           AND thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?3) \
-                         ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100"
-                    ),
-                    params![thread, format!("brief:{brief}"), self.host],
-                )?
-                .into_iter()
-                .filter(|need| {
-                    ["/url", "/context", "/declaration/context"]
-                        .iter()
-                        .filter_map(|field| need.pointer(field).and_then(Value::as_str))
-                        .any(|text| names_brief(text, brief))
-                }),
-            );
+            // that host's to answer for. Indexed through `brief_links` ->
+            // `human_decisions_question` (for all question-backed cards) plus
+            // the tiny partial index for legacy cards lacking `questionId`.
+            let mut linked: Vec<Value> = rows(
+                &self.conn,
+                RESOLVED_DECISIONS_BRIEF_LINKED_SQL,
+                params![brief, thread, self.host],
+            )?
+            .into_iter()
+            .filter(&matches_brief)
+            .collect();
+            let legacy: Vec<Value> = rows(
+                &self.conn,
+                RESOLVED_DECISIONS_BRIEF_LEGACY_SQL,
+                params![thread, self.host, format!("brief:{brief}")],
+            )?
+            .into_iter()
+            .filter(&matches_brief)
+            .collect();
+            if !legacy.is_empty() {
+                linked.extend(legacy);
+                linked.sort_by(|a, b| {
+                    b["resolvedAt"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(a["resolvedAt"].as_str().unwrap_or_default())
+                });
+                linked.truncate(100);
+            }
+            items.extend(linked);
         }
         let mut seen_questions = std::collections::HashSet::new();
         for item in &mut items {
@@ -1568,12 +1594,7 @@ impl Store {
         }
         let historical_items = rows(
             &self.conn,
-            "SELECT body FROM items \
-             WHERE thread_id=?1 \
-               AND json_extract(body,'$.kind')='question' \
-               AND json_extract(body,'$.state')='resolved' \
-               AND coalesce(json_extract(body,'$.request.blocking'), 0)=0 \
-             ORDER BY seq DESC LIMIT 100",
+            RESOLVED_DECISIONS_HISTORICAL_ITEMS_SQL,
             [thread],
         )?;
         for q_item in historical_items {
@@ -1591,10 +1612,7 @@ impl Store {
         if let Some(brief) = &brief {
             let links = rows(
                 &self.conn,
-                "SELECT json_object('thread', thread_id, 'question', question_id, 'card', json(card)) \
-                 FROM brief_links WHERE brief_id=?1 AND thread_id<>?2 \
-                   AND thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?3) \
-                 ORDER BY rowid DESC LIMIT 100",
+                RESOLVED_DECISIONS_BRIEF_REPLACED_LINKS_SQL,
                 params![brief, thread, self.host],
             )?;
             for link in links {
@@ -2093,25 +2111,122 @@ fn brief_refs(text: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) const FAMILY_IDS_SQL: &str = "WITH RECURSIVE fam(id) AS (
+    SELECT ?1
+    UNION
+    SELECT t.id FROM threads t INDEXED BY threads_parent
+    JOIN fam f ON json_extract(t.body,'$.parent') = f.id
+)
+SELECT id FROM fam";
+
+pub(crate) const LISTED_RESOLUTIONS_THREAD_SQL: &str = "SELECT body FROM human_decisions INDEXED BY human_decisions_resolved_thread WHERE thread_id=?1 AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC, rowid DESC LIMIT ?2";
+pub(crate) const LISTED_RESOLUTIONS_ALL_SQL: &str = "SELECT body FROM human_decisions INDEXED BY human_decisions_resolved_at WHERE json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC, rowid DESC LIMIT ?1";
+
+pub(crate) const RESOLVED_DECISIONS_THREAD_SQL: &str = "SELECT body FROM human_decisions INDEXED BY human_decisions_resolved_thread \
+     WHERE thread_id=?1 \
+       AND json_extract(body,'$.resolved')=1 \
+       AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' \
+       AND json_extract(body,'$.declaredAction') IS NOT 1 \
+     ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100";
+
+pub(crate) const RESOLVED_DECISIONS_BRIEF_LINKED_SQL: &str = "SELECT d.body FROM brief_links bl \
+     CROSS JOIN human_decisions d INDEXED BY human_decisions_question \
+     CROSS JOIN threads t \
+     WHERE bl.brief_id = ?1 \
+       AND d.thread_id = bl.thread_id \
+       AND json_extract(d.body,'$.questionId') = +bl.question_id \
+       AND d.thread_id <> ?2 \
+       AND t.id = d.thread_id \
+       AND json_extract(t.body,'$.host') = ?3 \
+       AND json_extract(d.body,'$.questionId') IS NOT NULL \
+       AND json_extract(d.body,'$.resolved') = 1 \
+       AND coalesce(json_extract(d.body,'$.declaredKind'),'decision') = 'decision' \
+       AND json_extract(d.body,'$.declaredAction') IS NOT 1 \
+     ORDER BY json_extract(d.body,'$.resolvedAt') DESC LIMIT 100";
+
+pub(crate) const RESOLVED_DECISIONS_BRIEF_LEGACY_SQL: &str = "SELECT d.body FROM human_decisions d INDEXED BY human_decisions_resolved_legacy_no_question \
+     CROSS JOIN threads t ON t.id = d.thread_id \
+     WHERE d.thread_id <> ?1 \
+       AND json_extract(d.body,'$.resolved') = 1 \
+       AND json_extract(d.body,'$.questionId') IS NULL \
+       AND coalesce(json_extract(d.body,'$.declaredKind'),'decision') = 'decision' \
+       AND json_extract(d.body,'$.declaredAction') IS NOT 1 \
+       AND json_extract(t.body,'$.host') = ?2 \
+       AND d.body LIKE '%' || ?3 || '%' \
+     ORDER BY json_extract(d.body,'$.resolvedAt') DESC LIMIT 100";
+
+pub(crate) const RESOLVED_DECISIONS_HISTORICAL_ITEMS_SQL: &str = "SELECT body FROM items INDEXED BY items_questions \
+     WHERE thread_id=?1 \
+       AND json_extract(body,'$.kind')='question' \
+       AND json_extract(body,'$.state')='resolved' \
+       AND coalesce(json_extract(body,'$.request.blocking'), 0)=0 \
+     ORDER BY seq DESC LIMIT 100";
+
+pub(crate) const RESOLVED_DECISIONS_BRIEF_REPLACED_LINKS_SQL: &str = "SELECT json_object('thread', bl.thread_id, 'question', bl.question_id, 'card', json(bl.card)) \
+     FROM brief_links bl \
+     CROSS JOIN threads t ON t.id = bl.thread_id \
+     WHERE bl.brief_id=?1 AND bl.thread_id<>?2 \
+       AND json_extract(t.body,'$.host')=?3 \
+     ORDER BY bl.rowid DESC LIMIT 100";
+
+pub(crate) const BRIEF_LINKS_BACKFILL_CANDIDATES_SQL: &str = "SELECT json_object('threadId', thread_id, 'body', json(body)) \
+     FROM human_decisions INDEXED BY human_decisions_brief_ref \
+     WHERE body LIKE '%brief:%' \
+       AND json_extract(body,'$.questionId') IS NOT NULL \
+       AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' \
+       AND json_extract(body,'$.declaredAction') IS NOT 1";
+
+/// Ensures every question-backed decision card mentioning `brief:` in
+/// `human_decisions` has its `brief_links` entries present. Scans only the
+/// sparse `human_decisions_brief_ref` partial index on open so pre-`brief_links`
+/// cards, `declaration.context`-only mentions, and archives restored while
+/// rolled back to an older binary are all repaired automatically on reopen.
+fn backfill_brief_links(conn: &Connection) -> Result<()> {
+    let cards = rows(conn, BRIEF_LINKS_BACKFILL_CANDIDATES_SQL, [])?;
+    for row in cards {
+        if let Some(tid) = row["threadId"].as_str() {
+            link_briefs_if_missing(conn, &row["body"], tid)?;
+        }
+    }
+    Ok(())
+}
+
 /// Records in `brief_links` each brief decision card `card` on `thread`
 /// names, with the question it asks: the newest link per brief and question.
 fn link_briefs(conn: &Connection, card: &Value, thread: &str) -> Result<()> {
+    link_briefs_impl(conn, card, thread, true)
+}
+
+/// Like `link_briefs`, without overwriting an existing `(brief_id, question_id)`
+/// link (used during one-time backfill and archive restore).
+pub(crate) fn link_briefs_if_missing(conn: &Connection, card: &Value, thread: &str) -> Result<()> {
+    link_briefs_impl(conn, card, thread, false)
+}
+
+fn link_briefs_impl(conn: &Connection, card: &Value, thread: &str, overwrite: bool) -> Result<()> {
     let Some(question_id) = card["questionId"].as_str() else {
         return Ok(());
     };
     let named = json!({"url": card["url"], "context": card["context"]}).to_string();
-    let mut briefs: Vec<String> = [&card["url"], &card["context"]]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .flat_map(brief_refs)
-        .collect();
+    let mut briefs: Vec<String> = [
+        card.pointer("/url"),
+        card.pointer("/context"),
+        card.pointer("/declaration/context"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .flat_map(brief_refs)
+    .collect();
     briefs.sort();
     briefs.dedup();
+    let sql = if overwrite {
+        "INSERT INTO brief_links VALUES(?1,?2,?3,?4) ON CONFLICT(brief_id,question_id) DO UPDATE SET thread_id=excluded.thread_id, card=excluded.card"
+    } else {
+        "INSERT OR IGNORE INTO brief_links VALUES(?1,?2,?3,?4)"
+    };
     for brief in briefs {
-        conn.execute(
-            "INSERT INTO brief_links VALUES(?1,?2,?3,?4) ON CONFLICT(brief_id,question_id) DO UPDATE SET thread_id=excluded.thread_id, card=excluded.card",
-            params![brief, question_id, thread, named],
-        )?;
+        conn.execute(sql, params![brief, question_id, thread, named])?;
     }
     Ok(())
 }

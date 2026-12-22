@@ -1,4 +1,5 @@
 import { imeKey, resolve } from './keys';
+import { ranVia, trackCommand } from './usage';
 import type { Config } from './types';
 
 export type NavigationDirection = 'back' | 'forward';
@@ -12,7 +13,9 @@ export function attachNavigationInputs(
     const direction = keyboardNavigationDirection(event, config);
     if (!direction) return;
     event.preventDefault();
-    go(direction);
+    // Nowhere to go back or forward to: nothing runs, and nothing counts.
+    if (go(direction))
+      trackCommand(direction === 'back' ? 'navigate_back' : 'navigate_forward', ranVia(event));
   };
   window.addEventListener('keydown', keydown);
   return () => window.removeEventListener('keydown', keydown);

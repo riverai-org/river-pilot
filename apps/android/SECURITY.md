@@ -222,6 +222,21 @@ The verdicts are the iPhone app's:
   (`android:allowBackup="false"`, `data_extraction_rules`), so neither the
   pairing nor anything else reaches another phone.
 
+## Optional usage reporting
+
+Only a configured signed release reports [usage](../../docs/privacy.md#mobile-usage-events).
+This flow is independent of pairing. An isolated OkHttp client sends typed
+counts, flags and fixed names over HTTPS to `api.mixpanel.com` (US), never
+Pilot credentials or content. No SDK, cookie jar, redirects, device lookup,
+request logging or shared connection pool. The server sees the source IP
+even with geolocation disabled. The public project token is not a secret
+or proof that an event came from this app.
+
+The random UUID in `noBackupFilesDir/usage-install` links sessions until
+app data is cleared or the app is uninstalled. Only that ID persists;
+the event queue dies with the process. Previously transmitted events remain
+subject to project retention. Blocking the endpoint does not disable Pilot.
+
 ## In-app updates
 
 Signed release builds check `https://api.github.com/repos/riverai-org/river-pilot/releases/tags/river-pilot-android/latest`

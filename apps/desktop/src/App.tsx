@@ -1,5 +1,6 @@
 import {
   Activity,
+  type ComponentProps,
   type CSSProperties,
   Fragment,
   memo,
@@ -123,9 +124,11 @@ import {
 } from './state';
 import {
   createTranscriptCache,
+  rereadStale,
   shouldStartupPrefetch,
   STARTUP_PREFETCH_LIMIT,
   type TranscriptPage,
+  type TranscriptStaleNotice,
 } from './transcripts';
 import { forgetResolvedAnswer } from './answerUploads';
 import { clearDocumentCache } from './documentCache';
@@ -151,6 +154,7 @@ import {
   applyBatch,
   emptyPeers,
   emptyRows,
+  memoSelector,
   peerThreadsStore,
   peersOf,
   rowsStore,
@@ -272,6 +276,18 @@ import {
   runAction,
 } from './keys';
 import { ThreadChat, flushDrafts } from './ThreadChat';
+import { UsagePrompt } from './UsagePrompt';
+import {
+  answerUsagePrompt,
+  promptUsage,
+  track,
+  openCounted,
+  ranVia,
+  trackCommand,
+  trackForeground,
+  trackViews,
+  useUsageState,
+} from './usage';
 import {
   cachedComposerDraft,
   type ComposerDraft,
@@ -397,7 +413,7 @@ import {
   DecisionBriefs,
   useEscape,
 } from './hooks';
-import { RecordPane, type WorkspaceFindHandle } from './RecordPane';
+import { RecordPane, type LiveSource, type WorkspaceFindHandle } from './RecordPane';
 import { RenderFailure } from './RenderFailure';
 import { EditorTypography } from './editorTypography';
 import { editorFontFamily, useEditorFont } from './editorFont';
@@ -454,6 +470,7 @@ import {
 import { FIND_IN_CHAT, findFieldFocused } from './ChatFind';
 import { OfflineHosts } from './OfflineHosts';
 import { RepoUrls } from './githubRepositories';
+import type { MentionCandidate } from './threadMentions';
 import {
   defaultConfig,
   type Action,
@@ -470,6 +487,7 @@ import {
   type Snapshot,
   type Thread,
   type ThreadActivity,
+  type ThreadDetails,
   type Warp,
 } from './types';
 
@@ -657,18 +675,18 @@ export function App() {
     await invoke('backend', { method: 'dismiss_welcome', params: {} });
     setWelcome((value) => (value ? { ...value, dismissed: true } : value));
   }, []);
-  const [state, setState] = useState<Snapshot>({
-    threads: [],
-    items: [],
-    queued: [],
-    activity: {},
-    alerts: {},
-  });
-  // The committed state, for a catch-up to diff against outside render.
-  const stateRef = useRef(state);
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
+  const [snapshotStore] = useState(() =>
+    createSnapshotStore({
+      threads: [],
+      items: [],
+      queued: [],
+      activity: {},
+      alerts: {},
+    }),
+  );
+  const setState = snapshotStore.set;
+  // The latest snapshot, for callbacks and catch-up diffs outside render.
+  const stateRef = snapshotStore.ref;
   const [transcripts] = useState(() =>
     createTranscriptCache(
       (threadId, before) =>
@@ -728,7 +746,7 @@ export function App() {
         if (hub === undefined || owner === undefined) return undefined;
         return owner ? 'signal' : 'legacy';
       }),
-    [daemonCapabilities],
+    [daemonCapabilities, stateRef],
   );
   /** What this window's daemon runs, while connected to it: an edit made meanwhile goes bare. */
   const capabilities = useRef(daemonCapabilities);
@@ -823,6 +841,9 @@ export function App() {
     return navigation.subscribe(sync);
   }, [navigation]);
   useEffect(() => navigation.bind(window), [navigation]);
+  // Usage analytics: which page, never whose (`usage.ts`).
+  useEffect(() => trackViews(navigation), [navigation]);
+  useEffect(() => trackForeground(), []);
   useEffect(
     () => onPreviewHistory((delta, key) => navigation.onSubframeTraversal(delta, key)),
     [navigation],
@@ -840,7 +861,7 @@ export function App() {
     };
     follow();
     return navigation.subscribe(follow);
-  }, [navigation, splitStore]);
+  }, [navigation, splitStore, stateRef]);
   // While the setup wizard has the window, Back goes back through its steps: each step offers
   // its way back (`SetupBack`), and there is nothing to go forward to.
   const settingUpNow = useRef(false);
@@ -899,9 +920,17 @@ export function App() {
   const [renaming, setRenaming] = useState<{ id: string; value: string }>();
   const [sleeping, setSleeping] = useState<Thread>();
   const [killing, setKilling] = useState<string>();
-  const killThread = state.threads.find((thread) => thread.id === killing);
+  const selectKillThread = useCallback(
+    (s: Snapshot) => (killing ? snapshotStore.threadById(s).get(killing) : undefined),
+    [snapshotStore, killing],
+  );
+  const killThread = useSnapshot(snapshotStore, selectKillThread);
   const [deleting, setDeleting] = useState<string>();
-  const deleteThread = state.threads.find((thread) => thread.id === deleting);
+  const selectDeleteThread = useCallback(
+    (s: Snapshot) => (deleting ? snapshotStore.threadById(s).get(deleting) : undefined),
+    [snapshotStore, deleting],
+  );
+  const deleteThread = useSnapshot(snapshotStore, selectDeleteThread);
   /** A thread move awaiting the user's confirmation. */
   const [confirmingMove, setConfirmingMove] = useState<{
     /** Which confirmation this is: a later move replaces it, and nothing of this one closes that. */
@@ -925,7 +954,12 @@ export function App() {
   const menuRow = useRef<Element | undefined>(undefined);
   const [stopping, setStopping] = useState<ReadonlySet<string>>(() => new Set());
   const [changingWorkspace, setChangingWorkspace] = useState<string>();
-  const workspaceThread = state.threads.find((thread) => thread.id === changingWorkspace);
+  const selectWorkspaceThread = useCallback(
+    (s: Snapshot) =>
+      changingWorkspace ? snapshotStore.threadById(s).get(changingWorkspace) : undefined,
+    [snapshotStore, changingWorkspace],
+  );
+  const workspaceThread = useSnapshot(snapshotStore, selectWorkspaceThread);
   const [history, setHistory] = useState<Thread>();
   const [launched, setLaunched] = useState<Project>();
   const destination = location.destination;
@@ -1069,18 +1103,23 @@ export function App() {
   // them; whether a tab or the chat is in front is the thread's own pane choice, as in a column.
   const takeover = paneStart.use() === 'takeover';
   const paneStored = layout === 'wide' || takeover;
-  const thread = state.threads.find((t) => t.id === selected);
+  const selectSelectedThread = useCallback(
+    (s: Snapshot) => (selected ? snapshotStore.threadById(s).get(selected) : undefined),
+    [snapshotStore, selected],
+  );
+  const thread = useSnapshot(snapshotStore, selectSelectedThread);
+  const hasThreads = useSnapshot(snapshotStore, selectHasThreads);
   const workspaceRequired =
-    initialized &&
-    !thread &&
-    !config.defaultWorkspace &&
-    (!state.threads.length || !welcome?.dismissed);
+    initialized && !thread && !config.defaultWorkspace && (!hasThreads || !welcome?.dismissed);
   // Asked for its folder, the wizard stays on that step once it has one, until Continue.
   if (workspaceRequired && setupStep !== 'folder') setSetupStep('folder');
   // The setup wizard fills the window until a real thread exists to show in the list.
-  const hasReachableThreads = state.threads.some(
-    (each) => !each.deleted && each.id !== welcome?.threadId,
+  const welcomeThreadId = welcome?.threadId;
+  const selectHasReachableThreads = useCallback(
+    (s: Snapshot) => s.threads.some((each) => !each.deleted && each.id !== welcomeThreadId),
+    [welcomeThreadId],
   );
+  const hasReachableThreads = useSnapshot(snapshotStore, selectHasReachableThreads);
   const settingUp =
     workspaceRequired ||
     (initialized && !destination && !thread && !!welcome && !welcome.dismissed);
@@ -1232,26 +1271,17 @@ export function App() {
       });
     }
   }, [paneStored, workspacePanes, selected, sheet, closeSheet, setSurface]);
-  const activeNeeds = openNeeds(state.needsHuman ?? []).length;
-  const roots = useMemo(
-    () =>
-      threadTree(
-        state.threads.filter(
-          (thread) => !thread.deleted && (!warpFilter || thread.warp === warpFilter),
-        ),
-      ),
-    [state.threads, warpFilter],
-  );
+  const needsHuman = useSnapshot(snapshotStore, selectNeedsHuman);
+  const repoUrls = useSnapshot(snapshotStore, selectRepoUrls);
+  const activeNeeds = openNeeds(needsHuman ?? []).length;
   // The thread that acts for the user: the sidebar's first icon opens it.
-  const chief = state.threads.find(
-    (each) => each.delegate && !each.deleted && each.placement !== 'retired',
-  );
+  const chief = useSnapshot(snapshotStore, selectChiefInfo, sameChiefInfo);
   const briefs = useMemo(
     () =>
       new Map(
         // By the question a decision put in the transcript: a notify_user
         // decision's own item is the message that declared it.
-        (state.needsHuman ?? []).flatMap((need) => {
+        (needsHuman ?? []).flatMap((need) => {
           const asked = need.question?.id ?? need.itemId;
           // As shown everywhere else: without citation markers, so a recommendation matches its option.
           const shown = shownNeed(need);
@@ -1260,47 +1290,41 @@ export function App() {
             : [];
         }),
       ),
-    [state.needsHuman],
+    [needsHuman],
   );
-  const warpDirectory = useWarpDirectory(state.threads, warps);
-  const warpActivities = useMemo(() => warpActivity(state.threads), [state.threads]);
+  const structuralThreads = useSnapshot(
+    snapshotStore,
+    selectStructuralThreads,
+    sameStructuralThreads,
+  );
+  const warpDirectory = useWarpDirectory(structuralThreads, warps);
   // The devices this daemon's agents act on now, for the Simulator pane to say so; its own host
   // id is read as a value of its own, so no other change of the hosts renders this.
   const selfHost = useSyncExternalStore(subscribeHosts, selfHostId);
-  const agentSimulators = useMemo(
-    () => agentSimulatorDevices(state.items, state.threads, selfHost),
-    [state.items, state.threads, selfHost],
+  const selectAgentSimulators = useCallback(
+    (s: Snapshot) => agentSimulatorDevices(s.items, s.threads, selfHost),
+    [selfHost],
   );
-  const agentSimulatorCalls = useMemo(
-    () => agentSimulatorActivity(state.items, state.threads, selfHost),
-    [state.items, state.threads, selfHost],
+  const agentSimulators = useSnapshot(snapshotStore, selectAgentSimulators);
+  const selectAgentSimulatorCalls = useCallback(
+    (s: Snapshot) => agentSimulatorActivity(s.items, s.threads, selfHost),
+    [selfHost],
   );
+  const agentSimulatorCalls = useSnapshot(snapshotStore, selectAgentSimulatorCalls);
   const [resolvedControls, setResolvedControls] = useState<ReadonlySet<string>>(() => new Set());
   const allHeldAnswers = useAllHeldAnswers();
-  const threadBadgeNeeds = useMemo(
-    () => threadNeedCounts(state.needsHuman ?? [], state.items, allHeldAnswers, resolvedControls),
-    [state.needsHuman, state.items, allHeldAnswers, resolvedControls],
-  );
-  const controlItems = useMemo(
-    () => state.items.filter((item) => item.threadId === selected && item.state !== 'resolved'),
-    [state.items, selected],
-  );
-  // A thread its host has not confirmed is not asked about (`provisional.ts`).
-  const { details, error: detailsError } = useDetails(
-    thread && !thread.provisional ? thread.id : undefined,
-  );
   // A split shows only while it holds the selection and both its threads
   // are known; until then the focused thread shows on its own.
   const splitHere =
     storedSplit && thread && storedSplit[storedSplit.focus] === thread.id ? storedSplit : undefined;
-  const sideThread = splitHere
-    ? state.threads.find((t) => t.id === splitHere[otherSide(splitHere.focus)])
-    : undefined;
+  const sideTargetId = splitHere ? splitHere[otherSide(splitHere.focus)] : undefined;
+  const selectSideThread = useCallback(
+    (s: Snapshot) => (sideTargetId ? snapshotStore.threadById(s).get(sideTargetId) : undefined),
+    [snapshotStore, sideTargetId],
+  );
+  const sideThread = useSnapshot(snapshotStore, selectSideThread);
   const split = sideThread ? splitHere : undefined;
   const sideId = split ? sideThread?.id : undefined;
-  const { details: sideDetails, error: sideDetailsError } = useDetails(
-    sideThread && !sideThread.provisional ? sideId : undefined,
-  );
   const [keptReveals, setKeptReveals] = useState<Readonly<Record<string, PaneReveal>>>({});
   const reveals = keepReveals(
     keptReveals,
@@ -1308,13 +1332,6 @@ export function App() {
     [thread?.id, sideId].filter((id): id is string => !!id),
   );
   if (reveals !== keptReveals) setKeptReveals(reveals);
-  const sideControlItems = useMemo(
-    () =>
-      sideId
-        ? state.items.filter((item) => item.threadId === sideId && item.state !== 'resolved')
-        : [],
-    [state.items, sideId],
-  );
   const fail = useCallback((error: unknown) => reportUnscoped(error), []);
   const presets = usePresets(fail);
   const chatgptOffered = useChatgptOffered(presets) === true;
@@ -1363,6 +1380,20 @@ export function App() {
   const setUpWelcome = useCallback(async (patch: Record<string, unknown>) => {
     await act({ action: 'set_config', patch });
   }, []);
+  // The host's word on usage analytics, for the first-launch card: shared
+  // with the switch in Settings → Privacy, so a choice made there hides it.
+  const usageShown = useUsageState();
+  const answerUsage = useCallback(
+    async (usage: boolean) => {
+      try {
+        await answerUsagePrompt(usage);
+      } catch (error) {
+        fail(error);
+        throw error;
+      }
+    },
+    [fail],
+  );
   const zoomAction = useEffectEvent((event: KeyboardEvent) => resolve(config, event)?.action);
   useEffect(() => attachUiZoom(zoomAction, fail), [fail]);
   // A touchpad pinch on Linux, which the host takes from WebKitGTK (`pinch.rs`).
@@ -1428,7 +1459,7 @@ export function App() {
             !stateRef.current.threads.some((entry) => entry.id === id));
         if (!gone) fail(error);
       });
-  }, [selectedThreadId, selectionPending, session, fail]);
+  }, [selectedThreadId, selectionPending, session, fail, stateRef]);
   // Edits apply here on the same frame and are sent, never awaited: the
   // host's echo confirms them, a refusal reverts the touched fields with a
   // note by the row, and a dead link keeps them pending for replay.
@@ -1545,7 +1576,7 @@ export function App() {
         return reply;
       },
     }),
-    [transcripts],
+    [transcripts, setState, stateRef],
   );
   /** Threads with an edit sent `UNCONFIRMED_MS` ago or more that has not settled. */
   const [unconfirmed, setUnconfirmed] = useState<ReadonlySet<string>>(() => new Set());
@@ -1643,9 +1674,12 @@ export function App() {
     saveDeferred(sessionStorage, 'hub', [...pendingFollows.current.values()]);
   };
   /** Shows the host's row of `id` with the edits still pending laid over it. */
-  const showHost = useCallback((id: string) => {
-    setState((current) => showingHost(current, hostThreads.current, pendingIntents.current, id));
-  }, []);
+  const showHost = useCallback(
+    (id: string) => {
+      setState((current) => showingHost(current, hostThreads.current, pendingIntents.current, id));
+    },
+    [setState],
+  );
   /**
    * Owns the window's own waits for threads being created (the edit queue,
    * actions asked from menus, copies): they end with the window.
@@ -1891,7 +1925,7 @@ export function App() {
         if (placementAnswers.current.has(intent.id)) queueMicrotask(() => answer(intent, 'done'));
       }
     }
-  }, [showHost, windowWaits]);
+  }, [showHost, windowWaits, setState, stateRef]);
   useEffect(() => {
     const timer = setInterval(() => {
       markUnconfirmed.current();
@@ -1965,7 +1999,7 @@ export function App() {
       threadEdits.current.set(action.id, (threadEdits.current.get(action.id) ?? 0) + 1);
       pumpIntents();
     },
-    [cancelFollow, fail, pumpIntents, windowWaits],
+    [cancelFollow, fail, pumpIntents, windowWaits, setState, stateRef],
   );
   // Intents that could not reach this host last time this window was open.
   useEffect(() => {
@@ -2068,7 +2102,7 @@ export function App() {
     } finally {
       viewsReading.current -= 1;
     }
-  }, [fail]);
+  }, [fail, setState]);
   useInvalidated(
     ['requests', 'queued_messages', 'threads'],
     undefined,
@@ -2089,42 +2123,10 @@ export function App() {
       ),
   );
   // The Dock badge is the Inbox count: questions and approvals waiting on the user.
-  const waiting = inboxCounts(state.needsHuman).waiting;
+  const waiting = inboxCounts(needsHuman).waiting;
   useEffect(() => {
     if (initialized) void invoke('attach_badge', { count: waiting || null }).catch(fail);
   }, [initialized, waiting, fail]);
-  // System tray notification dot and dynamic menu (Needs you + 3 most recent threads).
-  const trayPendingControlsKey = useMemo(() => pendingTrayControlsKey(state.items), [state.items]);
-  const trayKey = useMemo(
-    () =>
-      trayStateKey(
-        buildTrayState({
-          threads: state.threads,
-          needsHuman: state.needsHuman ?? [],
-          closableIds: closable,
-          pendingControls: trayPendingControlsKey
-            ? (JSON.parse(trayPendingControlsKey) as PendingTrayControl[])
-            : [],
-          heldAnswers: allHeldAnswers,
-          resolvedControls,
-          isUnread: (t) => shownUnread(t, viewedId, markedUnread),
-        }),
-      ),
-    [
-      state.threads,
-      state.needsHuman,
-      closable,
-      trayPendingControlsKey,
-      allHeldAnswers,
-      resolvedControls,
-      viewedId,
-      markedUnread,
-    ],
-  );
-  useEffect(() => {
-    if (!initialized) return;
-    void invoke('set_tray_state', { state: JSON.parse(trayKey) as TrayStatePayload }).catch(fail);
-  }, [initialized, trayKey, fail]);
   /** The window's link returns (`linkReturns`) this effect has acted on. */
   const returnsSeen = useRef(linkReturns());
   /**
@@ -2166,7 +2168,7 @@ export function App() {
     return () => {
       void stop.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, [initialized, pumpIntents, transcripts, retryCloses]);
+  }, [initialized, pumpIntents, transcripts, retryCloses, stateRef]);
   // Stop All Threads: one confirmation that says what the window sees will
   // happen, then the daemon stops every running turn and pauses every
   // persistent tick, and what waits, until Resume Stopped Threads (a restart
@@ -2198,7 +2200,7 @@ export function App() {
         pendingToast('Stopping all threads…', document.querySelector<HTMLElement>('.status-bar')),
     );
     if (message) showToast(message, document.querySelector<HTMLElement>('.status-bar'));
-  }, []);
+  }, [stateRef]);
   const resumeAll = useCallback(async () => {
     const result = await act<ResumeAllResult>({ action: 'resume_all' });
     showToast(resumeAllResult(result), document.querySelector<HTMLElement>('.status-bar'));
@@ -2261,7 +2263,7 @@ export function App() {
   } = usePlacementUndo(sendPlacement, unanswered);
   useEffect(() => {
     reconcile(hostThreads.current, pendingIntents.current.values());
-  }, [reconcile, state.threads]);
+  }, [reconcile]);
   const [automaticSelection, setAutomaticSelection] = useState<number>();
   const autoFocusChat = automaticSelection !== navigation.getMove();
   // Closing both sides of a split and undoing both moves changes the view
@@ -2298,13 +2300,13 @@ export function App() {
   );
   // More than one Undo receipt can beat its rows. Reopening a split while
   // one side still looks retired would immediately prune it again.
-  useEffect(() => {
+  const flushPlacementWaiting = useEffectEvent(() => {
     const { waiting } = placementView.current;
     for (const retry of [...waiting]) {
       waiting.delete(retry);
       retry();
     }
-  }, [state.threads]);
+  });
   const apply = useCallback(
     async (patch: ThreadPatch) => {
       if (patch.placement === 'retired') {
@@ -2334,7 +2336,7 @@ export function App() {
       }
       return saveThread(rest);
     },
-    [commit],
+    [commit, stateRef],
   );
   // Older owners still need a confirmation. Never retry a refused reversible
   // move as a legacy (potentially destructive) one.
@@ -2394,7 +2396,7 @@ export function App() {
         showPlacementView(before, split);
       });
     },
-    [navigation, refused, reversibleMove, showPlacementView, splitStore],
+    [navigation, refused, reversibleMove, showPlacementView, splitStore, stateRef],
   );
   const moveOrAsk = useCallback(
     <T,>(
@@ -2427,7 +2429,7 @@ export function App() {
       }));
       return Promise.resolve(undefined);
     },
-    [moveNow],
+    [moveNow, stateRef],
   );
   // Every edit the user makes in the window comes through here; `from` is
   // the control that asked for it.
@@ -2437,7 +2439,7 @@ export function App() {
       if (!thread || patch.placement === undefined) return apply(patch);
       return (await moveOrAsk(thread, patch.placement, () => apply(patch), from)) ?? thread;
     },
-    [apply, moveOrAsk],
+    [apply, moveOrAsk, stateRef],
   );
   /** Marks a delegated thread's work finished, which retires it; `from` is the control that asked. */
   const finish = useCallback(
@@ -2496,15 +2498,10 @@ export function App() {
       splitStore.set(next);
       select(id);
     },
-    [splitStore, select],
+    [splitStore, select, stateRef],
   );
   /** Focuses the pane holding `id` without adding a history entry. */
   const focusPane = useCallback((id: string) => select(id, { replace: true }), [select]);
-  useEffect(() => {
-    threadDropBus.prune(
-      new Set(state.threads.filter((entry) => !entry.deleted).map((entry) => entry.id)),
-    );
-  }, [state.threads, threadDropBus]);
   const selectThreadForDrop = useCallback(
     (id: string) => {
       const current = navigation.getState().current.location;
@@ -2617,18 +2614,21 @@ export function App() {
     [splitStore],
   );
   // A deleted or retired thread ends the split; the other one stays.
-  useEffect(() => {
+  const pruneSplitForThreads = useEffectEvent((threads: Thread[]) => {
     if (!initialized) return;
-    const pruned = pruneSplit(splitStore.get(), state.threads);
+    const pruned = pruneSplit(splitStore.get(), threads);
     if (pruned.split === splitStore.get()) return;
     splitStore.set(pruned.split);
     if (pruned.select) select(pruned.select, { replace: true });
-  }, [initialized, state.threads, storedSplit, splitStore, select]);
+  });
+  useEffect(() => {
+    pruneSplitForThreads(stateRef.current.threads);
+  }, [initialized, storedSplit, stateRef]);
   const destinationTitle = (entry: NavigationEntry | undefined) => {
     if (!entry) return '';
     const { location, title } = entry;
     if (location.destination) return destinationName(location.destination);
-    const threadTitle = state.threads.find((thread) => thread.id === location.thread)?.title;
+    const threadTitle = location.thread ? titles[location.thread] : undefined;
     const withThread = (name: string) => (threadTitle ? `${name} — ${threadTitle}` : name);
     if (location.document) {
       const tab = location.document;
@@ -2736,7 +2736,7 @@ export function App() {
         replace: true,
       });
     },
-    [forgetCreated, navigation, navigate],
+    [forgetCreated, navigation, navigate, setState, stateRef],
   );
   const closeThread = useCallback(
     (id: string, mode: 'user' | 'leave' | 'transfer' = 'user') => {
@@ -2800,7 +2800,7 @@ export function App() {
       );
       closeRetries.current.set(id, close);
     },
-    [fail, forgetCreated, discardCreated, moveNow],
+    [fail, forgetCreated, discardCreated, moveNow, setState, stateRef],
   );
   // Leaving a new thread before using it discards it (`discardsOnLeave`).
   // A thread leaves when neither the selection, the pane beside it, nor a
@@ -2818,14 +2818,14 @@ export function App() {
   // The hub can list a peer thread as closable because it no longer copies its messages.
   const mayBeUnused = (thread: Thread) => isLocal(thread) || transcripts.knownEmpty(thread.id);
   const canDiscard = useEffectEvent((id: string) => {
-    const thread = state.threads.find((entry) => entry.id === id);
+    const thread = snapshotStore.threadById(stateRef.current).get(id);
     return !!thread?.untitled && mayBeUnused(thread);
   });
   const weighLeaves = useEffectEvent(
     (read: number, closableIds: readonly string[], hubDiscards: boolean) => {
       const hub = capabilities.current;
       const discards = (id: string) => {
-        const thread = state.threads.find((entry) => entry.id === id);
+        const thread = snapshotStore.threadById(stateRef.current).get(id);
         return (
           hubDiscards &&
           closableIds.includes(id) &&
@@ -2862,7 +2862,7 @@ export function App() {
    */
   const openLinkedThread = useCallback(
     (id: string, destination?: Partial<Location>) => {
-      const target = state.threads.find((thread) => thread.id === id);
+      const target = snapshotStore.threadById(stateRef.current).get(id);
       if (!target) return;
       setQuery('');
       if (target.warp) setWarpCollapsed(target.warp, false);
@@ -2879,7 +2879,7 @@ export function App() {
           ?.scrollIntoView?.({ block: 'nearest' });
       });
     },
-    [state.threads, setWarpCollapsed, revealWorkspace, navigate, setSurface],
+    [snapshotStore, stateRef, setWarpCollapsed, revealWorkspace, navigate, setSurface],
   );
   /**
    * Opens `brief` in the workspace side pane without switching the active thread
@@ -2918,7 +2918,7 @@ export function App() {
    */
   const openThreadKeepingBrief = useCallback(
     (id: string, briefTab: WorkspaceTab) => {
-      const target = state.threads.find((item) => item.id === id);
+      const target = snapshotStore.threadById(stateRef.current).get(id);
       const persistBriefForTarget = () => {
         if (id === selectedRef.current) return;
         const key = `river-pilot-workspace-${id || 'empty'}`;
@@ -2977,7 +2977,8 @@ export function App() {
     [
       layout,
       takeover,
-      state.threads,
+      snapshotStore,
+      stateRef,
       openLinkedThread,
       navigate,
       navigation,
@@ -3011,16 +3012,23 @@ export function App() {
     [],
   );
   const openNotification = useEffectEvent((target: NotificationTarget) => {
-    const { threadId, itemId, needId } = notificationDestination(target, state.needsHuman ?? []);
+    track({ event: 'thread_opened_from', from: 'notification' });
+    const { threadId, itemId, needId } = notificationDestination(
+      target,
+      stateRef.current.needsHuman ?? [],
+    );
     if (itemId) openNeed(threadId, itemId, needId);
     else openLinkedThread(threadId);
   });
-  useEffect(() => {
+  const checkNotificationClick = useEffectEvent((snapshot: Snapshot) => {
     const target = clicked.current;
-    if (!target || !state.threads.some((thread) => thread.id === target.threadId)) return;
+    if (!target || !snapshotStore.threadById(snapshot).has(target.threadId)) return;
     clicked.current = undefined;
     openNotification(target);
-  }, [clicks, state.threads]);
+  });
+  useEffect(() => {
+    checkNotificationClick(stateRef.current);
+  }, [clicks, stateRef]);
   // A `river-pilot://` link waits here until the store has loaded: it can come
   // during startup, or launch River Pilot.
   const openedLink = useRef<string | undefined>(undefined);
@@ -3047,7 +3055,11 @@ export function App() {
     dismissNotice();
     let plan: LinkPlan;
     try {
-      plan = planLink(parseRiverPilotLink(raw), state.threads, state.needsHuman ?? []);
+      plan = planLink(
+        parseRiverPilotLink(raw),
+        stateRef.current.threads,
+        stateRef.current.needsHuman ?? [],
+      );
     } catch (error) {
       if (error instanceof LinkProblem) showNotice(error.message);
       else reportUnscoped(error);
@@ -3162,11 +3174,12 @@ export function App() {
       // A thread its host has not confirmed lends nothing to a create: its host does not know it.
       const confirmed = (thread: Thread | undefined) =>
         thread && !provisionalIds.current.has(thread.id) ? thread : undefined;
-      const selected = state.threads.find((t) => t.id === selectedRef.current);
+      const threads = stateRef.current.threads;
+      const selected = snapshotStore.threadById(stateRef.current).get(selectedRef.current);
       const sibling = warp
         ? confirmed(selected)?.warp === warp
           ? selected
-          : state.threads.find((t) => t.warp === warp && confirmed(t))
+          : threads.find((t) => t.warp === warp && confirmed(t))
         : undefined;
       // A thread's folder is a path on its host; a thread on another host
       // cannot lend it. Without a default workspace the new thread joins
@@ -3179,7 +3192,7 @@ export function App() {
         : debug || config.defaultWorkspace || (host && hostWorkspace(host))
           ? undefined
           : workspaceSource(
-              state.threads.filter((thread) => onHost(thread)),
+              threads.filter((thread) => onHost(thread)),
               onHost(selected),
               provisionalIds.current,
             );
@@ -3234,7 +3247,7 @@ export function App() {
         setup: debug ? undefined : { state: 'preparing', detail: 'Creating the thread' },
         warp: warp ?? null,
         position: createdPosition(
-          state.threads.filter((thread) => !uncertainCreates.current.has(thread.id)),
+          threads.filter((thread) => !uncertainCreates.current.has(thread.id)),
           warp ?? null,
         ),
         draft: '',
@@ -3350,7 +3363,9 @@ export function App() {
       }
     },
     [
-      state.threads,
+      snapshotStore,
+      setState,
+      stateRef,
       config,
       workspaceRequired,
       loadViews,
@@ -3413,7 +3428,7 @@ export function App() {
     setChiefHint(false);
   }, []);
   // A retired one counts: its user knows what it is.
-  const hadChief = state.threads.some((each) => each.delegate);
+  const hadChief = useSnapshot(snapshotStore, selectHadChief);
   if (hadChief && chiefHint) setChiefHint(false);
   useEffect(() => {
     if (hadChief) localStorage.setItem(CHIEF_HINT_KEY, 'seen');
@@ -3423,7 +3438,7 @@ export function App() {
   // What waits on the user that they have looked at: by id, kept across launches. The Chief of
   // Staff's icon marks anything else, so a dot means something new, whatever its priority.
   const [seenNeeds, setSeenNeeds] = useState(readSeenNeeds);
-  const openWaiting = useMemo(() => openNeeds(state.needsHuman ?? []), [state.needsHuman]);
+  const openWaiting = useMemo(() => openNeeds(needsHuman ?? []), [needsHuman]);
   const unseenNeeds = openWaiting.some((need) => !seenNeeds.has(seenKey(need)));
   // The cards the Inbox page and the Status board draw now, as each reports them.
   const [drawnNeeds, setDrawnNeeds] = useState<Readonly<Record<string, readonly string[]>>>({});
@@ -3527,7 +3542,7 @@ export function App() {
     () => leftPane && !!searchBox.current && document.activeElement === searchBox.current,
   );
   /** Forgets a create whose answer was lost, here only; a host row that arrives later is an ordinary row. */
-  const threadIds = useMemo(() => new Set(state.threads.map((t) => t.id)), [state.threads]);
+  const threadIds = useSnapshot(snapshotStore, selectThreadIds, sameStringSet);
   const draftRecovery = useMemo(
     () => ({
       threadIds,
@@ -3567,7 +3582,7 @@ export function App() {
         setForking(false);
       }
     },
-    [fail, select],
+    [fail, select, setState],
   );
   const pickForkHost = useCallback(async (id: string, item?: string, from?: Element) => {
     setMenu(undefined);
@@ -3654,7 +3669,7 @@ export function App() {
   }, [quit, fail]);
   const runOn = useEffectEvent(async ({ host, thread }: NewThreadOn) => {
     await uploadsSettled(thread);
-    const source = state.threads.find((entry) => entry.id === thread);
+    const source = snapshotStore.threadById(stateRef.current).get(thread);
     // Attachments are files on the thread's own host, so a draft holding any stays there.
     if (
       !source ||
@@ -3723,22 +3738,28 @@ export function App() {
     void createQuick(undefined, undefined, false, undefined, true, held.acted).catch(fail);
   }, [loaded, createQuick, fail]);
   const nativeNewThread = useEffectEvent(newThread);
+  // The native menu's items come past the key handler that reports every
+  // other command, so each is reported here, where it runs: one that opens
+  // a place only where that place did not show already.
   const nativeNewThreadDialog = useEffectEvent(() =>
-    openPlace('menu', creating !== false, () => setCreating({})),
+    openCounted('new_thread_dialog', 'menu', creating !== false, () => setCreating({})),
   );
   const nativeImportSessions = useEffectEvent(() =>
-    openPlace('menu', importing, () => setImporting(true)),
+    openCounted('import_sessions', 'menu', importing, () => setImporting(true)),
   );
   const nativeShowPullRequests = useEffectEvent(() =>
-    openPlace('menu', destinationShows('prs'), () => showDestination('prs')),
+    openCounted('open_prs', 'menu', destinationShows('prs'), () => showDestination('prs')),
   );
   const nativeOpenSettings = useEffectEvent(() =>
-    openPlace('menu', settings !== false, () => setSettings('general')),
+    openCounted('settings', 'menu', settings !== false, () => setSettings('general')),
   );
   useEffect(() => {
     const listener = listen<string>('river-pilot-file-action', ({ payload }) => {
       // Counted where it acts: it starts a thread, or opens the folder dialog.
-      if (payload === 'new-thread') nativeNewThread(() => undefined);
+      if (payload === 'new-thread') {
+        trackCommand('new_thread', 'menu');
+        nativeNewThread(() => undefined);
+      }
       if (payload === 'new-thread-dialog') nativeNewThreadDialog();
       if (payload === 'import-sessions') nativeImportSessions();
       if (payload === 'open_prs') nativeShowPullRequests();
@@ -3748,6 +3769,7 @@ export function App() {
     };
   }, []);
   const openFromTray = useEffectEvent((target: TrayOpenTarget) => {
+    track({ event: 'thread_opened_from', from: 'tray' });
     setSettings(false);
     closeSheet('threads');
     if (target.itemId || target.needId) openNeed(target.threadId, target.itemId, target.needId);
@@ -3842,7 +3864,7 @@ export function App() {
         showRows(rows, changes.items);
       if (changes.touched.has('warps')) setWarps(warpsOf(rows));
       if (changes.events.some(({ body }) => body.kind === 'usage' && body.estimated === false))
-        setWelcome((value) => (value ? { ...value, dismissed: true } : value));
+        setWelcome((value) => (value && !value.dismissed ? { ...value, dismissed: true } : value));
       for (const item of changes.items) forgetResolvedAnswer(item);
       if (loaded && pigeons.current) for (const item of changes.items) pigeonPost(item);
     };
@@ -3866,7 +3888,7 @@ export function App() {
       // change nothing here; the rest render once per frame.
       if (changed) showPeers.request();
       if (event.kind === 'usage' && event.estimated === false)
-        setWelcome((value) => (value ? { ...value, dismissed: true } : value));
+        setWelcome((value) => (value && !value.dismissed ? { ...value, dismissed: true } : value));
       if (event.kind === 'item' && event.item) {
         setResolvedControls((current) => updateResolvedControls(current, [event.item!]));
         forgetResolvedAnswer(event.item);
@@ -3918,12 +3940,9 @@ export function App() {
         await listen<{ threadId: string; item: Item }>('river-pilot-live', ({ payload }) => {
           transcripts.applyLive(payload.threadId, payload.item);
         }),
-        await listen<{ host?: string; threads?: string[] }>(
-          'river-pilot-transcript-stale',
-          ({ payload }) => {
-            if (payload?.threads?.length) transcripts.reread(payload.threads, true, true);
-          },
-        ),
+        await listen<TranscriptStaleNotice>('river-pilot-transcript-stale', ({ payload }) => {
+          rereadStale(transcripts, stateRef.current.threads, payload);
+        }),
         await listen('river-pilot-rebase', () => {
           // Another store: every cached page and row is from the old one.
           transcripts.reset();
@@ -4300,7 +4319,9 @@ export function App() {
       peerReadRef.current = refreshEventState;
       stops.push(
         await listen<string>('river-pilot-refresh', ({ payload }) => {
+          // The menu's own items, past the key handler: reported here.
           const all = payload === 'refresh-all';
+          trackCommand(all ? 'refresh_all' : 'refresh_thread', 'menu');
           if (all) refreshAll();
           else refreshThread();
         }),
@@ -4309,7 +4330,13 @@ export function App() {
         await listen<string>('river-pilot-stop-all', ({ payload }) => {
           if (payload === 'resume-all') {
             void resumeAll().catch(fail);
-          } else openPlace('menu', confirmingStopAll.current, () => void stopAll().catch(fail));
+          } else
+            openCounted(
+              'stop_all',
+              'menu',
+              confirmingStopAll.current,
+              () => void stopAll().catch(fail),
+            );
         }),
       );
       await retry();
@@ -4325,6 +4352,8 @@ export function App() {
       stops.forEach((stop) => stop());
     };
   }, [
+    stateRef,
+    setState,
     fail,
     quit,
     focusProject,
@@ -4349,29 +4378,41 @@ export function App() {
       ),
     [],
   );
+  const readRoots = useCallback(
+    () =>
+      threadTree(
+        stateRef.current.threads.filter(
+          (entry) => !entry.deleted && (!warpFilter || entry.warp === warpFilter),
+        ),
+      ),
+    [stateRef, warpFilter],
+  );
   const move = useCallback(
     (id: string, position: number, warp: string | null) => {
-      const family = roots.find((branch) => branch.thread.id === id);
+      const currentRoots = readRoots();
+      const family = currentRoots.find((branch) => branch.thread.id === id);
       if (!family || family.thread.parent) return Promise.resolve();
-      const siblings = roots.filter(
+      const siblings = currentRoots.filter(
         (branch) => branch.thread.placement === family.thread.placement,
       );
-      const physical = familyDropPosition(dropShown(state.threads), family, siblings, position);
+      const physical = familyDropPosition(
+        dropShown(stateRef.current.threads),
+        family,
+        siblings,
+        position,
+      );
       commit({ action: 'move_thread', id, position: physical, warp });
       return Promise.resolve();
     },
-    [roots, state.threads, commit, dropShown],
+    [readRoots, stateRef, commit, dropShown],
   );
-  const rootsRef = useRef(roots);
-  useLayoutEffect(() => {
-    rootsRef.current = roots;
-  }, [roots]);
   /** Moves root thread `id` just before root `before` (or last) in the order as it is now. */
   const moveBefore = useCallback(
     (id: string, before: string | null, warp: string | null) => {
-      const family = rootsRef.current.find((branch) => branch.thread.id === id);
+      const currentRoots = readRoots();
+      const family = currentRoots.find((branch) => branch.thread.id === id);
       if (!family) return;
-      const siblings = rootsRef.current.filter(
+      const siblings = currentRoots.filter(
         (branch) => branch.thread.placement === family.thread.placement,
       );
       const others = siblings.filter((branch) => branch.thread.id !== id);
@@ -4389,7 +4430,7 @@ export function App() {
         warp,
       });
     },
-    [commit, dropShown],
+    [commit, dropShown, readRoots, stateRef],
   );
   useLayoutEffect(() => {
     movePartner.current = ({ id, from, before, warp }, snapshot) => {
@@ -4434,7 +4475,7 @@ export function App() {
       const at = order.findIndex((thread) => thread.id === before);
       commit({ action: 'move_thread', id, position: at < 0 ? order.length : at, warp });
     };
-  }, [commit]);
+  }, [commit, stateRef]);
   /** Moves root thread `id` to where it was dropped: after `after`, else before `ahead`. */
   const moveNear = useCallback(
     (
@@ -4444,9 +4485,10 @@ export function App() {
       warp: string | null,
       follow?: Intent['follow'],
     ) => {
-      const family = rootsRef.current.find((branch) => branch.thread.id === id);
+      const currentRoots = readRoots();
+      const family = currentRoots.find((branch) => branch.thread.id === id);
       if (!family || family.thread.parent) return Promise.resolve();
-      const siblings = rootsRef.current.filter(
+      const siblings = currentRoots.filter(
         (branch) => branch.thread.placement === family.thread.placement,
       );
       const others = siblings.map((branch) => branch.thread.id).filter((other) => other !== id);
@@ -4459,48 +4501,9 @@ export function App() {
       commit({ action: 'move_thread', id, position, warp }, { follow });
       return Promise.resolve();
     },
-    [commit, dropShown],
+    [readRoots, stateRef, commit, dropShown],
   );
-  const titles = useMemo(
-    () =>
-      Object.fromEntries(
-        state.threads.map((t) => [t.id, t.delegate ? `${t.title} (acts for you)` : t.title]),
-      ),
-    [state.threads],
-  );
-  const queuedByThread = useMemo(() => {
-    const grouped = new Map<string, QueuedMessage[]>();
-    for (const message of state.queued) {
-      const list = grouped.get(message.threadId);
-      if (list) list.push(message);
-      else grouped.set(message.threadId, [message]);
-    }
-    return grouped;
-  }, [state.queued]);
-  const outstandingByCaller = useMemo(() => {
-    const grouped = new Map<string, OutstandingRequest[]>();
-    for (const request of state.outstandingRequests ?? EMPTY_REQUESTS) {
-      const list = grouped.get(request.callerId);
-      if (list) list.push(request);
-      else grouped.set(request.callerId, [request]);
-    }
-    return grouped;
-  }, [state.outstandingRequests]);
-  const openHumanNeeds = useMemo(() => openNeeds(state.needsHuman ?? []), [state.needsHuman]);
-  const blockedThreads = useMemo(
-    () =>
-      new Set([
-        ...state.threads.filter((t) => t.status === 'waiting').map((t) => t.id),
-        ...openHumanNeeds
-          .filter(
-            (need) =>
-              need.kind === 'question' ||
-              (need.question && need.question.request?.blocking !== false),
-          )
-          .map((need) => need.threadId),
-      ]),
-    [state.threads, openHumanNeeds],
-  );
+  const titles = useSnapshot(snapshotStore, selectTitles, sameStringRecord);
   const triggerRiverPilotLink = useCallback((raw: string) => {
     openedLink.current = raw;
     setOpenedLinks((count) => count + 1);
@@ -4525,24 +4528,7 @@ export function App() {
     window.addEventListener(OPEN_FILE_FINDER, onFindFile);
     return () => window.removeEventListener(OPEN_FILE_FINDER, onFindFile);
   }, []);
-  const directory = useMemo(
-    () =>
-      state.threads.map(
-        ({ id, title, lastUsedAt, placement, host, cwd, remote, status, requestId, peerOnly }) => ({
-          id,
-          title,
-          lastUsedAt,
-          placement,
-          host,
-          cwd,
-          remote,
-          status,
-          requestId,
-          peerOnly,
-        }),
-      ),
-    [state.threads],
-  );
+  const directory = useSnapshot(snapshotStore, selectDirectory, sameDirectory);
   const kill = useCallback(
     (id: string, { tools }: KillChoice) => {
       setKilling(undefined);
@@ -4564,13 +4550,15 @@ export function App() {
     [fail],
   );
   type CycleAction = 'cycle_favorite_model' | 'cycle_effort' | 'cycle_context';
+  // A shortcut pressed, and what counts it once it changed something.
+  type CyclePress = { action: CycleAction; ran: () => void };
   type PendingCycle = {
     threadId: string;
     host: string | undefined;
     model: string;
     effort: string;
     contextWindow: number | null;
-    actions: CycleAction[];
+    actions: CyclePress[];
   };
   const pendingCycle = useRef<PendingCycle | null>(null);
   const cycleMounted = useRef(true);
@@ -4644,38 +4632,56 @@ export function App() {
         renameDialog
       )
         return;
-      // The window takes the chord for the shortcut it runs, and reports it
-      // where it runs it: past every check below that turns it down.
+      // A command is reported where it runs, once, past every check below
+      // that turns it down: its name from `keybindings.json`, and whether a
+      // shortcut or a menu or the palette ran it. A press that changes
+      // nothing, or a command another listener runs, is not reported here.
+      let counted = false;
+      const ran = () => {
+        if (counted) return;
+        counted = true;
+        trackCommand(hit.action, ranVia(e));
+      };
+      // The window takes the chord for the shortcut it runs.
       const take = () => {
         e.preventDefault();
+        ran();
+      };
+      // A command that takes the user to a place runs, and counts, only
+      // where that place does not show already (`openPlace`).
+      const place = (showing: boolean, open: () => boolean | void): boolean => {
+        const opened = openPlace(e, showing, open);
+        if (opened) ran();
+        return opened;
       };
       const pickThread = (showing: boolean, open: () => void) => {
-        if (!openPlace(e, showing, open)) forgetPlacementSelection();
+        if (!place(showing, open)) forgetPlacementSelection();
       };
       const local = thread;
-      const active = roots
+      const currentRoots = readRoots();
+      const active = currentRoots
         .filter((branch) => branch.thread.placement === 'active')
         .map((branch) => branch.thread);
       switch (hit.action) {
         case 'import_sessions':
           // Its dialog showing already: nothing changes, and nothing counts.
-          openPlace(e, importing, () => setImporting(true));
+          place(importing, () => setImporting(true));
           break;
         // A command that takes the user to a place runs, and counts, only
         // where that place does not show already (`openPlace`).
         case 'open_prs':
           // Pull requests across threads: the sidebar's page, not a pane of the thread's own.
-          openPlace(e, destinationShows('prs'), () => showDestination('prs'));
+          place(destinationShows('prs'), () => showDestination('prs'));
           break;
         case 'open_chief':
           pickThread(chiefShows(), openChief);
           break;
         case 'settings':
           // The menu bar's item, its key where the menu does not take it, or the palette.
-          openPlace(e, settings !== false, () => setSettings('general'));
+          place(settings !== false, () => setSettings('general'));
           break;
         case 'open_search':
-          openPlace(e, searchShows(), () => {
+          place(searchShows(), () => {
             setLeftPane(true);
             requestAnimationFrame(() => {
               searchBox.current?.focus();
@@ -4705,7 +4711,7 @@ export function App() {
           if (!target) break;
           if (target === 'workspace') {
             if (!workspaceFind?.canFind()) break;
-            openPlace(e, workspaceFind.focused(), () => workspaceFind.open());
+            place(workspaceFind.focused(), () => workspaceFind.open());
           } else if (local) {
             const focusedPane = document.querySelector('.conversation .thread-pane[data-focused]');
             const focused = focusedPane
@@ -4713,7 +4719,7 @@ export function App() {
               : findFieldFocused('.conversation');
             // Shows where its own field has the keyboard: from the bar's other
             // controls, it takes the keyboard back to the field.
-            openPlace(e, focused, () =>
+            place(focused, () =>
               window.dispatchEvent(new CustomEvent(FIND_IN_CHAT, { detail: local.id })),
             );
           }
@@ -4721,12 +4727,12 @@ export function App() {
         }
         case 'new_thread':
           // Counted where it acts: it starts a thread, or opens the folder dialog.
-          e.preventDefault();
+          take();
           newThread(() => undefined);
           break;
         case 'new_thread_dialog':
           // Its dialog showing already: nothing changes, and nothing counts.
-          openPlace(e, creating !== false, () => setCreating({}));
+          place(creating !== false, () => setCreating({}));
           break;
         case 'new_debug_thread':
           take();
@@ -4744,7 +4750,7 @@ export function App() {
         case 'move_thread_up':
         case 'move_thread_down':
           if (local && local.placement !== 'retired') {
-            const same = roots
+            const same = currentRoots
               .filter((branch) => branch.thread.placement === local.placement)
               .map((branch) => branch.thread);
             const delta = hit.action === 'move_thread_up' ? -1 : 1;
@@ -4771,6 +4777,7 @@ export function App() {
           if (!local || activity || settings || palette) break;
           e.preventDefault();
           if (e.repeat) break;
+          ran();
           toggleUnread(local);
           break;
         case 'cycle_favorite_model':
@@ -4797,7 +4804,7 @@ export function App() {
             existing.contextWindow === initialWindow &&
             existing.host === host
           ) {
-            existing.actions.push(action);
+            existing.actions.push({ action, ran });
             break;
           }
           pendingCycle.current = null;
@@ -4809,7 +4816,7 @@ export function App() {
           const applyCycles = (
             target: Thread,
             currentConfig: Config,
-            actions: readonly CycleAction[],
+            actions: readonly CyclePress[],
           ) => {
             let model = target.model || currentConfig.defaultModel;
             let effort = target.effort || currentConfig.defaultEffort;
@@ -4826,7 +4833,11 @@ export function App() {
                 contextWindow ?? modelWindow(currentConfig, model, providers, list),
               ].join('\u0000');
             const before = effective(model, effort, contextWindow);
-            for (const step of actions) {
+            // The presses that changed something, which are the ones counted.
+            const changed: CyclePress[] = [];
+            for (const press of actions) {
+              const step = press.action;
+              const was = effective(model, effort, contextWindow);
               if (step === 'cycle_favorite_model') {
                 const next = nextFavoriteModel(model, favoriteModels());
                 if (!next || next === model) continue;
@@ -4851,17 +4862,19 @@ export function App() {
                   windows[(windows.indexOf(contextWindow ?? defaultWindow) + 1) % windows.length];
                 contextWindow = next === defaultWindow ? null : next;
               }
+              if (effective(model, effort, contextWindow) !== was) changed.push(press);
             }
             // One choice only, or the net result matches what is in use already:
             // nothing changes, so nothing is asked of the host and nothing counts.
             if (effective(model, effort, contextWindow) === before) return;
+            for (const press of changed) press.ran();
             commit({ action: 'set_model', id: target.id, model, effort, contextWindow });
           };
           // Efforts and context windows can both come from the catalog.
           // Only the host running this thread knows what its providers offer.
           const loading = canListHost ? ensureModelCatalog(config, host) : undefined;
           if (!loading) {
-            applyCycles(local, config, [action]);
+            applyCycles(local, config, [{ action, ran }]);
             break;
           }
           const queued: PendingCycle = {
@@ -4870,7 +4883,7 @@ export function App() {
             model: local.model,
             effort: local.effort,
             contextWindow: initialWindow,
-            actions: [action],
+            actions: [{ action, ran }],
           };
           pendingCycle.current = queued;
           void loading.then(() => {
@@ -4900,8 +4913,7 @@ export function App() {
           // Its host menu, open at the thread's host with the keyboard on it,
           // shows already: nothing changes. Otherwise counted only where a
           // host menu took it, which needs two hosts or more.
-          openPlace(
-            e,
+          place(
             !window.dispatchEvent(
               new CustomEvent(HOST_MENU_SHOWS, { detail: local.id, cancelable: true }),
             ),
@@ -4925,11 +4937,11 @@ export function App() {
           break;
         case 'stop':
           // Its confirmation showing already: nothing changes, and nothing counts.
-          if (local) openPlace(e, killing === local.id, () => setKilling(local.id));
+          if (local) place(killing === local.id, () => setKilling(local.id));
           break;
         case 'stop_all':
           // The menu bar's item, or the palette, as its key.
-          openPlace(e, confirmingStopAll.current, () => void stopAll().catch(fail));
+          place(confirmingStopAll.current, () => void stopAll().catch(fail));
           break;
         case 'refresh_thread':
           take();
@@ -4945,7 +4957,7 @@ export function App() {
             e.preventDefault();
             break;
           }
-          openPlace(e, document.activeElement === composer, () => {
+          place(document.activeElement === composer, () => {
             setSurface('chat');
             composer.focus();
           });
@@ -4956,16 +4968,18 @@ export function App() {
           if (!local || activity || local.placement === 'retired') break;
           e.preventDefault();
           if (split) {
+            ran();
             splitStore.set(undefined);
             break;
           }
           const companion = companionThread(
             local.id,
             navigation.getState().back,
-            roots.map((branch) => branch.thread),
+            currentRoots.map((branch) => branch.thread),
           );
           // The thread on screen keeps the focus; the companion opens to its left.
           if (!companion) break;
+          ran();
           splitStore.set({ left: companion, right: local.id, ratio: 0.5, focus: 'right' });
           break;
         }
@@ -4974,14 +4988,10 @@ export function App() {
           if (split && !activity) {
             const side = hit.action === 'focus_left_pane' ? 'left' : 'right';
             const composer = focusedComposer();
-            openPlace(
-              e,
-              split.focus === side && !!composer && document.activeElement === composer,
-              () => {
-                focusPane(split[side]);
-                requestAnimationFrame(() => focusedComposer()?.focus());
-              },
-            );
+            place(split.focus === side && !!composer && document.activeElement === composer, () => {
+              focusPane(split[side]);
+              requestAnimationFrame(() => focusedComposer()?.focus());
+            });
           } else if (
             !split &&
             !activity &&
@@ -4995,7 +5005,8 @@ export function App() {
             !isSentAction(e)
           ) {
             const tabAction = hit.action === 'focus_left_pane' ? 'previous_tab' : 'next_tab';
-            if (chords(config, tabAction).length === 0 && runAction(tabAction)) {
+            // The workspace runs, and reports, the tab's own command.
+            if (chords(config, tabAction).length === 0 && runAction(tabAction, true)) {
               e.preventDefault();
             }
           }
@@ -5033,7 +5044,8 @@ export function App() {
     return () => window.removeEventListener('keydown', key);
   }, [
     config,
-    roots,
+    readRoots,
+    stateRef,
     select,
     forgetPlacementSelection,
     destinationShows,
@@ -5187,17 +5199,42 @@ export function App() {
   const dragStructureRef = useRef('');
   const dragCollapsedRef = useRef(collapsedWarps);
   useEffect(() => () => endSidebarDrag.current?.dispose(), []);
-  useLayoutEffect(() => {
+  const checkSidebarDrag = useEffectEvent((threads: Thread[]) => {
     const drag = endSidebarDrag.current;
     if (!drag) return;
     if (!drag.active()) {
       endSidebarDrag.current = undefined;
       return;
     }
-    const next = threadDragStructure(state.threads);
+    const next = threadDragStructure(threads);
     if (next !== dragStructureRef.current || collapsedWarps !== dragCollapsedRef.current)
       drag.cancel();
-  }, [state.threads, collapsedWarps]);
+  });
+  useLayoutEffect(() => {
+    checkSidebarDrag(stateRef.current.threads);
+  }, [collapsedWarps, stateRef]);
+  // Run thread-list reactions directly off the snapshot store so background thread
+  // batches never force a root `App()` re-render.
+  const onThreadsChange = useEffectEvent((snapshot: Snapshot) => {
+    reconcile(hostThreads.current, pendingIntents.current.values());
+    flushPlacementWaiting();
+    threadDropBus.prune(
+      new Set(snapshot.threads.filter((entry) => !entry.deleted).map((entry) => entry.id)),
+    );
+    pruneSplitForThreads(snapshot.threads);
+    checkNotificationClick(snapshot);
+    checkSidebarDrag(snapshot.threads);
+  });
+  useEffect(() => {
+    let lastThreads = snapshotStore.get().threads;
+    onThreadsChange(snapshotStore.get());
+    return snapshotStore.subscribe(() => {
+      const next = snapshotStore.get();
+      if (next.threads === lastThreads) return;
+      lastThreads = next.threads;
+      onThreadsChange(next);
+    });
+  }, [snapshotStore]);
   const beginWarpSort = useCallback(
     (event: React.PointerEvent<HTMLDivElement>, warp: Warp, placement: Thread['placement']) => {
       if (
@@ -5235,7 +5272,7 @@ export function App() {
         fail,
       });
     },
-    [renamingWarp, fail, collapsedWarps],
+    [renamingWarp, fail, collapsedWarps, stateRef],
   );
   const beginSort = useCallback(
     (event: React.PointerEvent<HTMLDivElement>, thread: Thread) => {
@@ -5273,13 +5310,14 @@ export function App() {
         fail,
       });
     },
-    [renaming, moveNear, fail, openSideBySide, collapsedWarps],
+    [renaming, moveNear, fail, openSideBySide, collapsedWarps, stateRef],
   );
   // Dragging a pill out of a split's row ends the split as the drag starts;
   // the thread's own row then moves by the usual rules, so a drop on another
   // row's middle opens it beside that thread.
   const beginPillDrag = useCallback(
     (event: React.PointerEvent<HTMLDivElement>, thread: Thread) => {
+      const currentRoots = readRoots();
       if (
         event.button !== 0 ||
         thread.parent ||
@@ -5287,7 +5325,7 @@ export function App() {
         (event.target as HTMLElement).closest('.split-pill-close') ||
         // A warp filter that hides the thread's own row leaves nothing to
         // drag once the split ends; its pill still focuses on a click.
-        !roots.some((branch) => branch.thread.id === thread.id)
+        !currentRoots.some((branch) => branch.thread.id === thread.id)
       )
         return;
       const pinnedWarp =
@@ -5298,7 +5336,7 @@ export function App() {
       const pair = splitStore.get();
       const partner = pair && (pair.left === thread.id ? pair.right : pair.left);
       const partnerThread = partner
-        ? stateRef.current.threads.find((t) => t.id === partner)
+        ? snapshotStore.threadById(stateRef.current).get(partner)
         : undefined;
       const followWarp = thread.warp ?? null;
       const partnerPinned =
@@ -5308,7 +5346,7 @@ export function App() {
       const before =
         host === thread.id && partner && !partnerPinned
           ? pairPlace(
-              roots
+              currentRoots
                 .filter((branch) => branch.thread.placement === thread.placement)
                 .map((branch) => branch.thread.id),
               thread.id,
@@ -5370,7 +5408,17 @@ export function App() {
         fail,
       });
     },
-    [moveNear, moveBefore, fail, openSideBySide, splitStore, roots, collapsedWarps],
+    [
+      moveNear,
+      moveBefore,
+      fail,
+      openSideBySide,
+      splitStore,
+      readRoots,
+      snapshotStore,
+      stateRef,
+      collapsedWarps,
+    ],
   );
   const swallowSortedClick = useCallback((e: React.MouseEvent) => {
     if (suppressClick.current) {
@@ -5378,90 +5426,6 @@ export function App() {
       e.stopPropagation();
     }
   }, []);
-  // The split's sidebar row sits where its left thread's row is, in that
-  // thread's warp and placement; when the list draws no row for the left
-  // thread (a warp filter hides it), where the right one is.
-  const pairShown = split && !activity && sideThread ? split : undefined;
-  const listsRow = (id: string) => roots.some((branch) => branchContains(branch, id));
-  const pairHost = pairShown
-    ? listsRow(pairShown.left)
-      ? pairShown.left
-      : pairShown.right
-    : undefined;
-  /** The split's other thread, whose own row has no height (`split-away`). */
-  const pairAway = pairShown && (pairHost === pairShown.left ? pairShown.right : pairShown.left);
-  function pairRow(pair: SplitView, compact: boolean) {
-    const sides = [
-      ['left', state.threads.find((t) => t.id === pair.left)],
-      ['right', state.threads.find((t) => t.id === pair.right)],
-    ] as const;
-    return (
-      <div
-        key={pairHost}
-        data-thread={pairHost}
-        data-split-pair=""
-        className={`thread-row split-pair ${compact ? 'compact' : ''}`}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setMenu({ id: pairHost!, x: e.clientX, y: e.clientY, pair: true });
-        }}
-      >
-        <div className="split-pills" role="group" aria-label="Side by side">
-          {sides.map(([side, t]) =>
-            t ? (
-              <div
-                key={t.id}
-                className="split-pill"
-                data-pill-thread={t.id}
-                data-side={side}
-                data-focused={t.id === selected || undefined}
-                data-unread={shownUnread(t, viewedId, markedUnread) || undefined}
-                style={threadStyleProperties(t, undefined)}
-                onPointerDown={(e) => beginPillDrag(e, t)}
-                onClickCapture={swallowSortedClick}
-              >
-                <button
-                  className="thread-select"
-                  aria-current={t.id === selected ? 'page' : undefined}
-                  onClick={() => {
-                    focusPane(t.id);
-                  }}
-                >
-                  <ThreadLabel thread={t} />
-                </button>
-                <button
-                  className="split-pill-close"
-                  aria-label={`Close ${t.title} in split view`}
-                  title="Close this side; the other thread stays open"
-                  onClick={() => closeSideClicked(side)}
-                >
-                  <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true">
-                    <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.4" />
-                  </svg>
-                </button>
-              </div>
-            ) : null,
-          )}
-        </div>
-        <button
-          className="split-unsplit"
-          aria-label="Unsplit"
-          title="Unsplit: keep both threads, show the focused one"
-          onClick={unsplitClicked}
-        >
-          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-            <path
-              d="M2.5 3.5h4v9h-4zM9.5 3.5h4v9h-4z"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.2"
-            />
-            <path d="m3 13 10-10" stroke="currentColor" strokeWidth="1.2" />
-          </svg>
-        </button>
-      </div>
-    );
-  }
   /**
    * Opens `id` for a click on its sidebar row: its title, meta line or host
    * glyph, one action. The handler reports it, so the click that ends a drag,
@@ -5540,214 +5504,56 @@ export function App() {
       />
     );
   }
-  function list(
-    placement: Thread['placement'],
-    segments = threadSegments(roots, warps, placement),
-  ) {
-    const compact = placement !== 'active';
-    const empty =
-      placement === 'active'
-        ? warps.filter(
-            (w) =>
-              (!warpFilter || w.id === warpFilter) && !state.threads.some((t) => t.warp === w.id),
-          )
-        : [];
-    const sorting = placement === 'active';
-    const needsOnly = focus === 'needs';
-    const context = {
-      alerts: state.alerts,
-      needs: threadBadgeNeeds,
-      unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
-      settledBefore: foldClock - FOLD_IDLE_MS,
-    };
-    return (
-      <div
-        className="thread-list"
-        data-placement={placement}
-        data-focus={sorting && needsTab ? focus : undefined}
-      >
-        {[
-          ...(needsOnly ? [] : empty).map((warp) => ({ warp, branches: [] })),
-          ...(sorting ? joinLoose(segments) : segments),
-        ].map((segment) => {
-          const group = segment.warp?.id ?? '';
-          // Needs you keeps what is on screen in the list: the open thread, a split's row, and a
-          // pill being pulled out of one. A split's other thread draws no row there, so a group it
-          // alone would fill is left out.
-          const arranged = sorting
-            ? arrange(
-                segment.branches,
-                context,
-                focus,
-                unfolded.has(group),
-                needsOnly ? [selected, pairHost, draggedOut] : selected,
-                foldIdle,
-              )
-            : undefined;
-          const shown =
-            arranged && needsOnly
-              ? arranged.shown.filter(
-                  (branch) =>
-                    branch.thread.id !== pairAway || shownChildren(branch, selected).length > 0,
-                )
-              : arranged?.shown;
-          if (arranged && needsOnly && !shown?.length) return null;
-          const fold = arranged &&
-            !needsOnly &&
-            (arranged.folded || (unfolded.has(group) && arranged.quiet > 0)) && (
-              <button
-                key="fold"
-                className="thread-fold"
-                aria-expanded={!arranged.folded}
-                onClick={() => {
-                  setUnfolded((current) => {
-                    const next = new Set(current);
-                    if (!next.delete(group)) next.add(group);
-                    return next;
-                  });
-                }}
-              >
-                {arranged.folded ? `${arranged.quiet} idle` : 'Hide idle'}
-              </button>
-            );
-          const branches = shown ?? segment.branches;
-          const warp = compact ? undefined : segment.warp;
-          const populated = branches.length > 0;
-          const collapsed = !!warp && populated && collapsedWarps.has(warp.id);
-          // Pulling a split pill out needs its original family for the drag
-          // preview, even when the other pill hosted the pair in another warp.
-          const lifting =
-            draggedOut && branches.some((branch) => branchContains(branch, draggedOut));
-          const folded = collapsed && !lifting;
-          const rows = branches.map((branch) => {
-            return (
-              <ThreadFamily
-                key={branch.thread.id}
-                branch={branch}
-                selected={selected}
-                renderRow={(node, depth, counts) => {
-                  const t = node.thread;
-                  if (pairShown && (t.id === pairShown.left || t.id === pairShown.right)) {
-                    // A split shows as one row of two pills where its host
-                    // thread's row is; the other thread's row stays in the
-                    // list with no height, so drop positions still count it.
-                    if (t.id !== pairHost)
-                      return (
-                        <div
-                          key={t.id}
-                          className="thread-row split-away"
-                          data-thread={t.id}
-                          aria-hidden="true"
-                        />
-                      );
-                    return pairRow(pairShown, compact);
-                  }
-                  const rowWarp = compact ? warps.find((warp) => warp.id === t.warp) : undefined;
-                  const requests = outstandingByCaller.get(t.id);
-                  return (
-                    <SidebarThread
-                      t={t}
-                      rowWarp={rowWarp}
-                      compact={compact}
-                      nested={depth > 0}
-                      working={counts.working}
-                      ready={counts.ready}
-                      blocked={counts.blocked}
-                      waitingOn={requests?.length ? threadWaitLabel(requests, titles) : undefined}
-                      inboxPending={state.inboxPending?.[t.id] ?? 0}
-                      alerts={state.alerts[t.id] ?? 0}
-                      unread={shownUnread(t, viewedId, markedUnread)}
-                      draft={hasComposerDraft(t)}
-                      parent={
-                        t.parent
-                          ? (titles[t.parent] ?? 'Unavailable thread')
-                          : t.role?.kind === 'reviewer'
-                            ? titles[t.role.author]
-                            : undefined
-                      }
-                      edits={state.activity[t.id]}
-                      needs={threadBadgeNeeds.get(t.id) ?? 0}
-                      current={selected === t.id}
-                      rowSelected={selected === t.id && !activity}
-                      pendingFlags={pendingFlags.get(t.id)}
-                      confirming={confirmingMove?.thread.id === t.id}
-                      pending={
-                        unconfirmed.has(t.id)
-                          ? `${hostName(t)} ${unanswered.has(t.id) || lostCreates.has(t.id) ? 'has not answered' : 'accepted it; waiting for its updated row'}`
-                          : undefined
-                      }
-                      quiet={sorting && attention(t, context) === Attention.Quiet}
-                      rename={searching ? undefined : renameField(t)}
-                      closes={offersClose(t, closable)}
-                      handlers={rowHandlers}
-                    />
-                  );
-                }}
-              />
-            );
-          });
-          const warpNeeds = collapsed ? branchNeeds(branches, threadBadgeNeeds, selected) : 0;
-          return warp ? (
-            <section
-              key={warp.id}
-              className="warp"
-              data-warp={warp.id}
-              data-collapsed={collapsed}
-              data-folded-roots={
-                folded ? JSON.stringify(branches.map(({ thread }) => thread.id)) : undefined
-              }
-              onClickCapture={swallowSortedClick}
-              aria-label={`Warp ${warp.name}`}
-              style={warpStyleProperties(warp)}
-            >
-              <WarpHeader
-                warp={warp}
-                activity={warpActivities.get(warp.id)}
-                needs={warpNeeds}
-                expanded={!collapsed}
-                toggle={populated ? () => setWarpCollapsed(warp.id, !collapsed) : undefined}
-                onPointerDown={
-                  populated ? (event) => beginWarpSort(event, warp, placement) : undefined
-                }
-                create={async () => {
-                  setWarpCollapsed(warp.id, false);
-                  await createQuick(warp.id, undefined, false, undefined, true);
-                }}
-                renaming={renamingWarp?.id === warp.id ? renamingWarp.value : undefined}
-                setRenaming={(value) =>
-                  setRenamingWarp(value === undefined ? undefined : { id: warp.id, value })
-                }
-                openMenu={(x, y) => setMenu({ id: warp.id, x, y, warp: true })}
-                fail={fail}
-              />
-              {/* Disconnect effects and defer folded rendering, but keep the DOM
-                  warm: rebuilding hundreds of rows on expansion stalls WebKit. */}
-              <Activity mode={folded ? 'hidden' : 'visible'}>{rows}</Activity>
-              {!collapsed && fold}
-            </section>
-          ) : (
-            <Fragment key={segment.branches[0].thread.id}>
-              {rows}
-              {fold}
-            </Fragment>
-          );
-        })}
-      </div>
-    );
-  }
-  const waitingFamilies = needsTab
-    ? needsCount(
-        roots.filter((branch) => branch.thread.placement === 'active'),
-        {
-          alerts: state.alerts,
-          needs: threadBadgeNeeds,
-          unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
-        },
-      )
-    : 0;
-  const menuThread =
-    menu && !menu.warp && !menu.pair ? state.threads.find((t) => t.id === menu.id) : undefined;
+  const selectMenuThread = useCallback(
+    (s: Snapshot) =>
+      menu && !menu.warp && !menu.pair ? snapshotStore.threadById(s).get(menu.id) : undefined,
+    [snapshotStore, menu],
+  );
+  const menuThread = useSnapshot(snapshotStore, selectMenuThread);
   const menuWarp = menu?.warp ? warps.find((w) => w.id === menu.id) : undefined;
+  const openPanePalette = useCallback(
+    (threadId: string, focused: boolean, selectModel?: string) => {
+      if (!focused) focusPane(threadId);
+      setPaletteSelect(selectModel);
+      setPalette(true);
+    },
+    [focusPane],
+  );
+  const openPaneDebug = useCallback(
+    (threadId: string, focused: boolean) => {
+      if (!focused) focusPane(threadId);
+      setDebugPanel(true);
+    },
+    [focusPane],
+  );
+  const placeRecordPane = useCallback(
+    (placement: 'beside' | 'takeover') => {
+      // Moved to a sidebar, the tabs show there: an open sidebar, not
+      // a closed one that leaves nothing on screen.
+      if (placement === 'beside') workspacePanes.set(selectedRef.current, true);
+      paneStart.set(placement);
+    },
+    [workspacePanes],
+  );
+  const revealActiveWorkspace = useCallback(
+    (keyboard?: boolean) => revealWorkspace(selectedRef.current, keyboard),
+    [revealWorkspace],
+  );
+  const openRecordPalette = useCallback(() => {
+    setPaletteSelect(undefined);
+    setPalette(true);
+  }, []);
+  const openSettingsTarget = useCallback(
+    (target?: SettingTarget) => setSettings(target ?? 'general'),
+    [],
+  );
+  const openEndpoints = useCallback(
+    (providerId?: string) =>
+      setSettings(providerId ? { page: 'endpoints', providerId } : 'endpoints'),
+    [],
+  );
+  const openHostsSettings = useCallback(() => setSettings('hosts'), []);
+  const chooseFolder = useCallback((id: string) => setChangingWorkspace(id), []);
   const mirror = config.layout.mirror;
   const customHeader = hasCustomHeader();
   const windowMaximized = useWindowMaximized(customHeader, fail);
@@ -6132,99 +5938,66 @@ export function App() {
               shortcut={label(config, 'open_search')}
             />
           </div>
-          {searching && (
-            <SearchPane
-              ref={searchPane}
-              query={query}
-              setQuery={setQuery}
-              threads={state.threads}
-              warps={warps}
-              toolOutput={config.search.toolOutput}
-              controls={{
-                menu: (id, x, y, row) => openThreadMenu(id, x, y, row),
-                confirming: confirmingMove?.thread.id,
-                actions: threadActions,
-                rename: renameField,
-              }}
-              clear={() => {
-                setQuery('');
-                searchBox.current?.focus();
-              }}
-              openMatch={(threadId, itemId) => {
-                closeSheet('threads');
-                if (itemId) setRevealRequest((request) => request + 1);
-                navigate({ ...savedThreadLocation(threadId), item: itemId });
-              }}
-            />
-          )}
-          {/* Keep the rows for clear-search, but stop hidden subscriptions and polling. */}
-          <Activity mode={searching ? 'hidden' : 'visible'}>
-            <SidebarPullRequests fail={fail}>
-              <SidebarSimulators
-                agentActivity={agentSimulatorCalls}
-                openSimulator={(id) =>
-                  openLinkedThread(id, { document: { id: 'simulator', kind: 'simulator' } })
-                }
-              >
-                {needsTab && (
-                  <div className="sidebar-focus" role="radiogroup" aria-label="Threads shown">
-                    {FOCUSES.map((each) => (
-                      <button
-                        key={each.focus}
-                        role="radio"
-                        aria-checked={focus === each.focus}
-                        onClick={() => {
-                          setFocus(each.focus);
-                          saveFocus(each.focus);
-                        }}
-                      >
-                        {each.label}
-                        {each.focus === 'needs' && waitingFamilies > 0 && (
-                          <span className="focus-count" data-focus={each.focus}>
-                            {waitingFamilies}
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <SidebarTooltips>
-                  <OfflineHosts threads={state.threads} />
-                  {list('active')}
-                  <button
-                    className="section-toggle"
-                    aria-expanded={backlog}
-                    onClick={() => {
-                      setBacklog(!backlog);
-                    }}
-                  >
-                    <span className="caret">{backlog ? '▾' : '▸'}</span> Backlog
-                    <span className="count">
-                      {roots.filter((branch) => branch.thread.placement === 'backlog').length}
-                    </span>
-                  </button>
-                  {backlog && list('backlog')}
-                  <button
-                    className="section-toggle"
-                    aria-expanded={retired}
-                    onClick={() => {
-                      setRetired(!retired);
-                    }}
-                  >
-                    <span className="caret">{retired ? '▾' : '▸'}</span> Retired
-                    <span className="count">
-                      {roots.filter((branch) => branch.thread.placement === 'retired').length}
-                    </span>
-                  </button>
-                  {retired && (
-                    <RetiredThreads groups={retiredThreadGroups(roots, warps)} selected={selected}>
-                      {(segments) => list('retired', segments)}
-                    </RetiredThreads>
-                  )}
-                </SidebarTooltips>
-              </SidebarSimulators>
-            </SidebarPullRequests>
-          </Activity>
+          <SidebarThreads
+            store={snapshotStore}
+            searching={searching}
+            searchPane={searchPane}
+            searchBox={searchBox}
+            query={query}
+            setQuery={setQuery}
+            warps={warps}
+            warpFilter={warpFilter}
+            config={config}
+            selected={selected}
+            activity={activity}
+            split={split}
+            sideThread={sideThread}
+            focus={focus}
+            setFocus={setFocus}
+            needsTab={needsTab}
+            backlog={backlog}
+            setBacklog={setBacklog}
+            retired={retired}
+            setRetired={setRetired}
+            unfolded={unfolded}
+            setUnfolded={setUnfolded}
+            collapsedWarps={collapsedWarps}
+            setWarpCollapsed={setWarpCollapsed}
+            foldClock={foldClock}
+            foldIdle={foldIdle}
+            draggedOut={draggedOut}
+            viewedId={viewedId}
+            markedUnread={markedUnread}
+            pendingFlags={pendingFlags}
+            confirmingMoveId={confirmingMove?.thread.id}
+            unconfirmed={unconfirmed}
+            unanswered={unanswered}
+            lostCreates={lostCreates}
+            closable={closable}
+            titles={titles}
+            allHeldAnswers={allHeldAnswers}
+            resolvedControls={resolvedControls}
+            agentSimulatorCalls={agentSimulatorCalls}
+            renamingWarp={renamingWarp}
+            setRenamingWarp={setRenamingWarp}
+            rowHandlers={rowHandlers}
+            threadActions={threadActions}
+            renameField={renameField}
+            openThreadMenu={openThreadMenu}
+            setMenu={setMenu}
+            beginPillDrag={beginPillDrag}
+            beginWarpSort={beginWarpSort}
+            swallowSortedClick={swallowSortedClick}
+            focusPane={focusPane}
+            closeSideClicked={closeSideClicked}
+            unsplitClicked={unsplitClicked}
+            createQuick={createQuick}
+            openLinkedThread={openLinkedThread}
+            closeSheet={closeSheet}
+            setRevealRequest={setRevealRequest}
+            navigate={navigate}
+            fail={fail}
+          />
         </RenderFailure>
         {(bar.moves.length > 0 || bar.message) && (
           <PlacementUndoBar
@@ -6299,22 +6072,26 @@ export function App() {
               <OpenThread.Provider value={openLinkedThread}>
                 <ThreadTitles.Provider value={titles}>
                   <ThreadDirectory.Provider value={directory}>
-                    <DestinationPage
-                      destination={destination}
-                      needs={state.needsHuman}
-                      items={state.items}
-                      threads={state.threads}
-                      activity={state.activity}
-                      warps={warps}
-                      selectedThreadId={thread?.id}
-                      select={select}
-                      openNeed={openNeed}
-                      openWarp={openWarp}
-                      openEvent={openStatusEvent}
-                      dates={workDates}
-                      setDates={setWorkDates}
-                      fail={fail}
-                    />
+                    <WithSnapshot store={snapshotStore}>
+                      {(snap) => (
+                        <DestinationPage
+                          destination={destination}
+                          needs={snap.needsHuman}
+                          items={snap.items}
+                          threads={snap.threads}
+                          activity={snap.activity}
+                          warps={warps}
+                          selectedThreadId={thread?.id}
+                          select={select}
+                          openNeed={openNeed}
+                          openWarp={openWarp}
+                          openEvent={openStatusEvent}
+                          dates={workDates}
+                          setDates={setWorkDates}
+                          fail={fail}
+                        />
+                      )}
+                    </WithSnapshot>
                   </ThreadDirectory.Provider>
                 </ThreadTitles.Provider>
               </OpenThread.Provider>
@@ -6345,13 +6122,13 @@ export function App() {
                         swap={swapClicked}
                         setRatio={setSplitRatio}
                         chat={(shown, focused, paneDrop) => {
-                          const own = shown.id === thread.id;
                           const revealHere = reveals[shown.id];
                           return (
                             <RenderFailure part="thread" resetKey={shown.id}>
                               <ThreadFiles thread={shown}>
                                 <Actions.Provider value={chatActions}>
-                                  <ThreadChat
+                                  <ThreadChatSlot
+                                    store={snapshotStore}
                                     autoFocus={autoFocusChat}
                                     key={revealHere ? `${shown.id}:${revealHere.nonce}` : shown.id}
                                     reveal={revealHere?.itemId}
@@ -6359,15 +6136,6 @@ export function App() {
                                     revealLatest={!!revealHere && !revealHere.itemId}
                                     fileDrop={paneDrop ?? registerFileDrop}
                                     threadDrop={registerThreadDrop}
-                                    repoUrl={state.repoUrls?.[shown.id]}
-                                    outstandingRequests={
-                                      outstandingByCaller.get(shown.id) ?? EMPTY_REQUESTS
-                                    }
-                                    blockedThreads={blockedThreads}
-                                    hasOpenNeed={openHumanNeeds.some(
-                                      (need) =>
-                                        need.threadId === shown.id && need.kind !== 'pr_approval',
-                                    )}
                                     fork={
                                       forking || shown.setup || shown.provisional
                                         ? undefined
@@ -6375,30 +6143,15 @@ export function App() {
                                     }
                                     discard={discardCreated}
                                     thread={shown}
-                                    details={own ? details : sideDetails}
-                                    detailsError={own ? detailsError : sideDetailsError}
                                     config={config}
                                     transcripts={transcripts}
-                                    controlItems={own ? controlItems : sideControlItems}
-                                    queued={queuedByThread.get(shown.id) ?? EMPTY_QUEUED}
                                     save={save}
                                     fail={fail}
-                                    openPalette={(select) => {
-                                      if (!focused) focusPane(shown.id);
-                                      setPaletteSelect(select);
-                                      setPalette(true);
-                                    }}
+                                    onOpenPalette={openPanePalette}
                                     stopping={stopping.has(shown.id)}
                                     focused={focused}
                                     devDebug={devDebug}
-                                    openNextMessageDebug={
-                                      devDebug
-                                        ? () => {
-                                            if (!focused) focusPane(shown.id);
-                                            setDebugPanel(true);
-                                          }
-                                        : undefined
-                                    }
+                                    onOpenNextMessageDebug={devDebug ? openPaneDebug : undefined}
                                   />
                                 </Actions.Provider>
                               </ThreadFiles>
@@ -6461,41 +6214,33 @@ export function App() {
                       resetKey={thread?.id}
                     >
                       <ThreadFiles thread={thread}>
-                        <RecordPane
+                        <RecordPaneSlot
                           key={thread?.id ?? ''}
                           actionsTarget={workspaceActions}
                           findRef={workspaceFindRef}
                           visible={rightVisible}
                           inSheet={sheet === 'workspace'}
                           tabCount={setPaneTabs}
-                          placePane={(placement) => {
-                            // Moved to a sidebar, the tabs show there: an open sidebar, not
-                            // a closed one that leaves nothing on screen.
-                            if (placement === 'beside') workspacePanes.set(selected, true);
-                            paneStart.set(placement);
-                          }}
+                          placePane={placeRecordPane}
                           roomForSidebar={layout === 'wide'}
                           takeover={takeover}
                           showChat={showChat}
                           revealChat={revealChat}
                           config={config}
                           warps={warps}
-                          threads={state.threads}
-                          needsHuman={state.needsHuman}
+                          threads={structuralThreads}
+                          liveThreads={snapshotStore.threadsSource}
+                          needsHuman={needsHuman}
                           openNeed={openNeed}
                           openWarp={openWarp}
                           statusEvent={
                             statusEvent?.recordThreadId === thread?.id ? statusEvent : undefined
                           }
                           openStatusEvent={openStatusEvent}
-                          reveal={(keyboard) => revealWorkspace(selected, keyboard)}
+                          reveal={revealActiveWorkspace}
                           hide={hideWorkspace}
                           thread={thread}
-                          details={details}
-                          openPalette={() => {
-                            setPaletteSelect(undefined);
-                            setPalette(true);
-                          }}
+                          openPalette={openRecordPalette}
                           fail={fail}
                           select={select}
                           openThreadKeepingBrief={openThreadKeepingBrief}
@@ -6536,53 +6281,67 @@ export function App() {
           fail={fail}
         />
       )}
+      <UsagePrompt usage={promptUsage(usageShown)} answer={answerUsage} />
       <Toast />
       <InstantTooltip />
       <LinkHoverBar />
+      <TraySync
+        store={snapshotStore}
+        initialized={initialized}
+        closable={closable}
+        allHeldAnswers={allHeldAnswers}
+        resolvedControls={resolvedControls}
+        viewedId={viewedId}
+        markedUnread={markedUnread}
+        fail={fail}
+      />
       <StatusDock>
-        <StatusBar
+        <StatusBarSlot
+          store={snapshotStore}
           chatgpt={chatgptOffered ? chatgpt : undefined}
           attach={attach}
           refreshAll={refreshAll}
           thread={thread}
-          threads={state.threads}
-          details={details}
           config={config}
           home={home}
           fail={fail}
-          openEndpoints={(providerId) =>
-            setSettings(providerId ? { page: 'endpoints', providerId } : 'endpoints')
-          }
-          openHosts={() => setSettings('hosts')}
-          chooseFolder={(id) => setChangingWorkspace(id)}
+          openEndpoints={openEndpoints}
+          openHosts={openHostsSettings}
+          chooseFolder={chooseFolder}
           updates={updates}
         />
       </StatusDock>
       {importing && <ImportDialog close={() => setImporting(false)} />}
       {creating && !workspaceRequired && (
-        <NewThread
-          loadingSettings={!loaded}
-          importSessions={() => {
-            setCreating(false);
-            setImporting(true);
-          }}
-          initialHost={creating.host}
-          defaultWorkspace={config.defaultWorkspace}
-          threads={state.threads}
-          warps={warps}
-          project={launched}
-          model={config.defaultModel}
-          effort={config.defaultEffort}
-          config={config}
-          extensionMetadata={extensionMetadata}
-          close={() => setCreating(false)}
-          created={(t) => {
-            if (t.warp) setWarpCollapsed(t.warp, false);
-            setState((s) => applyMetadataEvent(s, { kind: 'thread', threadId: t.id, thread: t }));
-            select(t.id, { replace: true });
-            setCreating(false);
-          }}
-        />
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => (
+            <NewThread
+              loadingSettings={!loaded}
+              importSessions={() => {
+                setCreating(false);
+                setImporting(true);
+              }}
+              initialHost={creating.host}
+              defaultWorkspace={config.defaultWorkspace}
+              threads={snap.threads}
+              warps={warps}
+              project={launched}
+              model={config.defaultModel}
+              effort={config.defaultEffort}
+              config={config}
+              extensionMetadata={extensionMetadata}
+              close={() => setCreating(false)}
+              created={(t) => {
+                if (t.warp) setWarpCollapsed(t.warp, false);
+                setState((s) =>
+                  applyMetadataEvent(s, { kind: 'thread', threadId: t.id, thread: t }),
+                );
+                select(t.id, { replace: true });
+                setCreating(false);
+              }}
+            />
+          )}
+        </WithSnapshot>
       )}
       {workspaceThread && (
         <ChangeWorkspace
@@ -6629,27 +6388,32 @@ export function App() {
         />
       )}
       {confirmingMove && (
-        <PlacementConfirm
-          key={confirmingMove.key}
-          thread={
-            state.threads.find((t) => t.id === confirmingMove.thread.id) ?? confirmingMove.thread
-          }
-          unused={offersClose(confirmingMove.thread, closable)}
-          departure={confirmingMove.departure}
-          subthreads={confirmingMove.subthreads}
-          anchor={confirmingMove.anchor}
-          returnFocus={confirmingMove.returnFocus}
-          move={() => {
-            const { key, thread: moved, run } = confirmingMove;
-            // A refusal shows in its own confirmation while that is open; one
-            // a later move replaced is reported, naming the thread.
-            return run().catch((error: unknown) => {
-              if (key === moveKey.current) throw error;
-              fail(new Error(`${moved.title}: ${errorText(error)}`));
-            });
-          }}
-          close={() => closeMove(confirmingMove.key)}
-        />
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => (
+            <PlacementConfirm
+              key={confirmingMove.key}
+              thread={
+                snapshotStore.threadById(snap).get(confirmingMove.thread.id) ??
+                confirmingMove.thread
+              }
+              unused={offersClose(confirmingMove.thread, closable)}
+              departure={confirmingMove.departure}
+              subthreads={confirmingMove.subthreads}
+              anchor={confirmingMove.anchor}
+              returnFocus={confirmingMove.returnFocus}
+              move={() => {
+                const { key, thread: moved, run } = confirmingMove;
+                // A refusal shows in its own confirmation while that is open; one
+                // a later move replaced is reported, naming the thread.
+                return run().catch((error: unknown) => {
+                  if (key === moveKey.current) throw error;
+                  fail(new Error(`${moved.title}: ${errorText(error)}`));
+                });
+              }}
+              close={() => closeMove(confirmingMove.key)}
+            />
+          )}
+        </WithSnapshot>
       )}
       {killThread && (
         <KillDialog
@@ -6659,12 +6423,16 @@ export function App() {
         />
       )}
       {history && (
-        <SubagentHistory
-          parent={state.threads.find((thread) => thread.id === history.id) ?? history}
-          threads={state.threads}
-          close={() => setHistory(undefined)}
-          select={select}
-        />
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => (
+            <SubagentHistory
+              parent={snapshotStore.threadById(snap).get(history.id) ?? history}
+              threads={snap.threads}
+              close={() => setHistory(undefined)}
+              select={select}
+            />
+          )}
+        </WithSnapshot>
       )}
       {addingProvider && presets && (
         <SetupAddProvider
@@ -6677,165 +6445,190 @@ export function App() {
         />
       )}
       {settings && (
-        <Settings
-          config={config}
-          configPath={configPath}
-          updates={updates}
-          chatgpt={chatgpt}
-          section={settings}
-          threads={state.threads}
-          sharedClient={sharedClient}
-          close={() => setSettings(false)}
-          fail={fail}
-        />
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => (
+            <Settings
+              config={config}
+              configPath={configPath}
+              updates={updates}
+              chatgpt={chatgpt}
+              section={settings}
+              threads={snap.threads}
+              sharedClient={sharedClient}
+              close={() => setSettings(false)}
+              fail={fail}
+            />
+          )}
+        </WithSnapshot>
       )}
       {updates.open && <UpdateDialog updates={updates} />}
       {commandPalette && (
-        <CommandPalette
-          config={config}
-          threads={state.threads}
-          thread={thread}
-          fileThread={
-            paletteSeed?.threadId
-              ? state.threads.find((candidate) => candidate.id === paletteSeed.threadId)
-              : undefined
-          }
-          split={!!split}
-          needs={activeNeeds}
-          select={select}
-          openSettings={(target) => setSettings(target ?? 'general')}
-          refreshThread={refreshThread}
-          refreshAll={refreshAll}
-          devDebug={devDebug}
-          openNextMessageDebug={() => setDebugPanel(true)}
-          toggleInlineTabStatus={toggleInlineTabStatus}
-          initialQuery={paletteSeed?.query}
-          initialScope={paletteSeed?.scope}
-          close={() => {
-            setCommandPalette(false);
-            setPaletteSeed(undefined);
-          }}
-        />
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => (
+            <CommandPalette
+              config={config}
+              threads={snap.threads}
+              thread={thread}
+              fileThread={
+                paletteSeed?.threadId
+                  ? snapshotStore.threadById(snap).get(paletteSeed.threadId)
+                  : undefined
+              }
+              split={!!split}
+              needs={activeNeeds}
+              select={select}
+              openSettings={(target) => setSettings(target ?? 'general')}
+              refreshThread={refreshThread}
+              refreshAll={refreshAll}
+              devDebug={devDebug}
+              openNextMessageDebug={() => setDebugPanel(true)}
+              toggleInlineTabStatus={toggleInlineTabStatus}
+              initialQuery={paletteSeed?.query}
+              initialScope={paletteSeed?.scope}
+              close={() => {
+                setCommandPalette(false);
+                setPaletteSeed(undefined);
+              }}
+            />
+          )}
+        </WithSnapshot>
       )}
       {devDebug && debugPanel && (
-        <DebugPanel thread={thread} threads={state.threads} close={() => setDebugPanel(false)} />
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => (
+            <DebugPanel thread={thread} threads={snap.threads} close={() => setDebugPanel(false)} />
+          )}
+        </WithSnapshot>
       )}
       {palette && thread && (
-        <Palette
-          config={config}
-          // A thread on a linked host takes that host's models, not this computer's.
-          host={fileHost(thread)}
-          hostName={fileHost(thread) ? hostName(thread) : undefined}
-          current={thread.model || config.defaultModel}
-          currentEffort={thread.effort}
-          currentWindow={threadContextWindow(thread)}
-          recent={[
-            ...new Set(
-              [thread, ...state.threads.filter((t) => t.placement === 'active')].map(
-                (t) => t.model || config.defaultModel,
-              ),
-            ),
-          ]}
-          select={paletteSelect}
-          openProviders={() => setSettings('endpoints')}
-          close={() => {
-            setPalette(false);
-            setPaletteSelect(undefined);
-          }}
-          choose={(model, effort, contextWindow, choice) => {
-            // A thread its host has not confirmed takes its model once the
-            // host has it. The palette owns the wait and can still be closed,
-            // which ends it; a newer choice of model replaces it too.
-            if (awaitingHost([thread.id]).length) choice.waiting();
-            return confirmedLatest(`model:${thread.id}`, [thread.id], choice.signal)
-              .then(() => {
-                choice.sent();
-                return act<void>({
-                  action: 'set_model',
-                  id: thread.id,
-                  model,
-                  effort,
-                  contextWindow,
-                });
-              })
-              .then(() => clearFirstRoute(thread.id, model))
-              .catch((error: unknown) => {
-                // The palette closed while it waited: it says nothing.
-                if (cancelled(error)) throw error;
-                // Its host refused to create the thread, which its composer says.
-                if (error instanceof NotCreated) return;
-                fail(`Could not apply model selection: ${String(error)}`);
-                throw error;
-              });
-          }}
-        />
-      )}
-      <ThreadMenus
-        open={menu && menuThread && { x: menu.x, y: menu.y, thread: menuThread }}
-        host={{
-          config,
-          selected: thread,
-          activity,
-          split,
-          threads: state.threads,
-          viewedId,
-          markedUnread,
-          lostCreates,
-          closable,
-          forking,
-          copyingReference,
-          referenceWaiting,
-          extensionMetadata,
-          waits: windowWaits,
-          closeMenu: () => setMenu(undefined),
-          commit,
-          fail,
-          discardCreated,
-          toggleUnread,
-          closeSplitPane,
-          openSideBySide,
-          // From a row's own menu, in that row; from the menu bar, whose thread's row may be
-          // hidden anywhere (a fold, a filter, a closed section, a split, a hidden sidebar), in a
-          // dialog of its own.
-          rename: (target, inRow) =>
-            inRow ? setRenaming({ id: target.id, value: target.title }) : setRenameDialog(target),
-          pickForkHost,
-          openLinkedThread,
-          openDocument: (target, kind) => {
-            navigate({ thread: target.id, document: { id: kind, kind } });
-            // Once the move is made, which by itself leaves a closed pane closed.
-            revealWorkspace(target.id);
-          },
-          sleep: setSleeping,
-          subthreadHistory: setHistory,
-          createWarp: (target) => setWarpDialog({ thread: target }),
-          copyReference,
-          changeWorkspace: setChangingWorkspace,
-          kill: setKilling,
-          closeThread,
-          // From a menu item: the row the menu was opened on; from the menu bar, none.
-          place: (target, placement, from) => place(target, placement, from && menuRow.current),
-          finish: (target, from) => finish(target, from && menuRow.current),
-          retire: (id, from) => save({ id, placement: 'retired' }, from && menuRow.current),
-          remove: setDeleting,
-        }}
-      />
-      {forkPick &&
-        (() => {
-          const source = state.threads.find((t) => t.id === forkPick.id);
-          if (!source) return null;
-          return (
-            <HandoffPicker
-              thread={source}
-              at={forkPick.at}
-              label="Fork to"
-              close={() => setForkPick(undefined)}
-              choose={(target, own) =>
-                void forkThread(source.id, forkPick.item, own ? undefined : target.id)
-              }
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => (
+            <Palette
+              config={config}
+              // A thread on a linked host takes that host's models, not this computer's.
+              host={fileHost(thread)}
+              hostName={fileHost(thread) ? hostName(thread) : undefined}
+              current={thread.model || config.defaultModel}
+              currentEffort={thread.effort}
+              currentWindow={threadContextWindow(thread)}
+              recent={[
+                ...new Set(
+                  [thread, ...snap.threads.filter((t) => t.placement === 'active')].map(
+                    (t) => t.model || config.defaultModel,
+                  ),
+                ),
+              ]}
+              select={paletteSelect}
+              openProviders={() => setSettings('endpoints')}
+              close={() => {
+                setPalette(false);
+                setPaletteSelect(undefined);
+              }}
+              choose={(model, effort, contextWindow, choice) => {
+                // A thread its host has not confirmed takes its model once the
+                // host has it. The palette owns the wait and can still be closed,
+                // which ends it; a newer choice of model replaces it too.
+                if (awaitingHost([thread.id]).length) choice.waiting();
+                return confirmedLatest(`model:${thread.id}`, [thread.id], choice.signal)
+                  .then(() => {
+                    choice.sent();
+                    return act<void>({
+                      action: 'set_model',
+                      id: thread.id,
+                      model,
+                      effort,
+                      contextWindow,
+                    });
+                  })
+                  .then(() => clearFirstRoute(thread.id, model))
+                  .catch((error: unknown) => {
+                    // The palette closed while it waited: it says nothing.
+                    if (cancelled(error)) throw error;
+                    // Its host refused to create the thread, which its composer says.
+                    if (error instanceof NotCreated) return;
+                    fail(`Could not apply model selection: ${String(error)}`);
+                    throw error;
+                  });
+              }}
             />
-          );
-        })()}
+          )}
+        </WithSnapshot>
+      )}
+      <WithSnapshot store={snapshotStore}>
+        {(snap) => (
+          <ThreadMenus
+            open={menu && menuThread && { x: menu.x, y: menu.y, thread: menuThread }}
+            host={{
+              config,
+              selected: thread,
+              activity,
+              split,
+              threads: snap.threads,
+              viewedId,
+              markedUnread,
+              lostCreates,
+              closable,
+              forking,
+              copyingReference,
+              referenceWaiting,
+              extensionMetadata,
+              waits: windowWaits,
+              closeMenu: () => setMenu(undefined),
+              commit,
+              fail,
+              discardCreated,
+              toggleUnread,
+              closeSplitPane,
+              openSideBySide,
+              // From a row's own menu, in that row; from the menu bar, whose thread's row may be
+              // hidden anywhere (a fold, a filter, a closed section, a split, a hidden sidebar), in a
+              // dialog of its own.
+              rename: (target, inRow) =>
+                inRow
+                  ? setRenaming({ id: target.id, value: target.title })
+                  : setRenameDialog(target),
+              pickForkHost,
+              openLinkedThread,
+              openDocument: (target, kind) => {
+                navigate({ thread: target.id, document: { id: kind, kind } });
+                // Once the move is made, which by itself leaves a closed pane closed.
+                revealWorkspace(target.id);
+              },
+              sleep: setSleeping,
+              subthreadHistory: setHistory,
+              createWarp: (target) => setWarpDialog({ thread: target }),
+              copyReference,
+              changeWorkspace: setChangingWorkspace,
+              kill: setKilling,
+              closeThread,
+              // From a menu item: the row the menu was opened on; from the menu bar, none.
+              place: (target, placement, from) => place(target, placement, from && menuRow.current),
+              finish: (target, from) => finish(target, from && menuRow.current),
+              retire: (id, from) => save({ id, placement: 'retired' }, from && menuRow.current),
+              remove: setDeleting,
+            }}
+          />
+        )}
+      </WithSnapshot>
+      {forkPick && (
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => {
+            const source = snapshotStore.threadById(snap).get(forkPick.id);
+            if (!source) return null;
+            return (
+              <HandoffPicker
+                thread={source}
+                at={forkPick.at}
+                label="Fork to"
+                close={() => setForkPick(undefined)}
+                choose={(target, own) =>
+                  void forkThread(source.id, forkPick.item, own ? undefined : target.id)
+                }
+              />
+            );
+          }}
+        </WithSnapshot>
+      )}
       {menu?.pair && split && (
         <ContextMenu x={menu.x} y={menu.y}>
           <button role="menuitem" onClick={unsplitClicked}>
@@ -6882,10 +6675,10 @@ export function App() {
             <OpenBrief value={openBriefInSidePane}>
               <OpenRiverPilotLink value={triggerRiverPilotLink}>
                 <OpenBrowserTab value={openBrowserTab}>
-                  <OpenSettings value={(target) => setSettings(target ?? 'general')}>
+                  <OpenSettings value={openSettingsTarget}>
                     <ProviderSetup value={providerSetup}>
                       <NeedsShown value={reportNeedsShown}>
-                        <RepoUrls value={state.repoUrls ?? noRepoUrls}>
+                        <RepoUrls value={repoUrls ?? noRepoUrls}>
                           <SetupBack value={offerSetupBack}>
                             <SetupPresets value={presets}>
                               <SharedClient value={sharedClient}>{content}</SharedClient>
@@ -7344,3 +7137,978 @@ function WarpHeader({
     </div>
   );
 }
+
+interface SnapshotStore {
+  get(): Snapshot;
+  set(next: Snapshot | ((current: Snapshot) => Snapshot)): void;
+  subscribe(listener: () => void): () => void;
+  threadById(snapshot: Snapshot): ReadonlyMap<string, Thread>;
+  threadsSource: LiveSource<Thread[]>;
+  ref: { readonly current: Snapshot };
+}
+
+function createSnapshotStore(initial: Snapshot): SnapshotStore {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  const byIdCache = new WeakMap<readonly Thread[], Map<string, Thread>>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  const get = () => current;
+  const set = (update: Snapshot | ((prev: Snapshot) => Snapshot)) => {
+    const prev = current;
+    const next = typeof update === 'function' ? update(prev) : update;
+    if (next === prev) return;
+    current = next;
+    for (const listener of [...listeners]) listener();
+  };
+  const threadById = (snapshot: Snapshot): ReadonlyMap<string, Thread> => {
+    let map = byIdCache.get(snapshot.threads);
+    if (!map) {
+      map = new Map(snapshot.threads.map((entry) => [entry.id, entry]));
+      byIdCache.set(snapshot.threads, map);
+    }
+    return map;
+  };
+  return {
+    get,
+    set,
+    subscribe,
+    threadById,
+    threadsSource: { subscribe, get: () => current.threads },
+    ref: {
+      get current() {
+        return current;
+      },
+    },
+  };
+}
+
+function useSnapshot<T>(
+  store: SnapshotStore,
+  select: (snapshot: Snapshot) => T,
+  equals?: (a: T, b: T) => boolean,
+): T {
+  const getSnapshot = useMemo(() => {
+    const memoized = memoSelector(select, equals);
+    return () => memoized(store.get());
+  }, [store, select, equals]);
+  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
+}
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+const selectHasThreads = (s: Snapshot) => s.threads.length > 0;
+const selectHadChief = (s: Snapshot) => s.threads.some((each) => each.delegate);
+const selectNeedsHuman = (s: Snapshot) => s.needsHuman;
+const selectRepoUrls = (s: Snapshot) => s.repoUrls;
+
+type ChiefInfo = { id: string; title: string };
+const selectChiefInfo = (s: Snapshot): ChiefInfo | undefined => {
+  const found = s.threads.find(
+    (each) => each.delegate && !each.deleted && each.placement !== 'retired',
+  );
+  return found ? { id: found.id, title: found.title } : undefined;
+};
+const sameChiefInfo = (a: ChiefInfo | undefined, b: ChiefInfo | undefined) =>
+  a === b || (!!a && !!b && a.id === b.id && a.title === b.title);
+
+const selectTitles = (s: Snapshot): Record<string, string> =>
+  Object.fromEntries(
+    s.threads.map((t) => [t.id, t.delegate ? `${t.title} (acts for you)` : t.title]),
+  );
+
+function sameStringRecord(a: Record<string, string>, b: Record<string, string>): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) if (a[key] !== b[key]) return false;
+  return true;
+}
+
+const selectThreadIds = (s: Snapshot): ReadonlySet<string> => new Set(s.threads.map((t) => t.id));
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const entry of a) if (!b.has(entry)) return false;
+  return true;
+}
+
+function sameArrayByRef<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+const selectDirectory = (s: Snapshot): MentionCandidate[] =>
+  s.threads.map(
+    ({ id, title, lastUsedAt, placement, host, cwd, remote, status, requestId, peerOnly }) => ({
+      id,
+      title,
+      lastUsedAt,
+      placement,
+      host,
+      cwd,
+      remote,
+      status,
+      requestId,
+      peerOnly,
+    }),
+  );
+
+function sameDirectory(a: readonly MentionCandidate[], b: readonly MentionCandidate[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.title !== y.title ||
+      x.placement !== y.placement ||
+      x.host !== y.host ||
+      x.cwd !== y.cwd ||
+      x.remote !== y.remote ||
+      x.peerOnly !== y.peerOnly
+    )
+      return false;
+  }
+  return true;
+}
+
+const selectStructuralThreads = (s: Snapshot): Thread[] => s.threads;
+
+function sameThreadRole(a: Thread['role'], b: Thread['role']): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.kind === b.kind && (a.kind !== 'reviewer' || b.kind !== 'reviewer' || a.author === b.author)
+  );
+}
+
+function sameThreadFlags(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  const alen = a?.length ?? 0;
+  const blen = b?.length ?? 0;
+  if (alen !== blen) return false;
+  if (alen === 0) return true;
+  return a!.every((flag) => b!.includes(flag)) && b!.every((flag) => a!.includes(flag));
+}
+
+function sameStructuralThreads(a: readonly Thread[], b: readonly Thread[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.id !== y.id ||
+      x.title !== y.title ||
+      x.placement !== y.placement ||
+      x.position !== y.position ||
+      x.warp !== y.warp ||
+      x.parent !== y.parent ||
+      x.reportsTo !== y.reportsTo ||
+      Boolean(x.persistent) !== Boolean(y.persistent) ||
+      x.host !== y.host ||
+      x.cwd !== y.cwd ||
+      x.remote !== y.remote ||
+      x.delegate !== y.delegate ||
+      x.deleted !== y.deleted ||
+      x.delegation !== y.delegation ||
+      !sameThreadRole(x.role, y.role) ||
+      !sameThreadFlags(x.flags, y.flags)
+    )
+      return false;
+  }
+  return true;
+}
+
+function useStableDetails(
+  details: ThreadDetails | undefined,
+  same: (a: ThreadDetails | undefined, b: ThreadDetails | undefined) => boolean,
+): ThreadDetails | undefined {
+  const [kept, setKept] = useState(details);
+  if (same(kept, details)) return kept;
+  setKept(details);
+  return details;
+}
+
+function sameRecordDetails(a: ThreadDetails | undefined, b: ThreadDetails | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.workspaces === b.workspaces &&
+    a.prs === b.prs &&
+    a.referencePrs === b.referencePrs &&
+    a.ownerOffline === b.ownerOffline
+  );
+}
+
+function sameStatusDetails(a: ThreadDetails | undefined, b: ThreadDetails | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const wa = a.workspaces[0];
+  const wb = b.workspaces[0];
+  return (
+    wa?.cwd === wb?.cwd &&
+    wa?.branch === wb?.branch &&
+    wa?.head === wb?.head &&
+    a.stats.head?.oid === b.stats.head?.oid
+  );
+}
+
+function WithSnapshot({
+  store,
+  children,
+}: {
+  store: SnapshotStore;
+  children(snapshot: Snapshot): ReactNode;
+}) {
+  const snapshot = useSyncExternalStore(store.subscribe, store.get, store.get);
+  return children(snapshot);
+}
+
+const TraySync = memo(function TraySync({
+  store,
+  initialized,
+  closable,
+  allHeldAnswers,
+  resolvedControls,
+  viewedId,
+  markedUnread,
+  fail,
+}: {
+  store: SnapshotStore;
+  initialized: boolean;
+  closable: ReadonlySet<string>;
+  allHeldAnswers: ReadonlyMap<string, ReadonlySet<string>>;
+  resolvedControls: ReadonlySet<string>;
+  viewedId: string | undefined;
+  markedUnread: string | undefined;
+  fail(error: unknown): void;
+}) {
+  const snapshot = useSyncExternalStore(store.subscribe, store.get, store.get);
+  const trayPendingControlsKey = useMemo(
+    () => pendingTrayControlsKey(snapshot.items),
+    [snapshot.items],
+  );
+  const trayKey = useMemo(
+    () =>
+      trayStateKey(
+        buildTrayState({
+          threads: snapshot.threads,
+          needsHuman: snapshot.needsHuman ?? [],
+          closableIds: closable,
+          pendingControls: trayPendingControlsKey
+            ? (JSON.parse(trayPendingControlsKey) as PendingTrayControl[])
+            : [],
+          heldAnswers: allHeldAnswers,
+          resolvedControls,
+          isUnread: (t) => shownUnread(t, viewedId, markedUnread),
+        }),
+      ),
+    [
+      snapshot.threads,
+      snapshot.needsHuman,
+      closable,
+      trayPendingControlsKey,
+      allHeldAnswers,
+      resolvedControls,
+      viewedId,
+      markedUnread,
+    ],
+  );
+  useEffect(() => {
+    if (!initialized) return;
+    void invoke('set_tray_state', { state: JSON.parse(trayKey) as TrayStatePayload }).catch(fail);
+  }, [initialized, trayKey, fail]);
+  return null;
+});
+
+type ThreadChatSlotProps = Omit<
+  ComponentProps<typeof ThreadChat>,
+  | 'details'
+  | 'detailsError'
+  | 'controlItems'
+  | 'queued'
+  | 'outstandingRequests'
+  | 'blockedThreads'
+  | 'hasOpenNeed'
+  | 'repoUrl'
+  | 'openPalette'
+  | 'openNextMessageDebug'
+> & {
+  store: SnapshotStore;
+  onOpenPalette(threadId: string, focused: boolean, select?: string): void;
+  onOpenNextMessageDebug?(threadId: string, focused: boolean): void;
+};
+
+const ThreadChatSlot = memo(function ThreadChatSlot({
+  store,
+  thread,
+  focused = true,
+  onOpenPalette,
+  onOpenNextMessageDebug,
+  ...rest
+}: ThreadChatSlotProps) {
+  const id = thread.id;
+  // A thread its host has not confirmed is not asked about (`provisional.ts`).
+  const { details, error: detailsError } = useDetails(!thread.provisional ? id : undefined);
+  const selectControlItems = useCallback(
+    (s: Snapshot) => s.items.filter((item) => item.threadId === id && item.state !== 'resolved'),
+    [id],
+  );
+  const controlItems = useSnapshot(store, selectControlItems, sameArrayByRef);
+  const selectQueued = useCallback(
+    (s: Snapshot) => {
+      const list = s.queued.filter((message) => message.threadId === id);
+      return list.length ? list : EMPTY_QUEUED;
+    },
+    [id],
+  );
+  const queued = useSnapshot(store, selectQueued, sameArrayByRef);
+  const selectOutstanding = useCallback(
+    (s: Snapshot) => {
+      const list = (s.outstandingRequests ?? EMPTY_REQUESTS).filter(
+        (request) => request.callerId === id,
+      );
+      return list.length ? list : EMPTY_REQUESTS;
+    },
+    [id],
+  );
+  const outstandingRequests = useSnapshot(store, selectOutstanding, sameArrayByRef);
+  const selectBlocked = useCallback(
+    (s: Snapshot): ReadonlySet<string> => {
+      const requests = (s.outstandingRequests ?? EMPTY_REQUESTS).filter(
+        (request) => request.callerId === id,
+      );
+      if (!requests.length) return EMPTY_STRING_SET;
+      const targets = new Set(requests.map((request) => request.threadId));
+      const blocked = new Set<string>();
+      const byId = store.threadById(s);
+      for (const target of targets) {
+        if (byId.get(target)?.status === 'waiting') blocked.add(target);
+      }
+      for (const need of openNeeds(s.needsHuman ?? [])) {
+        if (
+          targets.has(need.threadId) &&
+          (need.kind === 'question' || (need.question && need.question.request?.blocking !== false))
+        ) {
+          blocked.add(need.threadId);
+        }
+      }
+      return blocked.size ? blocked : EMPTY_STRING_SET;
+    },
+    [store, id],
+  );
+  const blockedThreads = useSnapshot(store, selectBlocked, sameStringSet);
+  const selectHasOpenNeed = useCallback(
+    (s: Snapshot) =>
+      openNeeds(s.needsHuman ?? []).some(
+        (need) => need.threadId === id && need.kind !== 'pr_approval',
+      ),
+    [id],
+  );
+  const hasOpenNeed = useSnapshot(store, selectHasOpenNeed);
+  const selectRepoUrl = useCallback((s: Snapshot) => s.repoUrls?.[id], [id]);
+  const repoUrl = useSnapshot(store, selectRepoUrl);
+  const openPalette = useCallback(
+    (selectModel?: string) => onOpenPalette(id, focused, selectModel),
+    [onOpenPalette, id, focused],
+  );
+  const openNextMessageDebug = useMemo(
+    () => (onOpenNextMessageDebug ? () => onOpenNextMessageDebug(id, focused) : undefined),
+    [onOpenNextMessageDebug, id, focused],
+  );
+  return (
+    <ThreadChat
+      {...rest}
+      thread={thread}
+      focused={focused}
+      details={details}
+      detailsError={detailsError}
+      controlItems={controlItems}
+      queued={queued}
+      outstandingRequests={outstandingRequests}
+      blockedThreads={blockedThreads}
+      hasOpenNeed={hasOpenNeed}
+      repoUrl={repoUrl}
+      openPalette={openPalette}
+      openNextMessageDebug={openNextMessageDebug}
+    />
+  );
+});
+
+const RecordPaneSlot = memo(function RecordPaneSlot(
+  props: Omit<ComponentProps<typeof RecordPane>, 'details'>,
+) {
+  const { details } = useDetails(
+    props.thread && !props.thread.provisional ? props.thread.id : undefined,
+  );
+  const stableDetails = useStableDetails(details, sameRecordDetails);
+  return <RecordPane {...props} details={stableDetails} />;
+});
+
+const StatusBarSlot = memo(function StatusBarSlot({
+  store,
+  ...props
+}: Omit<ComponentProps<typeof StatusBar>, 'threads' | 'details'> & {
+  store: SnapshotStore;
+}) {
+  const threads = useSyncExternalStore(
+    store.subscribe,
+    store.threadsSource.get,
+    store.threadsSource.get,
+  );
+  const { details } = useDetails(
+    props.thread && !props.thread.provisional ? props.thread.id : undefined,
+  );
+  const stableDetails = useStableDetails(details, sameStatusDetails);
+  return <StatusBar {...props} threads={threads} details={stableDetails} />;
+});
+
+const SidebarThreads = memo(function SidebarThreads({
+  store,
+  searching,
+  searchPane,
+  searchBox,
+  query,
+  setQuery,
+  warps,
+  warpFilter,
+  config,
+  selected,
+  activity,
+  split,
+  sideThread,
+  focus,
+  setFocus,
+  needsTab,
+  backlog,
+  setBacklog,
+  retired,
+  setRetired,
+  unfolded,
+  setUnfolded,
+  collapsedWarps,
+  setWarpCollapsed,
+  foldClock,
+  foldIdle,
+  draggedOut,
+  viewedId,
+  markedUnread,
+  pendingFlags,
+  confirmingMoveId,
+  unconfirmed,
+  unanswered,
+  lostCreates,
+  closable,
+  titles,
+  allHeldAnswers,
+  resolvedControls,
+  agentSimulatorCalls,
+  renamingWarp,
+  setRenamingWarp,
+  rowHandlers,
+  threadActions,
+  renameField,
+  openThreadMenu,
+  setMenu,
+  beginPillDrag,
+  beginWarpSort,
+  swallowSortedClick,
+  focusPane,
+  closeSideClicked,
+  unsplitClicked,
+  createQuick,
+  openLinkedThread,
+  closeSheet,
+  setRevealRequest,
+  navigate,
+  fail,
+}: {
+  store: SnapshotStore;
+  searching: boolean;
+  searchPane: RefObject<SearchPaneHandle | null>;
+  searchBox: RefObject<HTMLInputElement | null>;
+  query: string;
+  setQuery(value: string): void;
+  warps: Warp[];
+  warpFilter?: string;
+  config: Config;
+  selected: string;
+  activity: boolean;
+  split?: SplitView;
+  sideThread?: Thread;
+  focus: SidebarFocus;
+  setFocus(value: SidebarFocus): void;
+  needsTab: boolean;
+  backlog: boolean;
+  setBacklog(value: boolean): void;
+  retired: boolean;
+  setRetired(value: boolean): void;
+  unfolded: ReadonlySet<string>;
+  setUnfolded(update: (current: ReadonlySet<string>) => ReadonlySet<string>): void;
+  collapsedWarps: ReadonlySet<string>;
+  setWarpCollapsed(id: string, collapsed: boolean): void;
+  foldClock: number;
+  foldIdle: boolean;
+  draggedOut?: string;
+  viewedId: string | undefined;
+  markedUnread: string | undefined;
+  pendingFlags: ReadonlyMap<string, ReadonlySet<string>>;
+  confirmingMoveId?: string;
+  unconfirmed: ReadonlySet<string>;
+  unanswered: ReadonlySet<string>;
+  lostCreates: ReadonlySet<string>;
+  closable: ReadonlySet<string>;
+  titles: Readonly<Record<string, string>>;
+  allHeldAnswers: ReadonlyMap<string, ReadonlySet<string>>;
+  resolvedControls: ReadonlySet<string>;
+  agentSimulatorCalls: string;
+  renamingWarp?: { id: string; value: string };
+  setRenamingWarp(value: { id: string; value: string } | undefined): void;
+  rowHandlers: RefObject<SidebarHandlers>;
+  threadActions(thread: Thread): ReactNode;
+  renameField(thread: Thread): ReactNode;
+  openThreadMenu(id: string, x: number, y: number, row?: Element): void;
+  setMenu(value: Menu | undefined): void;
+  beginPillDrag(event: React.PointerEvent<HTMLDivElement>, thread: Thread): void;
+  beginWarpSort(
+    event: React.PointerEvent<HTMLDivElement>,
+    warp: Warp,
+    placement: Thread['placement'],
+  ): void;
+  swallowSortedClick(event: React.MouseEvent): void;
+  focusPane(id: string): void;
+  closeSideClicked(side: SplitSide): void;
+  unsplitClicked(): void;
+  createQuick(
+    warp?: string,
+    host?: string,
+    debug?: boolean,
+    settings?: { model: string; effort: string; contextWindow: number | null },
+    opensAtOnce?: boolean,
+    acted?: () => void,
+  ): Promise<Thread | undefined>;
+  openLinkedThread(id: string, destination?: Partial<Location>): void;
+  closeSheet(kind?: 'threads' | 'workspace'): void;
+  setRevealRequest(update: (request: number) => number): void;
+  navigate(location: Location, options?: NavigateOptions): void;
+  fail(error: unknown): void;
+}) {
+  const state = useSyncExternalStore(store.subscribe, store.get, store.get);
+  const byId = store.threadById(state);
+  const roots = useMemo(
+    () =>
+      threadTree(
+        state.threads.filter(
+          (entry) => !entry.deleted && (!warpFilter || entry.warp === warpFilter),
+        ),
+      ),
+    [state.threads, warpFilter],
+  );
+  const warpActivities = useMemo(() => warpActivity(state.threads), [state.threads]);
+  const threadBadgeNeeds = useMemo(
+    () => threadNeedCounts(state.needsHuman ?? [], state.items, allHeldAnswers, resolvedControls),
+    [state.needsHuman, state.items, allHeldAnswers, resolvedControls],
+  );
+  const outstandingByCaller = useMemo(() => {
+    const grouped = new Map<string, OutstandingRequest[]>();
+    for (const request of state.outstandingRequests ?? EMPTY_REQUESTS) {
+      const list = grouped.get(request.callerId);
+      if (list) list.push(request);
+      else grouped.set(request.callerId, [request]);
+    }
+    return grouped;
+  }, [state.outstandingRequests]);
+  const pairShown = split && !activity && sideThread ? split : undefined;
+  const listsRow = (id: string) => roots.some((branch) => branchContains(branch, id));
+  const pairHost = pairShown
+    ? listsRow(pairShown.left)
+      ? pairShown.left
+      : pairShown.right
+    : undefined;
+  const pairAway = pairShown && (pairHost === pairShown.left ? pairShown.right : pairShown.left);
+  function pairRow(pair: SplitView, compact: boolean) {
+    const sides = [
+      ['left', byId.get(pair.left)],
+      ['right', byId.get(pair.right)],
+    ] as const;
+    return (
+      <div
+        key={pairHost}
+        data-thread={pairHost}
+        data-split-pair=""
+        className={`thread-row split-pair ${compact ? 'compact' : ''}`}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenu({ id: pairHost!, x: e.clientX, y: e.clientY, pair: true });
+        }}
+      >
+        <div className="split-pills" role="group" aria-label="Side by side">
+          {sides.map(([side, t]) =>
+            t ? (
+              <div
+                key={t.id}
+                className="split-pill"
+                data-pill-thread={t.id}
+                data-side={side}
+                data-focused={t.id === selected || undefined}
+                data-unread={shownUnread(t, viewedId, markedUnread) || undefined}
+                style={threadStyleProperties(t, undefined)}
+                onPointerDown={(e) => beginPillDrag(e, t)}
+                onClickCapture={swallowSortedClick}
+              >
+                <button
+                  className="thread-select"
+                  aria-current={t.id === selected ? 'page' : undefined}
+                  onClick={() => {
+                    focusPane(t.id);
+                  }}
+                >
+                  <ThreadLabel thread={t} />
+                </button>
+                <button
+                  className="split-pill-close"
+                  aria-label={`Close ${t.title} in split view`}
+                  title="Close this side; the other thread stays open"
+                  onClick={() => closeSideClicked(side)}
+                >
+                  <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true">
+                    <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.4" />
+                  </svg>
+                </button>
+              </div>
+            ) : null,
+          )}
+        </div>
+        <button
+          className="split-unsplit"
+          aria-label="Unsplit"
+          title="Unsplit: keep both threads, show the focused one"
+          onClick={unsplitClicked}
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+            <path
+              d="M2.5 3.5h4v9h-4zM9.5 3.5h4v9h-4z"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+            />
+            <path d="m3 13 10-10" stroke="currentColor" strokeWidth="1.2" />
+          </svg>
+        </button>
+      </div>
+    );
+  }
+  function list(
+    placement: Thread['placement'],
+    segments = threadSegments(roots, warps, placement),
+  ) {
+    const compact = placement !== 'active';
+    const empty =
+      placement === 'active'
+        ? warps.filter(
+            (w) =>
+              (!warpFilter || w.id === warpFilter) && !state.threads.some((t) => t.warp === w.id),
+          )
+        : [];
+    const sorting = placement === 'active';
+    const needsOnly = focus === 'needs';
+    const context = {
+      alerts: state.alerts,
+      needs: threadBadgeNeeds,
+      unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
+      settledBefore: foldClock - FOLD_IDLE_MS,
+    };
+    return (
+      <div
+        className="thread-list"
+        data-placement={placement}
+        data-focus={sorting && needsTab ? focus : undefined}
+      >
+        {[
+          ...(needsOnly ? [] : empty).map((warp) => ({ warp, branches: [] })),
+          ...(sorting ? joinLoose(segments) : segments),
+        ].map((segment) => {
+          const group = segment.warp?.id ?? '';
+          // Needs you keeps what is on screen in the list: the open thread, a split's row, and a
+          // pill being pulled out of one. A split's other thread draws no row there, so a group it
+          // alone would fill is left out.
+          const arranged = sorting
+            ? arrange(
+                segment.branches,
+                context,
+                focus,
+                unfolded.has(group),
+                needsOnly ? [selected, pairHost, draggedOut] : selected,
+                foldIdle,
+              )
+            : undefined;
+          const shown =
+            arranged && needsOnly
+              ? arranged.shown.filter(
+                  (branch) =>
+                    branch.thread.id !== pairAway || shownChildren(branch, selected).length > 0,
+                )
+              : arranged?.shown;
+          if (arranged && needsOnly && !shown?.length) return null;
+          const fold = arranged &&
+            !needsOnly &&
+            (arranged.folded || (unfolded.has(group) && arranged.quiet > 0)) && (
+              <button
+                key="fold"
+                className="thread-fold"
+                aria-expanded={!arranged.folded}
+                onClick={() => {
+                  setUnfolded((current) => {
+                    const next = new Set(current);
+                    if (!next.delete(group)) next.add(group);
+                    return next;
+                  });
+                }}
+              >
+                {arranged.folded ? `${arranged.quiet} idle` : 'Hide idle'}
+              </button>
+            );
+          const branches = shown ?? segment.branches;
+          const warp = compact ? undefined : segment.warp;
+          const populated = branches.length > 0;
+          const collapsed = !!warp && populated && collapsedWarps.has(warp.id);
+          // Pulling a split pill out needs its original family for the drag
+          // preview, even when the other pill hosted the pair in another warp.
+          const lifting =
+            draggedOut && branches.some((branch) => branchContains(branch, draggedOut));
+          const folded = collapsed && !lifting;
+          const rows = branches.map((branch) => (
+            <ThreadFamily
+              key={branch.thread.id}
+              branch={branch}
+              selected={selected}
+              renderRow={(node, depth, counts) => {
+                const t = node.thread;
+                if (pairShown && (t.id === pairShown.left || t.id === pairShown.right)) {
+                  if (t.id !== pairHost)
+                    return (
+                      <div
+                        key={t.id}
+                        className="thread-row split-away"
+                        data-thread={t.id}
+                        aria-hidden="true"
+                      />
+                    );
+                  return pairRow(pairShown, compact);
+                }
+                const rowWarp = compact ? warps.find((warp) => warp.id === t.warp) : undefined;
+                const requests = outstandingByCaller.get(t.id);
+                return (
+                  <SidebarThread
+                    t={t}
+                    rowWarp={rowWarp}
+                    compact={compact}
+                    nested={depth > 0}
+                    working={counts.working}
+                    ready={counts.ready}
+                    blocked={counts.blocked}
+                    waitingOn={requests?.length ? threadWaitLabel(requests, titles) : undefined}
+                    inboxPending={state.inboxPending?.[t.id] ?? 0}
+                    alerts={state.alerts[t.id] ?? 0}
+                    unread={shownUnread(t, viewedId, markedUnread)}
+                    draft={hasComposerDraft(t)}
+                    parent={
+                      t.parent
+                        ? (titles[t.parent] ?? 'Unavailable thread')
+                        : t.role?.kind === 'reviewer'
+                          ? titles[t.role.author]
+                          : undefined
+                    }
+                    edits={state.activity[t.id]}
+                    needs={threadBadgeNeeds.get(t.id) ?? 0}
+                    current={selected === t.id}
+                    rowSelected={selected === t.id && !activity}
+                    pendingFlags={pendingFlags.get(t.id)}
+                    confirming={confirmingMoveId === t.id}
+                    pending={
+                      unconfirmed.has(t.id)
+                        ? `${hostName(t)} ${unanswered.has(t.id) || lostCreates.has(t.id) ? 'has not answered' : 'accepted it; waiting for its updated row'}`
+                        : undefined
+                    }
+                    quiet={sorting && attention(t, context) === Attention.Quiet}
+                    rename={searching ? undefined : renameField(t)}
+                    closes={offersClose(t, closable)}
+                    handlers={rowHandlers}
+                  />
+                );
+              }}
+            />
+          ));
+          const warpNeeds = collapsed ? branchNeeds(branches, threadBadgeNeeds, selected) : 0;
+          return warp ? (
+            <section
+              key={warp.id}
+              className="warp"
+              data-warp={warp.id}
+              data-collapsed={collapsed}
+              data-folded-roots={
+                folded ? JSON.stringify(branches.map(({ thread }) => thread.id)) : undefined
+              }
+              onClickCapture={swallowSortedClick}
+              aria-label={`Warp ${warp.name}`}
+              style={warpStyleProperties(warp)}
+            >
+              <WarpHeader
+                warp={warp}
+                activity={warpActivities.get(warp.id)}
+                needs={warpNeeds}
+                expanded={!collapsed}
+                toggle={populated ? () => setWarpCollapsed(warp.id, !collapsed) : undefined}
+                onPointerDown={
+                  populated ? (event) => beginWarpSort(event, warp, placement) : undefined
+                }
+                create={async () => {
+                  setWarpCollapsed(warp.id, false);
+                  await createQuick(warp.id, undefined, false, undefined, true);
+                }}
+                renaming={renamingWarp?.id === warp.id ? renamingWarp.value : undefined}
+                setRenaming={(value) =>
+                  setRenamingWarp(value === undefined ? undefined : { id: warp.id, value })
+                }
+                openMenu={(x, y) => setMenu({ id: warp.id, x, y, warp: true })}
+                fail={fail}
+              />
+              {/* Disconnect effects and defer folded rendering, but keep the DOM
+                  warm: rebuilding hundreds of rows on expansion stalls WebKit. */}
+              <Activity mode={folded ? 'hidden' : 'visible'}>{rows}</Activity>
+              {!collapsed && fold}
+            </section>
+          ) : (
+            <Fragment key={segment.branches[0].thread.id}>
+              {rows}
+              {fold}
+            </Fragment>
+          );
+        })}
+      </div>
+    );
+  }
+  const waitingFamilies = needsTab
+    ? needsCount(
+        roots.filter((branch) => branch.thread.placement === 'active'),
+        {
+          alerts: state.alerts,
+          needs: threadBadgeNeeds,
+          unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
+        },
+      )
+    : 0;
+  return (
+    <>
+      {searching && (
+        <SearchPane
+          ref={searchPane}
+          query={query}
+          setQuery={setQuery}
+          threads={state.threads}
+          warps={warps}
+          toolOutput={config.search.toolOutput}
+          controls={{
+            menu: (id, x, y, row) => openThreadMenu(id, x, y, row),
+            confirming: confirmingMoveId,
+            actions: threadActions,
+            rename: renameField,
+          }}
+          clear={() => {
+            setQuery('');
+            searchBox.current?.focus();
+          }}
+          openMatch={(threadId, itemId) => {
+            track({ event: 'search_result_opened' });
+            closeSheet('threads');
+            if (itemId) setRevealRequest((request) => request + 1);
+            navigate({ ...savedThreadLocation(threadId), item: itemId });
+          }}
+        />
+      )}
+      {/* Keep the rows for clear-search, but stop hidden subscriptions and polling. */}
+      <Activity mode={searching ? 'hidden' : 'visible'}>
+        <SidebarPullRequests fail={fail}>
+          <SidebarSimulators
+            agentActivity={agentSimulatorCalls}
+            openSimulator={(id) =>
+              openLinkedThread(id, { document: { id: 'simulator', kind: 'simulator' } })
+            }
+          >
+            {needsTab && (
+              <div className="sidebar-focus" role="radiogroup" aria-label="Threads shown">
+                {FOCUSES.map((each) => (
+                  <button
+                    key={each.focus}
+                    role="radio"
+                    aria-checked={focus === each.focus}
+                    onClick={() => {
+                      setFocus(each.focus);
+                      saveFocus(each.focus);
+                    }}
+                  >
+                    {each.label}
+                    {each.focus === 'needs' && waitingFamilies > 0 && (
+                      <span className="focus-count" data-focus={each.focus}>
+                        {waitingFamilies}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+            <SidebarTooltips>
+              <OfflineHosts threads={state.threads} />
+              {list('active')}
+              <button
+                className="section-toggle"
+                aria-expanded={backlog}
+                onClick={() => {
+                  setBacklog(!backlog);
+                }}
+              >
+                <span className="caret">{backlog ? '▾' : '▸'}</span> Backlog
+                <span className="count">
+                  {roots.filter((branch) => branch.thread.placement === 'backlog').length}
+                </span>
+              </button>
+              {backlog && list('backlog')}
+              <button
+                className="section-toggle"
+                aria-expanded={retired}
+                onClick={() => {
+                  setRetired(!retired);
+                }}
+              >
+                <span className="caret">{retired ? '▾' : '▸'}</span> Retired
+                <span className="count">
+                  {roots.filter((branch) => branch.thread.placement === 'retired').length}
+                </span>
+              </button>
+              {retired && (
+                <RetiredThreads groups={retiredThreadGroups(roots, warps)} selected={selected}>
+                  {(segments) => list('retired', segments)}
+                </RetiredThreads>
+              )}
+            </SidebarTooltips>
+          </SidebarSimulators>
+        </SidebarPullRequests>
+      </Activity>
+    </>
+  );
+});

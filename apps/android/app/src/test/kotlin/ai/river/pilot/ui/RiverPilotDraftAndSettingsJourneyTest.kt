@@ -8,6 +8,8 @@ import ai.river.pilot.kit.PairingLink
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageSink
 import ai.river.pilot.kit.base64Url
 import android.app.Application
 import android.graphics.Bitmap
@@ -69,7 +71,7 @@ import org.robolectric.shadows.ShadowLooper
 class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     @Test
     fun savedComposerSurvivesAnOutboxWriteFailureAndRetriesOnceAfterRecreation() {
-        connect(commands = true, steers = false)
+        connect(commands = true, steers = false, captureUsage = true)
         val url = relay.url
         val app = RuntimeEnvironment.getApplication() as Application
         val key = open(host.runningThread)
@@ -104,7 +106,9 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         }
         field.assertTextContains(prompt)
         assertTrue(host.sends.isEmpty())
+        assertTrue(usageEvents.none { it is UsageEvent.MessageSent })
         recreateModel(MobileFixtureHost(true, null, commands = true, steers = false))
+        compose.runOnIdle { model.store.usage = UsageSink { usageEvents.add(it) } }
         settled {
             model.store.host(key.host)?.hasCurrentSnapshot == true && model.messageDraft(key).ready
         }
@@ -119,6 +123,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         }
         val action = host.sends.single().getValue("args").jsonObject.getValue("action").jsonObject
         assertEquals(request, action.getValue("request").jsonPrimitive.content)
+        assertEquals(1, usageEvents.count { it is UsageEvent.MessageSent })
     }
 
     @Test

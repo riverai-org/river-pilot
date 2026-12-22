@@ -138,7 +138,7 @@ workflow builds nothing.
 | --- | --- | --- | --- |
 | `APPLE_TEAM_ID` | variable | river-pilot.yml, iOS workflows | The Apple Developer team ID. The macOS build also bakes it into `river-pilot-installer` (`RIVER_PILOT_APPLE_TEAM_ID`), which verifies installed bundles against it. |
 | `RIVER_PILOT_PRIVACY_URL`, `RIVER_PILOT_SUPPORT_URL` | variable | river-pilot-ios.yml | Optional. The `https://` pages the iPhone app's Settings links to as **Privacy policy** and **Support**; unset, it shows no link. App Review asks for a privacy policy inside the app. |
-| `RIVER_PILOT_MIXPANEL_TOKEN` | variable | river-pilot-ios.yml | Optional. The Mixpanel project the iPhone app's usage analytics report to ([Privacy](privacy.md#usage-analytics-in-the-iphone-app)); it is public once shipped, as any client token is. Unset, the app sends nothing; set, every install reports. |
+| `RIVER_PILOT_MIXPANEL_TOKEN` | variable | river-pilot.yml, river-pilot-ios.yml, river-pilot-android.yml | Optional public client token for one Mixpanel project. Unset, the apps send nothing. Configured iOS and signed, versioned Android releases report [mobile usage](privacy.md#mobile-usage-events) without a prompt. Desktop waits for the first-launch choice and has a switch in Privacy. Local desktop builds read the environment or `.env.local`. |
 | `APPLE_SIGNING_IDENTITY` | variable | river-pilot.yml | The Developer ID Application identity's full name, such as `Developer ID Application: <Organization> (<team ID>)`. |
 | `APPLE_CERTIFICATE_P12_BASE64` | secret in `release` | river-pilot.yml | The Developer ID Application certificate and key, as a base64 `.p12`. |
 | `APPLE_CERTIFICATE_PASSWORD` | secret in `release` | river-pilot.yml | The `.p12`'s password. |

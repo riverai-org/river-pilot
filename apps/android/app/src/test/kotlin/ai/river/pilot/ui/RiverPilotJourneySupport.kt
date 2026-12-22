@@ -11,6 +11,8 @@ import ai.river.pilot.kit.RuntimeEvent
 import ai.river.pilot.kit.SnapshotReducer
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageSink
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.decode
 import ai.river.pilot.kit.toJson
@@ -87,6 +89,8 @@ abstract class RiverPilotJourneyBase {
     private val openedRelays = LinkedHashSet<RelayClient>()
     private val openedModels = LinkedHashSet<AppModel>()
 
+    protected val usageEvents = mutableListOf<UsageEvent>()
+
     protected fun connect(
         newThreads: Boolean = true,
         followUpQuestion: String? = null,
@@ -94,6 +98,7 @@ abstract class RiverPilotJourneyBase {
         commands: Boolean = false,
         steers: Boolean = true,
         placementEdits: Boolean = true,
+        captureUsage: Boolean = false,
     ) {
         host = MobileFixtureHost(newThreads, followUpQuestion, commands, steers, placementEdits)
         val url = "wss://127.0.0.1/client"
@@ -106,8 +111,14 @@ abstract class RiverPilotJourneyBase {
             .save(DirectPairing(url, ByteArray(32), host.id, "Fixture Mac", "phone"))
         compose.runOnUiThread {
             val started =
-                AppModel(RuntimeEnvironment.getApplication(), relay).also(openedModels::add)
+                AppModel(
+                        RuntimeEnvironment.getApplication(),
+                        relay,
+                        createUsage = { UsageSink { usageEvents.add(it) } },
+                    )
+                    .also(openedModels::add)
             started.store.start()
+            if (captureUsage) started.foregrounded()
             model = started
         }
         compose.setContent {

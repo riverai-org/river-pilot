@@ -45,6 +45,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -118,44 +119,49 @@ internal fun PullRequestDetail(model: AppModel, opened: HostedPR, dismiss: () ->
             !fresh -> stringResource(R.string.pr_checks_expired)
             else -> null
         }
-    key(opened) {
-        PullRequestDetailContent(
-            row = row,
-            ownerName = owner?.name,
-            target = target,
-            obstacle = obstacle,
-            attempt = attempt,
-            logContent = { source, item -> CheckLogView(model, source, item) },
-            dismiss = dismiss,
-            openThread = {
-                dismiss()
-                if (model.route != row.threadKey) model.open(row.threadKey)
-            },
-            onMerge = { source, method ->
-                // A tap can beat recomposition. The store rechecks the exact row and generations.
-                fun stillConnected(id: String) =
-                    effectiveHostConnection(
-                        id,
-                        store.connection.value,
-                        store.hostConnections.value,
-                        model.pairingStatuses.value,
-                    ) == ConnectionState.Open
-                if (
-                    model.selectedPR == opened &&
-                        stillConnected(row.hostId) &&
-                        stillConnected(row.threadKey.host) &&
-                        (legacy || (expires != null && expires > System.currentTimeMillis()))
-                ) {
-                    model.mergePR(source, method)
-                }
-            },
-        )
-    }
+    val pages = model.prPages
+    PullRequestDetailContent(
+        row = row,
+        pageIndex = pages.indexOf(opened),
+        pageCount = pages.size,
+        onPage = { model.pagePR(opened, it) },
+        ownerName = owner?.name,
+        target = target,
+        obstacle = obstacle,
+        attempt = attempt,
+        logContent = { source, item -> CheckLogView(model, source, item) },
+        dismiss = dismiss,
+        openThread = {
+            dismiss()
+            if (model.route != row.threadKey) model.open(row.threadKey)
+        },
+        onMerge = { source, method ->
+            // A tap can beat recomposition. The store rechecks the exact row and generations.
+            fun stillConnected(id: String) =
+                effectiveHostConnection(
+                    id,
+                    store.connection.value,
+                    store.hostConnections.value,
+                    model.pairingStatuses.value,
+                ) == ConnectionState.Open
+            if (
+                model.selectedPR == opened &&
+                    stillConnected(row.hostId) &&
+                    stillConnected(row.threadKey.host) &&
+                    (legacy || (expires != null && expires > System.currentTimeMillis()))
+            ) {
+                model.mergePR(source, method)
+            }
+        },
+    )
 }
 
 @Composable
 internal fun PullRequestDetailContent(
     row: HostedPR,
+    pageIndex: Int,
+    pageCount: Int,
+    onPage: (Int) -> Unit,
     ownerName: String?,
     target: PullRequestTarget?,
     obstacle: String?,
@@ -172,200 +178,226 @@ internal fun PullRequestDetailContent(
     val outcome = attempt?.outcome
     val canMerge = target != null && obstacle == null && attempt?.pending != true && outcome == null
     // Keep selection above both sheet windows, but never carry approval to new evidence.
-    var choosing by remember(target, attempt, canMerge) { mutableStateOf(initialMethod) }
+    var choosing by remember(row.id, target, attempt, canMerge) { mutableStateOf(initialMethod) }
     // A periodic refresh changing only lastCheckedAt must not dismiss a loaded log.
     val details = pr.checkDetails.takeUnless { pr.checkUnavailable }
     var log by
-        remember(target?.ownerGeneration, target?.sourceGeneration, details) {
+        remember(row.id, target?.ownerGeneration, target?.sourceGeneration, details) {
             mutableStateOf(initialCheck.takeUnless { pr.checkUnavailable })
         }
-    val check = log
-    val listState = rememberLazyListState()
+    val check = log.takeIf { target != null }
+    val listState = key(row.id) { rememberLazyListState() }
+    val paging = pageIndex >= 0 && pageCount > 1
     PilotSheet(
         onDismiss = dismiss,
         dismissOnBack = check == null,
-        containerColor = RiverPilotPalette.page,
+        containerColor = RiverPilotPalette.tabHeader,
     ) {
         BackHandler(enabled = check != null) { log = null }
-        Column(Modifier.fillMaxSize()) {
-            CenteredSheetHeader(
-                title =
-                    if (check == null) stringResource(R.string.pr_detail_title) else "Failed steps",
-                label =
-                    stringResource(if (check == null) R.string.docs_done else R.string.inbox_back),
-                leading = check != null,
-                onNavigate = { if (check == null) dismiss() else log = null },
-                modifier = Modifier.testTag("pr-detail-done"),
-            )
+        val showPager = paging && check == null
+        DetailScaffold(
+            onBack = { if (check == null) dismiss() else log = null },
+            backTag = "pr-detail-done",
+            title = {
+                ReaderHeading(
+                    if (check != null) "Failed steps"
+                    else pr.title.ifBlank { stringResource(R.string.pr_detail_title) },
+                    paged = showPager,
+                )
+            },
+            actions = {
+                if (showPager)
+                    ReaderNavigation(ReaderKind.PullRequest, pageIndex, pageCount, onPage)
+            },
+        ) {
             if (check != null && target != null) {
-                Column(Modifier.imePadding().padding(pagePadding)) { logContent(target, check) }
-                return@Column
+                Column(Modifier.padding(pagePadding)) { logContent(target, check) }
+                return@DetailScaffold
             }
-            val checks =
-                remember(details) { details.orEmpty().sortedBy { checkOrder.indexOf(it.result) } }
-            LazyColumn(
-                Modifier.fillMaxSize().testTag("pr-detail"),
-                state = listState,
-                contentPadding =
-                    PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 28.dp),
-            ) {
-                item {
+            ReaderSource(pageIndex, pageCount) {
+                val repo = pr.url.removePrefix("https://github.com/").substringBefore("/pull/")
+                val number = pr.url.substringAfterLast("/pull/", "")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
-                        pr.url.removePrefix("https://github.com/").replace("/pull/", " #"),
+                        repo,
+                        Modifier.weight(1f, fill = false),
                         style = MaterialTheme.typography.bodyMedium,
                         color = RiverPilotPalette.muted,
+                        maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
-                    Text(
-                        pr.title.ifBlank { stringResource(R.string.pr_detail_title) },
-                        Modifier.padding(vertical = 8.dp).semantics { heading() },
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 20.sp,
-                        lineHeight = 25.sp,
-                    )
-                    if (outcome != MergeOutcome.Merged) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                pr.state.lowercase().replaceFirstChar { it.uppercase() },
-                                Modifier.background(
-                                        RiverPilotPalette.card.copy(alpha = .48f),
-                                        CircleShape,
-                                    )
-                                    .padding(horizontal = 9.dp, vertical = 3.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = RiverPilotPalette.muted,
-                            )
-                            for (badge in pr.badges) BadgePill(badge)
-                        }
-                    }
-                    if (pr.threadTitle.isNotBlank())
+                    if (number.isNotEmpty())
                         Text(
-                            pr.threadTitle,
-                            Modifier.padding(top = 8.dp),
-                            maxLines = 2,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            "#$number",
                             style = MaterialTheme.typography.bodyMedium,
                             color = RiverPilotPalette.muted,
                         )
                 }
-                item {
-                    SmallLabel(
-                        "Checks",
-                        Modifier.padding(start = 2.dp, top = 26.dp, bottom = 8.dp).semantics {
-                            heading()
-                        },
-                    )
-                }
-                itemsIndexed(checks) { index, item ->
-                    val canReadLog =
-                        target != null &&
-                            item.result == Result.Failed &&
-                            !item.name.isNullOrBlank() &&
-                            checks.singleOrNull { it.name == item.name } != null
-                    CheckRow(item, index, index == checks.lastIndex, canReadLog) { log = item }
-                }
-                item {
-                    Column(Modifier.padding(top = 4.dp, bottom = 26.dp)) {
-                        when {
-                            pr.checkUnavailable ->
-                                Caption("Open the pull request on GitHub to check its status.")
-                            checks.isEmpty() && pr.checksResult == "passed" ->
+            }
+            val motion = if (paging) Modifier.readerPageMotion(pageIndex) else Modifier
+            val checks =
+                remember(details) { details.orEmpty().sortedBy { checkOrder.indexOf(it.result) } }
+            key(row.id) {
+                LazyColumn(
+                    Modifier.fillMaxSize().then(motion).testTag("pr-detail"),
+                    state = listState,
+                    contentPadding =
+                        PaddingValues(
+                            start = RiverPilotMetrics.pageMargin,
+                            end = RiverPilotMetrics.pageMargin,
+                            bottom = 28.dp,
+                        ),
+                ) {
+                    item {
+                        if (outcome != MergeOutcome.Merged) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 Text(
-                                    stringResource(R.string.pr_checks_passed_summary),
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    pr.state.lowercase().replaceFirstChar { it.uppercase() },
+                                    Modifier.background(
+                                            RiverPilotPalette.card.copy(alpha = .48f),
+                                            CircleShape,
+                                        )
+                                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = RiverPilotPalette.muted,
                                 )
-                            else -> CheckSummary(checks)
+                                for (badge in pr.badges) BadgePill(badge)
+                            }
                         }
+                        if (pr.threadTitle.isNotBlank())
+                            Text(
+                                pr.threadTitle,
+                                Modifier.padding(top = 8.dp),
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = RiverPilotPalette.muted,
+                            )
                     }
-                    if (outcome != null) {
-                        Text(
-                            outcome.label,
-                            Modifier.testTag("pr-merge-result"),
-                            color = RiverPilotPalette.success,
+                    item {
+                        SmallLabel(
+                            "Checks",
+                            Modifier.padding(start = 2.dp, top = 26.dp, bottom = 8.dp).semantics {
+                                heading()
+                            },
                         )
-                    } else {
-                        Button(
-                            onClick = { choosing = MergeMethod.Squash },
-                            enabled = canMerge,
-                            modifier =
-                                Modifier.fillMaxWidth()
-                                    .heightIn(min = RiverPilotMetrics.touchTarget)
-                                    .testTag("pr-merge"),
-                            colors =
-                                ButtonDefaults.buttonColors(
-                                    containerColor = RiverPilotPalette.ink,
-                                    contentColor = RiverPilotPalette.page,
-                                    disabledContainerColor =
-                                        RiverPilotPalette.ink.copy(alpha = .10f),
-                                    disabledContentColor = RiverPilotPalette.muted,
-                                ),
+                    }
+                    itemsIndexed(checks) { index, item ->
+                        val canReadLog =
+                            target != null &&
+                                item.result == Result.Failed &&
+                                !item.name.isNullOrBlank() &&
+                                checks.singleOrNull { it.name == item.name } != null
+                        CheckRow(item, index, index == checks.lastIndex, canReadLog) { log = item }
+                    }
+                    item {
+                        Column(Modifier.padding(top = 4.dp, bottom = 26.dp)) {
+                            when {
+                                pr.checkUnavailable ->
+                                    Caption("Open the pull request on GitHub to check its status.")
+                                checks.isEmpty() && pr.checksResult == "passed" ->
+                                    Text(
+                                        stringResource(R.string.pr_checks_passed_summary),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = RiverPilotPalette.muted,
+                                    )
+                                else -> CheckSummary(checks)
+                            }
+                        }
+                        if (outcome != null) {
+                            Text(
+                                outcome.label,
+                                Modifier.testTag("pr-merge-result"),
+                                color = RiverPilotPalette.success,
+                            )
+                        } else {
+                            Button(
+                                onClick = { choosing = MergeMethod.Squash },
+                                enabled = canMerge,
+                                modifier =
+                                    Modifier.fillMaxWidth()
+                                        .heightIn(min = RiverPilotMetrics.touchTarget)
+                                        .testTag("pr-merge"),
+                                colors =
+                                    ButtonDefaults.buttonColors(
+                                        containerColor = RiverPilotPalette.ink,
+                                        contentColor = RiverPilotPalette.page,
+                                        disabledContainerColor =
+                                            RiverPilotPalette.ink.copy(alpha = .10f),
+                                        disabledContentColor = RiverPilotPalette.muted,
+                                    ),
+                            ) {
+                                Text(
+                                    stringResource(
+                                        if (attempt?.pending == true) R.string.pr_merging
+                                        else R.string.pr_merge
+                                    ),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            val caption =
+                                obstacle
+                                    ?: if (attempt?.pending == false)
+                                        stringResource(R.string.pr_merge_unconfirmed)
+                                    else null
+                            if (caption != null)
+                                Text(
+                                    caption,
+                                    Modifier.padding(top = 8.dp).testTag("pr-merge-caption"),
+                                    color =
+                                        if (obstacle == null) RiverPilotPalette.error
+                                        else RiverPilotPalette.muted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                )
+                        }
+                        SheetGroup(
+                            Modifier.padding(top = 26.dp)
+                                .border(
+                                    0.5.dp,
+                                    RiverPilotPalette.colors.border,
+                                    RoundedCornerShape(16.dp),
+                                )
                         ) {
-                            Text(
-                                stringResource(
-                                    if (attempt?.pending == true) R.string.pr_merging
-                                    else R.string.pr_merge
-                                ),
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
+                            PrActionRow(
+                                ThreadGlyph.Thread,
+                                stringResource(R.string.pr_open_owner),
+                                navigate = true,
+                                onClick = openThread,
                             )
-                        }
-                        val caption =
-                            obstacle
-                                ?: if (attempt?.pending == false)
-                                    stringResource(R.string.pr_merge_unconfirmed)
-                                else null
-                        if (caption != null)
-                            Text(
-                                caption,
-                                Modifier.padding(top = 8.dp).testTag("pr-merge-caption"),
-                                color =
-                                    if (obstacle == null) RiverPilotPalette.error
-                                    else RiverPilotPalette.muted,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
-                            )
-                    }
-                    SheetGroup(
-                        Modifier.padding(top = 26.dp)
-                            .border(
-                                0.5.dp,
-                                RiverPilotPalette.colors.border,
-                                RoundedCornerShape(16.dp),
-                            )
-                    ) {
-                        PrActionRow(
-                            ThreadGlyph.Thread,
-                            stringResource(R.string.pr_open_owner),
-                            navigate = true,
-                            onClick = openThread,
-                        )
-                        if (githubPullRequest(pr.url, pr.number)) {
-                            HorizontalDivider(
-                                Modifier.padding(start = 44.dp),
-                                color = RiverPilotPalette.colors.border,
-                            )
-                            GithubLink(
-                                pr.url,
-                                stringResource(R.string.pr_open_browser),
-                                asRow = true,
-                            )
-                            HorizontalDivider(
-                                Modifier.padding(start = 44.dp),
-                                color = RiverPilotPalette.colors.border,
-                            )
-                            CopyPrText(
-                                stringResource(R.string.pr_copy_link),
-                                pr.url,
-                                "pr-copy-link",
-                                asRow = true,
-                                copyText = copyText,
-                            )
+                            if (githubPullRequest(pr.url, pr.number)) {
+                                HorizontalDivider(
+                                    Modifier.padding(start = 44.dp),
+                                    color = RiverPilotPalette.colors.border,
+                                )
+                                GithubLink(pr.url) { open ->
+                                    PrActionRow(
+                                        ThreadGlyph.Browser,
+                                        stringResource(R.string.pr_open_browser),
+                                        onClick = open,
+                                    )
+                                }
+                                HorizontalDivider(
+                                    Modifier.padding(start = 44.dp),
+                                    color = RiverPilotPalette.colors.border,
+                                )
+                                CopyPrText(
+                                    stringResource(R.string.pr_copy_link),
+                                    pr.url,
+                                    "pr-copy-link",
+                                    asRow = true,
+                                    copyText = copyText,
+                                )
+                            }
                         }
                     }
                 }
@@ -416,6 +448,31 @@ private fun CheckRow(
     canReadLog: Boolean,
     readLog: () -> Unit,
 ) {
+    // Keep the group lazy even on PRs with hundreds of checks.
+    val top = if (index == 0) 16.dp else 0.dp
+    val bottom = if (last) 16.dp else 0.dp
+    val link = check.link?.takeIf { it.startsWith("https://github.com/") }
+    Column(
+        Modifier.clip(RoundedCornerShape(top, top, bottom, bottom))
+            .background(RiverPilotPalette.card)
+    ) {
+        if (index > 0) SettingsDivider(start = 40.dp)
+        if (link == null) CheckInfo(check, null)
+        else GithubLink(link) { open -> CheckInfo(check, open) }
+        if (check.result == Result.Failed) {
+            TextButton(
+                onClick = readLog,
+                enabled = canReadLog,
+                modifier = Modifier.padding(start = 28.dp).testTag("pr-check-$index"),
+            ) {
+                Text("View failed steps")
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckInfo(check: PullRequestCheck, open: (() -> Unit)?) {
     val result = check.result
     val failed = result == Result.Failed
     val tint =
@@ -425,54 +482,42 @@ private fun CheckRow(
             Result.Pending -> RiverPilotPalette.ink
             Result.Skipped -> RiverPilotPalette.muted
         }
-    // Keep the group lazy even on PRs with hundreds of checks.
-    val top = if (index == 0) 16.dp else 0.dp
-    val bottom = if (last) 16.dp else 0.dp
-    Column(
-        Modifier.background(RiverPilotPalette.card, RoundedCornerShape(top, top, bottom, bottom))
+    val row =
+        if (open != null)
+            Modifier.clickable(
+                role = Role.Button,
+                onClickLabel = stringResource(R.string.pr_open_browser),
+                onClick = open,
+            )
+        else Modifier.semantics(mergeDescendants = true) {}
+    Row(
+        row.fillMaxWidth()
+            .heightIn(min = RiverPilotMetrics.touchTarget)
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (index > 0) SettingsDivider()
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).semantics(
-                mergeDescendants = true
-            ) {},
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val icon = Modifier.size(20.dp)
-            when (result) {
-                Result.Failed -> Icon(Icons.Filled.Warning, null, icon, tint)
-                Result.Passed -> Icon(Icons.Filled.Check, null, icon, tint)
-                Result.Pending -> StateMark(ThreadMark.Running, icon, color = tint)
-                Result.Skipped -> StateMark(ThreadMark.Quiet, icon, color = tint)
-            }
-            Column {
-                Text(
-                    check.name?.takeIf { it.isNotBlank() } ?: "Check",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (failed) FontWeight.Bold else FontWeight.Normal,
-                )
-                Text(
-                    result.name + if (check.required == true) " · Required" else "",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (failed) tint else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        val icon = Modifier.size(18.dp)
+        when (result) {
+            Result.Failed -> Icon(Icons.Filled.Warning, null, icon, tint)
+            Result.Passed -> Icon(Icons.Filled.Check, null, icon, tint)
+            Result.Pending -> StateMark(ThreadMark.Running, icon, color = tint)
+            Result.Skipped -> StateMark(ThreadMark.Quiet, icon, color = tint)
         }
-        FlowRow(Modifier.padding(horizontal = 8.dp)) {
-            if (failed) {
-                TextButton(
-                    onClick = readLog,
-                    enabled = canReadLog,
-                    modifier = Modifier.testTag("pr-check-$index"),
-                ) {
-                    Text("View failed steps")
-                }
-            }
-            check.link
-                ?.takeIf { it.startsWith("https://github.com/") }
-                ?.let { GithubLink(it, "Open check") }
+        Column(Modifier.weight(1f)) {
+            Text(
+                check.name?.takeIf { it.isNotBlank() } ?: "Check",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (failed) FontWeight.Bold else FontWeight.Normal,
+            )
+            Text(
+                result.name + if (check.required == true) " · Required" else "",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (failed) tint else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
+        if (open != null)
+            Icon(ThreadGlyph.Next.image, null, Modifier.size(15.dp), tint = RiverPilotPalette.muted)
     }
 }
 
@@ -541,12 +586,10 @@ private fun CopyPrText(
 }
 
 @Composable
-private fun GithubLink(url: String, title: String, asRow: Boolean = false) {
+private fun GithubLink(url: String, content: @Composable (open: () -> Unit) -> Unit) {
     val handler = LocalUriHandler.current
     var failed by remember(url) { mutableStateOf(false) }
-    val action = { failed = runCatching { handler.openUri(url) }.isFailure }
-    if (asRow) PrActionRow(ThreadGlyph.Browser, title, onClick = action)
-    else TextButton(onClick = action) { Text(title) }
+    content { failed = runCatching { handler.openUri(url) }.isFailure }
     if (failed) SelectionContainer { Caption(url) }
 }
 
@@ -697,7 +740,9 @@ private fun CheckLogView(model: AppModel, target: PullRequestTarget, check: Pull
         Column(Modifier.verticalScroll(rememberScrollState())) {
             check.name?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
             Caption("No log available for this check.")
-            GithubLink(target.row.pr.url, "Open on GitHub")
+            GithubLink(target.row.pr.url) { open ->
+                TextButton(onClick = open) { Text("Open on GitHub") }
+            }
         }
     } else CheckLogContent(content, check.name)
 }

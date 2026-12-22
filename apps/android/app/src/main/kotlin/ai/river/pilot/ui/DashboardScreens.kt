@@ -39,12 +39,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,12 +49,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
@@ -67,7 +61,6 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -90,7 +83,7 @@ private fun LazyListScope.dashboardAvailability(
     retry: () -> Unit,
 ) {
     if (hosts.isEmpty()) item { Text(stringResource(R.string.inbox_no_hosts), style = MaterialTheme.typography.bodySmall) }
-    items(hosts.filter { it.id !in loaded || it.id in errors }, key = { "availability/${it.id}" }) { host ->
+    items(hosts.filter { connection != ConnectionState.Open || it.id !in loaded || it.id in errors }, key = { "availability/${it.id}" }) { host ->
         val failed = host.id in errors || host.error != null
         val note = when {
             host.snapshot != null && host.snapshot?.capabilities?.dashboard != true ->
@@ -116,27 +109,51 @@ internal fun AppModel.dashboardRows(): List<HostedPR> {
     return remember(hosts, snapshots, generations, errors) { dashboard.pullRequests(store) }
 }
 
+internal enum class PRListState { Ready, Loading, Failed, Offline, Availability }
+
+internal fun currentDashboards(hosts: List<HostState>, boards: Set<String>, generations: Map<String, Int>): Set<String> =
+    hosts.mapNotNullTo(mutableSetOf()) { host ->
+        host.id.takeIf { host.hasCurrentSnapshot && it in boards && generations[it] == host.syncGeneration }
+    }
+
+/** A cached empty list is not evidence that no PRs are open. */
+internal fun prListState(hosts: List<HostState>, current: Set<String>, errors: Set<String>, connection: ConnectionState): PRListState = when {
+    hosts.isEmpty() -> PRListState.Availability
+    connection == ConnectionState.Connecting -> PRListState.Loading
+    connection is ConnectionState.Offline || hosts.none { it.online } -> PRListState.Offline
+    hosts.any { it.snapshot != null && it.snapshot?.capabilities?.dashboard != true } -> PRListState.Availability
+    hosts.all { it.id in errors || it.error != null } -> PRListState.Failed
+    hosts.any { !it.online || it.id in errors || it.error != null } -> PRListState.Availability
+    hosts.any { it.id !in current } -> PRListState.Loading
+    else -> PRListState.Ready
+}
+
 @Composable
-fun PullRequestsScreen(model: AppModel, bottomClearance: Dp, owner: String?, onHeaderScrolled: (Boolean) -> Unit) {
-    val allHosts by model.store.hosts.collectAsStateWithLifecycle()
-    val hosts = allHosts.filter { owner == null || it.id == owner }
+fun PullRequestsScreen(model: AppModel, bottomClearance: Dp, owner: String?) {
+    val computers = rememberThreadComputers(model)
+    val hosts = computers.entries.filter { owner == null || it.id == owner }
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
-    val connection by model.store.connection.collectAsStateWithLifecycle()
-    val loaded = hosts.isNotEmpty() && hosts.all { it.id in boards && it.id !in errors }
+    val connection = computers.connection
+    val generations by model.dashboard.currentGenerations.collectAsStateWithLifecycle()
+    val current = currentDashboards(hosts, boards.keys, generations)
+    val state = prListState(hosts, current, errors.keys, connection)
 
     val rows = model.dashboardRows()
     val groups = remember(rows, owner) { rows.filter { owner == null || it.threadKey.host == owner }.groupBy { it.pr.stage } }
     val scope = rememberCoroutineScope()
+    fun retry() {
+        if (state == PRListState.Offline) model.reconnect(owner)
+        model.store.resync()
+        scope.launch { model.dashboard.refresh(model.store) }
+    }
     PullRequestsContent(
-        groups, dashboardActions(model), bottomClearance, onHeaderScrolled, loaded,
+        groups, dashboardActions(model, groups), bottomClearance, state,
         truncated = boards.any { (id, board) -> (owner == null || id == owner) && (board.totalPRs > board.prs.size || board.truncated) },
         onRefresh = { scope.launch { model.dashboard.refresh(model.store) } },
+        onRetry = ::retry,
     ) {
-        dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
-            model.store.resync()
-            scope.launch { model.dashboard.refresh(model.store) }
-        }
+        dashboardAvailability(hosts, current, errors.keys, connection, ::retry)
     }
 }
 
@@ -145,16 +162,27 @@ internal fun PullRequestsContent(
     groups: Map<PullRequestStage, List<HostedPR>>,
     actions: DashboardActions,
     bottomClearance: Dp,
-    onHeaderScrolled: (Boolean) -> Unit,
-    loaded: Boolean,
+    state: PRListState,
     truncated: Boolean,
     onRefresh: () -> Unit,
+    onRetry: () -> Unit = onRefresh,
     availability: LazyListScope.() -> Unit = {},
 ) {
+    val empty = groups.values.all { it.isEmpty() }
     Refreshable(onRefresh) {
-        LazyColumn(Modifier.fillMaxSize(), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
-            item { PullRequestSummary(groups.mapValues { it.value.size }, loaded) }
-            availability()
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = dashboardPadding(bottomClearance),
+            verticalArrangement = if (empty && state != PRListState.Availability) EmptyPageArrangement else Arrangement.Top) {
+            if (!empty) item { PullRequestSummary(groups.mapValues { it.value.size }) }
+            if (!empty || state == PRListState.Availability) availability()
+            else item {
+                when (state) {
+                    PRListState.Loading -> LoadingPage(stringResource(R.string.prs_loading), Modifier.testTag("prs-loading"))
+                    PRListState.Failed -> EmptyPage(EmptyArt.Retry, stringResource(R.string.prs_unavailable), Modifier.testTag("prs-error"), compact = true, retry = onRetry)
+                    PRListState.Offline -> EmptyPage(EmptyArt.Offline, stringResource(R.string.threads_offline), Modifier.testTag("prs-offline"), compact = true, retry = onRetry)
+                    PRListState.Ready -> if (!truncated) EmptyPage(EmptyArt.PullRequests, stringResource(R.string.prs_empty), Modifier.testTag("prs-empty"), stringResource(R.string.prs_empty_detail))
+                    PRListState.Availability -> Unit
+                }
+            }
             for (stage in PullRequestStage.entries) {
                 val rows = groups[stage].orEmpty()
                 if (rows.isNotEmpty()) {
@@ -165,7 +193,7 @@ internal fun PullRequestsContent(
                     item { Spacer(Modifier.height(30.dp)) }
                 }
             }
-            if (truncated) {
+            if (truncated && (!empty || state == PRListState.Ready)) {
                 item { Text(stringResource(R.string.search_recent_prs), style = MaterialTheme.typography.bodySmall) }
             }
         }
@@ -190,10 +218,10 @@ fun SearchScreen(
     cachedIndex: DashboardSearch? = null,
     onIndexReady: (DashboardSearch) -> Unit = {},
     owner: String? = null,
-    onHeaderScrolled: (Boolean) -> Unit,
+    query: String,
 ) {
     val computers = rememberThreadComputers(model)
-    val hosts = computers.hosts.filter { owner == null || it.id == owner }
+    val hosts = computers.entries.filter { owner == null || it.id == owner }
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
     val connection = computers.connection
@@ -216,15 +244,10 @@ fun SearchScreen(
         }
     }
     val failedDocuments = ready.filter { docs[it.id]?.error != null }
-    val loadingDocuments = ready.any { docs[it.id]?.loaded != true && docs[it.id]?.error == null }
-    val anyDashboardLoading =
-        hosts.any { host ->
-            connection == ConnectionState.Open &&
-                host.online &&
-                host.snapshot?.capabilities?.dashboard == true &&
-                host.id !in boards &&
-                host.id !in errors
-        }
+    val loadingDocuments = ready.any { documents[it.id]?.loaded != true && docs[it.id]?.error == null }
+    val generations by model.dashboard.currentGenerations.collectAsStateWithLifecycle()
+    val current = currentDashboards(hosts, boards.keys, generations)
+    val dashboardReady = prListState(hosts, current, errors.keys, connection) == PRListState.Ready
 
     val locale = LocalConfiguration.current.locales[0]
     val prs = model.dashboardRows()
@@ -251,7 +274,7 @@ fun SearchScreen(
         // Don't show a cached document from a forgotten computer while rebuilding the index.
         index = index?.takeIf { it.matchesScope(owner, documents) },
         hosts = hosts, history = history, now = now,
-        bottomClearance = bottomClearance, onHeaderScrolled = onHeaderScrolled,
+        bottomClearance = bottomClearance, query = query,
         actions = dashboardActions(model),
         openDocument = { segment, ref ->
             if (segment == DocSegment.Plans) model.openPlan(ref.host, ref.id, ref.owner)
@@ -261,13 +284,13 @@ fun SearchScreen(
             scope.launch { model.dashboard.refresh(model.store) }
             for (host in ready) scope.launch { model.docs.refresh(model.store, host.id) }
         },
-        anyDashboardLoading = anyDashboardLoading, loadingDocuments = loadingDocuments,
+        dashboardReady = dashboardReady, loadingDocuments = loadingDocuments,
         documentError = failedDocuments.isNotEmpty(),
         silentSince = computers.silentSince,
         liveHosts = computers.liveHosts,
         truncated = boards.any { (id, board) -> (owner == null || id == owner) && (board.moreHistory || board.truncated) },
     ) {
-        dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
+        dashboardAvailability(hosts, current, errors.keys, connection) {
             model.store.resync()
             scope.launch { model.dashboard.refresh(model.store) }
         }
@@ -287,13 +310,12 @@ internal fun SearchContent(
     history: List<HostedHistory>,
     now: Instant,
     bottomClearance: Dp,
-    onHeaderScrolled: (Boolean) -> Unit,
+    query: String,
     actions: DashboardActions,
     openDocument: (DocSegment, DocRef) -> Unit,
     onRefresh: () -> Unit,
-    initialQuery: String = "",
     zone: ZoneId = ZoneId.systemDefault(),
-    anyDashboardLoading: Boolean = false,
+    dashboardReady: Boolean = true,
     loadingDocuments: Boolean = false,
     documentError: Boolean = false,
     truncated: Boolean = false,
@@ -301,28 +323,20 @@ internal fun SearchContent(
     liveHosts: Set<String> = hosts.filter { it.hasCurrentSnapshot }.map { it.id }.toSet(),
     availability: LazyListScope.() -> Unit = {},
 ) {
-    var query by rememberSaveable { mutableStateOf(initialQuery) }
     val results = remember(index, query) { index?.matches(query) }
     val querying = query.isNotBlank()
     val locale = LocalConfiguration.current.locales[0]
     val dayFormat = remember(locale) { DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, "EEEEddMMM"), locale) }
     val days = remember(history, zone) { HostedHistory.byDay(history, zone) }
     val dismissOnScroll = rememberDismissKeyboardOnScroll()
+    val recent = rememberLazyListState()
+    // A new query starts at the first match. Returning from a result keeps the scroll position.
+    val matches = key(query) { rememberLazyListState() }
+    val empty = dashboardReady && !documentError && if (querying) results?.count == 0 else history.isEmpty() && !truncated
     Refreshable(onRefresh) {
-        LazyColumn(Modifier.fillMaxSize().nestedScroll(dismissOnScroll), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
-            item(key = "search-field") {
-                RiverPilotTextField(
-                    value = query, onValueChange = { query = it },
-                    placeholder = stringResource(if (hosts.none { it.snapshot?.capabilities?.documents == true }) R.string.search_detail else R.string.search_scope),
-                    fieldStyle = FieldStyle.Search, modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp).testTag("search-field"),
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                    trailingIcon = if (query.isEmpty()) null else {
-                        { IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.search_clear), modifier = Modifier.size(18.dp)) } }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                )
-            }
-            if (querying && results != null) item(key = "search-results") {
+        LazyColumn(Modifier.fillMaxSize().nestedScroll(dismissOnScroll), state = if (querying) matches else recent, contentPadding = dashboardPadding(bottomClearance),
+            verticalArrangement = if (empty) EmptyPageArrangement else Arrangement.Top) {
+            if (querying && results != null && results.count > 0) item(key = "search-results") {
                 LibraryHeading(
                     pluralStringResource(R.plurals.search_results, results.count, results.count),
                     Modifier.testTag("search-results"),
@@ -331,8 +345,9 @@ internal fun SearchContent(
             availability()
             if (querying) {
                 if (results != null) {
-                    if (results.count == 0 && !anyDashboardLoading && !documentError) item {
-                        Unavailable(stringResource(if (loadingDocuments) R.string.docs_loading else R.string.search_no_matches), Modifier.testTag("search-empty"))
+                    if (empty) item {
+                        if (loadingDocuments) LoadingPage(stringResource(R.string.docs_loading), Modifier.testTag("search-loading"))
+                        else EmptyPage(EmptyArt.Search, stringResource(R.string.search_no_matches), Modifier.testTag("search-empty"), stringResource(R.string.search_no_matches_detail), compact = true)
                     }
                     if (results.threads.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.tab_threads), stringResource(R.string.dashboard_count, results.threads.size)) }
@@ -367,8 +382,8 @@ internal fun SearchContent(
                     }
                 }
             } else {
-                if (history.isEmpty() && !anyDashboardLoading) item {
-                    Unavailable(stringResource(R.string.search_no_results), description = stringResource(R.string.search_no_results_detail))
+                if (empty) item {
+                    EmptyPage(EmptyArt.History, stringResource(R.string.search_no_results), Modifier.testTag("history-empty"), stringResource(R.string.search_no_results_detail))
                 }
                 val today = now.atZone(zone).toLocalDate()
                 for ((day, entries) in days) {

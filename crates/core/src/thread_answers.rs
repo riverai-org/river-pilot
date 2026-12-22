@@ -1710,6 +1710,7 @@ async fn read_from_legacy_peer(
                 thread_id: thread_id.to_owned(),
                 before: cursor,
                 allow_stale: false,
+                lean: false,
             })
             .await?;
         pages += 1;

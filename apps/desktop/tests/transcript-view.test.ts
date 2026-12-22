@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   collapseUpdates,
+  fromTurns,
   isUpdate,
   type CollapsedSpan,
   type TranscriptEntry,
@@ -101,6 +102,32 @@ describe('transcript spans', () => {
       active: false,
     });
     expect(rows[3]).toMatchObject({ events: 1, lastTool: 'read_thread', active: false });
+  });
+
+  it('keeps outgoing peer reply controls even without visible text', () => {
+    const toPeer = item({ kind: 'assistant', to: 'caller', text: '\u2063' });
+    expect(collapse([toPeer])).toEqual([toPeer]);
+    expect(fromTurns('thread', [toPeer], [])).toMatchObject([toPeer]);
+  });
+
+  it('drops only text-only invisible replies, not real content or structured actions', () => {
+    const before = item({ kind: 'tool' });
+    const blank = item({ kind: 'assistant', text: ' \u2063\u200b\u200d\ufe0f\n' });
+    const after = item({ kind: 'tool' });
+    const reply = item({ kind: 'assistant', text: '你好 👩‍💻' });
+    const file = item({
+      kind: 'assistant',
+      text: '',
+      attachments: [{ name: 'report.pdf', path: '/report.pdf', mediaType: 'application/pdf' }],
+    });
+    const action = item({
+      kind: 'assistant',
+      text: '',
+      needs: [{ kind: 'decision', title: 'Review', url: 'thread:thread' }],
+    });
+    const rows = collapse([before, blank, after, reply, file, action]);
+    expect(rows).toMatchObject([{ kind: 'collapsed', events: 2 }, reply, file, action]);
+    expect(flatten(rows)).toEqual([before, after, reply, file, action]);
   });
 
   it('counts one tool across a burst of hidden thoughts without losing timing or items', () => {

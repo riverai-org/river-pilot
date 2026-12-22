@@ -33,6 +33,8 @@ export interface CollapsedSpan {
 export interface TurnWork {
   kind: 'work';
   id: string;
+  /** First sequence of the source row, retained when the window flattens rows. */
+  rowSeq?: number;
   seq: number;
   through: number;
   events: number;
@@ -47,6 +49,19 @@ export interface TurnWork {
  * it, with every string cut at 1 KiB and no thread id, or a run of work.
  */
 export type TurnEntry = Omit<Item, 'threadId'> | TurnWork;
+
+/** Only skip a whole, text-only reply. A cut preview may omit the visible text. */
+export function isBlankReply(item: Omit<Item, 'threadId'>): boolean {
+  return (
+    item.kind === 'assistant' &&
+    !item.attachments?.length &&
+    !item.needs?.length &&
+    !item.answers &&
+    !item.to &&
+    !('textBytes' in item) &&
+    !/[^\p{White_Space}\p{Default_Ignorable_Code_Point}]/u.test(item.text)
+  );
+}
 
 /**
  * A thread's turns as its transcript shows them before its items load: each
@@ -68,12 +83,16 @@ export function fromTurns(
   let through = -Infinity;
   const rows: (Item | CollapsedSpan)[] = [];
   let span: CollapsedSpan | undefined;
+  let lastEventRow: number | undefined;
+  let skippedReply = false;
   for (const entry of turns) {
     through = Math.max(through, entry.kind === 'work' ? entry.through : (entry.seq ?? through));
     if (entry.kind === 'work') {
       // A row break every 64 items must not give hidden reasoning its own
-      // header. Keep separate previews for rows with work to open.
-      if (!span || (span.events > 0 && entry.events > 0)) {
+      // header. Keep separate previews for real page breaks, but join work
+      // split only by an invisible reply, just as the loaded transcript does.
+      const joinAcrossReply = skippedReply && lastEventRow === entry.rowSeq;
+      if (!span || (!joinAcrossReply && span.events > 0 && entry.events > 0)) {
         span = newSpan(entry.id);
         span.seqs = { seq: entry.seq, through: entry.through };
         rows.push(span);
@@ -82,15 +101,23 @@ export function fromTurns(
       span.active ||= entry.unfinished > 0;
       span.lastTool = entry.lastTool ?? span.lastTool;
       includeTime(span, entry.startAt, entry.endAt);
+      if (entry.events > 0) lastEventRow = entry.rowSeq;
+      skippedReply = false;
+      continue;
+    }
+    const copy = copies.get(entry.id);
+    if (isBlankReply(copy ?? entry)) {
+      skippedReply = true;
       continue;
     }
     span = undefined;
-    if (copies.has(entry.id)) rows.push(copies.get(entry.id)!);
+    if (copy) rows.push(copy);
     else if (entry.state === 'complete' || entry.state === 'resolved')
       rows.push({ ...entry, message: withText(entry), threadId });
   }
   for (const item of held) {
     if (listed.has(item.id) || item.kind === 'tool' || (item.seq ?? Infinity) <= through) continue;
+    if (isBlankReply(item)) continue;
     if (item.kind === 'reasoning') {
       if (!span) {
         span = newSpan(item.id);
@@ -195,6 +222,133 @@ function includeItem(span: CollapsedSpan, item: Item) {
     span.lastTool = item.tool.name;
     span.lastCall = item;
   }
+}
+
+interface CollapseCheckpoint {
+  rowCount: number;
+  openSpanRow: number;
+  openSpanStartEntry: number;
+  lastSpanRow: number;
+  unfinished: boolean;
+}
+
+const INITIAL_COLLAPSE_CHECKPOINT: CollapseCheckpoint = {
+  rowCount: 0,
+  openSpanRow: -1,
+  openSpanStartEntry: -1,
+  lastSpanRow: -1,
+  unfinished: false,
+};
+
+/**
+ * Incremental version of `collapseUpdates` that reuses settled prefix rows
+ * (both items and `CollapsedSpan` objects) by reference identity when only
+ * the tail of `entries` changes, avoiding O(N) recomputation per streamed token.
+ */
+export function createUpdateCollapser() {
+  let prevEntries: readonly TranscriptEntry[] = [];
+  let prevBusy = false;
+  let prevRows: (Item | CollapsedSpan)[] = [];
+  let prevCheckpoints: CollapseCheckpoint[] = [INITIAL_COLLAPSE_CHECKPOINT];
+
+  return (entries: TranscriptEntry[], busy: boolean): (Item | CollapsedSpan)[] => {
+    if (entries === prevEntries && busy === prevBusy) {
+      return prevRows;
+    }
+
+    let common = 0;
+    const minLen = Math.min(prevEntries.length, entries.length);
+    while (common < minLen && prevEntries[common] === entries[common]) common++;
+
+    if (common === entries.length && common === prevEntries.length && busy === prevBusy) {
+      return prevRows;
+    }
+
+    const atCommon = prevCheckpoints[common] ?? INITIAL_COLLAPSE_CHECKPOINT;
+    const nextEntry = entries[common];
+    const closesOpenSpan =
+      nextEntry !== undefined &&
+      nextEntry.kind !== 'work' &&
+      nextEntry.kind !== 'peers' &&
+      isUpdate(nextEntry);
+    // Reuse an open span at `common` only if the previous run did NOT append
+    // `prevEntries[common]` into that same span (e.g., a running `create_plan`
+    // or `create_brief` transitioning into a completed document card).
+    const spanEndedAtCommon = prevCheckpoints[common + 1]?.openSpanRow !== atCommon.openSpanRow;
+    const resumeEntry =
+      atCommon.openSpanRow !== -1 && !(closesOpenSpan && spanEndedAtCommon)
+        ? atCommon.openSpanStartEntry
+        : common;
+    const start = prevCheckpoints[resumeEntry] ?? INITIAL_COLLAPSE_CHECKPOINT;
+
+    const result: (Item | CollapsedSpan)[] =
+      start.rowCount > 0 ? prevRows.slice(0, start.rowCount) : [];
+    const checkpoints: CollapseCheckpoint[] = prevCheckpoints.slice(0, resumeEntry + 1);
+
+    let span: CollapsedSpan | undefined;
+    let openSpanRow = -1;
+    let openSpanStartEntry = -1;
+    let lastSpanRow = start.lastSpanRow;
+    let unfinished = start.unfinished;
+
+    const setSpanActive = (rowIdx: number, active: boolean) => {
+      const target = result[rowIdx] as CollapsedSpan;
+      if (target.active !== active) {
+        result[rowIdx] = { ...target, active };
+      }
+    };
+
+    const finishTurn = (active: boolean) => {
+      if (lastSpanRow !== -1) {
+        setSpanActive(lastSpanRow, unfinished || (active && openSpanRow === lastSpanRow));
+      }
+      span = undefined;
+      openSpanRow = -1;
+      openSpanStartEntry = -1;
+      lastSpanRow = -1;
+      unfinished = false;
+    };
+
+    for (let i = resumeEntry; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.kind === 'user' && messageOf(entry).type !== 'notice') finishTurn(false);
+      if (entry.kind !== 'work' && entry.kind !== 'peers' && isUpdate(entry)) {
+        span = undefined;
+        openSpanRow = -1;
+        openSpanStartEntry = -1;
+        result.push(entry);
+      } else {
+        const items = entry.kind === 'work' || entry.kind === 'peers' ? entry.items : [entry];
+        if (!span) {
+          if (lastSpanRow !== -1) setSpanActive(lastSpanRow, false);
+          span = newSpan(entry.id);
+          openSpanRow = result.length;
+          openSpanStartEntry = i;
+          lastSpanRow = openSpanRow;
+          result.push(span);
+        }
+        span.entries.push(entry);
+        for (const item of items) {
+          if (item.state === 'running' || item.state === 'pending') unfinished = true;
+          includeItem(span, item);
+        }
+      }
+      checkpoints.push({
+        rowCount: result.length,
+        openSpanRow,
+        openSpanStartEntry,
+        lastSpanRow,
+        unfinished,
+      });
+    }
+    finishTurn(busy);
+
+    prevEntries = entries;
+    prevBusy = busy;
+    prevRows = result;
+    prevCheckpoints = checkpoints;
+    return result;
+  };
 }
 
 /**

@@ -22,7 +22,7 @@ private fun Docs2Preview(@PreviewParameter(Docs2States::class) id: String) {
 
 internal class Docs3States : SceneParameters(Group.Docs, 14)
 
-@Preview(group = "Docs & briefs", name = "15–16", widthDp = 402, heightDp = 874)
+@Preview(group = "Docs & briefs", name = "15–20", widthDp = 402, heightDp = 874)
 @Composable
 private fun Docs3Preview(@PreviewParameter(Docs3States::class) id: String) {
     PreviewScene(id)

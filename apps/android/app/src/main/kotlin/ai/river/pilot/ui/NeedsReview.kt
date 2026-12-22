@@ -39,7 +39,6 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -111,46 +110,30 @@ internal fun InboxHeader(reviewing: Boolean, onBack: () -> Unit, onClose: () -> 
 
 @Composable
 internal fun InboxClear(filter: NeedFilter) {
-    val detail =
+    val (art, title) =
         when (filter) {
-            NeedFilter.All -> R.string.inbox_empty_detail
-            NeedFilter.Questions -> R.string.review_empty_questions
-            NeedFilter.Approvals -> R.string.review_empty_approvals
-            NeedFilter.PullRequests -> R.string.review_empty_prs
-            NeedFilter.Actions -> R.string.review_empty_actions
+            NeedFilter.All -> EmptyArt.Clear to R.string.inbox_empty
+            NeedFilter.Questions -> EmptyArt.Question to R.string.review_empty_questions
+            NeedFilter.Approvals -> EmptyArt.Clear to R.string.review_empty_approvals
+            NeedFilter.PullRequests -> EmptyArt.PullRequests to R.string.review_empty_prs
+            NeedFilter.Actions -> EmptyArt.Plans to R.string.review_empty_actions
         }
-    Column(
-        Modifier.fillMaxWidth()
-            .padding(top = 80.dp)
-            .padding(horizontal = 24.dp)
-            .testTag(if (filter == NeedFilter.All) "inbox-empty" else "needs-filter-empty")
-            .semantics(mergeDescendants = true) {},
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(
-            Icons.Outlined.CheckCircle,
-            null,
-            Modifier.size(40.dp),
-            tint = RiverPilotPalette.success,
-        )
-        Text(
-            stringResource(R.string.inbox_empty),
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            stringResource(detail),
-            style = MaterialTheme.typography.bodyLarge,
-            color = RiverPilotPalette.muted,
-            textAlign = TextAlign.Center,
-        )
-    }
+    val all = filter == NeedFilter.All
+    EmptyPage(
+        art,
+        stringResource(title),
+        Modifier.testTag(if (all) "inbox-empty" else "needs-filter-empty").semantics(
+            mergeDescendants = true
+        ) {},
+        detail = if (all) stringResource(R.string.inbox_empty_detail) else "",
+        compact = !all,
+    )
 }
 
 @Composable
 internal fun InboxList(
     onRefresh: () -> Unit,
+    refreshing: Boolean,
     inbox: NeedsInbox,
     selected: NeedFilter,
     chipScroll: ScrollState,
@@ -158,8 +141,9 @@ internal fun InboxList(
     content: @Composable () -> Unit,
 ) {
     Column(Modifier.fillMaxSize()) {
-        InboxFilters(inbox, selected, chipScroll, onFilter)
-        Refreshable(onRefresh = onRefresh, content = content)
+        if (!inbox.isEmpty || selected != NeedFilter.All)
+            InboxFilters(inbox, selected, chipScroll, onFilter)
+        Refreshable(onRefresh = onRefresh, isRefreshing = refreshing, content = content)
     }
 }
 
@@ -225,7 +209,7 @@ private fun InboxFilters(
 }
 
 @Composable
-private fun RequestMeta(row: InboxNeed, current: Boolean, offline: Boolean) {
+private fun RequestMeta(row: InboxNeed, offline: Boolean, connecting: Boolean = false) {
     val priority = row.priority
     val label = stringResource(R.string.review_priority, priority.name)
     val urgent = priority == NeedPriority.P0
@@ -265,7 +249,7 @@ private fun RequestMeta(row: InboxNeed, current: Boolean, offline: Boolean) {
                     else R.string.needs_kind_decision
             }
         Caption(stringResource(kind), Modifier.weight(1f))
-        if (!current) {
+        if (offline || connecting) {
             Text(
                 stringResource(
                     if (offline) R.string.connection_offline else R.string.connection_connecting
@@ -496,7 +480,6 @@ internal fun InboxRow(
     connected: Boolean,
     onOpen: (ThreadKey) -> Unit,
     row: InboxNeed,
-    current: Boolean,
     onReview: () -> Unit,
     onPeek: () -> Unit,
 ) {
@@ -525,7 +508,7 @@ internal fun InboxRow(
                 .padding(start = 14.dp, end = 14.dp, top = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            RequestMeta(row, current, !connected || host?.online != true)
+            RequestMeta(row, offline = !connected || host?.online != true)
             Text(
                 title.take(512),
                 style = MaterialTheme.typography.titleMedium,
@@ -606,7 +589,7 @@ internal fun RequestReview(
                 .padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            RequestMeta(row, current, !connected || host?.online != true)
+            RequestMeta(row, offline = !connected || host?.online != true, connecting = !current)
             RequestSource(host, row, onOpen)
             if (row.item?.kind == ItemKind.Question && host != null) {
                 Caption(stringResource(R.string.approval_on_computer, host.name))

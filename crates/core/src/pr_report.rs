@@ -634,16 +634,19 @@ impl Store {
         if !self.owns(&thread) {
             return Ok(PrContext::Unknown);
         }
-        Ok(PrContext::Known(
-            rows(
-                &self.conn,
-                "SELECT body FROM prs WHERE thread_id=?1 OR json_extract(body,'$.via')=?1 ORDER BY rowid DESC",
-                [id],
-            )?
-            .iter()
-            .filter_map(|pr| pr["url"].as_str().map(str::to_owned))
-            .collect(),
-        ))
+        let mut stmt = self.conn.prepare(
+            "SELECT CASE WHEN json_type(body,'$.url')='text' THEN json_extract(body,'$.url') END \
+             FROM prs \
+             WHERE thread_id=?1 OR (json_extract(body,'$.via')=?1 AND json_extract(body,'$.via') IS NOT NULL) \
+             ORDER BY rowid DESC",
+        )?;
+        let urls = stmt
+            .query_map([id], |row| row.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(PrContext::Known(urls))
     }
 
     /// The owners of `sender`'s repositories whose GitHub list River Pilot

@@ -14,8 +14,16 @@ private fun Inbox1Preview(@PreviewParameter(Inbox1States::class) id: String) {
 
 internal class Inbox2States : SceneParameters(Group.Inbox, 7)
 
-@Preview(group = "Needs you", name = "8–12", widthDp = 402, heightDp = 874)
+@Preview(group = "Needs you", name = "8–14", widthDp = 402, heightDp = 874)
 @Composable
 private fun Inbox2Preview(@PreviewParameter(Inbox2States::class) id: String) {
+    PreviewScene(id)
+}
+
+internal class Inbox3States : SceneParameters(Group.Inbox, 14)
+
+@Preview(group = "Needs you", name = "15–17", widthDp = 402, heightDp = 874)
+@Composable
+private fun Inbox3Preview(@PreviewParameter(Inbox3States::class) id: String) {
     PreviewScene(id)
 }

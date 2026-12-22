@@ -593,7 +593,9 @@ class ThreadStore(
     val approvals = ApprovalSubmissions(this, scope)
 
     private val needsFlow = MutableStateFlow<Map<String, NeedsList>>(emptyMap())
-    private val needsLoading = HashSet<String>()
+    private val needsReads = HashMap<String, Sync>()
+    private val needsLoadingFlow = MutableStateFlow<Set<String>>(emptySet())
+    val needsLoading: StateFlow<Set<String>> = needsLoadingFlow
     private val needsStale = HashSet<String>()
     private val needsCurrentFlow = MutableStateFlow<Set<String>>(emptySet())
 
@@ -663,7 +665,10 @@ class ThreadStore(
     private val unsettled = HashSet<String>()
     private var pump: Job? = null
     private val storage = storageDirectory?.let { PhoneStorage(it, relay.url) }
-    val threadStarts = ThreadStarts(storage, scope, io, ::readySync, ::startThread)
+    var usage: UsageSink? = null
+    val threadStarts = ThreadStarts(storage, scope, io, ::readySync, ::startThread) { queued ->
+        usage?.track(UsageEvent.ThreadStarted(queued))
+    }
     private val changedSidebars = mutableMapOf<String, HostState>()
     private val changedConversations = mutableMapOf<ThreadKey, TranscriptState?>()
     private var cacheWriter: Job? = null
@@ -794,11 +799,12 @@ class ThreadStore(
             syncs.remove(id)
             hubCopies.remove(id)?.job?.cancel()
             unsettled.remove(id)
-            needsLoading.remove(id)
+            needsReads.remove(id)
             needsStale.remove(id)
             changedSidebars.remove(id)
             confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected(id)
         }
+        needsLoadingFlow.value -= ids
         needsCurrentFlow.value -= ids
         needsFlow.value = needsFlow.value.filterKeys { it !in ids }
         hostsFlow.value = hostsFlow.value.filterNot { it.id in ids }
@@ -1714,6 +1720,7 @@ class ThreadStore(
             call(host, "act", buildJsonObject { put("action", action.json) })
             if (action is Action.MoveWarp) moveSavedWarp(host, action)
             if (action is Action.SetPlacement) placementUndo.supersede(ThreadKey(host, action.threadId))
+            usage?.let { sink -> action.usageEvent()?.let(sink::track) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -1769,29 +1776,18 @@ class ThreadStore(
         answers: Map<String, Answer>,
     ) {
         if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
-        if (host(host)?.questionBatches == true) {
-            call(
-                host,
-                "answer_question",
-                buildJsonObject {
-                    put("threadId", threadId)
-                    put("id", id)
-                    put("answers", answers.toJson())
-                },
-            )
-            return
-        }
-        val answer = answers[id]
-        if (answers.size != 1 || answer == null) throw StoreError.BatchesUnsupported()
-        call(
-            host,
-            "answer_question",
-            buildJsonObject {
-                put("threadId", threadId)
-                put("id", id)
+        val batch = host(host)?.questionBatches == true
+        call(host, "answer_question", buildJsonObject {
+            put("threadId", threadId)
+            put("id", id)
+            if (batch) put("answers", answers.toJson())
+            else {
+                val answer = answers[id]
+                if (answers.size != 1 || answer == null) throw StoreError.BatchesUnsupported()
                 put("answer", answer.toJson())
-            },
-        )
+            }
+        })
+        usage?.track(UsageEvent.QuestionAnswered)
     }
 
     /** Resolves a question batch without sending the agent anything. */
@@ -1844,10 +1840,16 @@ class ThreadStore(
             )
         val current = pendingFlow.value[key].orEmpty()
         val existing = current.firstOrNull { it.id == request }
+        fun received(receipt: SendReceipt): Boolean {
+            if (existing == null && receipt != SendReceipt.StorageUnavailable) {
+                usage?.track(UsageEvent.MessageSent(attachments.size, delivery == Delivery.QueueAfterTurn))
+            }
+            return onReceipt(receipt)
+        }
         if (existing == null && joinsNow(key, delivery, current)) {
             val steer = PendingSend(item, delivery = Delivery.Steer)
             setPending(key, current + steer)
-            onReceipt(SendReceipt.OnlineOnly)
+            received(SendReceipt.OnlineOnly)
             return sendOnline(key, steer)
         }
         // Do not bypass an earlier command with an online-only send after a host downgrade.
@@ -1862,7 +1864,7 @@ class ThreadStore(
                         transcript(key).takeUnless { it.hubCopy }?.items.orEmpty().any { it.kind == ItemKind.User && it.id == request } -> SendReceipt.ConfirmedByHost
                     else -> SendReceipt.StorageUnavailable
                 }
-                if (onReceipt(receipt) && receipt == SendReceipt.StorageUnavailable && existing == null) {
+                if (received(receipt) && receipt == SendReceipt.StorageUnavailable && existing == null) {
                     // The editor owns the original. Drop just its uncommitted row so Retry has one owner.
                     setPending(key, pendingFlow.value[key].orEmpty().filterNot { it.commandId == queued.commandId }, persist = false)
                 }
@@ -1873,7 +1875,7 @@ class ThreadStore(
             setPending(key, current + send)
             sendOnline(key, send)
         } else scope.launch {}
-        onReceipt(SendReceipt.OnlineOnly)
+        received(SendReceipt.OnlineOnly)
         return job
     }
 
@@ -2306,10 +2308,11 @@ class ThreadStore(
             needsStale.remove(id)
             return
         }
-        if (!needsLoading.add(id)) {
+        if (needsReads.putIfAbsent(id, sync) != null) {
             needsStale.add(id)
             return
         }
+        needsLoadingFlow.value += id
         scope.launch {
             try {
                 val result = relay.call(id, "needs")
@@ -2326,8 +2329,11 @@ class ThreadStore(
                 // The list read before stays; the next snapshot or change reads it again.
                 if (syncs[id] === sync) error.value = "Could not read what needs you on ${host(id)?.name ?: id}: ${failure.message}"
             } finally {
-                needsLoading.remove(id)
-                if (needsStale.remove(id)) loadNeeds(id)
+                // A forgotten host may already have been paired again with the same id.
+                if (needsReads.remove(id, sync)) {
+                    needsLoadingFlow.value -= id
+                    if (needsStale.remove(id)) loadNeeds(id)
+                }
             }
         }
     }

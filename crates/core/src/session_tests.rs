@@ -278,6 +278,7 @@ fn calls_the_user_waits_on_travel_on_control_and_large_replies_on_data() {
             thread_id: "t".into(),
             before: None,
             allow_stale: false,
+            lean: false,
         },
         Request::ReadDocument {
             host: None,
@@ -547,6 +548,7 @@ async fn a_thread_created_on_a_peer_reads_its_transcript_while_a_catch_up_holds_
                 thread_id: id.into(),
                 before: None,
                 allow_stale: false,
+                lean: false,
             },
         ),
     )
@@ -568,6 +570,7 @@ async fn a_thread_created_on_a_peer_reads_its_transcript_while_a_catch_up_holds_
             thread_id: id.into(),
             before: None,
             allow_stale: false,
+            lean: false,
         },
     )
     .await?;
@@ -5475,6 +5478,189 @@ async fn peer_search_threads_is_scoped_to_owned_threads_and_hides_hosts() -> Res
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn search_threads_does_not_block_on_archive_lock_or_concurrent_slow_search() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core_with(root.path(), Arc::new(Recorded::default()))?;
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        store.create(
+            &thread_id,
+            "Searchable",
+            crate::model::Workspace {
+                cwd: "/tmp".into(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        store.event(&json!({
+            "kind": "item",
+            "threadId": thread_id,
+            "item": {
+                "id": "m-slow",
+                "threadId": thread_id,
+                "kind": "user",
+                "text": "alpha_slow_query_token message",
+                "state": "complete",
+            }
+        }))?;
+        store.event(&json!({
+            "kind": "item",
+            "threadId": thread_id,
+            "item": {
+                "id": "m-fast",
+                "threadId": thread_id,
+                "kind": "user",
+                "text": "beta_fast_query_token message",
+                "state": "complete",
+            }
+        }))?;
+    }
+
+    // 1. Holding `state.archive.lock()` (e.g. during edit_activity/backfills)
+    //    must not block `search_threads`.
+    let (archive_locked_tx, archive_locked_rx) = std::sync::mpsc::channel();
+    let (archive_release_tx, archive_release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let core = core.clone();
+        move || {
+            let _archive = core.state.archive.lock();
+            archive_locked_tx.send(()).unwrap();
+            let _ = archive_release_rx.recv();
+        }
+    });
+    archive_locked_rx.recv()?;
+    let fast_while_archive_held = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "search_threads".into(),
+                params: json!({"query": "beta_fast_query_token"}),
+            },
+        ),
+    )
+    .await
+    .context("search_threads must not wait on state.archive")??;
+    let groups = fast_while_archive_held["groups"]
+        .as_array()
+        .context("groups array")?;
+    assert_eq!(groups.len(), 1, "{fast_while_archive_held}");
+    assert_eq!(groups[0]["threadId"], thread_id);
+    archive_release_tx.send(()).ok();
+    holder.join().expect("archive holder thread");
+
+    // 2. A slow in-flight `search_threads` must neither block `state.archive`
+    //    nor serialize a subsequent `search_threads` behind it.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let _hook = crate::session::set_test_search_hook(
+        &core.state.host,
+        "alpha_slow_query_token",
+        Box::new(move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }),
+    );
+    let slow_task = tokio::spawn({
+        let core = core.clone();
+        async move {
+            handle(
+                &core,
+                Actor::User,
+                Request::Backend {
+                    method: "search_threads".into(),
+                    params: json!({"query": "alpha_slow_query_token"}),
+                },
+            )
+            .await
+        }
+    });
+    entered_rx.recv()?;
+
+    // Acquiring `state.archive` while the slow search is in flight succeeds immediately.
+    let _archive = core.state.archive.lock();
+    drop(_archive);
+
+    // A concurrent fast search completes immediately while the slow search is still paused.
+    let fast_concurrent = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "search_threads".into(),
+                params: json!({"query": "beta_fast_query_token"}),
+            },
+        ),
+    )
+    .await
+    .context("concurrent search_threads must not block behind a slow search")??;
+    assert_eq!(
+        fast_concurrent["groups"][0]["threadId"], thread_id,
+        "{fast_concurrent}"
+    );
+
+    release_tx.send(()).ok();
+    let slow_res = slow_task.await??;
+    assert_eq!(slow_res["groups"][0]["threadId"], thread_id, "{slow_res}");
+
+    // 3. Aborting the outer request future (e.g. on data-link disconnect) must
+    //    NOT release the semaphore permit while the blocking search worker is
+    //    still running.
+    let (cancel_entered_tx, cancel_entered_rx) = std::sync::mpsc::channel();
+    let (cancel_release_tx, cancel_release_rx) = std::sync::mpsc::channel::<()>();
+    let _cancel_hook = crate::session::set_test_search_hook(
+        &core.state.host,
+        "alpha_slow_query_token",
+        Box::new(move || {
+            cancel_entered_tx.send(()).unwrap();
+            let _ = cancel_release_rx.recv();
+        }),
+    );
+    let aborted_task = tokio::spawn({
+        let core = core.clone();
+        async move {
+            handle(
+                &core,
+                Actor::User,
+                Request::Backend {
+                    method: "search_threads".into(),
+                    params: json!({"query": "alpha_slow_query_token"}),
+                },
+            )
+            .await
+        }
+    });
+    cancel_entered_rx.recv()?;
+    aborted_task.abort();
+    let _ = aborted_task.await;
+    assert_eq!(
+        crate::session::search_available_permits(&core),
+        crate::session::MAX_CONCURRENT_SEARCHES - 1,
+        "aborted request must keep its permit occupied until the blocking search finishes"
+    );
+    cancel_release_tx.send(()).ok();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while crate::session::search_available_permits(&core) != crate::session::MAX_CONCURRENT_SEARCHES
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "permit was not released after blocking search finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn confined_watch_rejects_symlink_swap_on_watched_document() -> Result<()> {
@@ -6996,6 +7182,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                     thread_id: private_id.clone(),
                     before: None,
                     allow_stale: false,
+                    lean: false,
                 },
                 None,
                 policy.clone(),
@@ -7614,6 +7801,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                 thread_id: race_tid2.clone(),
                 before: None,
                 allow_stale: false,
+                lean: false,
             },
             None,
             oss_peer.clone(),
@@ -7681,6 +7869,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                 thread_id: race_tid3.clone(),
                 before: None,
                 allow_stale: false,
+                lean: false,
             },
             None,
             oss_peer.clone(),
@@ -7703,6 +7892,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                 thread_id: race_tid3.clone(),
                 before: None,
                 allow_stale: false,
+                lean: false,
             },
             None,
             oss_peer.clone(),
@@ -8441,6 +8631,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             thread_id: relay_tid.clone(),
             before: None,
             allow_stale: false,
+            lean: false,
         },
         None,
         oss_peer.clone(),
@@ -13973,6 +14164,7 @@ async fn privacy_race_test_hooks_are_scoped_to_their_host_and_thread() -> Result
                     thread_id: target_tid.clone(),
                     before: None,
                     allow_stale: false,
+                    lean: false,
                 },
                 None,
                 oss_peer.clone(),
@@ -14006,6 +14198,7 @@ async fn privacy_race_test_hooks_are_scoped_to_their_host_and_thread() -> Result
                 thread_id: pre_tid.clone(),
                 before: None,
                 allow_stale: false,
+                lean: false,
             },
             None,
             oss_peer.clone(),
@@ -14250,5 +14443,111 @@ async fn host_scoped_test_modules_do_not_leak_flags_across_cores() -> Result<()>
         "dropping HostModuleGuard must unregister the host-scoped test module"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn transcript_page_lean_compat_and_tool_output_backend_route() -> Result<()> {
+    let (_root, core) = self::core()?;
+    let ws_dir = tempfile::tempdir()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let output = "line\n".repeat(500);
+    {
+        let mut store = core.state.store.lock();
+        store.create(
+            &id,
+            "Lean Transcript",
+            crate::model::Workspace {
+                cwd: ws_dir.path().display().to_string(),
+                repository: None,
+                remote: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+            },
+        )?;
+        store.event(&json!({"threadId": id, "kind": "item", "item": {
+            "id": "call-1",
+            "threadId": id,
+            "kind": "tool",
+            "state": "complete",
+            "text": format!("bash {{\"command\":\"pwd\"}}\n{output}"),
+            "tool": {"name": "bash", "arguments": {"command": "pwd"}, "output": output, "exitCode": 0}
+        }}))?;
+    }
+
+    // Legacy wire JSON without `lean` deserializes with `lean: false` and serves full output.
+    let legacy: Request = serde_json::from_value(json!({
+        "request": "transcript_page",
+        "threadId": id,
+        "before": null
+    }))?;
+    assert!(
+        !serde_json::to_string(&legacy)?.contains("\"lean\""),
+        "lean: false must be omitted on the wire for older daemons"
+    );
+    let full = handle(&core, Actor::User, legacy).await?;
+    assert_eq!(full["items"][0]["tool"]["output"], output);
+    assert!(full["items"][0]["tool"]["outputBytes"].is_null());
+
+    // Opt-in `lean: true` omits `tool.output` and carries `outputBytes`.
+    let lean_req = Request::TranscriptPage {
+        thread_id: id.clone(),
+        before: None,
+        allow_stale: false,
+        lean: true,
+    };
+    assert!(serde_json::to_string(&lean_req)?.contains("\"lean\":true"));
+    let lean = handle(&core, Actor::User, lean_req).await?;
+    assert!(lean["items"][0]["tool"]["output"].is_null());
+    assert_eq!(lean["items"][0]["tool"]["outputBytes"], json!(output.len()));
+    assert_eq!(lean["items"][0]["text"], "");
+
+    // Lazy single-item `tool_output` route returns the full stored output.
+    let fetched = handle(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "tool_output".into(),
+            params: json!({"threadId": id, "itemId": "call-1"}),
+        },
+    )
+    .await?;
+    assert_eq!(fetched["output"], output);
+
+    // Authorized peer can read `tool_output`, while a peer lacking the thread's flags is refused.
+    let peer_ok = handle(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Backend {
+            method: "tool_output".into(),
+            params: json!({"threadId": id, "itemId": "call-1"}),
+        },
+    )
+    .await?;
+    assert_eq!(peer_ok["output"], output);
+
+    core.state.store.lock().set_flag(&id, "private", true)?;
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let denied = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Backend {
+            method: "tool_output".into(),
+            params: json!({"threadId": id, "itemId": "call-1"}),
+        },
+        None,
+        oss_peer,
+    )
+    .await;
+    assert!(
+        denied.is_err(),
+        "private thread tool_output must be denied to peers without flag"
+    );
     Ok(())
 }

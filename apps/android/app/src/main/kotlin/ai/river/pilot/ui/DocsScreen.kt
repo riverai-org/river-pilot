@@ -22,13 +22,13 @@ import ai.river.pilot.kit.ListedDoc
 import ai.river.pilot.kit.PlanBuild
 import ai.river.pilot.kit.PlanDetail
 import ai.river.pilot.kit.PlanSummary
+import ai.river.pilot.kit.PlanTask
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.listedDocs
 import ai.river.pilot.kit.ownerHostName
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.indication
@@ -40,24 +40,19 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -66,10 +61,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -77,10 +70,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -97,14 +88,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.dropShadow
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -128,7 +114,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -148,7 +133,6 @@ fun DocsScreen(
     preloadedBriefs: List<BriefSummary>? = null,
     preloadedPreviews: Map<String, DocPreview> = emptyMap(),
     segmentState: MutableState<DocSegment> = rememberSaveable { mutableStateOf(DocSegment.Plans) },
-    onHeaderScrolled: (Boolean) -> Unit = {},
 ) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
@@ -187,7 +171,6 @@ fun DocsScreen(
         docsByHost = docsByHost,
         marks = marks,
         segmentState = segmentState,
-        onHeaderScrolled = onHeaderScrolled,
         preloadedPlans = preloadedPlans,
         preloadedBriefs = preloadedBriefs,
         preloadedPreviews = preloadedPreviews,
@@ -213,7 +196,6 @@ internal fun DocsContent(
     docsByHost: Map<String, HostDocsState>,
     marks: BriefMarks,
     segmentState: MutableState<DocSegment>,
-    onHeaderScrolled: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onRetry: (String) -> Unit,
     toggleRead: (ListedDoc) -> Unit,
@@ -239,8 +221,6 @@ internal fun DocsContent(
     val supported = loaded || sources.any { it.snapshot?.capabilities?.documents == true }
     val waiting = sources.any { it.snapshot == null } || (hostId != null && sources.isEmpty())
     val failed = ready.filter { docsByHost[it.id]?.error != null }
-    val large = LocalDensity.current.fontScale >= 1.5f
-    val gridState = rememberRootGridState(onHeaderScrolled)
     // Preview arrivals do not invalidate the merged and sorted list.
     val rows =
         ids.map {
@@ -273,10 +253,8 @@ internal fun DocsContent(
     fun name(id: String): String = known.ownerHostName(id, pairedName = pairedName(id)) ?: fallback
 
     Refreshable(onRefresh) {
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = if (large) 300.dp else 150.dp),
+        LazyColumn(
             modifier = Modifier.fillMaxSize().testTag("docs-grid"),
-            state = gridState,
             contentPadding =
                 PaddingValues(
                     start = RiverPilotMetrics.pageMargin,
@@ -284,10 +262,11 @@ internal fun DocsContent(
                     end = RiverPilotMetrics.pageMargin,
                     bottom = bottomClearance,
                 ),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalArrangement = Arrangement.spacedBy(22.dp),
+            verticalArrangement =
+                if (cards.isEmpty() && failed.isEmpty()) EmptyPageArrangement
+                else Arrangement.spacedBy(12.dp),
         ) {
-            item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "header") {
                 Column(Modifier.fillMaxWidth()) {
                     if (supported) {
                         DocsSegmentSwitch(segment = segment, onChange = { segment = it })
@@ -329,7 +308,7 @@ internal fun DocsContent(
             }
             when {
                 (!supported && waiting) || (supported && !loaded && ready.isEmpty()) -> {
-                    item(key = "waiting", span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "waiting") {
                         Unavailable(
                             title = stringResource(R.string.docs_loading),
                             modifier =
@@ -341,7 +320,7 @@ internal fun DocsContent(
                     }
                 }
                 !supported && sources.isNotEmpty() -> {
-                    item(key = "unsupported", span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "unsupported") {
                         Unavailable(
                             title = stringResource(R.string.docs_update_title),
                             modifier =
@@ -353,7 +332,7 @@ internal fun DocsContent(
                     }
                 }
                 !supported -> {
-                    item(key = "no-computer", span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "no-computer") {
                         Unavailable(
                             title = stringResource(R.string.docs_no_computer_title),
                             modifier =
@@ -365,25 +344,17 @@ internal fun DocsContent(
                     }
                 }
                 cards.isEmpty() &&
-                    ready.any { docsByHost[it.id]?.loaded != true && it !in failed } -> {
-                    item(key = "loading", span = { GridItemSpan(maxLineSpan) }) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(top = 60.dp).testTag("docs-loading"),
-                            horizontalArrangement =
-                                Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text(
-                                stringResource(R.string.docs_loading),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = RiverPilotPalette.muted,
-                            )
-                        }
+                    preloadedPlans == null &&
+                    ready.any { it.id !in live && it !in failed } -> {
+                    item(key = "loading") {
+                        LoadingPage(
+                            stringResource(R.string.docs_loading),
+                            Modifier.testTag("docs-loading"),
+                        )
                     }
                 }
                 cards.isEmpty() && failed.isEmpty() -> {
-                    item(key = "empty-${segment.name}", span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "empty-${segment.name}") {
                         if (listed.isEmpty()) DocsEmpty(segment)
                         else {
                             val message =
@@ -392,12 +363,16 @@ internal fun DocsContent(
                                     BriefFilter.Unread -> R.string.docs_all_read
                                     BriefFilter.Archived -> R.string.docs_no_archived
                                 }
-                            Text(
+                            EmptyPage(
+                                if (filter == BriefFilter.Unread) EmptyArt.Clear
+                                else EmptyArt.Archive,
                                 stringResource(message),
-                                Modifier.fillMaxWidth()
-                                    .padding(top = 36.dp)
-                                    .testTag("brief-empty-$filter"),
-                                textAlign = TextAlign.Center,
+                                Modifier.testTag("brief-empty-$filter"),
+                                detail =
+                                    if (filter == BriefFilter.All)
+                                        stringResource(R.string.docs_all_archived_detail)
+                                    else "",
+                                compact = true,
                             )
                         }
                     }
@@ -507,13 +482,14 @@ private fun BriefActions(
 ) {
     var open by remember(doc.key) { mutableStateOf(initiallyOpen) }
     Box {
-        IconButton(
-            onClick = { open = true },
-            modifier = Modifier.testTag("brief-actions-${doc.key}"),
-        ) {
-            Icon(Icons.Filled.MoreVert, stringResource(R.string.docs_brief_actions, doc.card.title))
-        }
-        PilotMenu(open, { open = false }) {
+        PilotMenu(open, { open = false }, source = MenuButton.Icon, button = {
+            IconButton(
+                onClick = { open = true },
+                modifier = Modifier.testTag("brief-actions-${doc.key}"),
+            ) {
+                Icon(Icons.Filled.MoreVert, stringResource(R.string.docs_brief_actions, doc.card.title))
+            }
+        }) {
             PilotMenuItem(
                 if (unread) ThreadGlyph.Read else ThreadGlyph.Unread,
                 stringResource(
@@ -537,20 +513,6 @@ private fun BriefActions(
             )
         }
     }
-}
-
-@Composable
-private fun rememberRootGridState(onHeaderScrolled: (Boolean) -> Unit): LazyGridState {
-    val state = rememberLazyGridState()
-    val threshold = with(LocalDensity.current) { 96.dp.roundToPx() }
-    val scrolled by
-        remember(state, threshold) {
-            derivedStateOf {
-                state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > threshold
-            }
-        }
-    LaunchedEffect(scrolled) { onHeaderScrolled(scrolled) }
-    return state
 }
 
 /** Plans / Briefs segmented switch. */
@@ -648,121 +610,15 @@ private fun DocsEmpty(segment: DocSegment) {
             if (segment == DocSegment.Plans) R.string.docs_empty_plans_body
             else R.string.docs_empty_briefs_body
         )
-    Column(
-        Modifier.fillMaxWidth().padding(top = 64.dp).testTag("docs-empty"),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Column(
-            Modifier.widthIn(max = 290.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            DocsSketch(segment, Modifier.padding(bottom = 16.dp))
-            Text(
-                title,
-                modifier = Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleLarge,
-                color = RiverPilotPalette.ink,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                detail,
-                style = MaterialTheme.typography.bodyMedium,
-                color = RiverPilotPalette.muted,
-                textAlign = TextAlign.Center,
-            )
-        }
-    }
+    EmptyPage(
+        if (segment == DocSegment.Plans) EmptyArt.Plans else EmptyArt.Briefs,
+        title,
+        Modifier.testTag("docs-empty"),
+        detail,
+    )
 }
 
-/** A plan's checked steps, or a brief's paragraphs, on a sheet with another behind it. */
-@Composable
-private fun DocsSketch(segment: DocSegment, modifier: Modifier = Modifier) {
-    val sheetShape = RoundedCornerShape(14.dp)
-    val cardColor = RiverPilotPalette.card
-    val borderColor = RiverPilotPalette.border
-    val titleLineColor = RiverPilotPalette.primaryText.copy(alpha = 0.75f)
-    val bodyLineColor = RiverPilotPalette.primaryText.copy(alpha = 0.14f)
-
-    Box(
-        modifier.height(168.dp).fillMaxWidth().clearAndSetSemantics {},
-        contentAlignment = Alignment.Center,
-    ) {
-        // Sheet behind.
-        Box(
-            Modifier.size(width = 128.dp, height = 148.dp)
-                .offset(x = 15.dp, y = 3.dp)
-                .graphicsLayer {
-                    rotationZ = 7f
-                    alpha = 0.6f
-                }
-                .shadow(
-                    6.dp,
-                    sheetShape,
-                    clip = false,
-                    ambientColor = Color.Black.copy(alpha = 0.12f),
-                    spotColor = Color.Black.copy(alpha = 0.12f),
-                )
-                .background(cardColor, sheetShape)
-                .border(1.dp, borderColor, sheetShape)
-        )
-        // Sheet in front.
-        Box(
-            Modifier.size(width = 128.dp, height = 148.dp)
-                .graphicsLayer { rotationZ = -3f }
-                .shadow(
-                    8.dp,
-                    sheetShape,
-                    clip = false,
-                    ambientColor = Color.Black.copy(alpha = 0.14f),
-                    spotColor = Color.Black.copy(alpha = 0.14f),
-                )
-                .background(cardColor, sheetShape)
-                .border(1.dp, borderColor, sheetShape)
-                .padding(16.dp),
-            contentAlignment = Alignment.TopStart,
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(13.dp)) {
-                Spacer(
-                    Modifier.size(width = 62.dp, height = 7.dp)
-                        .background(titleLineColor, CircleShape)
-                )
-                if (segment == DocSegment.Plans) {
-                    SketchStep("completed", 66.dp, bodyLineColor)
-                    SketchStep("completed", 50.dp, bodyLineColor)
-                    SketchStep("in_progress", 70.dp, bodyLineColor)
-                    SketchStep("pending", 42.dp, bodyLineColor)
-                } else {
-                    SketchParagraph(listOf(96.dp, 88.dp, 60.dp), bodyLineColor)
-                    SketchParagraph(listOf(92.dp, 96.dp, 40.dp), bodyLineColor)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SketchStep(status: String, lineWidth: Dp, lineColor: Color) {
-    Row(
-        Modifier.height(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        DocStepIcon(status = status, size = 13.dp)
-        Spacer(Modifier.size(width = lineWidth, height = 5.dp).background(lineColor, CircleShape))
-    }
-}
-
-@Composable
-private fun SketchParagraph(widths: List<Dp>, lineColor: Color) {
-    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        for (width in widths) {
-            Spacer(Modifier.size(width = width, height = 5.dp).background(lineColor, CircleShape))
-        }
-    }
-}
-
-/** A document in the Docs grid: its page as it starts, then its thread, progress and timestamp. */
+/** One tappable card per document. The brief menu remains a separate action. */
 @Composable
 private fun DocCardView(
     card: DocCard,
@@ -774,193 +630,174 @@ private fun DocCardView(
     modifier: Modifier = Modifier,
 ) {
     val changed = messageAge(card.at, sidebar = true)
-    val progress = card.progress
+    val progress = card.progress?.takeIf { it.total > 0 }
     val statusWords =
         when {
             card.completed -> stringResource(R.string.docs_done)
-            progress != null && progress.total > 0 ->
+            progress != null ->
                 stringResource(R.string.docs_progress, progress.done, progress.total)
             else -> null
         }
-    val statusKind =
-        when {
-            card.completed -> "completed"
-            progress != null && progress.total > 0 -> "in_progress"
-            else -> null
-        }
-    val statusColor = if (card.completed) RiverPilotPalette.success else RiverPilotPalette.muted
+    val source = card.thread?.takeUnless { it.isBlank() || it == card.title }
+    val shape = RoundedCornerShape(16.dp)
+    val visibleSteps = preview?.steps.orEmpty()
+    val excerpt =
+        card.summary?.takeIf { it.isNotBlank() }
+            ?: preview?.lines?.firstOrNull { it.text.isNotBlank() }?.text
+    val spokenPreview =
+        if (visibleSteps.isEmpty()) excerpt?.take(240)
+        else visibleSteps.joinToString(", ") { it.content.take(120) }
     val accessibilityLabel =
-        listOfNotNull(card.title, card.thread, computer, statusWords, changed).joinToString(", ")
+        listOfNotNull(card.title, spokenPreview, source, computer, statusWords, changed)
+            .joinToString(", ")
     val unreadLabel = stringResource(R.string.sidebar_unread)
 
     Column(
-        modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).semantics(
-            mergeDescendants = true
-        ) {
-            contentDescription = accessibilityLabel
-            if (unread) stateDescription = unreadLabel
-        },
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier
+            .fillMaxWidth()
+            .dropShadow(
+                shape,
+                Shadow(5.dp, Color.Black.copy(alpha = 0.07f), offset = DpOffset(0.dp, 1.dp)),
+            )
+            .clip(shape)
+            .background(RiverPilotPalette.card)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                contentDescription = accessibilityLabel
+                if (unread) stateDescription = unreadLabel
+            }
+            .padding(bottom = 14.dp)
     ) {
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(
+                    start = 16.dp,
+                    end = if (actions == null) 16.dp else 0.dp,
+                    top = if (actions == null) 14.dp else 3.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (unread)
+                Spacer(Modifier.size(8.dp).background(RiverPilotPalette.unread, CircleShape))
+            Text(
+                card.title,
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = RiverPilotPalette.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            actions?.invoke()
+        }
         DocCardPage(
-            title = card.title,
-            preview = preview,
-            bold = actions == null || unread,
+            visibleSteps,
+            excerpt,
+            loading = preview == null,
             modifier =
-                Modifier.fillMaxWidth()
-                    .height(196.dp)
+                Modifier.padding(horizontal = 16.dp)
+                    .padding(top = if (actions == null) 10.dp else 0.dp, bottom = 12.dp)
+                    .fillMaxWidth()
                     .testTag(
                         if (preview == null) "preview-loading-${card.id}" else "preview-${card.id}"
                     )
-                    .padding(bottom = 7.dp)
                     .clearAndSetSemantics {},
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (unread) {
+        if (statusWords != null) {
+            val fraction =
+                if (card.completed || progress == null) 1f
+                else (progress.done.toFloat() / progress.total).coerceIn(0f, 1f)
+            Box(
+                Modifier.padding(horizontal = 16.dp)
+                    .padding(bottom = 10.dp)
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .background(RiverPilotPalette.border, CircleShape)
+            ) {
                 Spacer(
-                    Modifier.padding(end = 5.dp)
-                        .size(8.dp)
-                        .background(RiverPilotPalette.unread, CircleShape)
+                    Modifier.fillMaxWidth(fraction)
+                        .fillMaxHeight()
+                        .background(RiverPilotPalette.success, CircleShape)
                 )
             }
-            Column(Modifier.weight(1f)) {
+        }
+        val caption =
+            listOfNotNull(computer ?: source, changed)
+                .joinToString(stringResource(R.string.conversation_detail_separator))
+        if (caption.isNotEmpty() || statusWords != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    card.thread ?: card.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (unread) FontWeight.Bold else FontWeight.Medium,
-                    color = RiverPilotPalette.ink,
+                    caption,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = RiverPilotPalette.muted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (computer != null)
-                    Text(
-                        computer,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = RiverPilotPalette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-            }
-            actions?.invoke()
-        }
-        if (statusWords != null || changed != null) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (statusKind != null && statusWords != null) {
-                    DocStepIcon(status = statusKind, size = 13.dp, colorOverride = statusColor)
+                if (statusWords != null)
                     Text(
                         statusWords,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = statusColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (changed != null) {
-                    Text(
-                        if (statusWords == null) changed else "· $changed",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelMedium,
                         color = RiverPilotPalette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                }
             }
         }
     }
 }
 
-/** Print at a page's scale: its size is the drawing's, fading cleanly at its foot. */
 @Composable
 private fun DocCardPage(
-    title: String,
-    preview: DocPreview?,
-    bold: Boolean,
+    steps: List<PlanTask>,
+    excerpt: String?,
+    loading: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val pageShape = RoundedCornerShape(14.dp)
-    val ink = RiverPilotPalette.ink
-    val muted = RiverPilotPalette.muted
-    val placeholder = RiverPilotPalette.primaryText.copy(alpha = 0.08f)
-
-    Box(
-        modifier
-            .shadow(
-                elevation = 4.dp,
-                shape = pageShape,
-                clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.06f),
-                spotColor = Color.Black.copy(alpha = 0.06f),
-            )
-            .clip(pageShape)
-            .background(RiverPilotPalette.card, pageShape)
-            .border(1.dp, RiverPilotPalette.border, pageShape)
-    ) {
-        Column(
-            Modifier.fillMaxSize()
-                .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                .drawWithContent {
-                    drawContent()
-                    drawRect(
-                        brush =
-                            Brush.verticalGradient(
-                                0f to Color.Black,
-                                0.74f to Color.Black,
-                                0.98f to Color.Transparent,
-                                1f to Color.Transparent,
-                            ),
-                        blendMode = BlendMode.DstIn,
+    val style = MaterialTheme.typography.bodyMedium
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        when {
+            loading && excerpt == null ->
+                for (fraction in listOf(0.9f, 0.65f)) {
+                    Spacer(
+                        Modifier.fillMaxWidth(fraction)
+                            .height(5.dp)
+                            .background(
+                                RiverPilotPalette.primaryText.copy(alpha = 0.08f),
+                                CircleShape,
+                            )
                     )
                 }
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                title,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = if (bold) FontWeight.Bold else FontWeight.Medium,
-                color = ink,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 1.dp),
-            )
-            if (preview != null) {
-                val previewStyle =
-                    MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp)
-                for (step in preview.steps) {
+            steps.isNotEmpty() -> {
+                for (step in steps) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                         verticalAlignment = Alignment.Top,
                     ) {
-                        StepMarker(step.status, previewStyle.lineHeight, 12.dp)
+                        StepMarker(step.status, style.lineHeight, 14.dp)
                         Text(
                             step.content,
-                            style = previewStyle,
+                            style = style,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            color = if (step.status == "completed") muted else ink,
+                            color =
+                                if (step.status == "completed") RiverPilotPalette.muted
+                                else RiverPilotPalette.ink,
                         )
                     }
                 }
-                for (line in preview.lines) {
-                    Text(
-                        line.text,
-                        style = previewStyle,
-                        fontWeight = if (line.heading) FontWeight.SemiBold else FontWeight.Normal,
-                        color = ink,
-                    )
-                }
-            } else {
-                for (fraction in listOf(0.95f, 0.8f, 0.9f, 0.5f)) {
-                    Spacer(
-                        Modifier.fillMaxWidth(fraction * 0.72f)
-                            .height(5.dp)
-                            .background(placeholder, CircleShape)
-                    )
-                }
             }
+            excerpt != null ->
+                Text(
+                    excerpt,
+                    style = style,
+                    color = RiverPilotPalette.muted,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
         }
     }
 }
@@ -978,14 +815,13 @@ private fun StepMarker(status: String?, lineHeight: TextUnit, size: Dp) {
 
 /** How a plan's step is marked, on its card, in the empty sketch, and in the plan detail. */
 @Composable
-internal fun DocStepIcon(status: String?, size: Dp, colorOverride: Color? = null) {
+internal fun DocStepIcon(status: String?, size: Dp) {
     val color =
-        colorOverride
-            ?: when (status) {
-                "completed" -> RiverPilotPalette.success
-                "in_progress" -> RiverPilotPalette.ink
-                else -> RiverPilotPalette.muted
-            }
+        when (status) {
+            "completed" -> RiverPilotPalette.success
+            "in_progress" -> RiverPilotPalette.ink
+            else -> RiverPilotPalette.muted
+        }
     val checkInk = RiverPilotPalette.card
     Canvas(Modifier.size(size)) {
         val r = this.size.minDimension / 2f
@@ -1143,7 +979,7 @@ fun PlanDetailScreen(
         retry = { retryToken++ },
         onBack = onBack,
         openThread = model::open,
-        links = { key, content -> ThreadLinks(model, key, content) },
+        links = { key, content -> ThreadLinks(model, key, content = content) },
         bottomBar = {
             val plan = detail
             if (plan != null && preloaded == null && !unsupported) {
@@ -1172,7 +1008,73 @@ fun PlanDetailScreen(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T : Any> DocumentReader(
+    detail: T?,
+    loading: Boolean,
+    error: String?,
+    retry: () -> Unit,
+    onBack: () -> Unit,
+    heading: String,
+    modifier: Modifier = Modifier,
+    actions: @Composable () -> Unit = {},
+    pageHeader: (@Composable () -> Unit)? = null,
+    saveBody: @Composable (@Composable () -> Unit) -> Unit = { it() },
+    bottomBar: @Composable () -> Unit = {},
+    content: @Composable (T) -> Unit,
+) {
+    val editing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    DetailScaffold(
+        onBack = onBack,
+        title = { ReaderHeading(heading, paged = pageHeader != null, compact = editing) },
+        actions = actions,
+        backTag = "doc-back",
+    ) {
+        if (!editing) pageHeader?.invoke()
+        saveBody {
+            Column(
+                Modifier.weight(1f)
+                    .fillMaxWidth()
+                    .then(modifier)
+                    .testTag("document-body")
+                    .verticalScroll(rememberScrollState())
+            ) {
+                // With the keyboard up, let the source row scroll away so the answer stays
+                // reachable.
+                if (editing) pageHeader?.invoke()
+                Box(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = RiverPilotMetrics.pageMargin)
+                        .padding(bottom = 16.dp)
+                ) {
+                    when {
+                        loading ->
+                            CircularProgressIndicator(
+                                Modifier.align(Alignment.TopCenter).padding(top = 24.dp)
+                            )
+                        error != null ->
+                            Column(
+                                Modifier.fillMaxWidth().testTag("doc-detail-error"),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    error,
+                                    color = RiverPilotPalette.error,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                TextButton(onClick = retry) {
+                                    Text(stringResource(R.string.inbox_retry))
+                                }
+                            }
+                        detail != null -> content(detail)
+                    }
+                }
+            }
+        }
+        bottomBar()
+    }
+}
+
 @Composable
 internal fun PlanDetailContent(
     detail: PlanDetail?,
@@ -1189,159 +1091,87 @@ internal fun PlanDetailContent(
     bottomBar: @Composable () -> Unit,
 ) {
     val host = hosts.firstOrNull { it.id == hostId }
-    Scaffold(
-        bottomBar = bottomBar,
-        containerColor = RiverPilotPalette.page,
-        contentColor = RiverPilotPalette.ink,
-        topBar = {
-            CenterAlignedTopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = RiverPilotPalette.page),
-                expandedHeight = RiverPilotMetrics.topBarHeight,
-                title = {
+    DocumentReader(
+        detail,
+        loading,
+        error,
+        retry,
+        onBack,
+        heading =
+            detail?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.docs_plan_title),
+        actions = {
+            if (detail != null && error == null && !loading) {
+                val state = if (detail.isBuilding(host)) "building" else detail.state
+                if (!state.isNullOrBlank()) {
+                    val completed = state == "completed"
                     Text(
-                        detail?.title ?: stringResource(R.string.docs_plan_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        state.replaceFirstChar { it.uppercase() },
+                        modifier =
+                            Modifier.background(RiverPilotPalette.headerControl, CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (completed) RiverPilotPalette.success else RiverPilotPalette.ink,
                     )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack, modifier = Modifier.testTag("doc-back")) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            stringResource(R.string.docs_back),
-                        )
-                    }
-                },
-            )
+                }
+            }
         },
-    ) { padding ->
-        Box(
-            Modifier.fillMaxSize()
-                .padding(padding)
-                .consumeWindowInsets(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 16.dp)
-        ) {
-            when {
-                loading -> {
-                    CircularProgressIndicator(
-                        Modifier.align(Alignment.TopCenter).padding(top = 24.dp)
-                    )
-                }
-                error != null -> {
-                    Column(
-                        Modifier.fillMaxWidth().testTag("doc-detail-error"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            error,
-                            color = RiverPilotPalette.error,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        TextButton(onClick = retry) { Text(stringResource(R.string.inbox_retry)) }
-                    }
-                }
-                detail != null -> {
-                    val plan = detail
-                    val content: @Composable () -> Unit = {
-                        Column(
-                            Modifier.fillMaxWidth().testTag("plan-detail"),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            plan.title
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { title ->
-                                    Text(
-                                        title,
-                                        modifier = Modifier.semantics { heading() },
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        fontWeight = FontWeight.Bold,
+        bottomBar = bottomBar,
+    ) { plan ->
+        val content: @Composable () -> Unit = {
+            Column(
+                Modifier.fillMaxWidth().testTag("plan-detail"),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                PlanSource(plan, hostId, hosts, plans, pairedName, openThread)
+                plan.summary
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { summary -> SelectionContainer { MarkdownView(summary) } }
+                plan.todos
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { todos ->
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                stringResource(R.string.docs_tasks_heading),
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            for (task in todos) {
+                                val cancelled = task.status == "cancelled"
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    StepMarker(
+                                        task.status,
+                                        MaterialTheme.typography.bodyMedium.lineHeight,
+                                        15.dp,
                                     )
-                                }
-                            PlanSource(plan, hostId, hosts, plans, pairedName, openThread)
-                            (if (plan.isBuilding(host)) "building" else plan.state)
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { state ->
-                                    val completed = state == "completed"
                                     Text(
-                                        state.replaceFirstChar { it.uppercase() },
-                                        modifier =
-                                            Modifier.background(
-                                                    if (completed)
-                                                        RiverPilotPalette.success.copy(
-                                                            alpha = 0.15f
-                                                        )
-                                                    else
-                                                        RiverPilotPalette.primaryText.copy(
-                                                            alpha = 0.07f
-                                                        ),
-                                                    CircleShape,
-                                                )
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.labelMedium,
+                                        task.content,
+                                        style =
+                                            MaterialTheme.typography.bodyMedium.copy(
+                                                textDecoration =
+                                                    if (cancelled) TextDecoration.LineThrough
+                                                    else TextDecoration.None
+                                            ),
                                         color =
-                                            if (completed) RiverPilotPalette.success
+                                            if (cancelled) RiverPilotPalette.muted
                                             else RiverPilotPalette.ink,
                                     )
                                 }
-                            plan.summary
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { summary -> SelectionContainer { MarkdownView(summary) } }
-                            plan.todos
-                                ?.takeIf { it.isNotEmpty() }
-                                ?.let { todos ->
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(
-                                            stringResource(R.string.docs_tasks_heading),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            modifier = Modifier.semantics { heading() },
-                                        )
-                                        for (task in todos) {
-                                            val cancelled = task.status == "cancelled"
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                verticalAlignment = Alignment.Top,
-                                            ) {
-                                                StepMarker(
-                                                    task.status,
-                                                    MaterialTheme.typography.bodyMedium.lineHeight,
-                                                    15.dp,
-                                                )
-                                                Text(
-                                                    task.content,
-                                                    style =
-                                                        MaterialTheme.typography.bodyMedium.copy(
-                                                            textDecoration =
-                                                                if (cancelled)
-                                                                    TextDecoration.LineThrough
-                                                                else TextDecoration.None
-                                                        ),
-                                                    color =
-                                                        if (cancelled) RiverPilotPalette.muted
-                                                        else RiverPilotPalette.ink,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            plan.text
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { body ->
-                                    HorizontalDivider(color = RiverPilotPalette.border)
-                                    SelectionContainer { MarkdownView(body) }
-                                }
+                            }
                         }
                     }
-                    val threadId = plan.threadId
-                    if (threadId != null) {
-                        links(ThreadKey(hostId, threadId), content)
-                    } else {
-                        content()
+                plan.text
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { body ->
+                        HorizontalDivider(color = RiverPilotPalette.border)
+                        SelectionContainer { MarkdownView(body) }
                     }
-                }
             }
         }
+        val threadId = plan.threadId
+        if (threadId != null) links(ThreadKey(hostId, threadId), content) else content()
     }
 }
 
@@ -1365,6 +1195,20 @@ private fun PlanSource(
         }
     val age = messageAge(plan.at ?: listed?.at)
     Column {
+        if (threadId != null && threadId in owner?.snapshot?.owned.orEmpty()) {
+            val title =
+                owner?.thread(threadId)?.title?.takeIf { it.isNotBlank() }
+                    ?: plan.threadTitle?.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.search_untitled)
+            TextButton(
+                onClick = { openThread(ThreadKey(ownerId, threadId)) },
+                modifier = Modifier.testTag("plan-owner"),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                Text(stringResource(R.string.plan_owner, title))
+            }
+        }
         Caption(
             listOfNotNull(
                     plan.revision?.let { stringResource(R.string.plan_revision, it) },
@@ -1375,19 +1219,6 @@ private fun PlanSource(
                 .joinToString(" · "),
             Modifier.testTag("plan-source"),
         )
-        if (threadId != null && threadId in owner?.snapshot?.owned.orEmpty()) {
-            val title =
-                owner?.thread(threadId)?.title?.takeIf { it.isNotBlank() }
-                    ?: plan.threadTitle?.takeIf { it.isNotBlank() }
-                    ?: stringResource(R.string.search_untitled)
-            TextButton(
-                onClick = { openThread(ThreadKey(ownerId, threadId)) },
-                modifier = Modifier.testTag("plan-owner"),
-                contentPadding = PaddingValues(vertical = 8.dp),
-            ) {
-                Text(stringResource(R.string.plan_owner, title))
-            }
-        }
     }
 }
 
@@ -1494,7 +1325,9 @@ fun BriefDetailScreen(
     hostId: String,
     briefId: String,
     onBack: () -> Unit,
+    modifier: Modifier = Modifier,
     preloaded: BriefDetail? = null,
+    saveBody: @Composable (@Composable () -> Unit) -> Unit = { it() },
 ) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
@@ -1565,13 +1398,15 @@ fun BriefDetailScreen(
         pageIndex = route?.pages?.indexOf(route.ref) ?: -1,
         pageCount = route?.pages?.size ?: 0,
         onPage = { if (route != null) model.pageBrief(route, it) },
+        modifier = modifier,
+        saveBody = saveBody,
         onBack = onBack,
         openThread = model::open,
         pairedName = { model.pairingFor(it)?.hostName },
         loading = loading,
         error = error,
         retry = { retryToken++ },
-        links = { key, content -> ThreadLinks(model, key, content) },
+        links = { key, content -> ThreadLinks(model, key, content = content) },
         questions = { brief, computer ->
             // The document supplies no controls. Only the owning computer's live
             // snapshot can offer a question, using the thread's draft.
@@ -1607,7 +1442,6 @@ fun BriefDetailScreen(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BriefDetailContent(
     detail: BriefDetail?,
@@ -1619,139 +1453,99 @@ internal fun BriefDetailContent(
     onPage: (Int) -> Unit,
     onBack: () -> Unit,
     openThread: (ThreadKey) -> Unit,
+    modifier: Modifier = Modifier,
     pairedName: (String) -> String? = { null },
     loading: Boolean = false,
     error: String? = null,
     retry: () -> Unit = {},
     links: @Composable (ThreadKey, @Composable () -> Unit) -> Unit = { _, content -> content() },
+    saveBody: @Composable (@Composable () -> Unit) -> Unit = { it() },
     body: @Composable (BriefDetail) -> Unit = { BriefBody(it.html, it.text) },
     questions: @Composable (BriefDetail, HostState?) -> Unit,
 ) {
     val paging = pageIndex >= 0 && pageCount > 1
-    Scaffold(
-        containerColor = RiverPilotPalette.page,
-        contentColor = RiverPilotPalette.ink,
-        topBar = {
-            CenterAlignedTopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = RiverPilotPalette.page),
-                expandedHeight = RiverPilotMetrics.topBarHeight,
-                actions = { if (paging) BriefNavigation(pageIndex, pageCount, onPage) },
-                title = {
-                    Text(
-                        if (paging)
-                            stringResource(R.string.brief_position, pageIndex + 1, pageCount)
-                        else detail?.title ?: stringResource(R.string.docs_brief_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack, modifier = Modifier.testTag("doc-back")) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            stringResource(R.string.docs_back),
-                        )
-                    }
-                },
+    val ownerId = detail?.host ?: ref.owner
+    val listed = briefs.firstOrNull { it.id == ref.id && (it.host ?: ref.host) == ownerId }
+    val computer = hosts.firstOrNull { it.id == ownerId }
+    val threadId = detail?.threadId ?: listed?.threadId
+    val thread = threadId?.let { computer?.thread(it) }
+    val title = thread?.title ?: detail?.threadTitle ?: listed?.threadTitle
+    val age = messageAge(detail?.at ?: listed?.at)
+    val source =
+        listOfNotNull(
+                hosts.ownerHostName(ownerId, threadId, pairedName(ownerId))
+                    ?: stringResource(R.string.docs_other_computer),
+                age?.let { stringResource(R.string.brief_updated, it) },
             )
-        },
-    ) { padding ->
-        Box(
-            Modifier.fillMaxSize()
-                .padding(padding)
-                .consumeWindowInsets(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 16.dp)
-        ) {
-            when {
-                loading -> {
-                    CircularProgressIndicator(
-                        Modifier.align(Alignment.TopCenter).padding(top = 24.dp)
-                    )
+            .joinToString(" · ")
+    val owner: @Composable () -> Unit = {
+        val maxLines = if (paging) 2 else Int.MAX_VALUE
+        if (!title.isNullOrBlank() && threadId != null && thread != null) {
+            TextButton(
+                onClick = { openThread(ThreadKey(ownerId, threadId)) },
+                modifier = Modifier.testTag("brief-owner"),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                Text(title, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+            }
+        } else {
+            Text(
+                title?.takeIf { it.isNotBlank() } ?: source,
+                modifier =
+                    if (title.isNullOrBlank()) Modifier.testTag("brief-source") else Modifier,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    val pageHeader: @Composable () -> Unit = {
+        ReaderSource(pageIndex, pageCount) {
+            if (detail != null && !loading && error == null) owner()
+        }
+    }
+    DocumentReader(
+        detail,
+        loading,
+        error,
+        retry,
+        onBack,
+        heading =
+            detail?.title?.takeIf { it.isNotBlank() }
+                ?: listed?.title?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.docs_brief_title),
+        modifier = modifier,
+        actions = { if (paging) ReaderNavigation(ReaderKind.Brief, pageIndex, pageCount, onPage) },
+        pageHeader = if (paging) pageHeader else null,
+        saveBody = saveBody,
+    ) { brief ->
+        val content: @Composable () -> Unit = {
+            Column(
+                Modifier.fillMaxWidth().testTag("brief-detail"),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                if (!paging || !title.isNullOrBlank()) {
+                    Column {
+                        if (!paging) owner()
+                        if (!title.isNullOrBlank())
+                            Caption(source, Modifier.testTag("brief-source"))
+                    }
                 }
-                error != null -> {
-                    Column(
-                        Modifier.fillMaxWidth().testTag("doc-detail-error"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                brief.summary
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { summary ->
                         Text(
-                            error,
-                            color = RiverPilotPalette.error,
+                            summary,
                             style = MaterialTheme.typography.bodyMedium,
+                            color = RiverPilotPalette.muted,
                         )
-                        TextButton(onClick = retry) { Text(stringResource(R.string.inbox_retry)) }
                     }
-                }
-                detail != null -> {
-                    val brief = detail
-                    val ownerId = brief.host ?: ref.owner
-                    val listed =
-                        briefs.firstOrNull { it.id == brief.id && (it.host ?: ref.host) == ownerId }
-                    val computer = hosts.firstOrNull { it.id == ownerId }
-                    val threadId = brief.threadId ?: listed?.threadId
-                    val thread = threadId?.let { computer?.thread(it) }
-                    val content: @Composable () -> Unit = {
-                        Column(
-                            Modifier.fillMaxWidth().testTag("brief-detail"),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            val heading = brief.title?.takeIf { it.isNotBlank() } ?: listed?.title
-                            if (!heading.isNullOrBlank()) {
-                                Text(
-                                    heading,
-                                    modifier = Modifier.fillMaxWidth().semantics { heading() },
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                            Column {
-                                val title =
-                                    thread?.title ?: brief.threadTitle ?: listed?.threadTitle
-                                if (!title.isNullOrBlank()) {
-                                    if (threadId != null && thread != null) {
-                                        TextButton(
-                                            onClick = { openThread(ThreadKey(ownerId, threadId)) },
-                                            modifier = Modifier.testTag("brief-owner"),
-                                        ) {
-                                            Text(title)
-                                        }
-                                    } else Caption(title)
-                                }
-                                val age = messageAge(brief.at ?: listed?.at)
-                                Caption(
-                                    listOfNotNull(
-                                            hosts.ownerHostName(
-                                                ownerId,
-                                                threadId,
-                                                pairedName(ownerId),
-                                            ) ?: stringResource(R.string.docs_other_computer),
-                                            age?.let { stringResource(R.string.brief_updated, it) },
-                                        )
-                                        .joinToString(" · "),
-                                    Modifier.testTag("brief-source"),
-                                )
-                            }
-                            brief.summary
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { summary ->
-                                    Text(
-                                        summary,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = RiverPilotPalette.muted,
-                                    )
-                                }
-                            key(ref.host, ref.id) { body(brief) }
-                            questions(brief, computer)
-                        }
-                    }
-                    if (threadId != null) {
-                        links(ThreadKey(ownerId, threadId), content)
-                    } else {
-                        content()
-                    }
-                }
+                key(ref.host, ref.id) { body(brief) }
+                questions(brief, computer)
             }
         }
+        if (threadId != null) links(ThreadKey(ownerId, threadId), content) else content()
     }
 }

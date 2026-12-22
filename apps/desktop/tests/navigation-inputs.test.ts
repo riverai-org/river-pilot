@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
+import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runAction } from '../src/keys';
 import {
   attachNavigationInputs,
   keyboardNavigationDirection,
   type NavigationDirection,
 } from '../src/navigationInputs';
 import { defaultConfig } from '../src/types';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }));
 
 let go: ReturnType<typeof vi.fn<(direction: NavigationDirection) => boolean>>;
 let detach: () => void;
@@ -143,4 +147,21 @@ describe('navigation input mapping', () => {
     expect(key({ key: '[', metaKey: true }).defaultPrevented).toBe(false);
     expect(go).not.toHaveBeenCalled();
   });
+});
+
+/** The commands usage analytics were told ran, each with how. */
+const commandsRun = () =>
+  vi
+    .mocked(invoke)
+    .mock.calls.filter(([command]) => command === 'usage_track')
+    .map(([, args]) => (args as { event: { command: string; via: string } }).event)
+    .map(({ command, via }) => `${command} ${via}`);
+
+it('reports back and forward where they went somewhere, by key or menu', () => {
+  vi.mocked(invoke).mockClear();
+  key({ key: '[', metaKey: true });
+  runAction('navigate_forward');
+  go.mockReturnValue(false);
+  key({ key: '[', metaKey: true });
+  expect(commandsRun()).toEqual(['navigate_back key', 'navigate_forward menu']);
 });

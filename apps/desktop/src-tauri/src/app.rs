@@ -790,6 +790,11 @@ where
             };
             fs_err::create_dir_all(&root)
                 .with_context(|| format!("Creating River Pilot data directory {}", root.display()))?;
+            let usage =
+                crate::usage::Usage::open(&root, &app.package_info().version.to_string());
+            app.manage(usage.clone());
+            usage.track(crate::usage::UsageEvent::AppOpened);
+            tauri::async_runtime::spawn(usage.run());
             if let Err(error) = app
                 .state::<crate::page_preview::PagePreviews>()
                 .configure_storage(root.join("page-storage.sqlite"))
@@ -1043,6 +1048,10 @@ where
             set_thread_menu,
             set_placement_undo,
             set_tray_state,
+            crate::usage::usage_track,
+            crate::usage::usage_state,
+            crate::usage::usage_set,
+            crate::usage::usage_reset,
             crate::platform::installed_font_families,
             crate::browser::browser_show,
             crate::browser::browser_hide,
@@ -1216,9 +1225,18 @@ where
         && let Some(mtm) = objc2::MainThreadMarker::new()
     {
         let handle = app.handle().clone();
-        crate::notifications::install(mtm, move |target| {
-            open_notification(&handle, &target);
-        });
+        let quitting = handle.clone();
+        crate::notifications::install(
+            mtm,
+            move |target| open_notification(&handle, &target),
+            move || {
+                let app = quitting.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::update::forget_launch(&app).await;
+                    quit(app).await;
+                });
+            },
+        );
     }
     #[cfg(target_os = "macos")]
     let app = {
@@ -1249,11 +1267,15 @@ where
             focus(handle);
         }
         // A `river-pilot://` link, which macOS sends the running app (or the one it
-        // launched for the link) as an Apple Event.
+        // launched for the link) as an Apple Event; or a click on this copy's
+        // notification, which another copy got and handed over.
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Opened { urls } = &event {
             for link in crate::links::river_pilot_links(urls.iter().map(tauri::Url::as_str)) {
-                crate::links::open(handle, link);
+                match crate::links::notification_target(link) {
+                    Some(target) => open_notification(handle, &target),
+                    None => crate::links::open(handle, link),
+                }
             }
         }
         if matches!(event, tauri::RunEvent::Exit) {
@@ -2098,6 +2120,7 @@ async fn transcript_page(
     thread_id: String,
     before: Option<i64>,
     allow_stale: Option<bool>,
+    lean: Option<bool>,
 ) -> Result<Value, String> {
     handle(
         &hub,
@@ -2105,6 +2128,7 @@ async fn transcript_page(
             thread_id,
             before,
             allow_stale: allow_stale.unwrap_or(false),
+            lean: lean.unwrap_or(true),
         },
     )
     .await
@@ -2193,6 +2217,10 @@ async fn chatgpt_begin(app: tauri::AppHandle) -> Result<(), String> {
     if river_pilot_core::agent::hands_off() {
         return Err("Browser sign-in is unavailable in background mode.".to_owned());
     }
+    app.state::<crate::usage::Usage>()
+        .track(crate::usage::UsageEvent::SignIn {
+            step: crate::usage::SignInStep::Started,
+        });
     let hub = app.state::<Hub>();
     let url = account_call(&hub, "chatgpt_relay_begin", json!({})).await?;
     let url = url
@@ -2284,6 +2312,11 @@ async fn sign_in_begin(app: tauri::AppHandle, account: String) -> Result<(), Str
     if river_pilot_core::agent::hands_off() {
         return Err("Browser sign-in is unavailable in background mode.".to_owned());
     }
+    // That a sign-in began, never to which account.
+    app.state::<crate::usage::Usage>()
+        .track(crate::usage::UsageEvent::SignIn {
+            step: crate::usage::SignInStep::Started,
+        });
     let hub = app.state::<Hub>();
     let relay = SIGN_IN_RELAYS.get(&account);
     let bound = relay
@@ -2363,7 +2396,14 @@ async fn sign_in_begin(app: tauri::AppHandle, account: String) -> Result<(), Str
 /// server's page, which shows the code to paste back (`sign_in_code_finish`).
 /// The page opens in this desktop's browser; any browser will do.
 #[tauri::command]
-async fn sign_in_code_begin(hub: tauri::State<'_, Hub>, account: String) -> Result<String, String> {
+async fn sign_in_code_begin(
+    hub: tauri::State<'_, Hub>,
+    usage: tauri::State<'_, crate::usage::Usage>,
+    account: String,
+) -> Result<String, String> {
+    usage.track(crate::usage::UsageEvent::SignIn {
+        step: crate::usage::SignInStep::CodeStarted,
+    });
     SIGN_IN_RELAYS.get(&account).cancel().await;
     let url = account_call(&hub, "sign_in_code_begin", json!({"account": account})).await?;
     let url = url
@@ -2385,6 +2425,7 @@ async fn sign_in_code_begin(hub: tauri::State<'_, Hub>, account: String) -> Resu
 #[tauri::command]
 async fn sign_in_code_finish(
     hub: tauri::State<'_, Hub>,
+    usage: tauri::State<'_, crate::usage::Usage>,
     account: String,
     code: String,
 ) -> Result<(), String> {
@@ -2393,12 +2434,22 @@ async fn sign_in_code_finish(
         "sign_in_code_finish",
         json!({"account": account, "code": code}),
     )
-    .await
-    .map(|_| ())
+    .await?;
+    usage.track(crate::usage::UsageEvent::SignIn {
+        step: crate::usage::SignInStep::CodeFinished,
+    });
+    Ok(())
 }
 
 #[tauri::command]
-async fn sign_in_cancel(hub: tauri::State<'_, Hub>, account: String) -> Result<(), String> {
+async fn sign_in_cancel(
+    hub: tauri::State<'_, Hub>,
+    usage: tauri::State<'_, crate::usage::Usage>,
+    account: String,
+) -> Result<(), String> {
+    usage.track(crate::usage::UsageEvent::SignIn {
+        step: crate::usage::SignInStep::Cancelled,
+    });
     SIGN_IN_RELAYS.get(&account).cancel().await;
     account_call(&hub, "sign_in_cancel", json!({"account": account}))
         .await
@@ -2406,7 +2457,14 @@ async fn sign_in_cancel(hub: tauri::State<'_, Hub>, account: String) -> Result<(
 }
 
 #[tauri::command]
-async fn sign_in_sign_out(hub: tauri::State<'_, Hub>, account: String) -> Result<(), String> {
+async fn sign_in_sign_out(
+    hub: tauri::State<'_, Hub>,
+    usage: tauri::State<'_, crate::usage::Usage>,
+    account: String,
+) -> Result<(), String> {
+    usage.track(crate::usage::UsageEvent::SignIn {
+        step: crate::usage::SignInStep::SignedOut,
+    });
     account_call(&hub, "sign_in_sign_out", json!({"account": account}))
         .await
         .map(|_| ())
@@ -2428,6 +2486,10 @@ async fn update_status(app: tauri::AppHandle) -> Result<crate::update::Status, S
 
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle) -> Result<crate::update::Status, String> {
+    app.state::<crate::usage::Usage>()
+        .track(crate::usage::UsageEvent::UpdateAction {
+            action: crate::usage::UpdateAction::Check,
+        });
     crate::update::check(&app)
         .await
         .map_err(|error| format!("{error:#}"))
@@ -2440,6 +2502,10 @@ async fn go_back_update(
     app: tauri::AppHandle,
     build_id: String,
 ) -> Result<crate::update::Status, String> {
+    app.state::<crate::usage::Usage>()
+        .track(crate::usage::UsageEvent::UpdateAction {
+            action: crate::usage::UpdateAction::GoBack,
+        });
     crate::update::go_back(&app, &build_id)
         .await
         .map_err(|error| format!("{error:#}"))
@@ -2460,6 +2526,10 @@ async fn set_update_channel(
     app: tauri::AppHandle,
     channel: crate::update::Channel,
 ) -> Result<crate::update::Status, String> {
+    app.state::<crate::usage::Usage>()
+        .track(crate::usage::UsageEvent::UpdateAction {
+            action: crate::usage::UpdateAction::Channel,
+        });
     crate::update::select_channel(&app, channel).map_err(|error| format!("{error:#}"))
 }
 
@@ -2500,6 +2570,10 @@ async fn install_update(
     sequence: Option<u64>,
     interrupt: Option<bool>,
 ) -> Result<crate::update::InstallOutcome, String> {
+    app.state::<crate::usage::Usage>()
+        .track(crate::usage::UsageEvent::UpdateAction {
+            action: crate::usage::UpdateAction::Install,
+        });
     crate::update::install(
         &app,
         &build_id,
@@ -2545,7 +2619,12 @@ async fn act(
     action: Action,
     command: Option<river_pilot_core::receipts::Command>,
     hub: tauri::State<'_, Hub>,
+    usage: tauri::State<'_, crate::usage::Usage>,
 ) -> Result<Value, String> {
+    // What kind of action, never what was asked or of which thread.
+    if let Some(event) = crate::usage::UsageEvent::of_action(&action) {
+        usage.track(event);
+    }
     handle(&hub, Request::Act { action }.once(command)).await
 }
 
@@ -2555,7 +2634,11 @@ async fn workflow(
     operation: String,
     input: Option<Value>,
     hub: tauri::State<'_, Hub>,
+    usage: tauri::State<'_, crate::usage::Usage>,
 ) -> Result<Value, String> {
+    if let Some(event) = crate::usage::UsageEvent::of_workflow(&operation) {
+        usage.track(event);
+    }
     handle(
         &hub,
         Request::Workflow {
@@ -2572,7 +2655,11 @@ async fn backend(
     method: String,
     params: Value,
     hub: tauri::State<'_, Hub>,
+    usage: tauri::State<'_, crate::usage::Usage>,
 ) -> Result<Value, String> {
+    if let Some(event) = crate::usage::UsageEvent::of_backend(&method) {
+        usage.track(event);
+    }
     if method == "attach" {
         let mut state = hub.0.state();
         if crate::hub::client_only()
@@ -2590,7 +2677,15 @@ async fn backend(
     if method == "test_notifications" {
         return crate::notification_fixture::backend(&params).await;
     }
-    handle(&hub, Request::Backend { method, params }).await
+    // A full reset the daemon took starts usage analytics over here, not
+    // only on the window's word, which a closed or reloaded window never
+    // gives. Read whatever the answer: a lost one may still be a reset taken.
+    let reset = method == "full_reset";
+    let answer = handle(&hub, Request::Backend { method, params }).await;
+    if reset {
+        usage.follow_daemon().await;
+    }
+    answer
 }
 
 #[tauri::command]

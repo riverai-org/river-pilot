@@ -27,6 +27,7 @@ import ai.river.pilot.ui.Caption
 import ai.river.pilot.ui.CheckLogContent
 import ai.river.pilot.ui.DashboardActions
 import ai.river.pilot.ui.DocsContent
+import ai.river.pilot.ui.PRListState
 import ai.river.pilot.ui.PlanBuildBar
 import ai.river.pilot.ui.PlanDetailContent
 import ai.river.pilot.ui.PullRequestDetailContent
@@ -34,6 +35,8 @@ import ai.river.pilot.ui.PullRequestsContent
 import ai.river.pilot.ui.RichBrief
 import ai.river.pilot.ui.SearchContent
 import ai.river.pilot.ui.ThreadDocumentsSheet
+import ai.river.pilot.ui.readerPageMotion
+import ai.river.pilot.ui.rememberTabSearch
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -42,6 +45,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -49,11 +53,20 @@ import java.time.ZoneOffset
 
 internal fun dashboardReady(id: String): String =
     when (id) {
-        "search-recent" -> "search-field"
+        "search-recent" -> "search-open"
         "search-loss" -> "search-thread-spike"
         "search-docs" -> "search-thread-restart"
         "search" -> "search-document-brief-spike"
         "search-empty" -> "search-empty"
+        "history-empty" -> "history-empty"
+        "plans-empty",
+        "briefs-empty" -> "docs-empty"
+        "briefs-read" -> "brief-empty-Unread"
+        "briefs-archived" -> "brief-empty-All"
+        "pr-loading" -> "prs-loading"
+        "pr-error" -> "prs-error"
+        "pr-offline" -> "prs-offline"
+        "pr-empty" -> "prs-empty"
         "docs",
         "chat-docs" -> "plan-plan-restart"
         "docs-unsupported" -> "docs-unsupported"
@@ -84,6 +97,7 @@ internal fun dashboardReady(id: String): String =
 
 private val queries =
     mapOf(
+        "history-empty" to "",
         "search-recent" to "",
         "search-loss" to "loss",
         "search-docs" to "restart",
@@ -111,6 +125,15 @@ private class DashboardSession(val id: String, fixture: DashboardFixture) {
     var answer by mutableStateOf<Answer?>(null)
     var builds by mutableStateOf(emptyMap<String, BuildAttempt>())
     var pendingRefresh by mutableStateOf(id == "briefs-loading" || id == "docs-retry")
+    var prState by
+        mutableStateOf(
+            when (id) {
+                "pr-loading" -> PRListState.Loading
+                "pr-error" -> PRListState.Failed
+                "pr-offline" -> PRListState.Offline
+                else -> PRListState.Ready
+            }
+        )
     var pr by
         mutableStateOf(
             when (id) {
@@ -121,12 +144,25 @@ private class DashboardSession(val id: String, fixture: DashboardFixture) {
                 else -> null
             }
         )
+    var prPages by mutableStateOf(fixture.prs.sortedBy { it.pr.stage }.map { it.id })
     var attempts by mutableStateOf(emptyMap<String, MergeAttempt>())
     var clipboard: String? = null
     var direct = true
 
     init {
         when (id) {
+            "briefs-read",
+            "briefs-archived" -> {
+                marks =
+                    fixture.documents.listedDocs(listOf(host), DocSegment.Briefs).associate { doc ->
+                        doc.key to
+                            BriefMarks.Mark(
+                                doc.card.revision,
+                                doc.card.at,
+                                archived = id == "briefs-archived",
+                            )
+                    }
+            }
             "plan" -> openPlan(host, "plan-restart", host)
             "plan-idle",
             "build-confirm" -> openPlan(host, "plan-loader", host)
@@ -200,7 +236,16 @@ internal fun DashboardScene(id: String) {
                     }
                 )
             },
-            openPR = { session.pr = it.id },
+            openPR = { row ->
+                session.prPages =
+                    if (id in queries) emptyList()
+                    else
+                        fixture.prs
+                            .filterNot { it.id in session.attempts }
+                            .sortedBy { it.pr.stage }
+                            .map { it.id }
+                session.pr = row.id
+            },
             copyLink = { session.clipboard = it },
         )
     val state = rememberSaveableStateHolder()
@@ -211,29 +256,34 @@ internal fun DashboardScene(id: String) {
         document != null -> {
             BackHandler(onBack = session::back)
             if (session.pages.isEmpty()) PlanReader(session, fixture, document, actions)
-            else key(document) { BriefReader(session, fixture, document, actions) }
+            else {
+                val motion = Modifier.readerPageMotion(session.pages.indexOf(document))
+                BriefReader(session, fixture, document, actions, motion)
+            }
         }
         query != null ->
             state.SaveableStateProvider("search") {
                 val locale = LocalConfiguration.current.locales[0]
+                val history = if (id == "history-empty") emptyList() else fixture.history
                 val index =
                     remember(fixture, locale, session.attempts) {
                         DashboardSearch(
                             fixture.threads,
                             fixture.prs.filterNot { it.id in session.attempts },
-                            fixture.history,
+                            history,
                             locale,
                             fixture.documents,
                         )
                     }
-                LabTab(AppTab.Search) { bottom, scroll ->
+                val search = rememberTabSearch(query)
+                LabTab(AppTab.Search, search = search) { bottom ->
                     SearchContent(
                         index,
                         fixture.hosts,
-                        fixture.history,
+                        history,
                         fixture.now,
                         bottom,
-                        scroll,
+                        search.activeQuery,
                         actions,
                         openDocument = { segment, ref ->
                             if (segment == DocSegment.Plans)
@@ -241,22 +291,24 @@ internal fun DashboardScene(id: String) {
                             else session.openBrief(ref.host, ref.id, listOf(ref))
                         },
                         onRefresh = {},
-                        initialQuery = query,
                         zone = ZoneOffset.UTC,
                     )
                 }
             }
         id == "prs" || id.startsWith("pr-") || id in methods || id in logs ->
             state.SaveableStateProvider("prs") {
-                LabTab(AppTab.PullRequests) { bottom, scroll ->
+                LabTab(AppTab.PullRequests, offline = session.prState == PRListState.Offline) {
+                    bottom ->
+                    val visible =
+                        if (id == "pr-empty" || session.prState != PRListState.Ready) emptyList()
+                        else fixture.prs.filterNot { it.id in session.attempts }
                     PullRequestsContent(
-                        fixture.prs.filterNot { it.id in session.attempts }.groupBy { it.pr.stage },
+                        visible.groupBy { it.pr.stage },
                         actions,
                         bottom,
-                        scroll,
-                        loaded = true,
+                        state = session.prState,
                         truncated = false,
-                        onRefresh = {},
+                        onRefresh = { session.prState = PRListState.Ready },
                     )
                 }
             }
@@ -264,9 +316,7 @@ internal fun DashboardScene(id: String) {
             var visible by remember { mutableStateOf(true) }
             ChatScene("chat")
             if (visible)
-                ThreadDocumentsSheet({ visible = false }) {
-                    DocumentGrid(session, fixture, 16.dp) {}
-                }
+                ThreadDocumentsSheet({ visible = false }) { DocumentGrid(session, fixture, 16.dp) }
         }
         else ->
             state.SaveableStateProvider("docs") {
@@ -275,8 +325,14 @@ internal fun DashboardScene(id: String) {
                     fixture.hosts,
                     session.ownerFilter,
                     { session.ownerFilter = it },
-                ) { bottom, scroll ->
-                    DocumentGrid(session, fixture, bottom, scroll)
+                    unreadBriefs =
+                        if (id == "briefs-empty" || id == "plans-empty") 0
+                        else
+                            fixture.documents
+                                .listedDocs(fixture.hosts.map { it.id }, DocSegment.Briefs)
+                                .count { BriefMarks(session.marks).shows(BriefFilter.Unread, it) },
+                ) { bottom ->
+                    DocumentGrid(session, fixture, bottom)
                 }
             }
     }
@@ -284,16 +340,19 @@ internal fun DashboardScene(id: String) {
 }
 
 @Composable
-private fun DocumentGrid(
-    session: DashboardSession,
-    fixture: DashboardFixture,
-    bottom: Dp,
-    scroll: (Boolean) -> Unit,
-) {
+private fun DocumentGrid(session: DashboardSession, fixture: DashboardFixture, bottom: Dp) {
     val id = session.id
     val host = fixture.hosts.first().id
     val docs =
         when {
+            id == "plans-empty" || id == "briefs-empty" ->
+                mapOf(
+                    host to
+                        HostDocsState(
+                            loaded = true,
+                            listedGeneration = fixture.hosts.first().syncGeneration,
+                        )
+                )
             id == "docs-unsupported" -> emptyMap()
             id == "docs-retry" && session.pendingRefresh ->
                 mapOf(host to HostDocsState(error = "unavailable"))
@@ -310,7 +369,6 @@ private fun DocumentGrid(
         docsByHost = docs,
         marks = BriefMarks(session.marks),
         segmentState = session.segment,
-        onHeaderScrolled = scroll,
         onRefresh = { session.pendingRefresh = false },
         onRetry = { session.pendingRefresh = false },
         toggleRead = session::toggleRead,
@@ -320,6 +378,7 @@ private fun DocumentGrid(
         initialFilter =
             when (id) {
                 "brief-menu",
+                "briefs-read",
                 "brief-unread" -> BriefFilter.Unread
                 "brief-archive" -> BriefFilter.Archived
                 else -> BriefFilter.All
@@ -381,6 +440,7 @@ private fun BriefReader(
     fixture: DashboardFixture,
     ref: DocRef,
     actions: DashboardActions,
+    modifier: Modifier,
 ) {
     val brief = fixture.briefs.getValue(ref.id)
     // The Android rich renderer is native Compose. Use the same bounded parser in Studio and
@@ -389,6 +449,8 @@ private fun BriefReader(
     BriefDetailContent(
         detail = brief,
         ref = ref,
+        saveBody = { content -> key(ref) { content() } },
+        modifier = modifier,
         hosts = fixture.hosts,
         briefs = fixture.documents.getValue(ref.host).briefs,
         pageIndex = session.pages.indexOf(ref),
@@ -420,8 +482,15 @@ private fun PullRequestReader(
     actions: DashboardActions,
 ) {
     val initialQuery = logs[session.id].takeIf { session.direct }
+    val pages = session.prPages
     PullRequestDetailContent(
         row = row,
+        pageIndex = pages.indexOf(row.id),
+        pageCount = pages.size,
+        onPage = {
+            session.direct = false
+            session.pr = pages[it]
+        },
         ownerName = fixture.hosts.first().name,
         target = PullRequestTarget(row, 1, 1),
         obstacle = row.pr.mergeObstacle,

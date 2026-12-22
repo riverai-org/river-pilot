@@ -264,6 +264,37 @@ function press(key: string, code: string, shiftKey = false) {
   );
 }
 
+/** The commands reported to usage analytics, in order. */
+function reported() {
+  return native.invoke.mock.calls
+    .filter(([command]) => command === 'usage_track')
+    .map(([, args]) => args?.event as { event: string; command?: string })
+    .filter(({ event }) => event === 'command_run')
+    .map(({ command }) => command);
+}
+
+it('reports a cycle shortcut only once it changed the thread', async () => {
+  const modelId = `hosted/counted-${run}`;
+  const listed = deferred<ModelList>();
+  const { actions } = await mountApp(makeThread('t-counted', modelId, 'low'), () => listed.promise);
+  // No favorite to go to, and an effort still waiting on the catalog.
+  await act(async () => {
+    press('?', 'Slash', true);
+    press('.', 'Period');
+  });
+  // Queued behind it, and still no favorite to go to.
+  await act(async () => press('?', 'Slash', true));
+  expect(reported()).toEqual([]);
+  await act(async () => {
+    listed.resolve({
+      models: [{ id: modelId, api: 'responses', efforts: ['low', 'high'] }],
+      errors: [],
+    });
+  });
+  expect(actions).toHaveLength(1);
+  expect(reported()).toEqual(['cycle_effort']);
+});
+
 it('loads model effort metadata before cycling effort on a fresh launch without opening the picker', async () => {
   const modelId = `hosted/custom-efforts-${run}`;
   const listed = deferred<ModelList>();

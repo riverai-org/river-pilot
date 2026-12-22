@@ -52,9 +52,9 @@ pub use river_pilot_process::tool_scope_sweep::{
 };
 pub use state::{
     Behind, Build, BuildId, Channel, GoBack, Health, Paths, Pending, Staged, State, Target,
-    Transaction, hidden_sibling_staging, is_in_bundle_or_staging, legacy_staging, mark_healthy,
-    mark_healthy_if_current, read as read_state, record_launch, set_channel, staging_slots_for_app,
-    touch_launch,
+    Transaction, forget_launch, hidden_sibling_staging, is_in_bundle_or_staging, legacy_staging,
+    mark_healthy, mark_healthy_if_current, read as read_state, record_launch, set_channel,
+    staging_slots_for_app, touch_launch,
 };
 pub use systemd::{
     DaemonUnit, daemon_unit as systemd_daemon_unit, start_daemon as start_systemd_daemon,

@@ -925,47 +925,6 @@ impl Store {
             .query_row([owner], |row| row.get::<_, bool>(0))?)
     }
 
-    pub(crate) fn unresolved_work_for(
-        &self,
-        owner: &str,
-        threads: &[Thread],
-        caller: Option<&str>,
-        restricted_remote: bool,
-    ) -> Result<bool> {
-        if caller.is_none() && !restricted_remote {
-            return self.unresolved_work(owner);
-        }
-        let can_read = |target: &str| {
-            if let Some(caller) = caller {
-                crate::modules::allow_thread_read(self, caller, target).is_ok()
-            } else {
-                self.find_thread(target)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|thread| {
-                        crate::modules::allow_restricted_flags_for_host(&self.host, &thread.flags)
-                            .is_ok()
-                    })
-            }
-        };
-        let children = threads.iter().any(|thread| {
-            thread.parent.as_deref() == Some(owner)
-                && thread.delegated()
-                && thread.delegation != Some(Delegation::Finished)
-                && can_read(&thread.id)
-        });
-        if children {
-            return Ok(true);
-        }
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT coalesce(json_extract(body,'$.threadId'), thread_id) FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed'",
-        )?;
-        let callees = stmt
-            .query_map([owner], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(callees.iter().any(|callee| can_read(callee)))
-    }
-
     pub fn delegate(&mut self, child: &str, parent: &str) -> Result<Thread> {
         let mut thread = self.thread(child)?;
         let owner = self.thread(parent)?;

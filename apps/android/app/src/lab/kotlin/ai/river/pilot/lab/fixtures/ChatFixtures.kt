@@ -110,6 +110,7 @@ internal class ChatFixtures(val id: String, longText: Boolean) {
                 state = "OPEN",
                 checks = if (sweep) "pending" else "passed",
                 reviewDecision = if (sweep) "REVIEW_REQUIRED" else "APPROVED",
+                lastCheckedAt = threadTime.toString(),
                 autoMerge = false,
             )
         } else null

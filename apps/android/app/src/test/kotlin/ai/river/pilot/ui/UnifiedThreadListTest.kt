@@ -403,6 +403,16 @@ class UnifiedThreadListTest {
         )
 
         compose.onNodeWithTag("sidebar-host").performClick()
+        val settings = compose.onNodeWithTag("sidebar-host-settings").assertIsDisplayed()
+        val all = compose.onNodeWithTag("sidebar-host-all").assertIsDisplayed()
+        assertTrue(settings.fetchSemanticsNode().boundsInRoot.bottom <= all.fetchSemanticsNode().boundsInRoot.top)
+        settings.performClick()
+        compose.onNodeWithTag("settings-computers").assertIsDisplayed()
+        compose.onNodeWithTag("settings-back").performClick()
+        compose.onNodeWithTag("sidebar-host-settings").assertDoesNotExist()
+        assertEquals(macId, model.orderingHost)
+
+        compose.onNodeWithTag("sidebar-host").performClick()
         compose.onNodeWithTag("sidebar-host-all").performClick()
         compose.waitForIdle()
         assertEquals("all", model.orderingHost)
@@ -426,7 +436,12 @@ class UnifiedThreadListTest {
             .onNodeWithContentDescription("1 Working", useUnmergedTree = true)
             .assertIsDisplayed()
         header.performClick()
-        compose.onNodeWithTag("thread-t-vm").assertTextContains("Syncing · Build VM")
+        compose.onNodeWithTag("computer-sync-ring", useUnmergedTree = true).assertIsDisplayed()
+        val cached = compose.onNodeWithTag("thread-t-vm").assertTextContains("Build VM")
+        assertEquals(
+            "Last known status",
+            cached.fetchSemanticsNode().config[SemanticsProperties.StateDescription],
+        )
         refreshing.complete(vmSnap)
         settled { model.store.host(vmId)?.hasCurrentSnapshot == true }
         compose

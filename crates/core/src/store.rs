@@ -3029,14 +3029,31 @@ impl Store {
     }
 
     pub fn transcript_page(&self, id: &str, before: Option<i64>) -> Result<Value> {
-        self.transcript_page_with_preview(id, before, false)
+        self.transcript_page_with_options(id, before, false, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn transcript_page_with_preview(
         &self,
         id: &str,
         before: Option<i64>,
         allow_fork_preview: bool,
+    ) -> Result<Value> {
+        self.transcript_page_with_options(id, before, allow_fork_preview, false)
+    }
+
+    /// Reads one page of `id`'s transcript before `before` (or the latest 100
+    /// items when `before` is `None`). When `lean` is `true`, completed tool
+    /// items with non-empty `tool.output` (excluding `create_plan` /
+    /// `create_brief` document cards) omit `tool.output` and repeat `text`,
+    /// carrying `tool.outputBytes` so clients can lazy-fetch output on expand
+    /// via [`Self::tool_output`].
+    pub(crate) fn transcript_page_with_options(
+        &self,
+        id: &str,
+        before: Option<i64>,
+        allow_fork_preview: bool,
+        lean: bool,
     ) -> Result<Value> {
         let thread = self.thread(id)?;
         if allow_fork_preview
@@ -3065,41 +3082,137 @@ impl Store {
         while items.len() < 100 {
             let remaining = i64::try_from(100 - items.len()).unwrap_or(100);
             let batch = if cur_id == id {
+                let select_expr = if lean {
+                    "CASE
+                        WHEN json_valid(body)
+                          AND json_extract(body,'$.kind')='tool'
+                          AND json_type(body,'$.tool')='object'
+                          AND json_type(body,'$.tool.output')='text'
+                          AND length(CAST(json_extract(body,'$.tool.output') AS BLOB)) > 0
+                          AND coalesce(json_extract(body,'$.state'),'') NOT IN ('running','pending')
+                          AND coalesce(json_extract(body,'$.tool.name'),'') NOT IN ('create_plan','create_brief')
+                        THEN CASE
+                            WHEN json_extract(body,'$.tool.name') IN ('attach_pr','detach_pr','pr_status','watch_pr','pr_check_log','merge_pr')
+                              AND json_valid(json_extract(body,'$.tool.output'))
+                              AND coalesce(
+                                  json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
+                                  json_extract(json_extract(body,'$.tool.output'),'$.url')
+                              ) IS NOT NULL
+                            THEN json_set(
+                                json_remove(body,'$.tool.output'),
+                                '$.seq',seq,
+                                '$.text','',
+                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB)),
+                                '$.tool.prUrl',coalesce(
+                                    json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
+                                    json_extract(json_extract(body,'$.tool.output'),'$.url')
+                                )
+                            )
+                            ELSE json_set(
+                                json_remove(body,'$.tool.output'),
+                                '$.seq',seq,
+                                '$.text','',
+                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB))
+                            )
+                        END
+                        ELSE json_set(body,'$.seq',seq)
+                     END"
+                } else {
+                    "json_set(body,'$.seq',seq)"
+                };
                 match upper {
                     Some(limit) => rows(
                         &self.conn,
-                        "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+                        &format!(
+                            "SELECT {select_expr} FROM items WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3"
+                        ),
                         params![&cur_id, limit, remaining],
                     )?,
                     None => rows(
                         &self.conn,
-                        "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 ORDER BY seq DESC LIMIT ?2",
+                        &format!(
+                            "SELECT {select_expr} FROM items WHERE thread_id=?1 ORDER BY seq DESC LIMIT ?2"
+                        ),
                         params![&cur_id, remaining],
                     )?,
                 }
             } else {
                 let limit = upper.unwrap_or(i64::MAX);
                 let nearer_json = serde_json::to_string(&nearer_ids)?;
-                rows(
-                    &self.conn,
-                    "SELECT json_set(
+                let select_expr = if lean {
+                    "CASE
+                        WHEN json_valid(body)
+                          AND json_extract(body,'$.kind')='tool'
+                          AND json_type(body,'$.tool')='object'
+                          AND json_type(body,'$.tool.output')='text'
+                          AND length(CAST(json_extract(body,'$.tool.output') AS BLOB)) > 0
+                          AND coalesce(json_extract(body,'$.tool.name'),'') NOT IN ('create_plan','create_brief')
+                        THEN CASE
+                            WHEN json_extract(body,'$.tool.name') IN ('attach_pr','detach_pr','pr_status','watch_pr','pr_check_log','merge_pr')
+                              AND json_valid(json_extract(body,'$.tool.output'))
+                              AND coalesce(
+                                  json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
+                                  json_extract(json_extract(body,'$.tool.output'),'$.url')
+                              ) IS NOT NULL
+                            THEN json_set(
+                                json_remove(body,'$.request','$.tool.output'),
+                                '$.seq',seq,
+                                '$.text','',
+                                '$.threadId',?3,
+                                '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                                '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                                    THEN 'resolved' ELSE json_extract(body,'$.state') END,
+                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB)),
+                                '$.tool.prUrl',coalesce(
+                                    json_extract(json_extract(body,'$.tool.output'),'$.pr.url'),
+                                    json_extract(json_extract(body,'$.tool.output'),'$.url')
+                                )
+                            )
+                            ELSE json_set(
+                                json_remove(body,'$.request','$.tool.output'),
+                                '$.seq',seq,
+                                '$.text','',
+                                '$.threadId',?3,
+                                '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                                '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                                    THEN 'resolved' ELSE json_extract(body,'$.state') END,
+                                '$.tool.outputBytes',length(CAST(json_extract(body,'$.tool.output') AS BLOB))
+                            )
+                        END
+                        ELSE json_set(
+                            json_remove(body,'$.request'),
+                            '$.seq',seq,
+                            '$.threadId',?3,
+                            '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                            '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                                THEN 'resolved' ELSE json_extract(body,'$.state') END
+                        )
+                     END"
+                } else {
+                    "json_set(
                         json_remove(body,'$.request'),
                         '$.seq',seq,
                         '$.threadId',?3,
                         '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
                         '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
                             THEN 'resolved' ELSE json_extract(body,'$.state') END
-                     ) FROM items
-                     WHERE thread_id=?1 AND seq<?2
-                       AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
-                         OR json_extract(body,'$.notification')=1)
-                       AND NOT EXISTS(
-                           SELECT 1 FROM json_each(?5) AS n
-                           JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
-                             AND own.id=items.id
-                             AND own.seq<json_extract(n.value,'$[1]')
-                       )
-                     ORDER BY seq DESC LIMIT ?4",
+                     )"
+                };
+                rows(
+                    &self.conn,
+                    &format!(
+                        "SELECT {select_expr} FROM items
+                         WHERE thread_id=?1 AND seq<?2
+                           AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                             OR json_extract(body,'$.notification')=1)
+                           AND NOT EXISTS(
+                               SELECT 1 FROM json_each(?5) AS n
+                               JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                                 AND own.id=items.id
+                                 AND own.seq<json_extract(n.value,'$[1]')
+                           )
+                         ORDER BY seq DESC LIMIT ?4"
+                    ),
                     params![&cur_id, limit, id, remaining, nearer_json],
                 )?
             };
@@ -3135,6 +3248,16 @@ impl Store {
                 )?);
             }
         }
+        let reply_scan_start = if is_latest_page {
+            Some((
+                cur_id.clone(),
+                cur_thread.clone(),
+                visited.clone(),
+                cur_cutoff,
+            ))
+        } else {
+            None
+        };
         let before = if let Some(first_seq) = items.first().and_then(|item| item["seq"].as_i64()) {
             let mut has_earlier = false;
             let mut check_id = cur_id;
@@ -3214,23 +3337,30 @@ impl Store {
             "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND id IN (SELECT value FROM json_each(?2)) AND json_extract(body,'$.kind')='question'",
             params![id, serde_json::to_string(&references)?],
         )?;
-        let mut page = json!({"threadId":id,"items":items,"related":related,"before":before});
-        if is_latest_page && before.is_some() {
-            let mut latest_reply_id: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT id FROM items WHERE thread_id=?1 AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1) ORDER BY seq DESC LIMIT 1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if latest_reply_id.is_none() {
-                let mut check_thread = self.thread(id)?;
-                let mut check_upper = i64::MAX;
-                let mut seen = std::collections::HashSet::from([id.to_owned()]);
-                while latest_reply_id.is_none() {
+        let latest_reply_id = if let (true, Some(first_seq)) = (is_latest_page, before) {
+            // Check the newest 100 items already loaded in memory first before
+            // scanning earlier history below `first_seq`.
+            let in_page = items
+                .iter()
+                .rev()
+                .find(|item| item["reply"] == true || item["notification"] == true)
+                .and_then(|item| item["id"].as_str().map(str::to_owned));
+            let found = if in_page.is_some() {
+                in_page
+            } else if let Some((scan_id, mut scan_thread, mut seen, scan_cutoff)) = reply_scan_start
+            {
+                let mut found: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM items WHERE thread_id=?1 AND seq<?2 AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1) ORDER BY seq DESC LIMIT 1",
+                        params![&scan_id, first_seq.min(scan_cutoff)],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let mut check_upper = scan_cutoff;
+                while found.is_none() {
                     let Some((parent, cutoff)) =
-                        crate::fork::authorized_fork_parent_conn(&self.conn, &check_thread)?
+                        crate::fork::authorized_fork_parent_conn(&self.conn, &scan_thread)?
                     else {
                         break;
                     };
@@ -3238,7 +3368,7 @@ impl Store {
                         break;
                     }
                     check_upper = check_upper.min(cutoff);
-                    latest_reply_id = self
+                    found = self
                         .conn
                         .query_row(
                             "SELECT id FROM items WHERE thread_id=?1 AND seq<?2 AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1) ORDER BY seq DESC LIMIT 1",
@@ -3246,12 +3376,67 @@ impl Store {
                             |row| row.get(0),
                         )
                         .optional()?;
-                    check_thread = parent;
+                    scan_thread = parent;
                 }
-            }
+                found
+            } else {
+                None
+            };
+            Some(found)
+        } else {
+            None
+        };
+        let mut page = json!({"threadId":id,"items":items,"related":related,"before":before});
+        if let Some(latest_reply_id) = latest_reply_id {
             page["latestReplyId"] = json!(latest_reply_id);
         }
         Ok(page)
+    }
+
+    /// Reads the stored `tool.output` string of a single item in `thread_id`
+    /// (falling back across authorized fork ancestors when the item is
+    /// inherited). Returns `Ok(None)` when the item does not exist or has no
+    /// text `tool.output`.
+    pub fn tool_output(&self, thread_id: &str, item_id: &str) -> Result<Option<String>> {
+        let mut cur_thread = self.thread(thread_id)?;
+        let own: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT iif(json_valid(body) AND json_type(body,'$.tool.output')='text', json_extract(body,'$.tool.output'), NULL) FROM items WHERE thread_id=?1 AND id=?2",
+                params![thread_id, item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(output) = own {
+            return Ok(output);
+        }
+        let mut visited = std::collections::HashSet::from([thread_id.to_owned()]);
+        let mut upper = i64::MAX;
+        while let Some((parent, cutoff)) =
+            crate::fork::authorized_fork_parent_conn(&self.conn, &cur_thread)?
+        {
+            if !visited.insert(parent.id.clone()) {
+                break;
+            }
+            upper = upper.min(cutoff);
+            let inherited: Option<Option<String>> = self
+                .conn
+                .query_row(
+                    "SELECT iif(json_valid(body) AND json_type(body,'$.tool.output')='text', json_extract(body,'$.tool.output'), NULL)
+                     FROM items
+                     WHERE thread_id=?1 AND id=?2 AND seq<?3
+                       AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                         OR json_extract(body,'$.notification')=1)",
+                    params![&parent.id, item_id, upper],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(output) = inherited {
+                return Ok(output);
+            }
+            cur_thread = parent;
+        }
+        Ok(None)
     }
 
     /// Serves a copying fork's latest transcript page directly from its source

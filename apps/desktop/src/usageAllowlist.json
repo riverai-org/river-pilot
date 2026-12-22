@@ -1,0 +1,346 @@
+{
+  "app_opened": [
+    {}
+  ],
+  "app_foregrounded": [
+    {}
+  ],
+  "view_opened": [
+    {
+      "pane": [
+        "main"
+      ],
+      "view": [
+        "inbox",
+        "prs",
+        "history",
+        "overview"
+      ]
+    },
+    {
+      "pane": [
+        "workspace"
+      ],
+      "view": [
+        "work",
+        "changes",
+        "thread-prs",
+        "thread-answers",
+        "plans",
+        "briefs",
+        "instructions",
+        "scratchpad",
+        "daily",
+        "needs",
+        "analytics",
+        "simulator",
+        "browser",
+        "memory",
+        "plan",
+        "new-plan",
+        "external",
+        "image",
+        "pdf",
+        "file",
+        "reader"
+      ]
+    },
+    {
+      "pane": [
+        "settings"
+      ],
+      "view": [
+        "general",
+        "appearance",
+        "agent",
+        "endpoints",
+        "hosts",
+        "phones",
+        "sharing",
+        "privacy",
+        "keys",
+        "about"
+      ]
+    }
+  ],
+  "command_run": [
+    {
+      "command": [
+        "new_thread",
+        "new_thread_dialog",
+        "new_debug_thread",
+        "command_palette",
+        "open_search",
+        "import_sessions",
+        "open_chief",
+        "find_in_chat",
+        "select_thread",
+        "go_to_tab",
+        "previous_tab",
+        "next_tab",
+        "search_tabs",
+        "move_thread_up",
+        "move_thread_down",
+        "toggle_unread",
+        "navigate_back",
+        "navigate_forward",
+        "model_palette",
+        "cycle_effort",
+        "cycle_context",
+        "cycle_favorite_model",
+        "cycle_host",
+        "focus_composer",
+        "quote_selection",
+        "stop",
+        "stop_all",
+        "toggle_sidebar",
+        "toggle_record",
+        "toggle_mirror",
+        "toggle_split",
+        "focus_left_pane",
+        "focus_right_pane",
+        "close_pane",
+        "swap_panes",
+        "zoom_in",
+        "zoom_out",
+        "zoom_reset",
+        "open_work_log",
+        "open_instructions",
+        "open_plans",
+        "open_briefs",
+        "open_needs",
+        "open_prs",
+        "open_daily",
+        "open_analytics",
+        "open_simulator",
+        "open_memory",
+        "open_scratchpad",
+        "open_file",
+        "quick_open",
+        "save",
+        "close_tab",
+        "close_other_tabs",
+        "settings",
+        "refresh_thread",
+        "refresh_all"
+      ],
+      "via": [
+        "key",
+        "menu"
+      ]
+    }
+  ],
+  "palette_picked": [
+    {
+      "kind": [
+        "command",
+        "thread",
+        "setting",
+        "file"
+      ]
+    }
+  ],
+  "message_sent": [
+    {
+      "attachments": "count",
+      "delivery": [
+        "queue",
+        "queue_after_turn",
+        "steer",
+        "now"
+      ]
+    }
+  ],
+  "thread_started": [
+    {}
+  ],
+  "question_answered": [
+    {}
+  ],
+  "approval_answered": [
+    {
+      "allow": "flag"
+    }
+  ],
+  "setup_step_shown": [
+    {
+      "step": [
+        "folder",
+        "appearance",
+        "connect",
+        "first_thread"
+      ]
+    }
+  ],
+  "setup_finished": [
+    {
+      "how": [
+        "first_thread",
+        "import",
+        "later"
+      ]
+    }
+  ],
+  "setup_connect_chosen": [
+    {
+      "choice": [
+        "sign_in",
+        "own_provider"
+      ]
+    }
+  ],
+  "provider_added": [
+    {
+      "kind": [
+        "key",
+        "sign-in",
+        "local",
+        "custom"
+      ]
+    }
+  ],
+  "sessions_imported": [
+    {
+      "imported": "count",
+      "failed": "count"
+    }
+  ],
+  "search_result_opened": [
+    {}
+  ],
+  "suggestion_accepted": [
+    {}
+  ],
+  "thread_opened_from": [
+    {
+      "from": [
+        "notification",
+        "tray"
+      ]
+    }
+  ],
+  "model_used": [
+    {
+      "provider": "preset",
+      "model": "name"
+    }
+  ],
+  "sign_in": [
+    {
+      "step": [
+        "started",
+        "code_started",
+        "code_finished",
+        "cancelled",
+        "signed_out"
+      ]
+    }
+  ],
+  "thread_action": [
+    {
+      "action": [
+        "rename",
+        "stop",
+        "stop_all",
+        "resume",
+        "resume_all",
+        "kill",
+        "delete",
+        "fork",
+        "fork_to_host",
+        "retire",
+        "move_backlog",
+        "move_active",
+        "undo_move",
+        "persist",
+        "delegate",
+        "finish_delegation",
+        "make_independent",
+        "sleep",
+        "wake",
+        "restore",
+        "import",
+        "change_model"
+      ]
+    }
+  ],
+  "need_handled": [
+    {
+      "action": [
+        "dismiss",
+        "complete",
+        "restore"
+      ]
+    }
+  ],
+  "memory_action": [
+    {
+      "action": [
+        "approve",
+        "edit",
+        "invalidate",
+        "promote",
+        "purge"
+      ]
+    }
+  ],
+  "plan_action": [
+    {
+      "action": [
+        "create",
+        "build",
+        "trash",
+        "restore"
+      ]
+    }
+  ],
+  "pr_action": [
+    {
+      "action": [
+        "attach",
+        "detach"
+      ]
+    }
+  ],
+  "artifact_shared": [
+    {
+      "action": [
+        "create",
+        "update",
+        "live_sync",
+        "revoke"
+      ]
+    }
+  ],
+  "phone_action": [
+    {
+      "action": [
+        "pair",
+        "allow",
+        "deny",
+        "revoke",
+        "unpair_all"
+      ]
+    }
+  ],
+  "host_action": [
+    {
+      "action": [
+        "add",
+        "remove",
+        "reconnect",
+        "install"
+      ]
+    }
+  ],
+  "update_action": [
+    {
+      "action": [
+        "check",
+        "install",
+        "channel",
+        "go_back"
+      ]
+    }
+  ]
+}

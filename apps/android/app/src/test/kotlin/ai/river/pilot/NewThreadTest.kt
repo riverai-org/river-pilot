@@ -12,6 +12,8 @@ import ai.river.pilot.kit.RemoteFolder
 import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageSink
 import ai.river.pilot.kit.toJson
 import java.io.File
 import java.util.UUID
@@ -229,6 +231,29 @@ class NewThreadTest {
                 it.start()
                 runCurrent()
             }
+
+    @Test
+    fun startsCountOnceAfterDurableQueueOrAcceptanceNotRefusalOrReplay() = runTest {
+        val events = mutableListOf<UsageEvent>()
+        val relay = Relay()
+        val store = open(relay)
+        store.usage = UsageSink { events += it }
+        val start = options.request("draft", "private", files)
+        repeat(2) { store.threadStarts.submit(start) }
+        assertEquals(listOf(UsageEvent.ThreadStarted(true)), events)
+        relay.hosts(start.host)
+        runCurrent()
+        assertTrue(store.threadStarts.queued.value.isEmpty())
+        val online = options.request("next", "private", files)
+        relay.fail = RelayError.HostError(online.call, online.host, "Unsupported")
+        assertTrue(runCatching { store.threadStarts.submit(online) }.isFailure)
+        relay.fail = null
+        assertEquals(online.host, store.threadStarts.submit(online)?.host)
+        assertEquals(
+            listOf(UsageEvent.ThreadStarted(true), UsageEvent.ThreadStarted(false)),
+            events,
+        )
+    }
 
     @Test
     fun onlyTheTargetSnapshotReplaysAfterRestartAndRefusalRequiresExplicitRetry() = runTest {

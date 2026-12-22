@@ -60,6 +60,8 @@ pub enum Request {
         before: Option<i64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_stale: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lean: bool,
     },
     /// A replica catching up on one thread: every item appended after
     /// `after_seq`, plus the current body of each item in `refresh`, which
@@ -619,6 +621,7 @@ impl Request {
                     method.as_str(),
                     "search_threads"
                         | "context"
+                        | "tool_output"
                         | "models"
                         | "list_dir"
                         | "model_route"
@@ -3465,9 +3468,11 @@ pub(crate) async fn handle_in_with_session_policy(
             thread_id,
             before,
             allow_stale,
+            lean,
         } => {
             require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
-            transcript_page_for_session(core, &actor, &policy, thread_id, before, allow_stale).await
+            transcript_page_for_session(core, &actor, &policy, thread_id, before, allow_stale, lean)
+                .await
         }
         Request::ItemsSince {
             thread_id,
@@ -5146,6 +5151,21 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
             thread_id.clone()
         }
         Request::Backend { method, params } => {
+            if method == "tool_output" {
+                let Some(id) = params["threadId"].as_str() else {
+                    return Ok(None);
+                };
+                if let crate::peers::Owner::Peer(host) = crate::peers::owner(core, id) {
+                    let through = match peers.get(&host).filter(|peer| peer.session.connected()) {
+                        Some(_) => crate::peers::reads_through(core),
+                        None => core.state.reader.lock().replica_reads_through(&host)?,
+                    };
+                    if through {
+                        return Ok(Some((host, request)));
+                    }
+                }
+                return Ok(None);
+            }
             // `models` for the thread a call names goes to that thread's
             // host, whose models they are. One that names a `host`, for a
             // thread not started yet, is sent on where it is answered
@@ -5565,6 +5585,7 @@ pub async fn transcript_page(core: &Core, thread_id: String, before: Option<i64>
         thread_id,
         before,
         true,
+        false,
     )
     .await
 }
@@ -5582,6 +5603,7 @@ pub(crate) async fn transcript_page_with_stale(
         thread_id,
         before,
         allow_stale,
+        false,
     )
     .await
 }
@@ -5593,9 +5615,12 @@ async fn transcript_page_for_session(
     thread_id: String,
     before: Option<i64>,
     allow_stale: bool,
+    lean: bool,
 ) -> Result<Value> {
     if !matches!(actor, Actor::Peer(_)) {
-        if let Some(page) = crate::peers::owner_page(core, &thread_id, before).await? {
+        if let Some(page) =
+            crate::peers::owner_page_with_options(core, &thread_id, before, lean).await?
+        {
             return Ok(page);
         }
         if allow_stale {
@@ -5663,7 +5688,7 @@ async fn transcript_page_for_session(
         run_test_mid_tx_hook(&core.state.host, &thread_id);
         let started = std::time::Instant::now();
         let allow_fork_preview = before.is_none() && matches!(actor, Actor::User | Actor::Peer(_));
-        let page = store.transcript_page_with_preview(&thread_id, before, allow_fork_preview);
+        let page = store.transcript_page_with_options(&thread_id, before, allow_fork_preview, lean);
         drop(_snapshot);
         drop(store);
         debug!(
@@ -5843,6 +5868,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("request_outcomes", Replay::Unsafe),
     ("search_threads", Replay::Safe),
     ("context", Replay::Safe),
+    ("tool_output", Replay::Safe),
     // Reads which host a thread lives on, from the replicas map or the
     // store's reader, and writes nothing. A message's or an answer's send
     // asks it first, so refusing it after a restart as "may have run" would
@@ -5995,6 +6021,7 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("request_outcomes", &["threadId", "ids"]),
     ("thread_host", &["threadId"]),
     ("history", &["threadId"]),
+    ("tool_output", &["threadId", "itemId"]),
 ];
 
 /// Refuses a call to an operation `PARAMETERS` lists that names a
@@ -6085,6 +6112,7 @@ pub(crate) const PEER_BACKEND_ALLOWLIST: &[&str] = &[
     "search_threads",
     "context",
     "history",
+    "tool_output",
 ];
 
 fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
@@ -7090,13 +7118,39 @@ async fn backend_method(
                 request.owned = true;
             }
             let exclude_local_only = matches!(actor, Actor::Peer(_));
+            let permit = search_semaphore(core)
+                .acquire_owned()
+                .await
+                .context("Acquiring thread search slot")?;
             let worker = core.clone();
             let mut result = tokio::task::spawn_blocking(move || {
-                let archive = worker.state.archive.lock();
+                // Retain the semaphore permit inside the blocking worker so
+                // aborting the outer request future (e.g. on data-link
+                // disconnect) cannot release capacity while the SQLite search
+                // is still running.
+                let _permit = permit;
+                // Open a dedicated read-only connection so slow FTS5 queries
+                // never hold the shared `state.archive` mutex (blocking
+                // `edit_activity`, pruning, backfills, and every subsequent
+                // search keystroke behind one lock).
+                let mut search_store = {
+                    let reader = worker.state.reader.lock();
+                    reader.archive_reader()?
+                };
+                let agent = worker.state.agent.clone();
+                search_store
+                    .conn
+                    .progress_handler(
+                        SEARCH_SHUTDOWN_CHECK_STEPS,
+                        Some(move || agent.shutting_down()),
+                    )
+                    .context("Ending thread search reads at shutdown")?;
+                #[cfg(test)]
+                TEST_SEARCH_HOOKS.run(&(worker.state.host.clone(), request.query.clone()));
                 if exclude_local_only {
-                    crate::search::run_excluding_local_only(&archive, &request)
+                    crate::search::run_excluding_local_only(&search_store, &request)
                 } else {
-                    crate::search::run(&archive, &request)
+                    crate::search::run(&search_store, &request)
                 }
             })
             .await
@@ -7136,6 +7190,39 @@ async fn backend_method(
             }
             Ok(json!({"count": reader.history(thread_id)?.active.len()}))
         }
+        "tool_output" => {
+            let thread_id = params["threadId"]
+                .as_str()
+                .context("A thread is required")?
+                .to_owned();
+            let item_id = params["itemId"]
+                .as_str()
+                .context("An item is required")?
+                .to_owned();
+            let core = core.clone();
+            let actor = actor.clone();
+            let policy = policy.clone();
+            let output = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                let reader = core.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let target = reader.thread(&thread_id)?;
+                if matches!(actor, Actor::Peer(_)) {
+                    ensure!(
+                        reader.owns(&target),
+                        "Peer tool output reads are only served by the owning host for {thread_id}"
+                    );
+                    policy.require_thread_flags(&actor, &target.flags)?;
+                }
+                reader.tool_output(&thread_id, &item_id)
+            })
+            .await
+            .context("Joining tool output read")??;
+            Ok(json!({"output": output}))
+        }
         // Reached only if the gate let an undeclared name through (`replay_tests`).
         #[cfg(test)]
         method
@@ -7148,6 +7235,56 @@ async fn backend_method(
         }
         other => bail!("Unknown backend operation: {other}"),
     }
+}
+
+/// Bounds concurrent full-text searches per store so rapid keystroke bursts
+/// never starve Tokio's blocking pool or open unbounded SQLite connections,
+/// while allowing fast queries to finish concurrently without waiting behind
+/// an earlier broad prefix scan.
+pub(crate) const MAX_CONCURRENT_SEARCHES: usize = 4;
+/// SQLite virtual-machine steps between shutdown checks on a search reader.
+const SEARCH_SHUTDOWN_CHECK_STEPS: std::ffi::c_int = 1_000;
+
+type SearchSemaphoreEntry = (
+    std::sync::Weak<crate::app::State>,
+    std::sync::Arc<tokio::sync::Semaphore>,
+);
+
+static SEARCH_SEMAPHORES: std::sync::LazyLock<parking_lot::Mutex<Vec<SearchSemaphoreEntry>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
+fn search_semaphore(core: &Core) -> std::sync::Arc<tokio::sync::Semaphore> {
+    let weak = std::sync::Arc::downgrade(&core.state);
+    let mut pools = SEARCH_SEMAPHORES.lock();
+    pools.retain(|(entry, _)| entry.strong_count() > 0);
+    if let Some((_, sem)) = pools.iter().find(|(entry, _)| entry.ptr_eq(&weak)) {
+        return sem.clone();
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SEARCHES));
+    pools.push((weak, sem.clone()));
+    sem
+}
+
+#[cfg(test)]
+type SearchHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static TEST_SEARCH_HOOKS: std::sync::LazyLock<
+    crate::test_hooks::ScopedHooks<(String, String), SearchHook>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn search_available_permits(core: &Core) -> usize {
+    search_semaphore(core).available_permits()
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_search_hook(
+    host: &str,
+    query: &str,
+    hook: SearchHook,
+) -> crate::test_hooks::ScopedHookGuard<(String, String), SearchHook> {
+    TEST_SEARCH_HOOKS.set((host.to_owned(), query.to_owned()), hook)
 }
 
 /// The project documents and skills a thread's next session sees.

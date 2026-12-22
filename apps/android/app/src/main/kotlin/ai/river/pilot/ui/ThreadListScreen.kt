@@ -66,8 +66,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -128,8 +126,8 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Refreshable(onRefresh: () -> Unit, content: @Composable () -> Unit) {
-    PullToRefreshBox(isRefreshing = false, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) { content() }
+fun Refreshable(onRefresh: () -> Unit, isRefreshing: Boolean = false, content: @Composable () -> Unit) {
+    PullToRefreshBox(isRefreshing = isRefreshing, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) { content() }
 }
 
 internal sealed interface SyncBannerState {
@@ -207,7 +205,19 @@ internal fun resolveThreadListEmptyState(
     pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(), hasPairings: Boolean = false, fallbackHostId: String? = null,
 ): ThreadListEmptyState = resolveThreadListEmptyState(listOfNotNull(host), connection, hostConnections, pairingStatuses, hasPairings, fallbackHostId)
 
-/** Resolves the top sync banner, suppressing it when the empty state already shows sync/connect status. */
+/** Include paired computers that have not announced themselves yet, but not automatic retries. */
+internal fun resolveSyncActivity(
+    hosts: List<HostState>, connection: ConnectionState,
+    hostConnections: Map<String, ConnectionState>, pairingStatuses: Map<String, PairingConnectionStatus>,
+): SyncBannerState? {
+    val syncing = hosts.filter { isHostSyncing(it, connection, hostConnections, pairingStatuses) }
+    if (syncing.isNotEmpty()) return if (hosts.size == 1) SyncBannerState.Syncing else SyncBannerState.HostStatus(SyncBannerState.Kind.Syncing, cleanHostDisplayName(syncing.singleOrNull()?.name), syncing.size)
+    val connecting = hosts.filter { !it.online && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting && !isBackgroundRetrying(it.id, hostConnections, pairingStatuses) }
+    if (connecting.isEmpty()) return null
+    return if (hosts.size == 1) SyncBannerState.Connecting else SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, cleanHostDisplayName(connecting.singleOrNull()?.name), connecting.size)
+}
+
+/** Suppress a duplicate notice when the empty state already explains the problem. */
 internal fun resolveSyncBannerState(
     hosts: List<HostState>,
     connection: ConnectionState,
@@ -218,17 +228,17 @@ internal fun resolveSyncBannerState(
 ): SyncBannerState? {
     if (hosts.isEmpty() || (!hasRows && emptyState != ThreadListEmptyState.Empty)) return null
     val multi = hosts.size > 1
-    val syncing = hosts.filter { isHostSyncing(it, connection, hostConnections, pairingStatuses) }
-    if (syncing.isNotEmpty()) return if (!multi) SyncBannerState.Syncing else SyncBannerState.HostStatus(SyncBannerState.Kind.Syncing, cleanHostDisplayName(syncing.singleOrNull()?.name), syncing.size)
-    val connecting = hosts.filter { !it.online && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting && !isBackgroundRetrying(it.id, hostConnections, pairingStatuses) }
-    if (connecting.isNotEmpty()) return if (!multi) SyncBannerState.Connecting else SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, cleanHostDisplayName(connecting.singleOrNull()?.name), connecting.size)
     val errored = hosts.filter { it.error != null }
     if (errored.isNotEmpty()) return if (!multi) SyncBannerState.SyncError(errored[0].id) else SyncBannerState.SyncError(errored.singleOrNull()?.id, cleanHostDisplayName(errored.singleOrNull()?.name), errored.size)
     if (multi) {
-        val offline = hosts.filter { !it.online || effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) != ConnectionState.Open }
+        val offline = hosts.filter {
+            val state = effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses)
+            if (state == ConnectionState.Connecting) isBackgroundRetrying(it.id, hostConnections, pairingStatuses)
+            else !it.online || state != ConnectionState.Open
+        }
         if (offline.isNotEmpty() && (hasRows || offline.size < hosts.size)) return SyncBannerState.HostStatus(SyncBannerState.Kind.Offline, cleanHostDisplayName(offline.singleOrNull()?.name), offline.size)
     }
-    return null
+    return resolveSyncActivity(hosts, connection, hostConnections, pairingStatuses)
 }
 
 internal fun resolveSyncBannerState(
@@ -237,8 +247,7 @@ internal fun resolveSyncBannerState(
 ): SyncBannerState? = resolveSyncBannerState(listOfNotNull(host), connection, hostConnections, pairingStatuses, hasRows, emptyState)
 
 @Composable
-internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) -> Unit)? = null) {
-    val text = when (state) {
+internal fun syncLabel(state: SyncBannerState): String = when (state) {
         SyncBannerState.Syncing -> stringResource(R.string.sync_banner_syncing)
         SyncBannerState.Connecting -> stringResource(R.string.sync_banner_connecting)
         is SyncBannerState.SyncError -> when {
@@ -252,6 +261,10 @@ internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) ->
             SyncBannerState.Kind.Offline -> if (state.count > 1 || state.hostName == null) pluralStringResource(R.plurals.sync_banner_many_offline, state.count, state.count) else stringResource(R.string.sync_banner_host_offline, state.hostName)
         }
     }
+
+@Composable
+internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) -> Unit)? = null) {
+    val text = syncLabel(state)
     val isError = state is SyncBannerState.SyncError
     Surface(
         modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).testTag("sync-banner")
@@ -266,9 +279,6 @@ internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) ->
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (state.isBusy) {
-                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = RiverPilotPalette.ink)
-            }
             Text(
                 text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
@@ -305,6 +315,7 @@ internal data class ThreadComputers(
 ) {
     val unified = ThreadGrouping.isAllHosts(selected)
     val shown = if (unified) entries else entries.filter { it.id == selected }
+    val activity get() = resolveSyncActivity(shown, connection, hostConnections, pairingStatuses)
     val liveHosts = hosts.mapNotNullTo(mutableSetOf()) { host ->
         host.id.takeIf { !host.hubCopy && isHostConnected(host, connection, hostConnections, pairingStatuses) }
     }
@@ -521,42 +532,50 @@ internal fun ThreadListContent(
     val syncBanner = remember(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState) {
         resolveSyncBannerState(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
     }
+    fun retrySync(id: String?) {
+        for (owner in shownHosts) {
+            if (owner.error == null || (id != null && owner.id != id)) continue
+            val open = effectiveHostConnection(owner.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open
+            if (owner.online && open) onRefresh(owner.id) else onReconnect(owner.id)
+        }
+    }
     Refreshable(onRefresh = { onRefresh(host?.id) }) {
-        LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), contentPadding = PaddingValues(bottom = bottomClearance)) {
+        LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), contentPadding = PaddingValues(bottom = bottomClearance),
+            verticalArrangement = if (sections.isEmpty()) EmptyPageArrangement else Arrangement.Top) {
             if (placement == Placement.Backlog) item(key = "placement") {
                 Box(Modifier.padding(horizontal = listInset)) { PlacementHeading(R.string.sidebar_backlog, onShowActive) }
             }
             if (placement == Placement.Active) item(key = "saved-drafts") { savedDrafts() }
-            if (syncBanner != null) item(key = "sync") {
+            if (syncBanner != null && !syncBanner.isBusy) item(key = "sync") {
                 Box(Modifier.padding(horizontal = listInset)) {
-                    ThreadListSyncBanner(syncBanner, onRefresh)
+                    ThreadListSyncBanner(syncBanner, ::retrySync)
                 }
             }
             if (sections.isEmpty()) {
                 item {
+                    val area = Modifier.padding(horizontal = listInset)
                     when (val state = emptyState) {
-                        ThreadListEmptyState.Syncing ->
-                            Unavailable(stringResource(R.string.threads_syncing), Modifier.testTag("threads-loading"))
-                        ThreadListEmptyState.Connecting ->
-                            Unavailable(stringResource(R.string.threads_connecting), Modifier.testTag("threads-loading"))
-                        is ThreadListEmptyState.Unavailable ->
-                            Unavailable("Threads unavailable", Modifier.testTag("threads-unavailable"), "Try loading this sidebar again.") {
-                                Button(onClick = hapticClick { onRefresh(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
+                        ThreadListEmptyState.Syncing -> LoadingPage(stringResource(R.string.threads_syncing), area.testTag("threads-loading"))
+                        ThreadListEmptyState.Connecting -> LoadingPage(stringResource(R.string.threads_connecting), area.testTag("threads-loading"))
+                        is ThreadListEmptyState.Unavailable -> EmptyPage(
+                            EmptyArt.Retry, stringResource(R.string.threads_unavailable), area.testTag("threads-unavailable"),
+                            compact = true, retry = hapticClick { retrySync(state.retryHostId) }, retryModifier = Modifier.testTag("threads-retry"),
+                        )
+                        is ThreadListEmptyState.Offline -> {
+                            val name = cleanHostDisplayName(shownHosts.singleOrNull()?.name)
+                            val title = when {
+                                shownHosts.size > 1 -> stringResource(R.string.threads_offline_many)
+                                name != null -> stringResource(R.string.threads_named_offline, name)
+                                else -> stringResource(R.string.threads_offline)
                             }
-                        is ThreadListEmptyState.Offline ->
-                            Unavailable(stringResource(if (shownHosts.size > 1) R.string.threads_offline_many else R.string.threads_offline), Modifier.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail)) {
-                                Button(onClick = hapticClick { onReconnect(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
-                            }
-                        ThreadListEmptyState.Empty ->
-                            if (placement == Placement.Backlog) {
-                                Unavailable(
-                                    stringResource(R.string.thread_backlog_empty),
-                                    Modifier.testTag("threads-empty"),
-                                    stringResource(R.string.thread_backlog_help),
-                                )
-                            } else {
-                                Unavailable("No threads", Modifier.testTag("threads-empty"), "Threads in this placement appear here.")
-                            }
+                            EmptyPage(EmptyArt.Offline, title, area.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail),
+                                compact = true, retry = hapticClick { onReconnect(state.retryHostId) }, retryModifier = Modifier.testTag("threads-retry"))
+                        }
+                        ThreadListEmptyState.Empty -> if (placement == Placement.Backlog) {
+                            EmptyPage(EmptyArt.Backlog, stringResource(R.string.thread_backlog_empty), area.testTag("threads-empty"), stringResource(R.string.thread_backlog_help))
+                        } else {
+                            EmptyPage(EmptyArt.Threads, stringResource(R.string.threads_empty), area.testTag("threads-empty"), stringResource(R.string.threads_empty_detail))
+                        }
                     }
                 }
             } else {
@@ -787,6 +806,8 @@ private fun SidebarThreadRow(
 ) {
     val owner = owners[row.hostId]
     val online = row.hostId in computers.liveHosts
+    // The header ring owns sync activity. Cached rows still cannot perform live actions.
+    val syncing = owner != null && !owner.hubCopy && isHostSyncing(owner, computers.connection, computers.hostConnections, computers.pairingStatuses)
     // Gate placement moves on having the owner's full thread row (which ThreadTriage.sections
     // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
     // can never bypass confirmation or pin rules.
@@ -803,10 +824,9 @@ private fun SidebarThreadRow(
         silentSince = computers.silentSince[row.hostId],
         connectionLabel = when {
             owner?.hubCopy == true -> stringResource(R.string.connection_hub_copy)
-            online -> null
+            online || syncing -> null
             owner == null && row.hostId !in computers.pairedNames -> stringResource(R.string.conversation_host_not_paired_title)
             owner?.error != null -> stringResource(R.string.sync_banner_error)
-            owner != null && isHostSyncing(owner, computers.connection, computers.hostConnections, computers.pairingStatuses) -> stringResource(R.string.connection_syncing)
             effectiveHostConnection(row.hostId, computers.connection, computers.hostConnections, computers.pairingStatuses) == ConnectionState.Connecting &&
                 !isBackgroundRetrying(row.hostId, computers.hostConnections, computers.pairingStatuses) -> stringResource(R.string.connection_connecting)
             // Only a mixed list needs to distinguish offline rows from live ones.
@@ -816,7 +836,7 @@ private fun SidebarThreadRow(
         pullRequests = pullRequests[row.key].orEmpty(),
         waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
         waitingOn = owner?.snapshot?.waitingOn?.get(row.thread.id),
-        syncing = owner != null && isHostSyncing(owner, computers.connection, computers.hostConnections, computers.pairingStatuses),
+        syncing = syncing,
         onPeek = { rows.peek(row.key) },
         onNotifications = if (row.hostId in computers.pairedNames) ({ rows.notifications(row.key) }) else null,
         onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ rows.rename(row.key) }) else null,
@@ -1312,12 +1332,14 @@ internal fun ThreadRowView(
     val indent = threadIndent(depth)
     val windowWidth = LocalWindowInfo.current.containerSize.width
     val live = online && connectionLabel == null
+    val reachable = live || syncing
     val pullRequest = threadPRBadge(pullRequests, live)
     val mark = row.displayMark(silentSince, live)
-    val label = thread.markLabel(mark, row.alerts, waitingOn, connectionLabel)
+    val status = if (syncing && mark == ThreadMark.Cached) stringResource(R.string.thread_cached_status) else connectionLabel
+    val label = thread.markLabel(mark, row.alerts, waitingOn, status)
     val computer = row.hostName.takeIf { showHost || connectionLabel != null }
     val state = listOfNotNull(
-        if (!live && mark != ThreadMark.Cached) connectionLabel ?: stringResource(R.string.connection_offline) else null,
+        if (!reachable && mark != ThreadMark.Cached) connectionLabel ?: stringResource(R.string.connection_offline) else null,
         label,
         thread.badgeLabels(important),
         if (live) row.activity else null,
@@ -1387,9 +1409,8 @@ internal fun ThreadRowView(
             ThreadRowBody(
                 thread = thread,
                 mark = mark.takeIf { placement == Placement.Active },
-                online = online,
+                reachable = reachable,
                 computer = computer,
-                syncing = syncing,
                 detail = detail,
                 inlineTime = inlineTime,
                 pullRequest = pullRequest,
@@ -1414,9 +1435,8 @@ internal fun ThreadRowView(
                     ThreadRowBody(
                         thread = thread,
                         mark = mark.takeIf { placement == Placement.Active },
-                        online = online,
+                        reachable = reachable,
                         computer = computer,
-                        syncing = syncing,
                         detail = detail,
                         inlineTime = inlineTime,
                         pullRequest = pullRequest,
@@ -1467,12 +1487,11 @@ internal fun ThreadRowView(
 private fun ThreadRowBody(
     thread: RiverPilotThread,
     mark: ThreadMark?,
-    online: Boolean,
+    reachable: Boolean,
     detail: String,
     inlineTime: Boolean,
     pullRequest: ThreadPRBadge?,
     computer: String?,
-    syncing: Boolean,
     waiting: Int,
     time: String?,
     showImportantFlag: Boolean = false,
@@ -1496,7 +1515,7 @@ private fun ThreadRowBody(
                     thread.title.ifEmpty { "Untitled" },
                     Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.bodyLarge,
-                    color = RiverPilotPalette.primaryText.copy(alpha = if (online) 1f else 0.6f),
+                    color = RiverPilotPalette.primaryText.copy(alpha = if (reachable) 1f else 0.6f),
                     fontWeight = if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = if (inlineTime) 1 else 3,
                     overflow = TextOverflow.Ellipsis,
@@ -1504,7 +1523,7 @@ private fun ThreadRowBody(
                 ThreadFlags(thread, showImportantFlag)
             }
             if (detail.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                if (computer != null) ComputerMark(computer, online, syncing)
+                if (computer != null) ComputerMark(computer, reachable, syncing = false)
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted,
                     maxLines = if (inlineTime) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
             }

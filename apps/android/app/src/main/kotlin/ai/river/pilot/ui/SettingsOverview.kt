@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.BuildConfig
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.UsageEvent.Screen
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
@@ -31,9 +32,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -58,6 +61,20 @@ internal enum class SettingsPage(@param:StringRes val title: Int) {
     ConnectionDetails(R.string.settings_connection_details),
     About(R.string.settings_about);
 
+    val usageScreen: Screen?
+        get() =
+            when (this) {
+                Overview -> Screen.Settings
+                Appearance -> Screen.Appearance
+                Notifications -> Screen.Notifications
+                Storage -> Screen.Storage
+                Computers,
+                Threads,
+                Drafts,
+                ConnectionDetails,
+                About -> null
+            }
+
     // The nested connection list scrolls independently of its parent form.
     val scrollKey: SettingsPage
         get() = if (this == ConnectionDetails) Storage else this
@@ -69,6 +86,26 @@ internal enum class SettingsPage(@param:StringRes val title: Int) {
                 ConnectionDetails -> Storage
                 else -> Overview
             }
+}
+
+@Composable
+internal fun SettingsNavigation(
+    page: SettingsPage,
+    childOpen: Boolean,
+    content: @Composable () -> Unit,
+) {
+    // Licenses and pairing open above the current form, which keeps its own scroll position.
+    val destination = page to childOpen
+    val parent = if (childOpen) page else page.parent
+    val motion =
+        Modifier.screenMotion(null, destination) { (previous, wasChild) ->
+            !wasChild && previous == parent
+        }
+    key(destination) {
+        Box(Modifier.fillMaxSize().clipToBounds().then(motion).background(RiverPilotPalette.page)) {
+            content()
+        }
+    }
 }
 
 @Composable

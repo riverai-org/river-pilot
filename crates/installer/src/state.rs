@@ -1145,6 +1145,25 @@ pub fn record_launch(paths: &Paths, build: &BuildId, pid: u32) -> Result<()> {
     )
 }
 
+/// Called when a launch ends on purpose before its update controls could
+/// load, as one macOS made only for another copy's notification does: the
+/// launch no longer counts, so it is not taken for a crash of `build`.
+pub fn forget_launch(paths: &Paths, build: &BuildId, pid: u32) -> Result<()> {
+    let _held = HealthLock::hold(paths)?;
+    let Some(mut health) = read_health(paths)? else {
+        return Ok(());
+    };
+    if &health.build != build || health.pid != pid || health.healthy {
+        return Ok(());
+    }
+    health.launches = health.launches.saturating_sub(1);
+    if health.launches == 0 {
+        fs_err::remove_file(paths.health())?;
+        return Ok(());
+    }
+    write_json(&paths.health(), &health)
+}
+
 /// Called while a launched build waits for the daemon to finish copying
 /// the Mac app's older store: the wait is the copy's time, not the build's,
 /// so the launch's clock restarts. Only the time moves; the launch count
@@ -1401,9 +1420,36 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BuildId, Duration, Locked, Paths, Pending, mark_healthy, read_health, record_launch,
-        touch_launch,
+        BuildId, Duration, Locked, Paths, Pending, forget_launch, mark_healthy, read_health,
+        record_launch, touch_launch,
     };
+
+    /// A launch that ends on purpose before its controls load is no crash:
+    /// only the launches that were stay counted.
+    #[test]
+    fn a_launch_taken_back_never_counts_as_a_crash() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().to_path_buf());
+        let build = BuildId::parse("261105-aaaaaaaa")?;
+        let launches = || read_health(&paths).map(|health| health.map(|health| health.launches));
+
+        record_launch(&paths, &build, 7)?;
+        forget_launch(&paths, &build, 7)?;
+        assert_eq!(launches()?, None, "as if it was never launched");
+
+        record_launch(&paths, &build, 7)?;
+        record_launch(&paths, &build, 8)?;
+        forget_launch(&paths, &build, 9)?;
+        assert_eq!(launches()?, Some(2), "another process's launch stays");
+        forget_launch(&paths, &build, 8)?;
+        assert_eq!(launches()?, Some(1), "the crash before it stays");
+
+        record_launch(&paths, &build, 10)?;
+        mark_healthy(&paths, &build, 10)?;
+        forget_launch(&paths, &build, 10)?;
+        assert!(read_health(&paths)?.is_some_and(|health| health.healthy));
+        Ok(())
+    }
 
     #[test]
     fn an_update_waits_from_the_first_build_staged_over_the_installed_one() -> anyhow::Result<()> {

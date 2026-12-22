@@ -867,6 +867,72 @@
   text-wrap: balance;
   letter-spacing: -0.015em;
 }
+/* Several launch cards, fanned as the service's own site draws them, but with the one in front
+   raised: the first behind, down and to the left, the next in front, up and to the right,
+   covering only the first's top right corner, so every card's words stay in view. A card
+   behind another leaves out its label, which that corner would cut. Each is turned a little
+   away from the middle of the pair. Everything on a card is sized from the frame's width, so the cards keep their
+   proportions at any size. */
+/* The cards are the whole picture: no frame is drawn round them, and their shadows may fall
+   past it. */
+.how-shows[data-ground='promo']:has(.how-promo-fan .how-promo) {
+  border-color: transparent;
+  background: none;
+  overflow: visible;
+}
+.how-promo-fan {
+  position: relative;
+  height: 100%;
+  container-type: size;
+}
+.how-promo-fan .how-promo {
+  position: absolute;
+  left: 0;
+  bottom: 6cqh;
+  width: 62.5cqw;
+  height: auto;
+  aspect-ratio: 1305 / 829;
+  overflow: hidden;
+  padding: 3.5cqw 3.9cqw 3.9cqw;
+  border-radius: 2.4cqw;
+  box-shadow:
+    0 1.2cqw 2.4cqw -1.6cqw #0003,
+    0 0.3cqw 0.8cqw -0.3cqw #0002,
+    inset 0 1px 0 #ffffff57,
+    inset 0 0 0 1px #ffffff1a;
+  transform: perspective(2600px) rotateX(7deg) rotateY(-11deg) rotateZ(1deg);
+}
+.how-promo-fan .how-promo + .how-promo {
+  left: auto;
+  right: 0;
+  top: 6cqh;
+  bottom: auto;
+  transform: perspective(2600px) rotateX(7deg) rotateY(11deg) rotateZ(-1deg);
+}
+.how-promo-fan .how-promo:not(:last-child) .setup-offer-badge {
+  visibility: hidden;
+}
+.how-promo-fan .how-promo-logo {
+  width: 12.2cqw;
+}
+.how-promo-fan .how-promo-brand {
+  gap: 1.2cqw;
+  font-size: 2.3cqw;
+}
+.how-promo-fan .how-promo-brand svg {
+  width: 3.5cqw;
+}
+.how-promo-fan .how-promo-type {
+  gap: 0;
+}
+.how-promo-fan .how-promo-headline {
+  font-size: 5.4cqw;
+  line-height: 1.08;
+}
+.how-promo-fan .setup-offer-badge {
+  padding: 0.64cqw 1.4cqw;
+  font-size: 1.5cqw;
+}
 :is(.how-promo, .setup-offer)[data-branded] .setup-offer-badge {
   background: color-mix(in oklab, var(--offer-glyph) 14%, transparent);
   color: var(--offer-glyph);

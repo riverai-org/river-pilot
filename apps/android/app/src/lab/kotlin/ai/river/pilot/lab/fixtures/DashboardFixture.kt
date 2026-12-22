@@ -397,14 +397,24 @@ internal class DashboardFixture(
                 reviewDecision = if (pending) "REVIEW_REQUIRED" else "APPROVED",
                 checkDetails =
                     listOf(
-                        PullRequestCheck("Build", "passed", required = true),
+                        PullRequestCheck("Build", "passed", "$url/checks/1", required = true),
                         PullRequestCheck(
                             "Unit tests",
                             if (pending) "pending" else "passed",
+                            "$url/checks/2",
                             required = true,
                         ),
                         PullRequestCheck("Lint", "passed"),
-                        PullRequestCheck("Docs links", if (pending) "failed" else "skipped"),
+                        PullRequestCheck(
+                            "Docs links",
+                            if (pending) "failed" else "skipped",
+                            "$url/checks/3",
+                        ),
+                        PullRequestCheck(
+                            "Linux packages / Workspace and integration tests (aarch64)",
+                            if (pending) "pending" else "passed",
+                            "$url/checks/4",
+                        ),
                     ),
             ),
         )

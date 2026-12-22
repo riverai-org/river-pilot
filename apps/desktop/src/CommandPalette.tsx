@@ -19,6 +19,7 @@ import { reportUnscoped } from './report';
 import type { SettingTarget } from './settingsIndex';
 import { ThreadIndicator, threadIndicatorState } from './ThreadIndicator';
 import type { Config, Thread } from './types';
+import { track } from './usage';
 import { useFileMatches } from './useFileMatches';
 import {
   OPEN_MACHINE_FILE,
@@ -227,6 +228,8 @@ export function CommandPalette({
     // The palette closes, and gives the focus back, before the command moves it.
     flushSync(close);
     try {
+      // What kind of row, never which.
+      track({ event: 'palette_picked', kind: row.kind });
       // A command reports itself where it runs.
       if (row.kind === 'command') row.command.run();
       else if (row.kind === 'thread') select(row.thread.id);

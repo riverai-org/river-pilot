@@ -206,6 +206,15 @@ class DocumentsTest {
     }
 
     @Test
+    fun longPlanPreviewIncludesTheActiveStepBeyondTheFirstEightTasks() {
+        val completed = (1..8).map { PlanTask("$it", "Step $it", "completed") }
+        val active = PlanTask("9", "Review results", "in_progress")
+        val tasks = completed + active + PlanTask("10", "Publish", "pending")
+        assertEquals(listOf(completed.last(), active), DocPreview.build("Report", tasks).steps)
+        assertEquals(completed.takeLast(2), DocPreview.build("Report", completed).steps)
+    }
+
+    @Test
     fun previewFiltersCancelledStepsAndExtractsMarkdownLines() {
         val stepPreview =
             DocPreview.build(

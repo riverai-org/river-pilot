@@ -60,6 +60,7 @@ android {
         targetSdk = 36
         versionCode = releaseVersionCode ?: 1
         versionName = releaseVersionCode?.toString() ?: "dev"
+        buildConfigField("String", "USAGE_TOKEN", "\"\"")
         buildConfigField("String", "PRIVACY_URL", publisherPage("RIVER_PILOT_PRIVACY_URL", "privacy_url.txt"))
         buildConfigField("String", "SUPPORT_URL", publisherPage("RIVER_PILOT_SUPPORT_URL", "support_url.txt"))
 
@@ -104,6 +105,13 @@ android {
                 "proguard-rules.pro",
             )
             signingConfig = signingConfigs.findByName("release")
+            if (releaseKeystore != null && releaseVersionCode != null) {
+                val token = providers.environmentVariable("RIVER_PILOT_MIXPANEL_TOKEN").orNull.orEmpty().trim()
+                require(token.isEmpty() || token.matches(Regex("[0-9a-fA-F]{32}"))) {
+                    "RIVER_PILOT_MIXPANEL_TOKEN must be empty or 32 hexadecimal digits"
+                }
+                buildConfigField("String", "USAGE_TOKEN", JsonOutput.toJson(token.lowercase()))
+            }
         }
     }
 

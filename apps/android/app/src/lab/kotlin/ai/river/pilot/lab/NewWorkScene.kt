@@ -1,7 +1,6 @@
 package ai.river.pilot.lab
 
 import ai.river.pilot.kit.Action
-import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.NeedCard
@@ -15,7 +14,7 @@ import ai.river.pilot.lab.fixtures.InboxExample
 import ai.river.pilot.lab.fixtures.NewWorkExample
 import ai.river.pilot.lab.fixtures.reviewNotes
 import ai.river.pilot.ui.Attacher
-import ai.river.pilot.ui.AttachmentDialog
+import ai.river.pilot.ui.AttachmentSource
 import ai.river.pilot.ui.InboxPeekContent
 import ai.river.pilot.ui.InboxScaffold
 import ai.river.pilot.ui.NeedCardContent
@@ -42,6 +41,10 @@ internal fun newWorkReady(id: String): String =
         "filter-actions",
         "review-action" -> "need-budget"
         "inbox-empty" -> "inbox-empty"
+        "empty-questions",
+        "empty-approvals",
+        "empty-reviews",
+        "empty-actions" -> "needs-filter-empty"
         "inbox-dismissed" -> "restore-need-budget"
         "inbox-dismissed-collapsed" -> "needs-dismissed"
         "review" -> "option-Step 48,000"
@@ -75,6 +78,10 @@ internal fun NewWorkScene(id: String) {
     when (id) {
         "inbox",
         "inbox-empty",
+        "empty-questions",
+        "empty-approvals",
+        "empty-reviews",
+        "empty-actions",
         "inbox-dismissed",
         "inbox-dismissed-collapsed",
         "filter-questions",
@@ -110,7 +117,6 @@ private fun DraftScene(example: NewWorkExample) {
     var attached by remember {
         mutableStateOf(if (example.id == "new-attached") listOf(reviewNotes) else emptyList())
     }
-    var attaching by remember { mutableStateOf(false) }
     var refused by remember { mutableStateOf(example.id == "new-failed") }
     var pending by remember { mutableStateOf(emptyList<QueuedThread>()) }
     var nextStart by remember { mutableIntStateOf(0) }
@@ -140,7 +146,11 @@ private fun DraftScene(example: NewWorkExample) {
         NewMessageEditor(
             text,
             attached,
-            Attacher(false, null) { attaching = true },
+            Attacher(target = target.host, hasImage = { true }) { source ->
+                val file = if (source == AttachmentSource.Files) reviewNotes else samplePastedImage
+                attached = (attached + file).distinct()
+                refused = false
+            },
             hasCreation = true,
             attempted = refused,
             ready = true,
@@ -200,19 +210,6 @@ private fun DraftScene(example: NewWorkExample) {
         },
         initialPanel = panel,
     )
-    if (attaching) {
-        fun stage(file: Attachment) {
-            attached = (attached + file).distinct()
-            attaching = false
-        }
-        AttachmentDialog(
-            onDismiss = { attaching = false },
-            chooseFiles = { stage(reviewNotes) },
-            paste = {
-                stage(Attachment("/attachments/chart.png", "Training curve.png", "image/png"))
-            },
-        )
-    }
 }
 
 @Composable
@@ -221,16 +218,24 @@ private fun InboxScene(id: String, example: InboxExample) {
     val filter =
         when (id) {
             "filter-questions",
+            "empty-questions",
             "peek" -> NeedFilter.Questions
-            "filter-approvals" -> NeedFilter.Approvals
-            "filter-pullRequests" -> NeedFilter.PullRequests
-            "filter-actions" -> NeedFilter.Actions
+            "filter-approvals",
+            "empty-approvals" -> NeedFilter.Approvals
+            "filter-pullRequests",
+            "empty-reviews" -> NeedFilter.PullRequests
+            "filter-actions",
+            "empty-actions" -> NeedFilter.Actions
             else -> NeedFilter.All
         }
     var done by remember {
         mutableStateOf(
             when (id) {
                 "inbox-empty" -> example.allIds
+                "empty-questions" -> setOf("restart-question")
+                "empty-approvals" -> setOf("report-approval")
+                "empty-reviews" -> setOf("merge")
+                "empty-actions" -> setOf("budget")
                 "inbox-dismissed",
                 "inbox-dismissed-collapsed" -> setOf("report-approval")
                 else -> emptySet()

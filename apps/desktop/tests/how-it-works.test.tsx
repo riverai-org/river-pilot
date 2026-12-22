@@ -201,6 +201,40 @@ it('adds a slide for the account this build offers or any provider, showing the 
   expect(branded.querySelector('.how-promo-brand')!.textContent).toBe('Hosted');
   expect(branded.querySelectorAll('pattern path')).toHaveLength(3);
 
+  // An offer of several cards fans them, each with its own lines, all large, on its own
+  // ground where it gives one, else the offer's.
+  await show([
+    preset('hosted', 'Hosted', {
+      connect: 'sign-in',
+      signIn: 'hosted',
+      firstRun: true,
+      icon: 'M3 4h18v6H3Z',
+      offer: {
+        ...offer,
+        ground: ['#000011', '#000022'],
+        cards: [
+          { headline: ['Free one'] },
+          { headline: ['Free two', 'second line'], ground: ['#111133', '#222244'] },
+        ],
+      },
+    }),
+    ...keyed,
+  ]);
+  const fanned = [...container.querySelectorAll<HTMLElement>('.how-promo-fan > .how-promo')];
+  expect(
+    fanned.map((card) =>
+      [...card.querySelectorAll('.how-promo-headline')].map((line) => line.textContent),
+    ),
+  ).toEqual([['Free one'], ['Free two', 'second line']]);
+  expect(fanned.map((card) => card.style.getPropertyValue('--offer-g0'))).toEqual([
+    '#000011',
+    '#111133',
+  ]);
+  expect(fanned.map((card) => card.querySelector('.setup-offer-badge')!.textContent)).toEqual([
+    'Launch offer',
+    'Launch offer',
+  ]);
+
   // A build that offers no account at first run says so by leaving it out.
   await show([...keyed, local]);
   expect(said()).toEqual([

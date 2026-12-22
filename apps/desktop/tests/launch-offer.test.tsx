@@ -129,3 +129,39 @@ it('shows no offer from a daemon too old to ask its service, whose presets name 
     capabilities = ['provider_offer'];
   }
 });
+
+it('fans a card for each model only while the service offers them all', async () => {
+  const carded: ProviderPreset = {
+    ...hosted,
+    offer: {
+      ...offer,
+      modelNames: [
+        { id: 'lab/one', name: 'One' },
+        { id: 'lab/two', name: 'Two' },
+      ],
+      cards: [
+        { model: 'lab/one', headline: ['Free One'] },
+        { model: 'lab/two', headline: ['Free Two'] },
+      ],
+    },
+  };
+  const fanned = () => container.querySelectorAll('.how-promo-fan > .how-promo').length;
+  const again = async (said: unknown) => {
+    resetLaunchOffersForTest();
+    act(() => root.unmount());
+    root = createRoot(container);
+    vi.mocked(backend).mockResolvedValue(said);
+    await show([carded]);
+  };
+
+  await again({ shown: true, models: ['lab/one', 'lab/two'] });
+  expect(fanned()).toBe(2);
+  // One model offered: the one card, which names only it.
+  await again({ shown: true, models: ['lab/one'] });
+  expect(fanned()).toBe(0);
+  expect(container.querySelector('.how-promo')!.textContent).toContain('Free One');
+  expect(container.querySelector('.how-promo')!.textContent).not.toContain('Two');
+  // No list from the service: no card promises a model.
+  await again({ shown: true });
+  expect(fanned()).toBe(0);
+});

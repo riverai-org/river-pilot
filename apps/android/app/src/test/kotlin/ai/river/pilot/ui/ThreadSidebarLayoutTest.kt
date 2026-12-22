@@ -495,8 +495,8 @@ class ThreadSidebarLayoutTest {
             checks.value = listOf(failed.copy(isDraft = true), passing)
         }
         compose.runOnIdle {
-            assertEquals(CheckDot.Passed, badge?.dot)
-            checks.value = listOf(pr.copy(checks = "pending"))
+            assertEquals(CheckDot.Unknown, badge?.dot)
+            checks.value = listOf(pr.copy(checks = "pending"), passing)
         }
         compose.runOnIdle {
             assertEquals(CheckDot.Pending, badge?.dot)

@@ -27,6 +27,20 @@ internal class ThreadSamples(id: String, private val longText: Boolean) {
     var hosts by
         mutableStateOf(
             when (id) {
+                "threads-empty",
+                "retired-none" ->
+                    listOf(
+                        studio.copy(
+                            warps = emptyList(),
+                            snapshot =
+                                studio.snapshot?.copy(
+                                    threads = emptyList(),
+                                    items = emptyList(),
+                                    warps = emptyList(),
+                                ),
+                        )
+                    )
+                "threads-offline" -> listOf(studio.copy(snapshot = null, online = false))
                 "threads-loading" -> listOf(studio.copy(snapshot = null, syncing = true))
                 "threads-error" -> listOf(studio.copy(snapshot = null, error = "Unavailable"))
                 "host-picker",
@@ -44,6 +58,7 @@ internal class ThreadSamples(id: String, private val longText: Boolean) {
                 "backlog" -> Placement.Backlog
                 "retired",
                 "retired-match",
+                "retired-none",
                 "retired-empty" -> Placement.Retired
                 else -> Placement.Active
             }

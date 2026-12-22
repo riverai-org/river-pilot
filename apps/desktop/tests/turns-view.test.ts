@@ -82,6 +82,48 @@ describe('fromTurns', () => {
     ]);
   });
 
+  it('checks the held text before folding invisible replies, including the live tail', () => {
+    const blank = { ...reply, text: '\u2063', threadId: 'a' };
+    const next = { ...work, id: 't2', seq: 6, through: 8, lastTool: 'read_file' };
+    const tail = { ...blank, id: 'tail', seq: 9 };
+    expect(fromTurns('a', [work, reply, next], [blank, tail], true)).toMatchObject([
+      { events: 6, seqs: { seq: 2, through: 8 }, active: true, lastTool: 'read_file' },
+    ]);
+    const full = { ...blank, text: '👩‍💻' };
+    expect(fromTurns('a', [work, blank, next], [full])).toMatchObject([
+      { events: 3 },
+      full,
+      { events: 3 },
+    ]);
+  });
+
+  it('keeps previews independently expandable at a page boundary after a blank reply', () => {
+    const first = { ...work, rowSeq: 1, seq: 1, through: 63 };
+    const second = { ...work, id: 't2', rowSeq: 65, seq: 65, through: 70 };
+    expect(
+      fromTurns('a', [first, { ...reply, seq: 64, text: '\u2063' }, second], []),
+    ).toMatchObject([
+      { itemId: first.id, seqs: { seq: 1, through: 63 } },
+      { itemId: second.id, seqs: { seq: 65, through: 70 } },
+    ]);
+  });
+
+  it('does not let hidden reasoning move a visible event into the next page', () => {
+    const first = { ...work, rowSeq: 1, seq: 1, through: 64 };
+    const hidden = { ...work, id: 'hidden', rowSeq: 65, seq: 65, through: 65, events: 0 };
+    const second = { ...work, id: 't2', rowSeq: 65, seq: 67, through: 70 };
+    const blank = { ...reply, seq: 66, text: '\u2063' };
+    expect(fromTurns('a', [first, hidden, blank, second], [])).toMatchObject([
+      { itemId: first.id, seqs: { seq: 1, through: 65 } },
+      { itemId: second.id, seqs: { seq: 67, through: 70 } },
+    ]);
+  });
+
+  it('does not infer that an entire reply is empty from a truncated prefix', () => {
+    const cut = { ...reply, text: ' '.repeat(1024), textBytes: 1050 };
+    expect(fromTurns('a', [cut], [])).toMatchObject([cut]);
+  });
+
   it("takes the window's copy of an entry and adds held controls newer than the rows", () => {
     const whole: Item = { ...reply, threadId: 'a', text: 'Cut, then whole' };
     const asked: Item = {

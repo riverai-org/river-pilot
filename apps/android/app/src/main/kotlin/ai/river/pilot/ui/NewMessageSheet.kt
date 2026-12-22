@@ -68,6 +68,7 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismiss: () -> Unit) {
+    ReportScreen(model, ai.river.pilot.kit.UsageEvent.Screen.NewThread)
     val store = model.store
     val computers = rememberThreadComputers(model)
     val hosts = computers.hosts
@@ -97,7 +98,12 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
     // Only a pristine draft follows the sidebar. Never substitute a different computer when a
     // saved one is missing, or drop a dissolved warp from an unconfirmed request.
     val options = draftState.creation ?: initial ?: suggested?.let { NewThreadOptions(it.id) }
-    val hostId = options?.host
+    var optionsRefused by remember { mutableStateOf(false) }
+    fun choose(next: NewThreadOptions) {
+        draftState.creation = next
+        failed = false
+        optionsRefused = false
+    }
     val destination = NewMessageDestination(
         sortedHosts, choices, hosts.size > 1, options, recipientId, recipient,
         connected = connection == ConnectionState.Open,
@@ -105,10 +111,12 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
         queuesSends = recipient != null && store.queuesSends(recipient.key),
     )
     val attached = draftState.attachments
-    val attacher = if (draftState.ready && hostId != null) {
+    val attacher = if (draftState.ready && options != null) {
         rememberAttacher(
-            store, hostId, draftState, enabled = destination.canAttach && !starting,
+            store, options.host, draftState, enabled = destination.canAttach && !starting,
             limit = NewThreadRequest.ATTACHMENT_LIMIT,
+            // Pin a pristine draft only once it actually receives files, not on picker cancellation.
+            onUpload = { choose(options) },
         )
     } else null
     val editor = NewMessageEditor(
@@ -126,12 +134,6 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
     }
     val busy by store.threadStarts.busy.collectAsStateWithLifecycle()
     val storageProblem by store.threadStarts.storageProblem.collectAsStateWithLifecycle()
-    var optionsRefused by remember { mutableStateOf(false) }
-    fun choose(next: NewThreadOptions) {
-        draftState.creation = next
-        failed = false
-        optionsRefused = false
-    }
     val scope = rememberCoroutineScope()
 
     // Only Cancel discards the draft. Back, a swipe down and a tap outside close the sheet and
@@ -360,18 +362,19 @@ internal fun NewMessageDestination.NewMessageContent(
                                             }
                                         }
                                         if (canStart && options != null) Box(Modifier.weight(1f)) {
-                                            DestinationPill(
-                                                title = warp?.name ?: stringResource(if (warpId == null) R.string.conversation_no_warp else R.string.conversation_warp_unavailable),
-                                                icon = ThreadGlyph.Layers,
-                                                label = stringResource(R.string.conversation_choose_warp),
-                                                enabled = !locked, onClick = { warpMenu = true },
-                                            ) {
-                                                warp?.color?.let { color ->
-                                                    Spacer(Modifier.size(7.dp).background(StatusColors.warp(color), CircleShape))
+                                            PilotMenu(warpMenu, { warpMenu = false }, Modifier.testTag("new-thread-warps"), button = {
+                                                DestinationPill(
+                                                    title = warp?.name ?: stringResource(if (warpId == null) R.string.conversation_no_warp else R.string.conversation_warp_unavailable),
+                                                    icon = ThreadGlyph.Layers,
+                                                    label = stringResource(R.string.conversation_choose_warp),
+                                                    enabled = !locked, onClick = { warpMenu = true },
+                                                ) {
+                                                    warp?.color?.let { color ->
+                                                        Spacer(Modifier.size(7.dp).background(StatusColors.warp(color), CircleShape))
+                                                    }
+                                                    Icon(ThreadGlyph.Arrange.image, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
                                                 }
-                                                Icon(ThreadGlyph.Arrange.image, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
-                                            }
-                                            PilotMenu(warpMenu, { warpMenu = false }, Modifier.testTag("new-thread-warps")) {
+                                            }) {
                                                 PilotMenuItem(null, stringResource(R.string.conversation_no_warp), selected = warpId == null) {
                                                     choose(options.copy(warp = null))
                                                     warpMenu = false
@@ -430,7 +433,7 @@ internal fun NewMessageDestination.NewMessageContent(
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                             if (creation != null && canAttach && attacher != null) {
                                                 ComposerAttachButton(
-                                                    onAttach = { choose(creation); attacher.attach() },
+                                                    attacher = attacher,
                                                     canAttach = !locked && attached.size + attacher.pending.size < NewThreadRequest.ATTACHMENT_LIMIT,
                                                     tag = "new-thread-attach",
                                                 )

@@ -5,6 +5,7 @@ import { errorText, report } from './report';
 import { localTimestamp } from './Timestamp';
 import { ToolMark } from './ToolMark';
 import type { ImportCandidate } from './types';
+import { track } from './usage';
 import riverPilotIcon from '../icon.png';
 
 /** Rows shown before "Show all". */
@@ -178,11 +179,18 @@ export function ImportRecent({
           data-running={run ? true : undefined}
           onClick={async () => {
             setRun({ total: chosen.length, through: 0 });
-            let failed = false;
+            let failures = 0;
             for (const [index, candidate] of chosen.entries()) {
-              if (!(await bring(candidate))) failed = true;
+              if (!(await bring(candidate))) failures += 1;
               setRun({ total: chosen.length, through: index + 1 });
             }
+            const failed = failures > 0;
+            // How many came over and how many did not, never which.
+            track({
+              event: 'sessions_imported',
+              imported: chosen.length - failures,
+              failed: failures,
+            });
             setRun(undefined);
             // A failure stays on screen to retry; otherwise a moment to see it done.
             if (!failed && finished) setTimeout(finished, 700);

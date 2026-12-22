@@ -315,12 +315,22 @@ export function isSentAction(event: KeyboardEvent): boolean {
 /**
  * Runs `action` as pressing its shortcut would, bound or not: every shortcut
  * listener on the window reads the keydown as that action's.
- * Returns whether a listener took it.
+ * Returns whether a listener took it. `pressed` says a shortcut the user pressed is passed on
+ * as this action, not run from a menu or the palette.
  */
-export function runAction(action: KeyAction): boolean {
+export function runAction(action: KeyAction, pressed = false): boolean {
   const event = new KeyboardEvent('keydown', { key: 'Unidentified', cancelable: true });
   sent.set(event, action);
+  if (pressed) passedOn.add(event);
   return !window.dispatchEvent(event);
+}
+
+/** Sent actions that stand for a key the user pressed, which another shortcut passed on. */
+const passedOn = new WeakSet<KeyboardEvent>();
+
+/** Whether `event` is a pressed shortcut passed on as another action (`runAction`'s `pressed`). */
+export function isPassedOnKey(event: KeyboardEvent): boolean {
+  return passedOn.has(event);
 }
 
 /**

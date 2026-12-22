@@ -107,6 +107,8 @@ class PlacementUndoTest {
     @Test
     fun rapidUndoReservesInTapOrderEvenBeforeOwnerReceipts() = runTest {
         val h = connected()
+        val events = mutableListOf<UsageEvent>()
+        h.store.usage = UsageSink { events += it }
         h.place(first)
         h.place(first)
         h.place(second, Placement.Retired)
@@ -145,6 +147,13 @@ class PlacementUndoTest {
         runCurrent()
         assertTrue(h.moves.isEmpty())
         assertTrue(h.socket.calls("act").isEmpty())
+        assertEquals(
+            listOf<UsageEvent>(
+                UsageEvent.ThreadMenuAction(UsageEvent.ThreadAction.MoveBacklog),
+                UsageEvent.ThreadMenuAction(UsageEvent.ThreadAction.Retire),
+            ),
+            events,
+        )
     }
 
     @Test

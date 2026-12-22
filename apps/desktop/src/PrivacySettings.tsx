@@ -4,6 +4,7 @@ import { SettingsGroup, SettingsMore } from './settingsSearch';
 import type { SettingTarget } from './settingsIndex';
 import { lookupInEffect, portMapped, relayHost } from './phoneText';
 import type { ConnectionsConfig } from './types';
+import { chooseUsage, useUsageState } from './usage';
 
 /** What an automatic update check sends, behind "Learn more" in Settings → Privacy. */
 export const UPDATES_DISCLOSURE =
@@ -14,6 +15,9 @@ const updatesMore = (
     <p className="muted">{UPDATES_DISCLOSURE}</p>
   </SettingsMore>
 );
+
+export const USAGE_DISCLOSURE =
+  'River Pilot collects anonymous analytics about which features you use, this helps us improve the product. Nothing from your threads, files or code is ever sent.';
 
 /** Settings → Privacy. */
 export function PrivacySettings({
@@ -69,6 +73,17 @@ export function PrivacySettings({
   phonesMoving?: { on: boolean; address: string };
 }) {
   const [deleting, setDeleting] = useState<'history' | 'everything'>();
+  // The host's word on usage analytics: absent until it answers, and in a
+  // build that names no project, where there is nothing to show.
+  const usage = useUsageState();
+  const [usageUnsaved, setUsageUnsaved] = useState(false);
+  const pickUsage = (on: boolean) => {
+    setUsageUnsaved(false);
+    chooseUsage(on).catch((error: unknown) => {
+      console.debug('usage analytics', error);
+      setUsageUnsaved(true);
+    });
+  };
   const configDirectory = configPath.replace(/\/[^/]*$/, '');
   const link = (label: string, target: SettingTarget) => (
     <button type="button" className="link" onClick={() => go(target)}>
@@ -147,6 +162,25 @@ export function PrivacySettings({
           </dd>
         </dl>
       </SettingsGroup>
+      {usage?.available && (
+        <SettingsGroup title="Usage analytics">
+          <label className="check" data-search="usage.analytics">
+            <input
+              type="checkbox"
+              checked={usage.on}
+              onChange={(event) => pickUsage(event.target.checked)}
+            />
+            <span>Share usage analytics</span>
+          </label>
+          <p className="muted">{USAGE_DISCLOSURE}</p>
+          {usageUnsaved && (
+            <p className="key-error" role="alert">
+              River Pilot could not save this choice, so nothing is shared until it can. Check that
+              its data folder can be written to, then choose again.
+            </p>
+          )}
+        </SettingsGroup>
+      )}
       <SettingsGroup title="Data on this machine">
         <p className="muted">
           Threads, their transcripts and tool output stay in River Pilot’s data directory until you

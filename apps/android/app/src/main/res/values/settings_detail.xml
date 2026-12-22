@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="settings_computers">Computers</string>
-    <string name="settings_scope">Choose a computer for Threads, Docs, Pull Requests and Search.</string>
+    <string name="settings_scope">Choose a computer for Threads, Documents, Pull Requests and Search.</string>
     <string name="settings_show_needs">Show Needs you</string>
     <string name="settings_needs_detail">Show a count above the tabs. Tap it to see requests from all computers.</string>
     <string name="settings_fold_quiet">Fold quiet threads</string>

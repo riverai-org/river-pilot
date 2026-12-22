@@ -348,7 +348,6 @@ private fun FeedbackSamples() {
     } else {
         ThreadListSyncBanner(SyncBannerState.SyncError("studio", "Studio")) { recovered = true }
     }
-    ThreadListSyncBanner(SyncBannerState.HostStatus(SyncBannerState.Kind.Syncing, "Laptop", 1))
     ThreadListSyncBanner(SyncBannerState.HostStatus(SyncBannerState.Kind.Offline, null, 2))
     Unavailable("No threads", description = "Start a conversation to see it here.") {
         val open = LocalOpenScene.current

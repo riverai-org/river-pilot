@@ -1,3 +1,4 @@
+import { backend } from './api';
 import type { AttachState } from './HostChip';
 import type { Changes } from './rows';
 import { isControlItem } from './state';
@@ -113,6 +114,155 @@ const keeps = (held: Item, incoming: Item) =>
       incoming.rev !== undefined &&
       incoming.rev < held.rev));
 
+const MAX_TOOL_OUTPUT_ENTRIES = 128;
+const MAX_TOOL_OUTPUT_CHARS = 8 * 1024 * 1024;
+
+interface ToolOutputEntry {
+  threadId: string;
+  output: string;
+}
+
+interface InFlightToolOutput {
+  promise: Promise<string>;
+  cancelled: boolean;
+}
+
+const toolOutputCache = new Map<string, ToolOutputEntry>();
+const toolOutputInFlight = new Map<string, InFlightToolOutput>();
+let toolOutputChars = 0;
+
+export type ToolOutputFetcher = (threadId: string, itemId: string) => Promise<string>;
+
+const defaultToolOutputFetcher: ToolOutputFetcher = async (threadId, itemId) => {
+  const result = await backend<{ output?: string | null }>('tool_output', { threadId, itemId });
+  return typeof result?.output === 'string' ? result.output : '';
+};
+
+/** Whether `item` is a lean tool header whose full `tool.output` was omitted until expand. */
+export function needsToolOutput(item: Pick<Item, 'kind' | 'tool'>): boolean {
+  return (
+    item.kind === 'tool' &&
+    item.tool !== undefined &&
+    item.tool.output === undefined &&
+    (item.tool.outputBytes ?? 0) > 0
+  );
+}
+
+/** Cache key for a lean tool item's lazy-fetched output; includes rev/size so rewrites bust it. */
+export function toolOutputCacheKey(item: Pick<Item, 'threadId' | 'id' | 'rev' | 'tool'>): string {
+  return `${item.threadId}\0${item.id}\0${item.rev ?? ''}\0${item.tool?.outputBytes ?? ''}`;
+}
+
+/** Returns already-fetched output for `item` synchronously if cached (updating LRU recency). */
+export function cachedToolOutput(
+  item: Pick<Item, 'threadId' | 'id' | 'rev' | 'tool'>,
+): string | undefined {
+  const key = toolOutputCacheKey(item);
+  const entry = toolOutputCache.get(key);
+  if (!entry) return undefined;
+  toolOutputCache.delete(key);
+  toolOutputCache.set(key, entry);
+  return entry.output;
+}
+
+function storeToolOutput(key: string, threadId: string, output: string) {
+  const existing = toolOutputCache.get(key);
+  if (existing) {
+    toolOutputChars -= existing.output.length;
+    toolOutputCache.delete(key);
+  }
+  toolOutputCache.set(key, { threadId, output });
+  toolOutputChars += output.length;
+  for (const [oldKey, oldEntry] of toolOutputCache) {
+    if (
+      toolOutputCache.size <= MAX_TOOL_OUTPUT_ENTRIES &&
+      toolOutputChars <= MAX_TOOL_OUTPUT_CHARS
+    ) {
+      break;
+    }
+    if (oldKey === key) continue;
+    toolOutputCache.delete(oldKey);
+    toolOutputChars -= oldEntry.output.length;
+  }
+}
+
+/**
+ * Fetches and caches the full `tool.output` for a lean tool item, deduplicating
+ * concurrent requests for the same `(threadId, itemId, rev, outputBytes)`.
+ */
+export function fetchToolOutput(
+  item: Pick<Item, 'threadId' | 'id' | 'rev' | 'tool'>,
+  fetcher: ToolOutputFetcher = defaultToolOutputFetcher,
+): Promise<string> {
+  if (item.tool?.output !== undefined) return Promise.resolve(item.tool.output);
+  const key = toolOutputCacheKey(item);
+  const cached = cachedToolOutput(item);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const pending = toolOutputInFlight.get(key);
+  if (pending) return pending.promise;
+  const entry: InFlightToolOutput = {
+    promise: null as unknown as Promise<string>,
+    cancelled: false,
+  };
+  const request = fetcher(item.threadId, item.id)
+    .then((output) => {
+      if (!entry.cancelled && toolOutputInFlight.get(key) === entry) {
+        storeToolOutput(key, item.threadId, output);
+      }
+      return output;
+    })
+    .finally(() => {
+      if (toolOutputInFlight.get(key) === entry) toolOutputInFlight.delete(key);
+    });
+  entry.promise = request;
+  toolOutputInFlight.set(key, entry);
+  return request;
+}
+
+/** Clears cached lazy tool outputs (for one thread, or all threads on store reset). */
+export function clearToolOutputCache(threadId?: string): void {
+  if (threadId === undefined) {
+    toolOutputCache.clear();
+    for (const pending of toolOutputInFlight.values()) pending.cancelled = true;
+    toolOutputInFlight.clear();
+    toolOutputChars = 0;
+    return;
+  }
+  const prefix = `${threadId}\0`;
+  for (const [key, entry] of toolOutputCache) {
+    if (entry.threadId === threadId || key.startsWith(prefix)) {
+      toolOutputCache.delete(key);
+      toolOutputChars -= entry.output.length;
+    }
+  }
+  for (const [key, pending] of toolOutputInFlight) {
+    if (key.startsWith(prefix)) {
+      pending.cancelled = true;
+      toolOutputInFlight.delete(key);
+    }
+  }
+}
+
+/**
+ * Keeps already-loaded `tool.output` when a lean `transcript_page` refreshes the
+ * same settled tool item without its output payload.
+ */
+function preserveToolOutput(previous: Item | undefined, incoming: Item): Item {
+  if (
+    previous?.kind === 'tool' &&
+    previous.tool?.output !== undefined &&
+    incoming.kind === 'tool' &&
+    incoming.tool &&
+    incoming.tool.output === undefined &&
+    incoming.tool.outputBytes !== undefined &&
+    previous.state === incoming.state &&
+    (previous.rev === undefined || incoming.rev === undefined || previous.rev === incoming.rev)
+  ) {
+    return { ...incoming, tool: { ...incoming.tool, output: previous.tool.output } };
+  }
+  return incoming;
+}
+
 /** Rows from the change log are the items as stored: each replaces a copy it is not older than. */
 function putItems(current: Item[], incoming: Item[]): Item[] {
   if (incoming.length === 1) {
@@ -121,9 +271,10 @@ function putItems(current: Item[], incoming: Item[]): Item[] {
     if (index !== -1) {
       const held = current[index];
       if (keeps(held, item)) return current;
-      if (held.seq === item.seq) {
+      const merged = preserveToolOutput(held, item);
+      if (held.seq === merged.seq) {
         const updated = current.slice();
-        updated[index] = item;
+        updated[index] = merged;
         return updated;
       }
     } else if (
@@ -136,7 +287,7 @@ function putItems(current: Item[], incoming: Item[]): Item[] {
   const items = new Map(current.map((item) => [item.id, item]));
   for (const item of incoming) {
     const held = items.get(item.id);
-    items.set(item.id, held && keeps(held, item) ? held : item);
+    items.set(item.id, held && keeps(held, item) ? held : preserveToolOutput(held, item));
   }
   return [...items.values()].sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity));
 }
@@ -165,7 +316,8 @@ function keepFinished(held: Item[], fetched: Item[]): Item[] {
   const kept = new Map(held.map((item) => [item.id, item]));
   return fetched.map((item) => {
     const mine = kept.get(item.id);
-    return mine && ((finished(mine) && !finished(item)) || keeps(mine, item)) ? mine : item;
+    if (mine && ((finished(mine) && !finished(item)) || keeps(mine, item))) return mine;
+    return preserveToolOutput(mine, item);
   });
 }
 
@@ -178,7 +330,8 @@ function mergeItem(previous: Item | undefined, item: Item): Item {
       (previous.state === 'running' && item.state === 'pending'))
   )
     return previous;
-  return { ...item, seq: previous?.seq ?? item.seq, at: previous?.at ?? item.at };
+  const resolved = preserveToolOutput(previous, item);
+  return { ...resolved, seq: previous?.seq ?? resolved.seq, at: previous?.at ?? resolved.at };
 }
 
 export function applyTranscriptEvent(items: Item[], event: RuntimeEvent): Item[] {
@@ -243,6 +396,36 @@ export function applyTranscriptEvent(items: Item[], event: RuntimeEvent): Item[]
     return changed ? settled : items;
   }
   return items;
+}
+
+/** A `river-pilot-transcript-stale` event: `threads` may have changed since they were read. */
+export interface TranscriptStaleNotice {
+  threads?: string[];
+  /** The forks among `threads` whose parent's history was edited, or is no longer theirs to show. */
+  inherited?: string[];
+}
+
+/**
+ * Rereads the threads `notice` names. Only those whose inherited history
+ * changed lose it at once; any other keeps every page the reader has loaded.
+ */
+export function rereadStale(
+  transcripts: Pick<TranscriptCache, 'reread'>,
+  threads: readonly Pick<Thread, 'id' | 'forkedFrom'>[],
+  { threads: stale = [], inherited }: TranscriptStaleNotice,
+) {
+  // COMPAT: a daemon from before `inherited` does not say which, so every thread
+  // not known to be no fork counts; delete once no supported daemon lacks it.
+  const changed = (id: string) => {
+    if (inherited) return inherited.includes(id);
+    const row = threads.find((thread) => thread.id === id);
+    return !row || !!row.forkedFrom;
+  };
+  transcripts.reread(
+    stale.filter((id) => !changed(id)),
+    true,
+  );
+  transcripts.reread(stale.filter(changed), true, true);
 }
 
 export interface TranscriptCacheBudget {
@@ -346,8 +529,6 @@ export function createTranscriptCache(
     readThrough?: number;
     /** Monotonic tick of the last visit, for eviction order. */
     used: number;
-    /** Incremented on hard cache resets so any earlier in-flight read is discarded. */
-    epoch: number;
     /**
      * A thread this window created whose host has not confirmed it: empty
      * and loaded from the start, kept current by its rows, and never read
@@ -371,6 +552,28 @@ export function createTranscriptCache(
     } else if (entry.state.loaded || (entry.state.error && listeners.has(threadId))) {
       void load(threadId, [], false, undefined, entry.state.loaded ? 'rebuild' : false);
     }
+  };
+  /**
+   * Reads thread `threadId` again from nothing: a read in flight is discarded,
+   * and the next page replaces every loaded one. History inherited from another
+   * thread, which this one may no longer show, goes at once; its own messages
+   * stay until that page lands, so an open thread never empties.
+   */
+  const renew = (threadId: string, entry: Entry) => {
+    entries.delete(threadId);
+    const items = entry.state.items.filter((item) => !item.originThreadId);
+    const kept = entry.state.loaded && items.length > 0;
+    const shown = listeners.has(threadId);
+    if (kept)
+      entries.set(threadId, {
+        state: { ...entry.state, items, loading: false },
+        updates: [],
+        used: entry.used,
+        stale: 'rebuild',
+        needsRefresh: !shown,
+      });
+    if (shown) void load(threadId, [], false, undefined, kept && 'rebuild');
+    else notify(threadId);
   };
   const markDeleted = (threadId: string, id: string) => {
     let ids = deleted.get(threadId);
@@ -436,12 +639,10 @@ export function createTranscriptCache(
         state: { ...empty, items: mergeItems(initial, []) },
         updates: [],
         used: 0,
-        epoch: 0,
       };
       entries.set(threadId, entry);
     }
     const target = entry;
-    const epoch = target.epoch;
     const mode = replace === 'latest' && target.stale === 'rebuild' ? 'rebuild' : replace;
     const continuable = !!mode && !target.state.stale;
     touch(target);
@@ -451,7 +652,7 @@ export function createTranscriptCache(
     let reopened = false;
     target.request = fetchPage(threadId, before)
       .then((page) => {
-        if (entries.get(threadId) !== target || target.epoch !== epoch) return;
+        if (entries.get(threadId) !== target) return;
         if (page.threadId !== threadId)
           throw new Error(`Transcript page for ${page.threadId} does not belong to ${threadId}`);
         // An older page joins the range only at the cursor it was read from: a
@@ -566,7 +767,6 @@ export function createTranscriptCache(
       state: { items: [], loaded: true, loading: false, before: null },
       updates: [],
       used: ++clock,
-      epoch: 0,
       held: true,
       heldReread: reread,
     });
@@ -672,10 +872,6 @@ export function createTranscriptCache(
           entry.again = 'rebuild';
           return entry.request;
         }
-        if (entry.resetReadThrough) {
-          entry.readThrough = undefined;
-          entry.resetReadThrough = false;
-        }
         if (entry.state.loaded) return load(threadId, initial, false, undefined, 'rebuild');
       }
       if (
@@ -763,17 +959,22 @@ export function createTranscriptCache(
     },
     /**
      * Forgets every cached page and in-flight request: they are from a store
-     * that was replaced. Subscribed threads load their first page again.
+     * that was replaced. Subscribed threads load their first page again, and
+     * keep the pages they show until it lands.
      */
     reset() {
       deleted.clear();
       copying.clear();
+      clearToolOutputCache();
       for (const [threadId, entry] of [...entries]) {
+        if (!entry.held && listeners.has(threadId)) {
+          renew(threadId, entry);
+          continue;
+        }
         entries.delete(threadId);
         // A thread its host has not confirmed holds nothing to read yet; it
         // is read once confirmed, as a subscribed one is read now.
         if (entry.held) seed(threadId, true);
-        else if (listeners.has(threadId)) void load(threadId, [], false);
         notify(threadId);
       }
     },
@@ -810,28 +1011,19 @@ export function createTranscriptCache(
      * it covers: a page read before the tail's cursor misses the rows between.
      * Unsubscribed warm entries are marked to refresh in the background on
      * their next visit so reconnects do not fire a burst of RPCs.
+     * `replaceAll` keeps no older page and no inherited history (`renew`).
      */
-    reread(threadIds: Iterable<string> = entries.keys(), rebuild = false, resetCache = false) {
+    reread(threadIds: Iterable<string> = entries.keys(), rebuild = false, replaceAll = false) {
       for (const threadId of [...threadIds]) {
         const entry = entries.get(threadId);
         if (!entry) continue;
-        if (rebuild || resetCache) entry.stale = 'rebuild';
-        if (resetCache) {
-          entry.epoch += 1;
-          entry.readThrough = undefined;
-          entry.resetReadThrough = true;
-          if (entry.state.loaded) {
-            entry.state = {
-              ...entry.state,
-              items: entry.state.items.filter(isActiveOffPage),
-              before: null,
-            };
-            notify(threadId);
-          }
+        if (replaceAll && !entry.held) {
+          renew(threadId, entry);
+          continue;
         }
+        if (rebuild) entry.stale = 'rebuild';
         const staleGap =
           rebuild ||
-          resetCache ||
           entry.stale === 'rebuild' ||
           entry.state.stale?.state === 'fetching' ||
           (!!entry.state.stale && !entry.state.stale.state);
@@ -876,6 +1068,7 @@ export function createTranscriptCache(
       for (const threadId of changes.deletedThreads) {
         deleted.delete(threadId);
         copying.delete(threadId);
+        clearToolOutputCache(threadId);
         if (!entries.delete(threadId)) continue;
         notify(threadId);
       }
@@ -934,6 +1127,7 @@ export function createTranscriptCache(
       if (event.kind === 'threadDeleted' || event.thread?.deleted) {
         deleted.delete(event.threadId);
         copying.delete(event.threadId);
+        clearToolOutputCache(event.threadId);
         if (entries.delete(event.threadId)) notify(event.threadId);
         return;
       }

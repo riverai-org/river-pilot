@@ -4,6 +4,11 @@
     <string name="find_previous">Previous match</string>
     <string name="find_next">Next match</string>
     <string name="find_count">%1$d of %2$d</string>
+    <string name="find_show_as_list">Show as List</string>
+    <string name="find_show_as_chat">Show as Chat</string>
+    <string name="find_prompt">Search messages</string>
+    <string name="find_sender_you">You</string>
+    <string name="find_sender_system">System</string>
     <string name="turn_scrubber">Your turns</string>
     <string name="turn_position">Turn %1$d of %2$d</string>
     <string name="turn_attachment">Attachment</string>

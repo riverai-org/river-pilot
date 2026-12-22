@@ -5,8 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { act as appAction, backend, workflow } from '../src/api';
 import { inboxCounts, inboxSummary } from '../src/destinations';
+import { chords, parseChord, runAction } from '../src/keys';
 import { createNavigation, NAVIGATION_KEY } from '../src/navigation';
-import { defaultConfig, type NeedsHuman, type Thread } from '../src/types';
+import { defaultConfig, type KeyAction, type NeedsHuman, type Thread } from '../src/types';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -276,6 +277,62 @@ it("opens Pull requests from the menu bar's Go menu as the sidebar's page", asyn
   await start([]);
   await act(async () => native.listeners.get('river-pilot-file-action')!({ payload: 'open_prs' }));
   expect(page()).toBe('prs');
+});
+
+// Usage analytics count a command where it ran: the native menu's items come past the key
+// handler, and a press or an item that changes nothing is no command run.
+it('reports a command where it ran, from the menu bar or a key, and not one that changed nothing', async () => {
+  await start([]);
+  const started = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation(async (command, args) =>
+    command === 'usage_track' || command === 'reconnect_now' ? undefined : started(command, args),
+  );
+  const commands = () =>
+    native.invoke.mock.calls
+      .filter(([command]) => command === 'usage_track')
+      .map(([, args]) => (args as { event: Record<string, unknown> }).event)
+      .filter(({ event }) => event === 'command_run')
+      .map(({ command, via }) => `${String(command)} ${String(via)}`);
+  const menu = (name: string, payload?: string) =>
+    act(async () => native.listeners.get(name)!({ payload }));
+
+  // The File and Go menus' own items.
+  await menu('river-pilot-file-action', 'open_prs');
+  expect(page()).toBe('prs');
+  expect(commands()).toEqual(['open_prs menu']);
+  // Showing already: nothing changes, and nothing counts, from the menu or as a sent action.
+  await menu('river-pilot-file-action', 'open_prs');
+  await act(async () => void runAction('open_prs'));
+  expect(commands()).toEqual(['open_prs menu']);
+
+  // View → Refresh, which the host sends on its own event.
+  await menu('river-pilot-refresh', 'refresh-thread');
+  await menu('river-pilot-refresh', 'refresh-all');
+  expect(commands().slice(1)).toEqual(['refresh_thread menu', 'refresh_all menu']);
+
+  // A pressed shortcut counts as a key, once, where the window ran it.
+  const press = (action: KeyAction) => {
+    const [chord] = chords(defaultConfig, action).map(parseChord);
+    const event = new KeyboardEvent('keydown', {
+      key: chord.key,
+      metaKey: true,
+      ctrlKey: true,
+      shiftKey: chord.shift,
+      altKey: chord.alt,
+      bubbles: true,
+      cancelable: true,
+    });
+    return act(async () => void window.dispatchEvent(event));
+  };
+  await press('toggle_sidebar');
+  expect(commands().slice(3)).toEqual(['toggle_sidebar key']);
+  // No split to swap or close: the command is turned down, and is not reported.
+  await act(async () => void runAction('swap_panes'));
+  await act(async () => void runAction('close_pane'));
+  expect(commands()).toHaveLength(4);
+  // A command the palette or a menu sends is one a menu ran.
+  await act(async () => void runAction('toggle_sidebar'));
+  expect(commands().slice(4)).toEqual(['toggle_sidebar menu']);
 });
 
 it('opens Import sessions from the File menu', async () => {

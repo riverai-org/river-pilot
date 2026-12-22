@@ -10,10 +10,13 @@ import {
   applyBatch,
   emptyPeers,
   emptyRows,
+  liveThreadsOf,
   peersOf,
+  retiredThreadsOf,
   rowsStore,
   shownOf,
   snapshotOf,
+  threadStructureVersionOf,
   useInvalidated,
 } from '../src/rows';
 import { applyMetadataEvent } from '../src/state';
@@ -512,5 +515,129 @@ describe('held row-seq pruning', () => {
     );
     expect(held.has(`turns\0${JSON.stringify(['active', 1])}`)).toBe(false);
     expect(held.has(`items\0${JSON.stringify(['active', 'open-q'])}`)).toBe(false);
+  });
+});
+
+describe('cached thread ordering and no-op batch filtering', () => {
+  it('does not re-sort ~1,750 threads on background tools/status updates and keeps retired threads untouched', () => {
+    const entries: Entry[] = [];
+    for (let i = 0; i < 150; i++) {
+      entries.push(
+        thread(`active-${String(i).padStart(4, '0')}`, i * 2, {
+          placement: i < 135 ? 'active' : 'backlog',
+          status: 'idle',
+          runningTools: [],
+        }),
+      );
+    }
+    for (let i = 0; i < 1600; i++) {
+      entries.push(
+        thread(`retired-${String(i).padStart(4, '0')}`, i * 2 + 1, {
+          placement: 'retired',
+          status: 'idle',
+        }),
+      );
+    }
+    let { rows } = applyBatch(emptyRows, batch(entries, 1));
+    const initialSnapshot = snapshotOf(rows);
+    expect(initialSnapshot.threads).toHaveLength(1750);
+    const initialRetired = retiredThreadsOf(rows);
+    const initialStructure = threadStructureVersionOf(rows);
+
+    const peers = {
+      ...emptyPeers,
+      threads: [
+        {
+          id: 'peer-1',
+          position: 5,
+          title: 'peer-1',
+          placement: 'active',
+          status: 'idle',
+        } as Thread,
+      ],
+    };
+    const initialShown = shownOf(rows, peers, {});
+    expect(initialShown.threads).toHaveLength(1751);
+
+    const sortSpy = vi.spyOn(Array.prototype, 'sort');
+    const compareSpy = vi.spyOn(String.prototype, 'localeCompare');
+    try {
+      for (let tick = 0; tick < 20; tick++) {
+        const running = tick % 2 === 0;
+        ({ rows } = applyBatch(
+          rows,
+          batch(
+            [
+              {
+                ...thread('active-0010', 20, {
+                  placement: 'active',
+                  status: running ? 'running' : 'idle',
+                  runningTools: running ? ['bash'] : [],
+                  waitingOnTools: running,
+                  unread: running,
+                }),
+                seq: tick + 2,
+              },
+            ],
+            tick + 2,
+          ),
+        ));
+        const snap = snapshotOf(rows);
+        const shown = shownOf(rows, peers, {});
+        expect(retiredThreadsOf(rows)).toBe(initialRetired);
+        expect(threadStructureVersionOf(rows)).toBe(initialStructure);
+        expect(snap.threads.find((t) => t.id === 'active-0010')?.status).toBe(
+          running ? 'running' : 'idle',
+        );
+        expect(shown.threads.find((t) => t.id === 'active-0010')?.runningTools).toEqual(
+          running ? ['bash'] : [],
+        );
+      }
+      expect(sortSpy).not.toHaveBeenCalled();
+      expect(compareSpy).not.toHaveBeenCalled();
+
+      // Moving an active thread's position only sorts live threads, leaving retired untouched.
+      ({ rows } = applyBatch(
+        rows,
+        batch([{ ...thread('active-0010', -1, { placement: 'active' }), seq: 50 }], 50),
+      ));
+      expect(retiredThreadsOf(rows)).toBe(initialRetired);
+      expect(threadStructureVersionOf(rows)).toBeGreaterThan(initialStructure);
+      expect(liveThreadsOf(rows)[0].id).toBe('active-0010');
+      expect(snapshotOf(rows).threads[0].id).toBe('active-0010');
+      // Only the 150-element live bucket was sorted (never the 1,600 retired threads or full 1,750 list).
+      expect(sortSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      sortSpy.mockRestore();
+      compareSpy.mockRestore();
+    }
+  });
+
+  it('keeps map references unchanged when a batch carries only closed items or consumed inbox rows', () => {
+    const { rows } = applyBatch(emptyRows, batch([thread('a', 1, { placement: 'active' })], 1));
+    const { rows: after } = applyBatch(
+      rows,
+      batch(
+        [
+          item('a', 'msg-1', { kind: 'assistant', state: 'complete' }, 2),
+          item('a', 'tool-done', { kind: 'tool', state: 'complete' }, 3),
+          {
+            tbl: 'peer_inbox',
+            key: 'consumed-1',
+            thread: 'a',
+            seq: 4,
+            row: { seq: 4, recipient: 'a', consumed: 1, body: {} },
+          },
+          { tbl: 'queued_messages', key: 'missing-q', thread: 'a', seq: 5, row: null },
+          { tbl: 'warps', key: 'missing-w', seq: 6, row: null },
+        ],
+        6,
+      ),
+    );
+    expect(after.threads).toBe(rows.threads);
+    expect(after.items).toBe(rows.items);
+    expect(after.inbox).toBe(rows.inbox);
+    expect(after.queued).toBe(rows.queued);
+    expect(after.warps).toBe(rows.warps);
   });
 });

@@ -49,16 +49,14 @@ internal fun SmallLabel(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-internal fun PullRequestSummary(counts: Map<PullRequestStage, Int>, loaded: Boolean) {
+internal fun PullRequestSummary(counts: Map<PullRequestStage, Int>) {
     val ready = counts[PullRequestStage.Ready] ?: 0
     val parts = PullRequestStage.entries.mapNotNull { stage -> counts[stage]?.takeIf { it > 0 }?.let { stage to it } }
     Column(Modifier.fillMaxWidth().padding(bottom = 22.dp)) {
         Text(when {
-            parts.isEmpty() -> if (loaded) "No open pull requests" else "Waiting for pull requests"
             ready == 0 -> "Nothing to merge"
             else -> "$ready ready to merge"
         }, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-        if (parts.isEmpty()) return@Column
         Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 10.dp).height(6.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
             for ((stage, n) in parts) Spacer(Modifier.weight(n.toFloat()).fillMaxHeight().background(stage.barColor, CircleShape))
         }
@@ -74,8 +72,11 @@ internal fun PullRequestSummary(counts: Map<PullRequestStage, Int>, loaded: Bool
 
 @Composable
 internal fun DashboardSectionLabel(title: String, detail: String?) {
-    Row(Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        SmallLabel(title, Modifier.weight(1f).semantics { heading() })
+    FlowRow(
+        Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        SmallLabel(title, Modifier.padding(end = 8.dp).semantics { heading() })
         if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -87,10 +88,14 @@ internal class DashboardActions(
 )
 
 @Composable
-internal fun dashboardActions(model: AppModel): DashboardActions {
+internal fun dashboardActions(model: AppModel, groups: Map<PullRequestStage, List<HostedPR>> = emptyMap()): DashboardActions {
     val context = androidx.compose.ui.platform.LocalContext.current
-    return remember(model, context) {
-        DashboardActions(model::open, { model.selectedPR = it }) { link ->
+    return remember(model, context, groups) {
+        DashboardActions(model::open, { row ->
+            val pages = PullRequestStage.entries.flatMap { groups[it].orEmpty() }
+                .filter { githubPullRequest(it.pr.url, it.pr.number) }
+            model.openPR(row, pages)
+        }) { link ->
             context.getSystemService(android.content.ClipboardManager::class.java)
                 .setPrimaryClip(android.content.ClipData.newPlainText("Pull request", link))
         }

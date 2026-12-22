@@ -26,6 +26,7 @@ import ai.river.pilot.ui.RiverPilotTheme
 import ai.river.pilot.ui.SavedConversationsContent
 import ai.river.pilot.ui.SettingsComputer
 import ai.river.pilot.ui.SettingsFormContent
+import ai.river.pilot.ui.SettingsNavigation
 import ai.river.pilot.ui.SettingsPage
 import ai.river.pilot.ui.SettingsScaffold
 import ai.river.pilot.ui.ThirdPartyLicensesContent
@@ -153,10 +154,12 @@ internal fun SettingsScene(id: String) {
             dismissOnBack = false,
             containerColor = RiverPilotPalette.page,
         ) {
-            if (licenses) {
-                BackHandler { licenses = false }
-                ThirdPartyLicensesContent(ThirdPartyNotices.State.Missing) { licenses = false }
-            } else {
+            SettingsNavigation(page, childOpen = licenses) {
+                if (licenses) {
+                    BackHandler { licenses = false }
+                    ThirdPartyLicensesContent(ThirdPartyNotices.State.Missing) { licenses = false }
+                    return@SettingsNavigation
+                }
                 SettingsScaffold(
                     page = page,
                     onBack = {

@@ -31,7 +31,6 @@ import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WebSocketConnection
 import android.app.Application
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -116,9 +115,10 @@ class DocsScreenTest {
         capabilities: Capabilities = Capabilities(documents = documentsSupported),
         threads: List<RiverPilotThread> = emptyList(),
         items: List<Item> = emptyList(),
+        pairings: List<DirectPairing> = listOf(pairing),
         onCall: suspend (name: String, args: JsonObject) -> JsonElement?,
     ): AppModel {
-        PairingPreferences(app).saveAll(listOf(pairing))
+        PairingPreferences(app).saveAll(pairings)
         val snapshot =
             Snapshot(
                 threads = threads,
@@ -486,6 +486,42 @@ class DocsScreenTest {
     }
 
     @Test
+    fun anUnannouncedPairingPreventsAnAllComputersEmptyStateButNotASingleComputerResult() {
+        val other =
+            pairing.copy(
+                hostId = "22222222-2222-4222-8222-222222222222",
+                hostName = "Office",
+                iroh = pairing.iroh!!.copy(endpointId = "b".repeat(64)),
+            )
+        val model =
+            modelWithResponder(
+                null,
+                Capabilities(dashboard = true),
+                pairings = listOf(pairing, other),
+            ) { call, _ ->
+                if (call == "dashboard")
+                    RiverPilotJson.parseToJsonElement(
+                        """{"prs":[],"history":[],"totalPRs":0,"moreHistory":false,"truncated":false}"""
+                    )
+                else null
+            }
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        settled { model.store.host(hostId)?.hasCurrentSnapshot == true }
+        compose.onNodeWithTag("tab-PullRequests").performClick()
+        settled { hostId in model.dashboard.currentGenerations.value }
+        compose.onNodeWithTag("prs-empty").assertIsDisplayed()
+        compose.runOnIdle { model.chooseOrderingHost(ai.river.pilot.kit.ThreadGrouping.ALL_HOSTS) }
+        compose.onNodeWithText("Waiting for Office to reconnect.").assertIsDisplayed()
+        compose.onNodeWithTag("prs-empty").assertDoesNotExist()
+        compose.onNodeWithTag("tab-Search").performClick()
+        compose.onNodeWithText("Waiting for Office to reconnect.").assertIsDisplayed()
+        compose.onNodeWithTag("history-empty").assertDoesNotExist()
+        compose.runOnIdle { model.chooseOrderingHost(hostId) }
+        compose.onNodeWithTag("history-empty").assertIsDisplayed()
+    }
+
+    @Test
     fun emptyStateWaitsForHostAnswerBeforeShowingIllustratedEmptyForPlansAndBriefs() {
         val gate = CompletableDeferred<Unit>()
         val model =
@@ -663,13 +699,8 @@ class DocsScreenTest {
         }
         compose.waitForIdle()
 
-        assertTrue(
-            compose
-                .onNodeWithText("Docs")
-                .fetchSemanticsNode()
-                .config
-                .contains(SemanticsProperties.Heading)
-        )
+        compose.onNodeWithTag("tab-Docs").assertContentDescriptionContains("Documents")
+        compose.onNodeWithText("Documents").assertDoesNotExist()
         compose
             .onNodeWithTag("plan-plan-steps")
             .assertIsDisplayed()

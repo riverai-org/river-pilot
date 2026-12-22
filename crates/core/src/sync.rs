@@ -401,13 +401,13 @@ impl Page {
     /// Adds a page of `thread`'s rows, once they are rows of one fold. A
     /// listed thread with no position has none yet, or has rows of two
     /// folds while one is written (`turn_rows::write`): its fold is run,
-    /// or waited for, first. So is one whose rows are behind its items:
-    /// the projector folds a thread a while after its items change, and
-    /// a window that paints the thread from these rows while its items
-    /// load would leave out what was said since, the reply that ended
-    /// the turn among it. One fold this call ran is enough: what changes
-    /// after it reaches the window by the tail. The position is read in
-    /// the page's snapshot.
+    /// or waited for, first. A thread that already holds a position is
+    /// served immediately from its existing coherent rows (preserving
+    /// `asOf` and each row's `through` watermark so `fromTurns` overlays
+    /// newer live items cleanly); if its rows are behind its items, an
+    /// asynchronous background `turn_rows::catch_up` is scheduled
+    /// (coalesced per thread) so `pull("turns")` never blocks the UI click
+    /// path on a fold. The position is read in the page's snapshot.
     fn read(
         &mut self,
         core: &Core,
@@ -420,12 +420,15 @@ impl Page {
         for _ in 0..FOLDS {
             let reader = core.state.reader.lock();
             let tx = reader.conn.unchecked_transaction()?;
-            let current = match turn_rows::position(&tx, thread)? {
-                Some(_) => folded || turn_rows::stale(&tx, thread, log::head(&tx)?)?.is_none(),
-                None => !listed(&tx, thread)?,
-            };
-            if current {
-                return self.page(&tx, thread, before, limit, limit_rows);
+            if turn_rows::position(&tx, thread)?.is_some() || !listed(&tx, thread)? {
+                let stale = !folded && turn_rows::is_stale(&tx, thread, log::head(&tx)?)?;
+                let next = self.page(&tx, thread, before, limit, limit_rows)?;
+                drop(tx);
+                drop(reader);
+                if stale {
+                    turn_rows::schedule_catch_up(core, thread);
+                }
+                return Ok(next);
             }
             drop(tx);
             drop(reader);

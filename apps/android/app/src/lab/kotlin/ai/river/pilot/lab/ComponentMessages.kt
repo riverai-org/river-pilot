@@ -4,7 +4,9 @@ import ai.river.pilot.kit.ActionFeedback
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.lab.fixtures.componentFiles
 import ai.river.pilot.lab.fixtures.notesFile
+import ai.river.pilot.ui.Attacher
 import ai.river.pilot.ui.AttachmentFileTile
+import ai.river.pilot.ui.AttachmentSource
 import ai.river.pilot.ui.AttachmentPreviewSheet
 import ai.river.pilot.ui.AttachmentTags
 import ai.river.pilot.ui.AttachmentsRow
@@ -68,7 +70,9 @@ internal fun ComposerSamples() {
             stop = if (running) ActionFeedback.Ready else null,
             canStop = running,
             onStop = { running = false },
-            onAttach = { files = listOf(notesFile) },
+            attacher = Attacher { source ->
+                files = listOf(if (source == AttachmentSource.Files) notesFile else samplePastedImage)
+            },
             canAttach = files.isEmpty(),
             modelLabel =
                 if (fast) ComposerModelLabel("Fast")

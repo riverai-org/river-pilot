@@ -9,8 +9,11 @@ import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.Question
 import ai.river.pilot.kit.TranscriptEntry
 import ai.river.pilot.kit.TranscriptState
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageEvent.Screen
 import android.app.Application
 import android.icu.text.SearchIterator
+import androidx.activity.ComponentActivity
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -18,6 +21,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
@@ -41,11 +45,14 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -176,7 +183,13 @@ class ThreadNavigationTest {
         assertTrue(first === search.matches(source("beginning"), prefix))
         val both = search.matches(source("beginning word"), prefix)
         assertEquals(listOf("first", "reply"), both.rows.map { it.id })
-        assertTrue(both === search.matches(source("beginning words"), prefix))
+        assertEquals("beginning word", both.snippets["reply"]?.text)
+        val revisedTail = search.matches(source("beginning words expanded"), prefix)
+        assertTrue(both.rows === revisedTail.rows)
+        assertTrue(both.positions === revisedTail.positions)
+        assertEquals("beginning words expanded", revisedTail.snippets["reply"]?.text)
+        assertEquals("beginning words expanded", revisedTail.listItems.last().snippet.text)
+        assertTrue(revisedTail === search.matches(source("beginning words expanded"), prefix))
         assertEquals(first.rows, search.matches(source("revised"), prefix).rows)
     }
 
@@ -191,6 +204,118 @@ class ThreadNavigationTest {
         }
         assertEquals("draft", appendQuote("draft", "  ", ""))
         assertEquals("> " + "a".repeat(1200) + "…\n\n", appendQuote(" ", "a".repeat(1250), ""))
+    }
+
+    @Test
+    fun snippetsCenterAroundMatchesPreserveUnicodeAndHighlightAllOccurrences() = runBlocking {
+        val accented = buildSearchSnippet("🥐 CAFÉ, Cafe\u0301 and café", "cafe")
+        assertEquals("🥐 CAFÉ, Cafe\u0301 and café", accented.text)
+        assertEquals(
+            listOf("CAFÉ", "Cafe\u0301", "café"),
+            accented.ranges.map { accented.text.substring(it) },
+        )
+
+        val middleText =
+            "Opening context words. ".repeat(12) +
+                "Zebras migrate together." +
+                " Closing context words.".repeat(12)
+        val centered = buildSearchSnippet(middleText, "zebras", maxChars = 90, leadingChars = 24)
+        assertTrue(centered.text.startsWith("…"))
+        assertTrue(centered.text.endsWith("…"))
+        assertEquals(listOf("Zebras"), centered.ranges.map { centered.text.substring(it) })
+
+        val tailText = "Earlier context words. ".repeat(12) + "Final zebras hit"
+        val atEnd = buildSearchSnippet(tailText, "zebras", maxChars = 80, leadingChars = 24)
+        assertTrue(atEnd.text.startsWith("…"))
+        assertFalse(atEnd.text.endsWith("…"))
+        assertEquals(listOf("zebras"), atEnd.ranges.map { atEnd.text.substring(it) })
+        // Keep trailing matches near the start of the snippet so they stay within 2 lines on
+        // narrow screens, even when the full message is shorter than maxChars.
+        assertTrue(atEnd.ranges.first().first <= 25)
+        val mediumTail = "Earlier note words. ".repeat(5) + "trailing zebras"
+        assertTrue(mediumTail.length < 140)
+        val mediumSnippet = buildSearchSnippet(mediumTail, "zebras")
+        assertTrue(mediumSnippet.text.startsWith("…"))
+        assertTrue(mediumSnippet.ranges.first().first <= 43)
+
+        val emojiText = "😀".repeat(60) + " target " + "😀".repeat(60)
+        val emojiSnippet = buildSearchSnippet(emojiText, "target", maxChars = 40, leadingChars = 12)
+        assertEquals(listOf("target"), emojiSnippet.ranges.map { emojiSnippet.text.substring(it) })
+        for (i in emojiSnippet.text.indices) {
+            val ch = emojiSnippet.text[i]
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue(
+                    i + 1 < emojiSnippet.text.length &&
+                        Character.isLowSurrogate(emojiSnippet.text[i + 1])
+                )
+            } else if (Character.isLowSurrogate(ch)) {
+                assertTrue(i > 0 && Character.isHighSurrogate(emojiSnippet.text[i - 1]))
+            }
+        }
+
+        val answer =
+            message("answer", "secret agent prompt")
+                .item
+                .copy(
+                    message =
+                        ItemMessage(
+                            "answer",
+                            questions =
+                                listOf(Question("q1", "prompt", answer = Answer(text = "Café ok"))),
+                        )
+                )
+        val peer =
+            message("peer-old", "Café from remote peer", ItemKind.Peer)
+                .item
+                .copy(from = "remote-thread-42")
+        val entries =
+            listOf(
+                message("err", "Café diagnostic", ItemKind.Error),
+                TranscriptEntry.Message(answer),
+                TranscriptEntry.Message(peer),
+            )
+        val source = NavigationSource(entries, emptySet(), emptySet())
+        val matches = ThreadSearch("cafe").matches(source)
+        assertEquals(listOf("answer", "peer-old"), matches.rows.map { it.id })
+        assertEquals("Café ok", matches.snippets["answer"]?.text)
+        assertEquals(setOf("remote-thread-42"), matches.matchedPeerIds)
+        assertTrue(ThreadSearch("secret").matches(source).rows.isEmpty())
+    }
+
+    @Test
+    fun findSessionTogglesModesSelectsMatchesAndHandlesBack() = runBlocking {
+        val entries = listOf(message("old", "alpha"), message("new", "alpha two"))
+        val initial =
+            ThreadSearch("alpha").matches(NavigationSource(entries, emptySet(), emptySet()))
+        val session = ThreadFindSession()
+        assertEquals(FindViewMode.Chat, session.mode)
+        assertFalse(session.canShowList)
+
+        session.text = "alpha"
+        session.find.take(initial)
+        assertTrue(session.canShowList)
+        assertEquals("new", session.find.current?.id)
+
+        session.showList()
+        assertEquals(FindViewMode.List, session.mode)
+        assertFalse(session.find.select("missing"))
+
+        var closed = 0
+        session.handleBack { closed++ }
+        assertEquals(FindViewMode.Chat, session.mode)
+        assertEquals(0, closed)
+
+        session.showList()
+        session.selectFromList("old")
+        assertEquals(FindViewMode.Chat, session.mode)
+        assertEquals("old", session.find.current?.id)
+
+        session.clear()
+        assertEquals("", session.text)
+        assertFalse(session.canShowList)
+
+        session.handleBack { closed++ }
+        assertEquals(1, closed)
     }
 }
 
@@ -213,8 +338,14 @@ class ThreadNavigationJourneyTest : RiverPilotJourneyBase() {
         host.publishItem(key.thread, "last", "user", "Last CAFE", 111)
         settled { model.store.transcript(key).items.lastOrNull()?.id == "last" }
         assertTrue(model.store.transcript(key).hidesEarlier)
+        val back = compose.onNodeWithTag("back").getBoundsInRoot()
+        val menu = compose.onNodeWithTag("thread-menu").getBoundsInRoot()
         compose.onNodeWithTag("find-in-thread").performClick()
         val field = compose.onNodeWithTag("find-field")
+        compose.onNodeWithTag("back").assertDoesNotExist()
+        compose.onNodeWithTag("thread-menu").assertDoesNotExist()
+        assertEquals(back.left, field.getBoundsInRoot().left)
+        assertEquals(menu.right, field.getBoundsInRoot().right)
         field.assertIsFocused().performTextInput(" cafe ")
         waitFor("find-count")
         compose.onNodeWithTag("find-count").assertTextEquals("2 of 2")
@@ -246,6 +377,18 @@ class ThreadNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("find-done").performClick()
         field.assertDoesNotExist()
         compose.onNodeWithTag("find-match").assertDoesNotExist()
+        compose.onNodeWithTag("back").assertIsDisplayed()
+        compose.onNodeWithTag("find-in-thread").performClick()
+        assertEquals(
+            "",
+            field
+                .assertIsFocused()
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.EditableText]
+                .text,
+        )
+        compose.onNodeWithTag("find-done").performClick()
+        compose.onNodeWithTag("thread-menu").assertIsDisplayed()
     }
 
     @Test
@@ -463,7 +606,7 @@ class ThreadNavigationJourneyTest : RiverPilotJourneyBase() {
 
     @Test
     fun documentsOpenForTheThreadWithoutChangingTheSelectedTab() {
-        connect()
+        connect(captureUsage = true)
         val key = open(host.runningThread)
         compose.onNodeWithTag("thread-menu").performClick()
         compose.onNodeWithTag("menu-documents").performClick()
@@ -486,6 +629,21 @@ class ThreadNavigationJourneyTest : RiverPilotJourneyBase() {
         close.performClick()
         waitFor("docs-grid", false)
         assertEquals(key, model.route)
+        assertEquals(
+            listOf(
+                Screen.Thread,
+                Screen.Docs,
+                Screen.Brief,
+                Screen.Docs,
+                Screen.Thread,
+                Screen.Docs,
+                Screen.Thread,
+            ),
+            usageEvents
+                .filterIsInstance<UsageEvent.ViewOpened>()
+                .map { it.screen }
+                .dropWhile { it != Screen.Thread },
+        )
     }
 
     @Test
@@ -511,5 +669,187 @@ class ThreadNavigationJourneyTest : RiverPilotJourneyBase() {
         settled { model.store.transcript(key).before == null }
         assertEquals("nav-1", model.store.transcript(key).entries.first().id)
         compose.onNodeWithText("Conversation row 52").assertIsDisplayed()
+    }
+
+    @Test
+    fun findListViewShowsNewestFirstSnippetsAndJumpsToTappedMatch() {
+        connect()
+        val key = open(host.runningThread)
+        host.publishItem(key.thread, "oldest", "assistant", "Oldest café reply", 1)
+        for (seq in 2..108) host.publishItem(
+            key.thread,
+            "filler-$seq",
+            "assistant",
+            "Filler $seq",
+            seq,
+        )
+        host.publishItem(key.thread, "hidden-error", "error", "Café error diagnostic", 109)
+        host.publishItem(key.thread, "middle", "user", "Middle CAFE question", 110)
+        host.publishItem(key.thread, "newest", "assistant", "Newest Café answer", 111)
+        settled { model.store.transcript(key).items.lastOrNull()?.id == "newest" }
+        assertTrue(model.store.transcript(key).hidesEarlier)
+
+        compose.onNodeWithTag("find-in-thread").performClick()
+        val toggle = compose.onNodeWithTag("find-toggle-view")
+        toggle.assertIsDisplayed().assertIsNotEnabled().assertTextEquals("Show as List")
+
+        val field = compose.onNodeWithTag("find-field")
+        field.performTextInput("cafe")
+        waitFor("find-count")
+        compose.onNodeWithTag("find-count").assertTextEquals("3 of 3")
+        compose.onNodeWithTag("find-done").assertIsDisplayed()
+        toggle.assertIsEnabled().performClick()
+
+        waitFor("find-list")
+        compose.onNodeWithTag("find-previous").assertDoesNotExist()
+        compose.onNodeWithTag("find-next").assertDoesNotExist()
+        compose.onNodeWithTag("find-count").assertTextEquals("3 results")
+        toggle.assertIsEnabled().assertTextEquals("Show as Chat")
+
+        val newestRow = compose.onNodeWithTag("find-list-row-newest").assertIsDisplayed()
+        val middleRow = compose.onNodeWithTag("find-list-row-middle").assertIsDisplayed()
+        val oldestRow = compose.onNodeWithTag("find-list-row-oldest").assertIsDisplayed()
+        compose.onNodeWithTag("find-list-row-hidden-error").assertDoesNotExist()
+        assertTrue(newestRow.getBoundsInRoot().top < middleRow.getBoundsInRoot().top)
+        assertTrue(middleRow.getBoundsInRoot().top < oldestRow.getBoundsInRoot().top)
+
+        val snippetNode =
+            compose
+                .onNode(
+                    hasText("Middle CAFE question") and
+                        hasAnyAncestor(hasTestTag("find-list-row-middle")),
+                    useUnmergedTree = true,
+                )
+                .assertIsDisplayed()
+                .fetchSemanticsNode()
+        val highlightedRanges =
+            snippetNode.config[SemanticsProperties.Text]
+                .single()
+                .spanStyles
+                .filter { it.item.background != Color.Unspecified }
+                .map { it.start until it.end }
+        assertEquals(listOf(7..10), highlightedRanges)
+
+        oldestRow.performClick()
+        waitFor("find-list", present = false)
+        waitFor("assistant-oldest")
+        compose.onNodeWithTag("find-count").assertTextEquals("1 of 3")
+        toggle.assertTextEquals("Show as List")
+        compose.onNodeWithTag("find-match").assertIsDisplayed()
+
+        // Tapping the already-active match in List view still returns to Chat and keeps it
+        // highlighted.
+        toggle.performClick()
+        waitFor("find-list")
+        compose.onNodeWithTag("find-list-row-oldest").performClick()
+        waitFor("find-list", present = false)
+        compose.onNodeWithTag("assistant-oldest").assertIsDisplayed()
+        compose.onNodeWithTag("find-match").assertIsDisplayed()
+    }
+
+    @Test
+    fun findBackHandlerClearAndEmptyStatesWorkAcrossChatAndListModes() {
+        connect()
+        val key = open(host.runningThread)
+        host.publishItem(key.thread, "only", "user", "Single cafe hit", 200)
+        settled { model.store.transcript(key).items.any { it.id == "only" } }
+
+        compose.onNodeWithTag("find-in-thread").performClick()
+        val field = compose.onNodeWithTag("find-field")
+        val toggle = compose.onNodeWithTag("find-toggle-view")
+        field.performTextInput("cafe")
+        waitFor("find-count")
+        compose.onNodeWithTag("find-count").assertTextEquals("1 of 1")
+
+        toggle.performClick()
+        waitFor("find-list")
+        compose.onNodeWithTag("find-count").assertTextEquals("1 result")
+        toggle.assertTextEquals("Show as Chat")
+
+        // System Back from List view returns to Chat search mode without leaving the thread.
+        pressBack()
+        waitFor("find-list", present = false)
+        field.assertIsDisplayed()
+        compose.onNodeWithTag("find-count").assertTextEquals("1 of 1")
+        toggle.assertTextEquals("Show as List")
+
+        // Unlike system Back, the single × closes both modes and clears the query.
+        toggle.performClick()
+        waitFor("find-list")
+        compose.onNodeWithTag("find-done").performClick()
+        waitFor("find-list", present = false)
+        field.assertDoesNotExist()
+        compose.onNodeWithTag("composer").assertIsDisplayed()
+        compose.onNodeWithTag("find-in-thread").performClick()
+        assertEquals(
+            "",
+            field
+                .assertIsFocused()
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.EditableText]
+                .text,
+        )
+        toggle.assertIsNotEnabled().assertTextEquals("Show as List")
+        field.performTextInput("cafe")
+        waitFor("find-count")
+
+        // Zero matches and clearing in List view render clean empty states.
+        toggle.performClick()
+        waitFor("find-list")
+        field.performTextReplacement("no match anywhere")
+        waitFor("find-list-empty")
+        compose.onNodeWithTag("find-count").assertTextEquals("No matches")
+        field.performTextReplacement("")
+        waitFor("find-count", present = false)
+        compose.onNodeWithTag("find-list-empty").assertIsDisplayed()
+        toggle.assertIsEnabled().assertTextEquals("Show as Chat").performClick()
+
+        waitFor("find-list-empty", present = false)
+        toggle.assertIsNotEnabled().assertTextEquals("Show as List")
+
+        // System Back from Chat search mode exits search and restores the composer.
+        pressBack()
+        waitFor("find-field", present = false)
+        compose.onNodeWithTag("composer").assertIsDisplayed()
+        assertEquals(key, model.route)
+    }
+
+    @Test
+    fun replacingQueryInListModeHidesStaleRowsUntilNewSearchAnswers() {
+        connect()
+        val key = open(host.runningThread)
+        host.publishItem(key.thread, "alpha-row", "user", "Alpha message here", 200)
+        host.publishItem(key.thread, "beta-row", "assistant", "Beta message here", 201)
+        settled { model.store.transcript(key).items.any { it.id == "beta-row" } }
+
+        compose.onNodeWithTag("find-in-thread").performClick()
+        val field = compose.onNodeWithTag("find-field")
+        field.performTextInput("alpha")
+        waitFor("find-count")
+        compose.onNodeWithTag("find-toggle-view").performClick()
+        waitFor("find-list-row-alpha-row")
+
+        // Replacing the query immediately hides stale rows while the debounced search is pending.
+        compose.mainClock.autoAdvance = false
+        try {
+            field.performTextReplacement("beta")
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithTag("find-list-row-alpha-row").assertDoesNotExist()
+            compose.onNodeWithTag("find-list-pending").assertIsDisplayed()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        waitFor("find-list-row-beta-row")
+        compose.onNodeWithTag("find-list-row-alpha-row").assertDoesNotExist()
+    }
+
+    private fun pressBack() {
+        compose.runOnIdle {
+            val activity =
+                ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(Stage.RESUMED)
+                    .single() as ComponentActivity
+            activity.onBackPressedDispatcher.onBackPressed()
+        }
     }
 }

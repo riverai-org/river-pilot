@@ -6,8 +6,9 @@ import { OpenBrief, OpenThread, ThreadDirectory } from '../src/hooks';
 import { Markdown } from '../src/Markdown';
 import { markdownUrl } from '../src/markdownTree';
 import { planReference } from '../src/PlanReference';
+import { peerThreadsStore } from '../src/rows';
 import type { MentionCandidate } from '../src/threadMentions';
-import type { PlanSummary } from '../src/types';
+import type { PlanSummary, Thread } from '../src/types';
 
 const workflow = vi.fn();
 vi.mock('../src/api', async (original) => ({
@@ -143,6 +144,27 @@ it('shows Building while the owner works on the request Build started, and Appro
   expect(chips()).toEqual([[BUILT, 'Plan chipsBuilding']]);
   await render(`See ${BUILT}.`, undefined, owner('idle'));
   expect(chips()).toEqual([[BUILT, 'Plan chipsApproved']]);
+});
+
+it('updates Building to Approved from peerThreadsStore when a remote owner finishes without changing ThreadDirectory', async () => {
+  const peerBase = {
+    id: 'owner-of-Plan chips',
+    title: 'Owner',
+    placement: 'active',
+    host: 'vm-remote',
+    requestId: 'build-1',
+  } as Thread;
+  try {
+    peerThreadsStore.set([{ ...peerBase, status: 'running' }]);
+    await render(`See ${BUILT}.`, undefined, []);
+    expect(chips()).toEqual([[BUILT, 'Plan chipsBuilding']]);
+    await act(async () => {
+      peerThreadsStore.set([{ ...peerBase, status: 'idle' }]);
+    });
+    expect(chips()).toEqual([[BUILT, 'Plan chipsApproved']]);
+  } finally {
+    peerThreadsStore.set([]);
+  }
 });
 
 it('reads only plan IDs from plan links', () => {

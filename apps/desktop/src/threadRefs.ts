@@ -103,6 +103,7 @@ export const THREAD_REFERENCES: Readonly<Record<string, ThreadReferences>> = {
       request_outcomes: ['params.threadId'],
       request_status: ['params.threadId'],
       thread_host: ['params.threadId'],
+      tool_output: ['params.threadId'],
     },
   },
 };

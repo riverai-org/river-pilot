@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ignore::WalkBuilder;
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode};
 use parking_lot::Mutex;
 #[cfg(unix)]
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, error};
 use uuid::Uuid;
 
-use crate::app::Platform;
+use crate::{app::Platform, dir_watch::DirWatcher};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The largest HTML page read. A page that carries its own images or code is
@@ -41,7 +41,7 @@ pub struct Files {
     /// Held shared by each save and rename, and exclusively while where
     /// document paths lead is changed (`quiesced`).
     paths: parking_lot::RwLock<()>,
-    watchers: Mutex<HashMap<String, RecommendedWatcher>>,
+    watchers: Mutex<HashMap<String, DirWatcher>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2000,9 +2000,9 @@ impl Files {
         let watched_token = token.clone();
         let io = self.io.clone();
         let event_reader = reader.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let result = match event {
+        let mut watcher = DirWatcher::new(move |event: notify::Result<notify::Event>| {
+            let result =
+                match event {
                     Ok(event) => {
                         if matches!(event.kind, EventKind::Access(_))
                             || (!event.need_rescan()
@@ -2020,23 +2020,36 @@ impl Files {
                     Err(error) => Err(anyhow::Error::new(error)
                         .context(format!("watching {}", watched.display()))),
                 };
-                let (document, error) = match result {
-                    Ok(document) => (Some(document), None),
-                    Err(error) => (None, Some(format!("{error:#}"))),
-                };
-                emit(Change {
-                    token: watched_token.clone(),
-                    document,
-                    error,
-                });
-            })?;
-        watcher
+            let (document, error) = match result {
+                Ok(document) => (Some(document), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            emit(Change {
+                token: watched_token.clone(),
+                document,
+                error,
+            });
+        })?;
+        if let Err(error) = watcher
             .watch(&parent, RecursiveMode::NonRecursive)
-            .with_context(|| format!("watching document directory {}", parent.display()))?;
+            .with_context(|| format!("watching document directory {}", parent.display()))
+        {
+            drop(watchers);
+            drop(watcher);
+            return Err(error);
+        }
         let initial = {
             let _guard = self.io.lock();
             reader(&path)
-        }?;
+        };
+        let initial = match initial {
+            Ok(document) => document,
+            Err(error) => {
+                drop(watchers);
+                drop(watcher);
+                return Err(error);
+            }
+        };
         watchers.insert(token, watcher);
         Ok(initial)
     }

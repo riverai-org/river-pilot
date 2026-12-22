@@ -672,6 +672,9 @@ jobs:
           # As the macOS job's build: the vendor sign-ins this release offers.
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
           RIVER_PILOT_UPDATER_CDN_URL: ${{ vars.RIVER_PILOT_UPDATER_CDN_URL }}
+          # The Mixpanel project usage analytics report to; unset, the build reports nothing
+          # (docs/privacy.md).
+          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
           RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
           RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
@@ -1020,6 +1023,9 @@ jobs:
         env:
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
           RIVER_PILOT_UPDATER_CDN_URL: ${{ vars.RIVER_PILOT_UPDATER_CDN_URL }}
+          # The Mixpanel project usage analytics report to; unset, the build reports nothing
+          # (docs/privacy.md).
+          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
           RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
           RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
@@ -1195,6 +1201,9 @@ jobs:
           # (docs/releasing.md, "Build-time settings").
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
           RIVER_PILOT_UPDATER_CDN_URL: ${{ vars.RIVER_PILOT_UPDATER_CDN_URL }}
+          # The Mixpanel project usage analytics report to; unset, the build reports nothing
+          # (docs/privacy.md).
+          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
           RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
           RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |

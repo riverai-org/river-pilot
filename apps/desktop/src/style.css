@@ -6358,6 +6358,81 @@ body,
   color: var(--text);
   font-size: 11px;
 }
+.usage-prompt {
+  position: fixed;
+  right: 16px;
+  bottom: 40px;
+  z-index: 30;
+  width: min(380px, calc(100vw - 32px));
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 4px 16px #0003;
+  font-size: 12px;
+}
+.usage-prompt p {
+  margin: 0 0 8px;
+}
+.usage-prompt label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* The choice is the card's heading: there is no title over it. */
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+/* The card draws its own box: the system's is small and blue here. */
+.usage-prompt label.check input {
+  appearance: none;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1px solid var(--muted);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+.usage-prompt label.check input:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+  position: relative;
+}
+.usage-prompt label.check input:checked::after {
+  content: '';
+  position: absolute;
+  left: 4.5px;
+  top: 1.5px;
+  width: 4px;
+  height: 8px;
+  border: solid var(--accent-ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.usage-prompt label.check input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* The explanation starts under the box, not under the label. */
+.usage-prompt p.muted {
+  margin: 6px 0 14px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+/* The note sits beside Continue instead of over the choices. */
+.usage-prompt .row {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 4px;
+}
+.usage-prompt .note {
+  color: var(--muted);
+}
 .status-dock {
   /* The pin's place, a few pixels in from the window's edge or past its rounded corner. */
   --status-pin-right: max(6px, calc(var(--display-corner-right, 0px) / var(--ui-zoom, 1)));

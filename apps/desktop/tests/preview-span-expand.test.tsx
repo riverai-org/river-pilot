@@ -83,6 +83,22 @@ function show(items: Item[], preview?: readonly TurnEntry[], status: 'idle' | 'r
 
 const span = () => container.querySelector<HTMLDetailsElement>('.collapsed-updates')!;
 
+it('keeps one expandable summary across a blank reply while the full thread loads', async () => {
+  const invisible = { ...reply, id: 'invisible', seq: 3, text: '\u2063' };
+  const next = { ...call, id: 'second', seq: 4 };
+  const work = turns[1];
+  if (work.kind !== 'work') throw new Error('Expected a preview of the first call');
+  await show([], [turns[0], work, invisible, { ...work, id: next.id, seq: 4, through: 4 }]);
+  expect(container.querySelectorAll('.collapsed-updates')).toHaveLength(1);
+  expect(container.querySelector('.message.assistant')).toBeNull();
+  await click(span());
+  await show([ask, { ...call, seq: 2 }, invisible, next]);
+  expect(container.querySelectorAll('.collapsed-updates')).toHaveLength(1);
+  expect(container.querySelector('.message.assistant')).toBeNull();
+  expect(span().open).toBe(true);
+  expect(span().querySelector('summary')?.textContent).toMatch(/^2 events/);
+});
+
 async function click(details: HTMLDetailsElement) {
   await act(async () => {
     details.querySelector('summary')!.click();

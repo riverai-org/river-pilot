@@ -697,6 +697,8 @@ mod tail {
                 os: None,
                 home: None,
             };
+            let mut inbound = serve::Inbound::app();
+            inbound.stale_reset = skip_fork_items;
             let events = broadcast.subscribe();
             let serving = {
                 let core = core.clone();
@@ -708,7 +710,7 @@ mod tail {
                         hello,
                         &core,
                         &Arc::new(Clients::default()),
-                        &serve::Inbound::app(),
+                        &inbound,
                         events,
                         Feed::<fn(&str) -> bool>::Tail {
                             turns: false,
@@ -1647,6 +1649,7 @@ mod tail {
                 DataMsg::Event { name, payload } if name == crate::peers::TRANSCRIPT_STALE => {
                     let value: Value = serde_json::from_str(payload.get())?;
                     assert_eq!(value["threads"], json!([fork.id]));
+                    assert_eq!(value["inherited"], json!([]));
                     break;
                 }
                 DataMsg::Rebase => panic!("current tail client must not rebase on fork completion"),
@@ -1676,6 +1679,19 @@ mod tail {
             }
         }
         assert_eq!(legacy_items, 10);
+
+        // History the fork no longer inherits is named, so a window drops it at once.
+        crate::fork::record_inheritance_cleared_conn(&core.state.store.lock().conn, &fork.id)?;
+        loop {
+            if let DataMsg::Event { name, payload } = current.next().await?
+                && name == crate::peers::TRANSCRIPT_STALE
+            {
+                let value: Value = serde_json::from_str(payload.get())?;
+                assert_eq!(value["threads"], json!([fork.id]));
+                assert_eq!(value["inherited"], json!([fork.id]));
+                break;
+            }
+        }
 
         current.close();
         legacy.close();

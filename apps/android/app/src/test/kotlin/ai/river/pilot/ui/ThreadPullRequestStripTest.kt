@@ -50,7 +50,11 @@ class ThreadPullRequestStripTest {
         compose.setContent {
             RiverPilotTheme {
                 Box(Modifier.width(400.dp)) {
-                    ThreadPullRequestStrip(pr, open = if (linked.value) ({ opens++ }) else null)
+                    ThreadPullRequestStrip(
+                        listOf(pr),
+                        live = true,
+                        open = if (linked.value) ({ opens++ }) else null,
+                    )
                 }
             }
         }

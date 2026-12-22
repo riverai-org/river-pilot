@@ -7456,6 +7456,7 @@ async fn proactive_gap_reconcile_runs_only_after_window_opts_into_allow_stale() 
             thread_id: id.clone(),
             before: None,
             allow_stale: false,
+            lean: false,
         },
     )
     .await?;
@@ -9644,6 +9645,7 @@ async fn a_page_of_a_withheld_thread_is_refused() -> Result<()> {
                 thread_id: id.clone(),
                 before: None,
                 allow_stale: false,
+                lean: false,
             })
             .await;
         assert!(page.is_err(), "shared={shared}: {page:?}");

@@ -35,6 +35,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
@@ -46,6 +47,7 @@ class PrReviewTest : RiverPilotJourneyBase() {
     private val url = "https://github.com/example/project/pull/42"
     private val merges = CopyOnWriteArrayList<JsonObject>()
     @Volatile private lateinit var row: DashboardPR
+    @Volatile private var other: DashboardPR? = null
     private val app
         get() = RuntimeEnvironment.getApplication()
 
@@ -93,7 +95,7 @@ class PrReviewTest : RiverPilotJourneyBase() {
                     if (computer == host.id) null
                     else RiverPilotJson.encodeToJsonElement(NeedsList(emptyList(), 0))
                 "dashboard" -> {
-                    val prs = if (computer == reporter) listOf(row) else emptyList()
+                    val prs = if (computer == reporter) listOfNotNull(row, other) else emptyList()
                     RiverPilotJson.encodeToJsonElement(
                         MobileDashboard(
                             prs,
@@ -121,6 +123,31 @@ class PrReviewTest : RiverPilotJourneyBase() {
                     it.pr == row && model.dashboard.target(it, model.store) != null
                 } == true
         }
+    }
+
+    @Test
+    fun wholeCheckOpensGitHubAndFailedStepsStayInPilot() {
+        val failed = "$url/checks/12"
+        val pending = "$url/checks/13"
+        dashboard(
+            listOf(
+                PullRequestCheck("Tests", "pending", pending, required = true),
+                PullRequestCheck("Build", "passed", "https://example.org/build"),
+                PullRequestCheck("Lint", "failed", failed),
+                PullRequestCheck("Docs", "skipped"),
+            )
+        )
+        openDetail()
+        val tests = compose.onNode(hasText("Tests") and hasText("Pending · Required"))
+        tests.assertHasClickAction().assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(pending, shadowOf(app).nextStartedActivity.dataString)
+        compose.onNodeWithText("Build").assertHasNoClickAction()
+        compose.onNodeWithText("Docs").assertHasNoClickAction()
+        compose.onNodeWithText("Lint").assertHasClickAction().performClick()
+        assertEquals(failed, shadowOf(app).nextStartedActivity.dataString)
+        compose.onNodeWithTag("pr-check-0").performClick()
+        waitFor("pr-log-search")
+        assertEquals(null, shadowOf(app).nextStartedActivity)
     }
 
     @Test
@@ -170,7 +197,121 @@ class PrReviewTest : RiverPilotJourneyBase() {
     private fun refreshChecks() {
         row = row.copy(lastCheckedAt = Instant.parse(row.lastCheckedAt).plusSeconds(1).toString())
         host.changePullRequestTitle(row.title)
-        settled { model.dashboard.pullRequests(model.store).singleOrNull()?.pr == row }
+        settled { model.dashboard.pullRequests(model.store).any { it.pr == row } }
+    }
+
+    @Test
+    fun oneThreadChipPagesOnlyThroughItsOwnOpenRequests() {
+        dashboard()
+        other =
+            row.copy(
+                id = "other",
+                number = 41,
+                url = "https://github.com/example/project/pull/41",
+                checks = "pending",
+            )
+        refreshChecks()
+        open(host.waitingThread)
+        compose.onNodeWithText("2 PRs", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("thread-pr").performClick()
+        compose.onNodeWithText("1 of 2").assertIsDisplayed()
+        assertEquals(url, model.selectedPR?.id)
+        compose.onNodeWithTag("pr-next").performClick()
+        assertEquals(other?.url, model.selectedPR?.id)
+        compose.onNodeWithTag("pr-detail-done").performClick()
+        other = other!!.copy(threadId = host.runningThread)
+        refreshChecks()
+        compose.onNodeWithText("#42", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("2 PRs", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("thread-pr").performClick()
+        compose.onNodeWithTag("pr-next").assertDoesNotExist()
+    }
+
+    @Test
+    fun pagerUsesVisibleOrderKeepsItsBadgeStillAndRechecksTheSelectedPullRequest() {
+        dashboard()
+        // This URL sorts before #42, but the blocked group follows Ready in the list.
+        val second =
+            row.copy(
+                id = "other",
+                number = 41,
+                url = "https://github.com/example/project/pull/41",
+                title =
+                    "Review a much longer change that needs several lines to describe in detail. "
+                        .repeat(2),
+                mergeable = "CONFLICTING",
+            )
+        other = second
+        refreshChecks()
+        openDetail()
+        val badge = compose.onNodeWithText("1 of 2").fetchSemanticsNode().boundsInRoot
+        val body = compose.onNodeWithTag("pr-detail")
+        val original = body.fetchSemanticsNode().boundsInRoot
+        val back = compose.onNodeWithTag("pr-detail-done").fetchSemanticsNode().boundsInRoot
+        compose.onNodeWithTag("pr-previous").assertIsNotEnabled()
+        compose.onNodeWithTag("pr-merge").performClick()
+        compose.onNodeWithTag("pr-method-rebase").performClick()
+        compose.onNodeWithTag("pr-merge-cancel").performClick()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithTag("pr-next").performClick()
+            compose.mainClock.advanceTimeBy(96)
+            assertEquals(badge, compose.onNodeWithText("2 of 2").fetchSemanticsNode().boundsInRoot)
+            assertEquals(
+                back,
+                compose.onNodeWithTag("pr-detail-done").fetchSemanticsNode().boundsInRoot,
+            )
+            assertTrue(body.fetchSemanticsNode().boundsInRoot.left > original.left)
+            compose.mainClock.advanceTimeBy(300)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        assertEquals(second.url, model.selectedPR?.id)
+        compose.onNodeWithTag("pr-next").assertIsNotEnabled()
+        compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        compose.onNodeWithText("example/project").assertIsDisplayed()
+        compose.onNodeWithText("#41").assertIsDisplayed()
+        other = second.copy(mergeable = "MERGEABLE")
+        refreshChecks()
+        compose.onNodeWithText("2 of 2").assertIsDisplayed()
+        compose.onNodeWithTag("pr-merge").assertIsEnabled().performClick()
+        compose.onNodeWithTag("pr-method-squash").assertIsSelected()
+        compose.onNodeWithText(second.url).assertIsDisplayed()
+        other = null
+        refreshChecks()
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
+        compose.onNodeWithTag("pr-previous").performClick()
+        compose.onNodeWithText("example/project").assertIsDisplayed()
+        compose.onNodeWithText("#42").assertIsDisplayed()
+        compose.onNodeWithTag("pr-detail-done").performClick()
+        compose.onNodeWithTag("pr-review").assertIsDisplayed()
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp")
+    fun longRepositoryKeepsTheNumberVisibleBesideThePageBadgeAtDoubleSize() {
+        dashboard()
+        val repo = "example/" + "long-name-".repeat(8)
+        other = row.copy(id = "other", url = "https://github.com/$repo/pull/1234", number = 1234)
+        refreshChecks()
+        compose.runOnIdle { fontScale.floatValue = 2f }
+        compose.onNodeWithTag("tab-PullRequests").performClick()
+        compose.onNodeWithTag("pr-other").performScrollTo().performClick()
+        val number = compose.onNodeWithText("#1234").assertIsDisplayed()
+        val layout = number.layout()
+        assertEquals(1, layout.lineCount)
+        assertEquals(5, layout.getLineEnd(0))
+        assertTrue(
+            "${layout.size} vs ${layout.getLineRight(0)}, ${layout.getLineBottom(0)}",
+            layout.getLineRight(0) <= layout.size.width &&
+                layout.getLineBottom(0) <= layout.size.height,
+        )
+        val badge = compose.onNodeWithText("1 of 2").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(number.getBoundsInRoot().right <= badge.left)
+        assertTrue(compose.onNodeWithText(repo).layout().hasVisualOverflow)
     }
 
     @Test
@@ -225,7 +366,7 @@ class PrReviewTest : RiverPilotJourneyBase() {
         dashboard(listOf(PullRequestCheck("Lint", "failed", required = false)))
         openDetail()
         compose.onNodeWithTag("pr-check-0").performClick()
-        compose.onNodeWithTag("pr-detail-done").assertTextEquals("Back")
+        compose.onNodeWithTag("pr-detail-done").assertContentDescriptionEquals("Back")
         backOnTheSheet()
         compose.onNodeWithTag("pr-check-0").assertIsDisplayed()
         val merge = compose.onNodeWithTag("pr-merge")
@@ -236,7 +377,10 @@ class PrReviewTest : RiverPilotJourneyBase() {
         merge.assertIsDisplayed().performClick()
         compose.onNodeWithTag("pr-method-squash").assertIsSelected()
         compose.onNodeWithTag("pr-merge-cancel").performClick()
-        compose.onNodeWithTag("pr-detail-done").assertTextEquals("Done").performClick()
+        compose
+            .onNodeWithTag("pr-detail-done")
+            .assertContentDescriptionEquals("Back")
+            .performClick()
         compose.onNodeWithTag("pr-detail").assertDoesNotExist()
         compose.onNodeWithTag("pr-review").assertIsDisplayed()
         assertTrue(merges.isEmpty())
@@ -345,6 +489,7 @@ class PrReviewTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("need-review").performClick()
         compose.onNodeWithTag("merge-need-review").assertIsEnabled()
         compose.onNodeWithTag("open-need-review").performClick()
+        compose.onNodeWithTag("pr-next").assertDoesNotExist()
         compose.onNodeWithTag("pr-merge").performClick()
         compose.runOnIdle { fontScale.floatValue = 2f }
         compose.onNodeWithText(url).performScrollTo().assertIsDisplayed()

@@ -271,7 +271,7 @@ data class BriefMarks(private val marks: Map<String, Mark> = emptyMap()) {
     }
 }
 
-/** The start of a document, as much as its card has room for. */
+/** The current plan steps or opening text that fits on a document card. */
 data class DocPreview(
     val steps: List<PlanTask> = emptyList(),
     val lines: List<Line> = emptyList(),
@@ -283,10 +283,15 @@ data class DocPreview(
         private const val CHARACTERS = 1200
 
         fun build(title: String, steps: List<PlanTask>? = null, text: String? = null): DocPreview {
-            val activeSteps = steps.orEmpty().filter { it.status != "cancelled" }.take(LIMIT)
-            if (activeSteps.isNotEmpty() || text == null) {
-                return DocPreview(steps = activeSteps)
+            val tasks = steps.orEmpty().filter { it.status != "cancelled" }
+            if (tasks.isNotEmpty()) {
+                val active =
+                    tasks.indexOfFirst { it.status == "in_progress" }.takeIf { it >= 0 }
+                        ?: tasks.indexOfFirst { it.status != "completed" }.takeIf { it >= 0 }
+                        ?: tasks.lastIndex
+                return DocPreview(steps = tasks.drop((active - 1).coerceAtLeast(0)).take(2))
             }
+            if (text == null) return DocPreview()
             val collected = mutableListOf<Line>()
             for (block in MarkdownParser.blocks(text.take(CHARACTERS))) {
                 collected += linesOf(block)

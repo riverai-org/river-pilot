@@ -274,6 +274,7 @@ internal constructor(
             if (!move.forwardConfirmed) {
                 if (!confirm(move, undo = false)) return
                 change(move.token) { it.copy(pending = false, forwardConfirmed = true) }
+                store.usage?.track(move.target.usageEvent())
             }
             if (undo && confirm(move, undo = true)) remove(move.token)
         } catch (cancelled: CancellationException) {

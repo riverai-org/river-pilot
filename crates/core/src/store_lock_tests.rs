@@ -199,6 +199,7 @@ async fn reader(core: Core, thread: String, until: Instant) -> Result<()> {
                 thread_id: thread.clone(),
                 before: None,
                 allow_stale: false,
+                lean: false,
             },
         ] {
             crate::session::handle_in(&core, Actor::User, request, None).await?;

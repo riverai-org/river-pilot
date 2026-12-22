@@ -62,6 +62,15 @@ describe('parsing a river-pilot link', () => {
     expect(parseRiverPilotLink(`  river-pilot://thread/a%20b\n`)).toEqual({ threadId: 'a b' });
   });
 
+  it('reads a notification another copy hands over as a link to its thread', () => {
+    // `notification_link` in src-tauri/src/links.rs. The app takes the target
+    // out first; a copy from before that parses the link here.
+    const target = '%7B%22threadId%22%3A%227d3c%22%7D';
+    expect(parseRiverPilotLink(`river-pilot://thread/7d3c?notification=${target}`)).toEqual({
+      threadId: '7d3c',
+    });
+  });
+
   it('says what is wrong with a malformed link', () => {
     expect(problem('https://example.com/thread/x')).toMatch(/isn't a river-pilot:\/\/ link/);
     const expected = 'Not a thread link: expected river-pilot://thread/<id>.';

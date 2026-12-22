@@ -1,6 +1,7 @@
 import {
   createRef,
   Fragment,
+  memo,
   useCallback,
   useContext,
   useId,
@@ -13,8 +14,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   type RefObject,
 } from 'react';
 import { ChatFind, type ChatFindHandle } from './ChatFind';
@@ -177,6 +180,7 @@ import {
   pressed,
   resolve,
 } from './keys';
+import { openCounted, ranVia, trackCommand } from './usage';
 import riverPilotIcon from '../icon.png';
 import { useSimulatorAvailable } from './simulatorAvailable';
 
@@ -504,41 +508,50 @@ const WORKSPACE_SCROLLER_SELECTOR = [
   ':scope > .status-board',
 ].join(', ');
 
-export function RecordPane({
-  actionsTarget,
-  findRef,
-  tabCount,
-  placePane,
-  roomForSidebar,
-  visible = true,
-  inSheet = false,
-  takeover = false,
-  showChat,
-  revealChat = showChat,
-  config,
-  warps,
-  threads,
-  reveal,
-  hide,
-  thread,
-  details,
-  openPalette,
-  fail,
-  select,
-  openThreadKeepingBrief = (id) => select(id),
-  requestDelete,
-  dates,
-  setDates,
-  needsHuman = [],
-  openNeed = select,
-  openWarp,
-  statusEvent,
-  openStatusEvent,
-  save,
-  finish,
-  agentSimulators,
-  agentSimulatorActivity,
+/** Subscribable snapshot source passed to tabs that need live thread updates without re-rendering the whole pane. */
+export interface LiveSource<T> {
+  subscribe(listener: () => void): () => void;
+  get(): T;
+}
+
+const noopLiveSubscribe = () => () => {};
+
+function LiveThreads({
+  source,
+  fallback,
+  children,
 }: {
+  source?: LiveSource<Thread[]>;
+  fallback: Thread[];
+  children(threads: Thread[]): ReactNode;
+}) {
+  const subscribe = source ? source.subscribe : noopLiveSubscribe;
+  const get = useCallback(() => (source ? source.get() : fallback), [source, fallback]);
+  const current = useSyncExternalStore(subscribe, get, get);
+  return children(current);
+}
+
+function LiveThreadOwner({
+  source,
+  ownerId,
+  fallback,
+  children,
+}: {
+  source?: LiveSource<Thread[]>;
+  ownerId: string;
+  fallback: Thread;
+  children(owner: Thread): ReactNode;
+}) {
+  const subscribe = source ? source.subscribe : noopLiveSubscribe;
+  const get = useCallback(
+    () => (source ? (source.get().find((item) => item.id === ownerId) ?? fallback) : fallback),
+    [source, ownerId, fallback],
+  );
+  const current = useSyncExternalStore(subscribe, get, get);
+  return children(current);
+}
+
+type RecordPaneProps = {
   actionsTarget: HTMLDivElement | null;
   findRef?: RefObject<WorkspaceFindHandle | null>;
   /** Told how many tabs the pane has open, for the title bar's button to count. */
@@ -558,6 +571,8 @@ export function RecordPane({
   config: Config;
   warps: Warp[];
   threads: Thread[];
+  /** Optional live thread feed for global tabs (StatusBoard, Analytics, Simulator, Memory, Daily) so background ticks don't re-render `RecordPane`. */
+  liveThreads?: LiveSource<Thread[]>;
   reveal(keyboard?: boolean): void;
   hide?(): void;
   thread?: Thread;
@@ -586,7 +601,51 @@ export function RecordPane({
   agentSimulators?: string;
   /** Encoded `<udid>\t<threadId>\t<action>` lines of running simulator calls on this daemon. */
   agentSimulatorActivity?: string;
-}) {
+};
+
+// Keep a thin memo shell around the inner function component: React 19's
+// SimpleMemoComponent fiber leaves `useEffectEvent` closures stale across
+// internal state/context updates when `memo()` wraps the hook body directly.
+export const RecordPane = memo(function RecordPane(props: RecordPaneProps) {
+  return <RecordPaneInner {...props} />;
+});
+
+function RecordPaneInner({
+  actionsTarget,
+  findRef,
+  tabCount,
+  placePane,
+  roomForSidebar,
+  visible = true,
+  inSheet = false,
+  takeover = false,
+  showChat,
+  revealChat = showChat,
+  config,
+  warps,
+  threads,
+  liveThreads,
+  reveal,
+  hide,
+  thread,
+  details,
+  openPalette,
+  fail,
+  select,
+  openThreadKeepingBrief = (id) => select(id),
+  requestDelete,
+  dates,
+  setDates,
+  needsHuman = [],
+  openNeed = select,
+  openWarp,
+  statusEvent,
+  openStatusEvent,
+  save,
+  finish,
+  agentSimulators,
+  agentSimulatorActivity,
+}: RecordPaneProps) {
   const capabilities = useContext(DaemonCapabilities);
   const undoOwner = useOwnerSupports(thread?.host, PLACEMENT_UNDO);
   const capabilitiesRef = useRef(capabilities);
@@ -1617,9 +1676,9 @@ export function RecordPane({
             ? tab.threadId
             : thread?.id;
     const owner =
+      (ownerId === thread?.id ? thread : undefined) ??
       threads.find((item) => item.id === ownerId) ??
-      plansIndex.index?.threads.find((item) => item.id === ownerId) ??
-      (ownerId === thread?.id ? thread : undefined);
+      plansIndex.index?.threads.find((item) => item.id === ownerId);
     return { ownerId, owner };
   };
   const activeBriefLoaded = activeBriefId
@@ -2116,7 +2175,12 @@ export function RecordPane({
   /** The files a Needs-you card or Daily item links to: from the workspace of the thread that
    * wrote it, or this pane's thread's when that thread is not here. */
   const filesOf = (threadId: string | undefined) =>
-    linkFiles(threads, thread, threadId, (path, owner) => void view(path, owner).catch(fail));
+    linkFiles(
+      liveThreads?.get() ?? threads,
+      thread,
+      threadId,
+      (path, owner) => void view(path, owner).catch(fail),
+    );
   const openDocument = useEffectEvent(({ document, threadId }: WorkspaceDocumentRequest) => {
     if (threadId === thread?.id)
       void view(document, thread).catch((error: unknown) => {
@@ -2330,12 +2394,12 @@ export function RecordPane({
   const placeAction = useEffectEvent((action: string, asked: KeyboardEvent | 'menu') => {
     const view = views.find((view) => view.action === action);
     if (view?.action) {
-      openPlace(asked, viewShows(view.kind), () => presentView(view.kind));
+      openCounted(view.action, asked, viewShows(view.kind), () => presentView(view.kind));
       return true;
     }
     if (!thread) return false;
     if (action === 'quick_open') {
-      openPlace(asked, filePicker, () => {
+      openCounted('quick_open', asked, filePicker, () => {
         reveal();
         setFilePicker(true);
       });
@@ -2343,7 +2407,7 @@ export function RecordPane({
     }
     // A remote host's files open through Search files or a path instead.
     if (action === 'open_file' && !remoteHost) {
-      openPlace(asked, picking.current, () => void openFile().catch(fail));
+      openCounted('open_file', asked, picking.current, () => void openFile().catch(fail));
       return true;
     }
     return false;
@@ -2358,9 +2422,11 @@ export function RecordPane({
     if (!visible) reveal();
     setTabSearchOpen(true);
   });
-  const closeOtherActiveTabs = useEffectEvent(() => {
-    if (!thread || !latestWorkspace.current.active) return;
+  /** Whether there was a tab to keep, and so a command that ran. */
+  const closeOtherActiveTabs = useEffectEvent((): boolean => {
+    if (!thread || !latestWorkspace.current.active) return false;
     closeOtherTabsClicked(latestWorkspace.current.active);
+    return true;
   });
   /** Runs Save or Close tab, of the menu or a shortcut; whether it ran, for its report. */
   const fileAction = useEffectEvent((action: string): boolean => {
@@ -2395,84 +2461,85 @@ export function RecordPane({
     return () => window.removeEventListener(OPEN_WORKSPACE_VIEW, opened);
   }, [views]);
   /** Toggles the n-th tab (1–9) in `.workspace-header`, counting the leading chat tab in takeover mode. */
-  const goToTab = useEffectEvent((n: number, event: KeyboardEvent) => {
-    if (hasOpenDialog()) return;
+  const goToTab = useEffectEvent((n: number, event: KeyboardEvent): boolean => {
+    if (hasOpenDialog()) return false;
     const onDestination = !!destination?.location.destination;
     const open = orderedTabs.filter((tab) => !(tab.id in closingTabs));
     if (takeover) {
       if (n === 1) {
-        if (!showChat) return;
+        if (!showChat) return false;
         if (event.repeat) {
           event.preventDefault();
-          return;
+          return false;
         }
-        openPlace(event, !visible && !onDestination, () => {
+        return openPlace(event, !visible && !onDestination, () => {
           editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
           showChat();
         });
-        return;
       }
       const tab = open[n - 2];
-      if (!tab) return;
+      if (!tab) return false;
       if (event.repeat) {
         event.preventDefault();
-        return;
+        return false;
       }
       if (visible && !onDestination && workspace.active === tab.id) {
         event.preventDefault();
         editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
         showChat?.();
-        return;
+        return true;
       }
       event.preventDefault();
       if (!visible || onDestination) reveal(true);
       change((state) => ({ ...state, active: tab.id }));
-      return;
+      return true;
     }
     const tab = open[n - 1];
-    if (!tab) return;
+    if (!tab) return false;
     if (event.repeat) {
       event.preventDefault();
-      return;
+      return false;
     }
     if (visible && !onDestination && workspace.active === tab.id) {
       event.preventDefault();
       editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
       hide?.();
-      return;
+      return true;
     }
     event.preventDefault();
     if (!visible || onDestination) reveal(true);
     change((state) => ({ ...state, active: tab.id }));
+    return true;
   });
   /** Switches to the previous or next tab in `.workspace-header`, wrapping around and counting the leading chat tab in takeover mode. */
-  const stepTab = useEffectEvent((delta: -1 | 1, event: KeyboardEvent) => {
+  const stepTab = useEffectEvent((delta: -1 | 1, event: KeyboardEvent): boolean => {
     const onDestination = !!destination?.location.destination;
     const open = orderedTabs.filter((tab) => !(tab.id in closingTabs));
     if (takeover && showChat) {
-      if (open.length === 0) return;
+      if (open.length === 0) return false;
       const total = open.length + 1;
       const activeIndex = !visible ? 0 : open.findIndex((tab) => tab.id === workspace.active) + 1;
       const nextIndex = (activeIndex + delta + total) % total;
       event.preventDefault();
       if (nextIndex === 0) {
         if (visible || onDestination) showChat();
-        return;
+        return true;
       }
       const target = open[nextIndex - 1];
       if (!visible || onDestination) reveal();
       change((state) => ({ ...state, active: target.id }));
-      return;
+      return true;
     }
-    if (open.length === 0) return;
+    if (open.length === 0) return false;
     const index = open.findIndex((tab) => tab.id === workspace.active);
-    if (open.length === 1 && visible && !onDestination && index === 0) return;
+    if (open.length === 1 && visible && !onDestination && index === 0) return false;
     const nextIndex =
       index < 0 ? (delta > 0 ? 0 : open.length - 1) : (index + delta + open.length) % open.length;
     const target = open[nextIndex];
     event.preventDefault();
     if (!visible || onDestination) reveal();
     change((state) => ({ ...state, active: target.id }));
+    return true;
   });
   useEffect(() => {
     const listener = listen<string>('river-pilot-file-action', ({ payload }) => {
@@ -2481,32 +2548,37 @@ export function RecordPane({
         views.find((view) => view.action === payload)?.action ??
         fileActions.find(([, name]) => name === payload)?.[0];
       if (!command || placeAction(command, 'menu')) return;
-      fileAction(payload);
+      // Save or Close tab, reported where it ran.
+      if (fileAction(payload)) trackCommand(command, 'menu');
     });
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented || imeKey(event) || window.document.querySelector('dialog[open]'))
         return;
       const hit = resolve(config, event);
+      // The workspace's own commands, reported here, where they run: one
+      // that changed nothing (no such tab, a held key) is not.
+      const ran = (action: KeyAction) => trackCommand(action, ranVia(event));
       if (hit?.action === 'go_to_tab' && hit.n >= 1) {
-        goToTab(hit.n, event);
+        if (goToTab(hit.n, event)) ran(hit.action);
         return;
       }
       if (hit?.action === 'previous_tab') {
-        stepTab(-1, event);
+        if (stepTab(-1, event)) ran(hit.action);
         return;
       }
       if (hit?.action === 'next_tab') {
-        stepTab(1, event);
+        if (stepTab(1, event)) ran(hit.action);
         return;
       }
       if (hit?.action === 'search_tabs') {
         event.preventDefault();
+        ran(hit.action);
         toggleTabSearch();
         return;
       }
       if (hit?.action === 'close_other_tabs') {
         event.preventDefault();
-        closeOtherActiveTabs();
+        if (closeOtherActiveTabs()) ran(hit.action);
         return;
       }
       const view = hit && views.find((view) => view.action === hit.action);
@@ -2517,7 +2589,7 @@ export function RecordPane({
       const action = fileActions.find(([key]) => pressed(config, key, event));
       if (action && !placeAction(action[0], event)) {
         event.preventDefault();
-        fileAction(action[1]);
+        if (fileAction(action[1])) ran(action[0]);
       }
     };
     window.addEventListener('keydown', key);
@@ -3872,27 +3944,35 @@ export function RecordPane({
                         />
                         {owner && plan ? (
                           mountBriefEditor && (
-                            <PlanPane
+                            <LiveThreadOwner
                               key={plan.id}
-                              thread={owner}
-                              plan={plan}
-                              commands={commandsFor(tab.id)}
-                              viewActions={workspace.active === tab.id ? briefView : null}
-                              documentActions={workspace.active === tab.id ? briefView : null}
-                              hideShare
-                              active={visible && workspace.active === tab.id}
-                              changed={(dirty) => editorChanged(tab.id, dirty)}
-                              view={(path) => void view(path, owner).catch(fail)}
-                              quoteTarget={quoteTarget}
-                              pageReplies={config.pageReplies}
-                              needsHuman={needsHuman}
-                              openPalette={() => {
-                                select(owner.id);
-                                openPalette();
-                              }}
-                              saved={() => {}}
-                              trashed={backToBriefsList}
-                            />
+                              source={liveThreads}
+                              ownerId={owner.id}
+                              fallback={owner}
+                            >
+                              {(liveOwner) => (
+                                <PlanPane
+                                  thread={liveOwner}
+                                  plan={plan}
+                                  commands={commandsFor(tab.id)}
+                                  viewActions={workspace.active === tab.id ? briefView : null}
+                                  documentActions={workspace.active === tab.id ? briefView : null}
+                                  hideShare
+                                  active={visible && workspace.active === tab.id}
+                                  changed={(dirty) => editorChanged(tab.id, dirty)}
+                                  view={(path) => void view(path, liveOwner).catch(fail)}
+                                  quoteTarget={quoteTarget}
+                                  pageReplies={config.pageReplies}
+                                  needsHuman={needsHuman}
+                                  openPalette={() => {
+                                    select(liveOwner.id);
+                                    openPalette();
+                                  }}
+                                  saved={() => {}}
+                                  trashed={backToBriefsList}
+                                />
+                              )}
+                            </LiveThreadOwner>
                           )
                         ) : (
                           <PlanStatus
@@ -3907,100 +3987,135 @@ export function RecordPane({
                   </>
                 )}
                 {tab.kind === 'plans' && thread && (
-                  <PlanList
-                    index={
-                      plansIndex.index && {
-                        ...plansIndex.index,
-                        plans: plansIndex.index.plans.filter((plan) => plan.kind !== 'brief'),
-                      }
-                    }
-                    error={plansIndex.error}
-                    retry={plansIndex.retry}
-                    threadId={thread.id}
-                    delegate={thread.delegate}
-                    hidden={!visible || workspace.active !== tab.id}
-                    needs={needsHuman}
-                    selectThread={select}
-                    open={openPlan}
-                    create={() =>
-                      openWorkspaceTab({
-                        id: `new-plan:${thread.id}`,
-                        kind: 'new-plan',
-                        threadId: thread.id,
-                      })
-                    }
-                  />
+                  <LiveThreads source={liveThreads} fallback={threads}>
+                    {(currentThreads) => {
+                      const liveIds = new Set(currentThreads.map((entry) => entry.id));
+                      return (
+                        <PlanList
+                          index={
+                            plansIndex.index && {
+                              ...plansIndex.index,
+                              threads: [
+                                ...currentThreads,
+                                ...plansIndex.index.threads.filter(
+                                  (entry) => !liveIds.has(entry.id),
+                                ),
+                              ],
+                              plans: plansIndex.index.plans.filter((plan) => plan.kind !== 'brief'),
+                            }
+                          }
+                          error={plansIndex.error}
+                          retry={plansIndex.retry}
+                          threadId={thread.id}
+                          delegate={thread.delegate}
+                          hidden={!visible || workspace.active !== tab.id}
+                          needs={needsHuman}
+                          selectThread={select}
+                          open={openPlan}
+                          create={() =>
+                            openWorkspaceTab({
+                              id: `new-plan:${thread.id}`,
+                              kind: 'new-plan',
+                              threadId: thread.id,
+                            })
+                          }
+                        />
+                      );
+                    }}
+                  </LiveThreads>
                 )}
                 {tab.kind === 'needs' && (
-                  <StatusBoard
-                    needs={needsHuman}
-                    threads={threads}
-                    warps={warps}
-                    selectedThreadId={thread?.id}
-                    active={visible && workspace.active === tab.id}
-                    focusEvent={statusEvent}
-                    openEvent={
-                      openStatusEvent ??
-                      ((event) => {
-                        if (event.recordThreadId)
-                          openNeed(event.recordThreadId, event.itemId ?? undefined);
-                      })
-                    }
-                    openThread={openNeed}
-                    filesOf={filesOf}
-                    openWarp={(id) => openWarp?.(id)}
-                    openMilestone={(threadId, id) => void openMilestone(threadId, id)}
-                    fail={fail}
-                  />
+                  <LiveThreads source={liveThreads} fallback={threads}>
+                    {(currentThreads) => (
+                      <StatusBoard
+                        needs={needsHuman}
+                        threads={currentThreads}
+                        warps={warps}
+                        selectedThreadId={thread?.id}
+                        active={visible && workspace.active === tab.id}
+                        focusEvent={statusEvent}
+                        openEvent={
+                          openStatusEvent ??
+                          ((event) => {
+                            if (event.recordThreadId)
+                              openNeed(event.recordThreadId, event.itemId ?? undefined);
+                          })
+                        }
+                        openThread={openNeed}
+                        filesOf={filesOf}
+                        openWarp={(id) => openWarp?.(id)}
+                        openMilestone={(threadId, id) => void openMilestone(threadId, id)}
+                        fail={fail}
+                      />
+                    )}
+                  </LiveThreads>
                 )}
                 {tab.kind === 'simulator' && (
                   <Suspense fallback={null}>
-                    <SimulatorPane
-                      active={visible && workspace.active === tab.id}
-                      agentDevices={agentSimulators}
-                      agentActivity={agentSimulatorActivity}
-                      thread={thread}
-                      threads={threads}
-                      warps={warps}
-                      select={select}
-                    />
+                    <LiveThreads source={liveThreads} fallback={threads}>
+                      {(currentThreads) => (
+                        <SimulatorPane
+                          active={visible && workspace.active === tab.id}
+                          agentDevices={agentSimulators}
+                          agentActivity={agentSimulatorActivity}
+                          thread={thread}
+                          threads={currentThreads}
+                          warps={warps}
+                          select={select}
+                        />
+                      )}
+                    </LiveThreads>
                   </Suspense>
                 )}
                 {tab.kind === 'analytics' && (
-                  <Analytics
-                    warps={warps}
-                    threads={threads}
-                    active={visible && workspace.active === tab.id}
-                    openThread={openNeed}
-                  />
+                  <LiveThreads source={liveThreads} fallback={threads}>
+                    {(currentThreads) => (
+                      <Analytics
+                        warps={warps}
+                        threads={currentThreads}
+                        active={visible && workspace.active === tab.id}
+                        openThread={openNeed}
+                      />
+                    )}
+                  </LiveThreads>
                 )}
                 {tab.kind === 'memory' && (
-                  <Memory
-                    threads={threads}
-                    thread={thread}
-                    enabled={Boolean(config.memory?.enabled)}
-                    consumeByDefault={config.memory?.defaults.consume ?? true}
-                    setEnabled={(enabled) =>
-                      void act({ action: 'set_config', patch: { memory: { enabled } } }).catch(fail)
-                    }
-                    select={select}
-                    fail={fail}
-                  />
+                  <LiveThreads source={liveThreads} fallback={threads}>
+                    {(currentThreads) => (
+                      <Memory
+                        threads={currentThreads}
+                        thread={thread}
+                        enabled={Boolean(config.memory?.enabled)}
+                        consumeByDefault={config.memory?.defaults.consume ?? true}
+                        setEnabled={(enabled) =>
+                          void act({ action: 'set_config', patch: { memory: { enabled } } }).catch(
+                            fail,
+                          )
+                        }
+                        select={select}
+                        fail={fail}
+                      />
+                    )}
+                  </LiveThreads>
                 )}
                 {tab.kind === 'daily' && (
-                  <Daily
-                    active={visible && workspace.active === tab.id}
-                    pageReplies={config.pageReplies}
-                    threads={threads}
-                    warps={warps}
-                    focus={focusDaily}
-                    select={select}
-                    fail={fail}
-                    needsHuman={needsHuman}
-                    openNeed={openNeed}
-                    filesOf={filesOf}
-                    quoteTarget={quoteTarget}
-                  />
+                  <LiveThreads source={liveThreads} fallback={threads}>
+                    {(currentThreads) => (
+                      <Daily
+                        active={visible && workspace.active === tab.id}
+                        pageReplies={config.pageReplies}
+                        threads={currentThreads}
+                        warps={warps}
+                        focus={focusDaily}
+                        select={select}
+                        fail={fail}
+                        needsHuman={needsHuman}
+                        openNeed={openNeed}
+                        filesOf={filesOf}
+                        quoteTarget={quoteTarget}
+                      />
+                    )}
+                  </LiveThreads>
                 )}
                 {(tab.kind === 'plan' || tab.kind === 'new-plan') && (
                   <>
@@ -4075,54 +4190,62 @@ export function RecordPane({
                           </div>
                         )}
                         {mountBriefEditor && (
-                          <PlanPane
+                          <LiveThreadOwner
                             key={plan?.id ?? owner.id}
-                            thread={owner}
-                            plan={plan}
-                            commands={commandsFor(tab.id)}
-                            viewActions={
-                              workspace.active !== tab.id
-                                ? null
-                                : isBriefTab
-                                  ? briefView
-                                  : viewActions
-                            }
-                            documentActions={
-                              workspace.active !== tab.id
-                                ? null
-                                : isBriefTab
-                                  ? briefView
-                                  : documentIcons
-                            }
-                            hideShare={isBriefTab}
-                            active={visible && workspace.active === tab.id}
-                            changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
-                            view={(path) => void view(path, owner).catch(fail)}
-                            quoteTarget={quoteTarget}
-                            pageReplies={config.pageReplies}
-                            needsHuman={needsHuman}
-                            openPalette={() => {
-                              select(owner.id);
-                              openPalette();
-                            }}
-                            saved={(plan) => {
-                              if (tab.kind === 'new-plan')
-                                change((state) => {
-                                  const savedTab: WorkspaceTab = {
-                                    id: `plan:${plan.id}`,
-                                    kind: 'plan',
-                                    artifactId: plan.id,
-                                    threadId: plan.threadId,
-                                    artifactKind: plan.kind,
-                                  };
-                                  const current = state.tabs.find((item) => item.id === tab.id);
-                                  return current?.pinned
-                                    ? replaceTab(state, tab.id, savedTab, { activate: true })
-                                    : openTab(closeTab(state, tab.id), savedTab);
-                                }, true);
-                            }}
-                            trashed={() => change((state) => closeTab(state, tab.id))}
-                          />
+                            source={liveThreads}
+                            ownerId={owner.id}
+                            fallback={owner}
+                          >
+                            {(liveOwner) => (
+                              <PlanPane
+                                thread={liveOwner}
+                                plan={plan}
+                                commands={commandsFor(tab.id)}
+                                viewActions={
+                                  workspace.active !== tab.id
+                                    ? null
+                                    : isBriefTab
+                                      ? briefView
+                                      : viewActions
+                                }
+                                documentActions={
+                                  workspace.active !== tab.id
+                                    ? null
+                                    : isBriefTab
+                                      ? briefView
+                                      : documentIcons
+                                }
+                                hideShare={isBriefTab}
+                                active={visible && workspace.active === tab.id}
+                                changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
+                                view={(path) => void view(path, liveOwner).catch(fail)}
+                                quoteTarget={quoteTarget}
+                                pageReplies={config.pageReplies}
+                                needsHuman={needsHuman}
+                                openPalette={() => {
+                                  select(liveOwner.id);
+                                  openPalette();
+                                }}
+                                saved={(plan) => {
+                                  if (tab.kind === 'new-plan')
+                                    change((state) => {
+                                      const savedTab: WorkspaceTab = {
+                                        id: `plan:${plan.id}`,
+                                        kind: 'plan',
+                                        artifactId: plan.id,
+                                        threadId: plan.threadId,
+                                        artifactKind: plan.kind,
+                                      };
+                                      const current = state.tabs.find((item) => item.id === tab.id);
+                                      return current?.pinned
+                                        ? replaceTab(state, tab.id, savedTab, { activate: true })
+                                        : openTab(closeTab(state, tab.id), savedTab);
+                                    }, true);
+                                }}
+                                trashed={() => change((state) => closeTab(state, tab.id))}
+                              />
+                            )}
+                          </LiveThreadOwner>
                         )}
                       </>
                     ) : (

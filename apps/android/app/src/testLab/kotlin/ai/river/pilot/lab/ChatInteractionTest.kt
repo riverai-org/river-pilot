@@ -2,6 +2,7 @@ package ai.river.pilot.lab
 
 import ai.river.pilot.kit.RelayClient
 import ai.river.pilot.kit.ThreadStore
+import ai.river.pilot.lab.fixtures.reviewNotes
 import ai.river.pilot.ui.LocalMarkdownLinks
 import ai.river.pilot.ui.MarkdownLinks
 import ai.river.pilot.ui.PictureSource
@@ -54,6 +55,69 @@ class ChatInteractionTest {
     }
 
     private fun tag(name: String) = compose.onNodeWithTag(name)
+
+    @Test
+    fun offlineSubtitleOpensConnectionDetailsWithoutASeparateButton() {
+        show("offline-chat")
+        tag("settings").assertDoesNotExist()
+        tag("thread-connection").assertIsDisplayed().assertHasClickAction().performClick()
+        tag("offline-title").assertIsDisplayed()
+        tag("offline-retry").performClick()
+        tag("thread-connection").assertDoesNotExist()
+        tag("find-in-thread").assertIsDisplayed()
+    }
+
+    @Test
+    fun stackedOfflineTitleKeepsFindBesideMoreAtLargeTextSizes() {
+        compose.runOnUiThread {
+            compose.activity.setContent {
+                SceneHost(SceneCatalog.byId.getValue("offline-chat"), Display(font = 200))
+            }
+        }
+        val find = tag("find-in-thread").getBoundsInRoot()
+        assertEquals(tag("thread-menu").getBoundsInRoot().top, find.top)
+        assertTrue(find.bottom <= tag("thread-heading").getBoundsInRoot().top)
+        tag("find-in-thread").performClick()
+        tag("thread-connection").assertDoesNotExist()
+        tag("find-done").performClick()
+        tag("thread-connection").assertIsDisplayed()
+        assertEquals(find, tag("find-in-thread").getBoundsInRoot())
+    }
+
+    @Test
+    fun findClosesTowardItsOwnSlotRatherThanTheMoreButton() {
+        show("chat")
+        val origin = tag("find-in-thread").fetchSemanticsNode().boundsInRoot
+        val glyph = tag("search-glyph").fetchSemanticsNode().id
+        tag("find-in-thread").performClick()
+        val field = tag("find-field").fetchSemanticsNode().boundsInRoot
+        compose.mainClock.autoAdvance = false
+        tag("find-done").performClick()
+        compose.mainClock.advanceTimeBy(96)
+        tag("find-field").assertDoesNotExist()
+        val closing = tag("search-capsule").fetchSemanticsNode().boundsInRoot
+        assertEquals(glyph, tag("search-glyph").fetchSemanticsNode().id)
+        assertTrue(closing.left > field.left && closing.left < origin.left)
+        assertTrue(closing.right < field.right && closing.right > origin.right)
+        compose.mainClock.advanceTimeBy(200)
+        compose.mainClock.autoAdvance = true
+        tag("search-capsule").assertDoesNotExist()
+        assertEquals(origin, tag("find-in-thread").fetchSemanticsNode().boundsInRoot)
+        tag("thread-menu").assertIsDisplayed()
+    }
+
+    @Test
+    fun attachmentSceneStagesPhotosAndFilesWithoutOpeningSystemPickers() {
+        show("attach")
+        tag("paste-image").assertIsDisplayed()
+        tag("attach-photos").performClick()
+        tag("attach-files").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Remove ${samplePastedImage.name}").performClick()
+        tag("attach").performClick()
+        tag("attach-files").performClick()
+        compose.onNodeWithContentDescription("Remove ${reviewNotes.name}").performClick()
+        tag("remove-attachment").assertDoesNotExist()
+    }
 
     @Test
     fun closingFilePreviewReturnsToTheConversationWithItsStagedFile() {

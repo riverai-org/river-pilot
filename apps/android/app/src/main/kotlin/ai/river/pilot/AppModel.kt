@@ -48,6 +48,9 @@ import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.TransportKeyFile
+import ai.river.pilot.kit.UsageAnalytics
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageSink
 import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.displayPairingName
 import ai.river.pilot.kit.endpointAfter
@@ -180,7 +183,11 @@ class AppModel(
     internal val snoozeNowMillis: () -> Long = System::currentTimeMillis,
     /** Whether eligible proxied computers automatically pair directly in the background. */
     private val autoDirectPair: Boolean = true,
+    private val createUsage: (CoroutineScope) -> UsageSink? = { null },
 ) {
+    internal var usage by mutableStateOf<UsageSink?>(null)
+        private set
+    private var opened = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val preferences = application.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
 
@@ -202,7 +209,26 @@ class AppModel(
         save = { saved -> preferences.edit { putString("request-snoozes", saved) } },
         nowMillis = snoozeNowMillis,
     )
-    var selectedPR by mutableStateOf<HostedPR?>(null)
+    // Capture the visible order at open. Refreshes can move a PR between sections while
+    // the reader is open; the detail still resolves its status against the live dashboard.
+    internal var prPages by mutableStateOf(emptyList<HostedPR>())
+        private set
+    private var currentPR by mutableStateOf<HostedPR?>(null)
+    var selectedPR: HostedPR?
+        get() = currentPR
+        set(value) {
+            prPages = emptyList()
+            currentPR = value
+        }
+
+    internal fun openPR(row: HostedPR, pages: List<HostedPR>) {
+        prPages = pages
+        currentPR = row
+    }
+
+    internal fun pagePR(opened: HostedPR, index: Int) {
+        if (currentPR == opened) currentPR = prPages.getOrNull(index) ?: return
+    }
 
     // Confirmed actions live beyond the screen that submitted them.
     fun buildPlan(plan: PlanDetail, confirmed: PlanBuild) {
@@ -425,7 +451,9 @@ class AppModel(
         private set
 
     fun chooseAppearance(value: Appearance) {
+        if (appearance == value) return
         appearance = value
+        usage?.track(UsageEvent.ThemeChanged(UsageEvent.ThemeSetting.Mode))
         preferences.edit { putString("appearance", value.name) }
     }
 
@@ -437,12 +465,16 @@ class AppModel(
         private set
 
     fun choosePalette(value: PaletteChoice) {
+        if (palette == value) return
         palette = value
+        usage?.track(UsageEvent.ThemeChanged(UsageEvent.ThemeSetting.Palette))
         preferences.edit { putString("palette", value.name) }
     }
 
     fun choosePureBlack(value: Boolean) {
+        if (pureBlack == value) return
         pureBlack = value
+        usage?.track(UsageEvent.ThemeChanged(UsageEvent.ThemeSetting.PureBlack))
         preferences.edit { putBoolean("pureBlack", value) }
     }
 
@@ -1092,6 +1124,7 @@ class AppModel(
                 isDirectPair = isDirectPair,
             )
             if (isCurrentAttempt) {
+                usage?.track(UsageEvent.ComputerPaired(wasAuto))
                 val previousEndpoint = pendingPairingEndpoint
                 pendingPairingEndpoint = null
                 if (previousEndpoint != welcomedEndpoint) finishPairingEndpoint(previousEndpoint)
@@ -1252,6 +1285,7 @@ class AppModel(
 
     private fun pruneRoutesFor(hostId: String) {
         if (selectedPR?.hostId == hostId || selectedPR?.threadKey?.host == hostId) selectedPR = null
+        else prPages = prPages.filterNot { it.hostId == hostId || it.threadKey.host == hostId }
         dashboard.forget(hostId)
         for (tab in paths.keys.toList()) {
             paths[tab] = paths[tab].orEmpty().mapNotNull { route ->
@@ -1361,6 +1395,7 @@ class AppModel(
      * `APP_BACKGROUND` firewall. Active pairing attempts awaiting confirmation are left running.
      */
     internal fun backgrounded() {
+        if (!backgrounded) usage?.backgrounded()
         backgrounded = true
         alerts.background()
         cancelDirectPair(requeueAuto = true)
@@ -1386,6 +1421,15 @@ class AppModel(
      * probes and resyncs.
      */
     internal fun foregrounded() {
+        // A cold alert refresh shares this model but never starts the process observer.
+        if (!opened) {
+            opened = true
+            usage = createUsage(scope)
+            store.usage = usage
+            usage?.track(UsageEvent.AppOpened)
+        } else if (backgrounded) {
+            usage?.track(UsageEvent.AppForegrounded)
+        }
         // An offline language may have been installed while the app was in the background.
         if (backgrounded) dictationSupport.filterValues { it == null }.keys.forEach(dictationSupport::remove)
         backgrounded = false
@@ -1637,7 +1681,12 @@ class AppModel(
 
 class RiverPilotApplication : Application() {
     // Share endpoint ownership, but only the activity starts the live store and its outbox.
-    private val shared = lazy { AppModel(this) }
+    private val shared = lazy {
+        AppModel(this, createUsage = { scope ->
+            if (BuildConfig.USAGE_TOKEN.isEmpty()) null
+            else UsageAnalytics.create(scope, BuildConfig.USAGE_TOKEN, BuildConfig.VERSION_NAME) { noBackupFilesDir }
+        })
+    }
     internal val refreshModel: AppModel get() = modelOverride ?: shared.value
     private val lazyModel = lazy { shared.value.also { it.start() } }
     internal var modelOverride: AppModel? = null

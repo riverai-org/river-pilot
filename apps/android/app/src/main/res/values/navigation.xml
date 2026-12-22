@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="tab_threads">Threads</string>
-    <string name="tab_docs">Docs</string>
+    <string name="tab_docs">Documents</string>
     <string name="tab_pull_requests">Pull requests</string>
     <string name="tab_search">Search</string>
     <string name="docs_plans">Plans</string>
     <string name="docs_briefs">Briefs</string>
     <string name="docs_empty_plans_title">No plans yet</string>
-    <string name="docs_empty_plans_body">Plans your agents write show up here, with each step checked off as it’s done.</string>
+    <string name="docs_empty_plans_body">Ask for a plan in a thread, then follow each step here.</string>
     <string name="docs_empty_briefs_title">No briefs yet</string>
-    <string name="docs_empty_briefs_body">Briefs your agents write show up here: what they found, and what they decided.</string>
+    <string name="docs_empty_briefs_body">Ask a thread for a brief to save its findings here.</string>
     <string name="docs_loading">Loading…</string>
     <string name="docs_waiting">Waiting for your computer to respond.</string>
     <string name="docs_update_title">Update your computer</string>
@@ -40,11 +40,17 @@
         <item quantity="other">%1$d results</item>
     </plurals>
     <string name="search_detail">Thread titles, pull requests and results.</string>
-    <string name="search_clear">Clear search</string>
+    <string name="search_open">Open search</string>
+    <string name="search_close">Clear and close search</string>
     <string name="search_no_matches">No matches</string>
     <string name="search_results_title">Results</string>
-    <string name="search_no_results">No results yet</string>
-    <string name="search_no_results_detail">What your threads finish is recorded here.</string>
+    <string name="search_no_results">No recent activity</string>
+    <string name="search_no_results_detail">See results here as your threads finish work.</string>
+    <string name="search_no_matches_detail">Try fewer words or check the spelling.</string>
+    <string name="prs_empty">No open pull requests</string>
+    <string name="prs_empty_detail">When a thread opens one, you can track checks and reviews here.</string>
+    <string name="prs_loading">Loading pull requests…</string>
+    <string name="prs_unavailable">Couldn’t load pull requests</string>
     <string name="search_history_detail">Recent results. Open a thread for its full history.</string>
     <string name="search_untitled">Untitled</string>
     <string name="search_backlog">In the backlog</string>
@@ -71,6 +77,7 @@
     <string name="connection_connecting">Connecting</string>
     <string name="connection_offline">Offline</string>
     <string name="connection_hub_copy">Offline · Hub copy</string>
+    <string name="thread_cached_status">Last known status</string>
     <string name="connection_host_offline">%1$s · Offline</string>
     <string name="sidebar_stop_threads">Stop all threads…</string>
     <string name="sidebar_resume_threads">Resume stopped threads</string>
@@ -100,4 +107,13 @@
     <string name="threads_offline">Computer offline</string>
     <string name="threads_offline_many">Computers offline</string>
     <string name="threads_offline_detail">Your threads will appear once the connection returns.</string>
+    <string name="threads_named_offline">%1$s is offline</string>
+    <string name="threads_unavailable">Couldn’t load threads</string>
+    <string name="threads_empty">No active threads</string>
+    <string name="threads_empty_detail">Tap + to start a thread.</string>
+    <string name="retired_empty">No retired threads</string>
+    <string name="retired_empty_detail">You can restore retired threads here.</string>
+    <string name="retired_unavailable">Retired threads unavailable</string>
+    <string name="retired_no_matches">No matching threads</string>
+    <string name="retired_no_matches_detail">Try part of a thread title.</string>
 </resources>

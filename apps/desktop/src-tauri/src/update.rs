@@ -362,7 +362,9 @@ fn detached_installer_inheriting_path(program: PathBuf) -> tokio::process::Comma
     tokio::process::Command::new(program)
 }
 
-pub struct LaunchRecord(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+/// This launch's record while it is written. The lock is held until what
+/// follows the record is written too, so the two never overlap.
+pub struct LaunchRecord(tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
 
 /// Records this launch in the background before it can be marked healthy.
 pub fn record_launch() -> LaunchRecord {
@@ -371,7 +373,7 @@ pub fn record_launch() -> LaunchRecord {
         || isolated_profile()
         || package_manager().is_some()
     {
-        return LaunchRecord(Mutex::new(None));
+        return LaunchRecord(tokio::sync::Mutex::new(None));
     }
     LaunchRecord::spawn(|| {
         let result = (|| {
@@ -395,9 +397,29 @@ pub fn record_launch() -> LaunchRecord {
 
 impl LaunchRecord {
     fn spawn(record: impl FnOnce() + Send + 'static) -> Self {
-        Self(Mutex::new(Some(tauri::async_runtime::spawn_blocking(
-            record,
-        ))))
+        Self(tokio::sync::Mutex::new(Some(
+            tauri::async_runtime::spawn_blocking(record),
+        )))
+    }
+
+    /// Takes this launch of `build` back once its record is written
+    /// (`river_pilot_installer::forget_launch`), for an app about to quit
+    /// before its update controls load. One whose controls are loading is
+    /// marked healthy instead: this returns once that is written.
+    #[cfg(any(target_os = "macos", test))]
+    async fn forget(&self, paths: Paths, build: BuildId) -> Result<()> {
+        let mut record = self.0.lock().await;
+        let Some(launch) = record.take() else {
+            return Ok(());
+        };
+        launch
+            .await
+            .context("Waiting for the River Pilot launch record")?;
+        tokio::task::spawn_blocking(move || {
+            river_pilot_installer::forget_launch(&paths, &build, std::process::id())
+        })
+        .await
+        .context("Taking the River Pilot launch back")?
     }
 
     /// Marks this launch of `build`, run from `bundle`, healthy once its
@@ -410,9 +432,8 @@ impl LaunchRecord {
     /// rolled this build back is dropped
     /// (`river_pilot_installer::mark_healthy_if_current`).
     async fn mark_healthy(&self, paths: Paths, bundle: PathBuf, build: BuildId) -> Result<bool> {
-        let launch = self
-            .0
-            .lock()
+        let mut record = self.0.lock().await;
+        let launch = record
             .take()
             .context("River Pilot launch health was already requested")?;
         launch
@@ -428,6 +449,21 @@ impl LaunchRecord {
         })
         .await
         .context("Writing the River Pilot launch health")?
+    }
+}
+
+/// Takes this launch back before the app quits on purpose (`LaunchRecord::forget`).
+#[cfg(target_os = "macos")]
+pub async fn forget_launch(app: &AppHandle) {
+    let (Some(launch), Some(build)) = (app.try_state::<LaunchRecord>(), signed(app)) else {
+        return;
+    };
+    let forgotten = async { launch.forget(Paths::from_env()?, build.id.clone()).await };
+    if let Err(error) = forgotten.await {
+        warn!(
+            error = format!("{error:#}"),
+            "taking back a River Pilot launch that only passed on a notification"
+        );
     }
 }
 
@@ -1587,7 +1623,7 @@ mod tests {
     async fn a_client_only_launch_never_records_or_opens_the_installer() -> anyhow::Result<()> {
         if std::env::var_os("RIVER_PILOT_TEST_CLIENT_ONLY").is_some() {
             assert!(crate::hub::client_only());
-            assert!(super::record_launch().0.lock().is_none());
+            assert!(super::record_launch().0.try_lock().unwrap().is_none());
             assert!(super::ensure_local_installation().is_err());
             assert!(super::installer().await.is_err());
             return Ok(());
@@ -1625,7 +1661,7 @@ mod tests {
         if std::env::var_os("RIVER_PILOT_TEST_RENAMED_INSTANCE").is_some() {
             assert!(river_pilot_core::instance::is_renamed());
             assert!(super::isolated_profile());
-            assert!(super::record_launch().0.lock().is_none());
+            assert!(super::record_launch().0.try_lock().unwrap().is_none());
             let error = super::ensure_local_installation().unwrap_err();
             assert!(
                 format!("{error:#}").contains("renamed side-by-side"),
@@ -1976,6 +2012,50 @@ mod tests {
         let health: Health =
             serde_json::from_slice(&fs_err::read(paths.health()).unwrap()).unwrap();
         assert!(!health.healthy);
+    }
+
+    #[tokio::test]
+    async fn a_launch_taken_back_leaves_no_record() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path().to_owned());
+        let build = BuildId::parse("261006-aaaaaaaa").unwrap();
+        let launch = {
+            let (paths, build) = (paths.clone(), build.clone());
+            LaunchRecord::spawn(move || {
+                river_pilot_installer::record_launch(&paths, &build, std::process::id()).unwrap();
+            })
+        };
+        launch.forget(paths.clone(), build).await.unwrap();
+        assert!(!paths.health().exists());
+    }
+
+    /// The app quits once `forget` returns, so a mark under way lands first.
+    #[tokio::test]
+    async fn taking_a_launch_back_waits_for_the_mark_under_way() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::new(home.path().to_owned());
+        let build = BuildId::parse("261006-aaaaaaaa").unwrap();
+        let bundle = bundle_of(home.path(), &build);
+        let (write, record) = std::sync::mpsc::channel();
+        let launch = {
+            let (paths, build) = (paths.clone(), build.clone());
+            LaunchRecord::spawn(move || {
+                record.recv().unwrap();
+                river_pilot_installer::record_launch(&paths, &build, std::process::id()).unwrap();
+            })
+        };
+        let (marked, healthy, ()) = tokio::join!(
+            launch.mark_healthy(paths.clone(), bundle, build.clone()),
+            async {
+                launch.forget(paths.clone(), build.clone()).await.unwrap();
+                let health = fs_err::read(paths.health()).unwrap_or_default();
+                serde_json::from_slice::<serde_json::Value>(&health)
+                    .is_ok_and(|health| health["healthy"] == true)
+            },
+            async { write.send(()).unwrap() },
+        );
+        assert!(marked.unwrap());
+        assert!(healthy, "forget returned before the mark was written");
     }
 
     #[tokio::test]

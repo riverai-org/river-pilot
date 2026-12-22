@@ -209,15 +209,54 @@ export function OfferBrand({ preset, offer }: { preset: ProviderPreset; offer: O
 }
 
 function OfferPicture({ preset, offer }: { preset: ProviderPreset; offer: Offer }) {
+  // Several cards: one for each thing the offer gives, fanned as its service's own site draws
+  // them, each in its own ground where it gives one.
+  if (offer.cards && offer.cards.length > 1) {
+    return (
+      <div className="how-promo-fan">
+        {offer.cards.map((card) => (
+          <OfferCard
+            key={card.headline.join(' ')}
+            preset={preset}
+            offer={{ ...offer, ground: card.ground?.length ? card.ground : offer.ground }}
+            lines={card.headline}
+            even
+          />
+        ))}
+      </div>
+    );
+  }
+  return (
+    <OfferCard
+      preset={preset}
+      offer={offer}
+      lines={offer.headline?.length ? offer.headline : [offer.title]}
+    />
+  );
+}
+
+/**
+ * A launch card: the service's mark and name at the top, the offer's label opposite, and its
+ * display type at the bottom, over its ground with its mark's pattern filling the corner. Its
+ * first line is large and the rest go under it, smaller; `even` sets every line large.
+ */
+function OfferCard({
+  preset,
+  offer,
+  lines,
+  even,
+}: {
+  preset: ProviderPreset;
+  offer: Offer;
+  lines: string[];
+  even?: boolean;
+}) {
   const ground = offer.ground?.length ? offer.ground : undefined;
-  const [first, ...rest] = offer.headline?.length ? offer.headline : [offer.title];
-  const style = offerColours(offer);
-  // A launch card: the service's mark and name at the top, the offer's label opposite, and its
-  // display type at the bottom, over its ground with its mark's pattern filling the corner.
+  const [first, ...rest] = lines;
   return (
     <div
       className="how-promo"
-      style={style}
+      style={offerColours(offer)}
       data-branded={!!ground || undefined}
       data-dark-light={darkInLight(offer) || undefined}
     >
@@ -229,7 +268,7 @@ function OfferPicture({ preset, offer }: { preset: ProviderPreset; offer: Offer 
       <div className="how-promo-type">
         <span className="how-promo-headline">{first}</span>
         {rest.map((line) => (
-          <span key={line} className="how-promo-subline">
+          <span key={line} className={even ? 'how-promo-headline' : 'how-promo-subline'}>
             {line}
           </span>
         ))}

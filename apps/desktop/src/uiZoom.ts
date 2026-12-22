@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { imeKey } from './keys';
+import { ranVia, trackCommand } from './usage';
 import type { KeyAction } from './types';
 
 const STORAGE_KEY = 'river-pilot-ui-zoom';
@@ -96,6 +97,7 @@ export function attachUiZoom(
     event.preventDefault();
     // At its bound the zoom does not change: nothing runs.
     if (next === requested) return;
+    trackCommand(action, ranVia(event));
     change(next);
   };
   window.addEventListener('keydown', key);

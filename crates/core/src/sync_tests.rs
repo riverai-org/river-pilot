@@ -260,7 +260,8 @@ fn shown_ids(page: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_reply_the_projector_has_not_folded_yet_is_in_the_turns_a_read_returns() -> Result<()> {
+async fn a_reply_the_projector_has_not_folded_yet_triggers_background_catch_up_without_blocking()
+-> Result<()> {
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     let after = backfill(&core)?;
@@ -271,6 +272,19 @@ async fn a_reply_the_projector_has_not_folded_yet_is_in_the_turns_a_read_returns
         !held(&core, &id)?.is_empty(),
         "the projector folded the prompt"
     );
+    let through_before = sync::turns(
+        &core,
+        TurnsArgs {
+            thread_id: Some(id.clone()),
+            thread_ids: Vec::new(),
+            before: None,
+            limit_bytes: None,
+            limit_rows: None,
+        },
+    )?["entries"][0]["row"]["through"]
+        .as_i64()
+        .context("folded row carries through watermark")?;
+
     // The reply that ends the turn, written before the projector folds it.
     write(
         &core,
@@ -279,6 +293,9 @@ async fn a_reply_the_projector_has_not_folded_yet_is_in_the_turns_a_read_returns
         "assistant",
         json!({"reply": true, "text": "Done"}),
     )?;
+    // Hold `FOLDING` to prove `pull("turns")` returns immediately with existing
+    // coherent rows and never blocks the UI click path on `turn_rows::catch_up`.
+    let folding = turn_rows::FOLDING.lock();
     let page = sync::turns(
         &core,
         TurnsArgs {
@@ -291,10 +308,161 @@ async fn a_reply_the_projector_has_not_folded_yet_is_in_the_turns_a_read_returns
     )?;
     assert_eq!(
         shown_ids(&page),
-        ["ask", "done"],
-        "the page shows the reply written before it was read"
+        ["ask"],
+        "returns existing folded rows immediately while a fold is blocked"
     );
-    assert_eq!(turn_keys(&page), held(&core, &id)?);
+    assert_eq!(
+        page["entries"][0]["row"]["through"].as_i64(),
+        Some(through_before),
+        "preserves the row's through watermark so clients overlay newer live items"
+    );
+    let as_of = page["asOf"].as_i64().context("page carries asOf")?;
+    let generation = page["generation"]
+        .as_str()
+        .context("page carries generation")?
+        .to_owned();
+    drop(folding);
+
+    // Without calling `sync::turns` again, the background `catch_up` scheduled
+    // by the single stale read must deliver the updated folded row via `tail`
+    // after `asOf`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let delta = sync::tail(
+            &core.state.reader.lock().conn,
+            TailArgs {
+                generation: generation.clone(),
+                after: as_of,
+                want: vec![id.clone()],
+                limit_bytes: None,
+            },
+        )?;
+        if shown_ids(&delta) == ["ask", "done"] {
+            assert_eq!(turn_keys(&delta), held(&core, &id)?);
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "background catch_up never delivered the folded reply via tail: {delta}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    caught_up(&core, after)?;
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_ups() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        let id = thread(&core, &format!("Rapid clicks {index}"))?;
+        write(&core, &id, "ask", "user", json!({"text": "Ask"}))?;
+        ids.push(id);
+    }
+    let after = caught_up(&core, after)?;
+    for id in &ids {
+        write(
+            &core,
+            id,
+            "later",
+            "assistant",
+            json!({"reply": true, "text": "Later"}),
+        )?;
+    }
+
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_concurrent_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runs_counter = runs.clone();
+    let active_counter = active_workers.clone();
+    let max_counter = max_concurrent_workers.clone();
+    let watched = ids[0].clone();
+    turn_rows::set_test_background_catch_up_observer(
+        &core,
+        Some(std::sync::Arc::new(move |thread_id| {
+            let now = active_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            max_counter.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            if thread_id == watched {
+                runs_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            active_counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })),
+    );
+
+    let folding = turn_rows::FOLDING.lock();
+    // Repeated clicks on the same thread + a batch read across 5 distinct stale threads.
+    for _ in 0..10 {
+        let page = sync::turns(
+            &core,
+            TurnsArgs {
+                thread_id: Some(ids[0].clone()),
+                thread_ids: Vec::new(),
+                before: None,
+                limit_bytes: None,
+                limit_rows: None,
+            },
+        )?;
+        assert_eq!(shown_ids(&page), ["ask"]);
+    }
+    let batch = sync::turns(
+        &core,
+        TurnsArgs {
+            thread_id: None,
+            thread_ids: ids.clone(),
+            before: None,
+            limit_bytes: None,
+            limit_rows: Some(1),
+        },
+    )?;
+    assert_eq!(batch["entries"].as_array().map(Vec::len), Some(ids.len()));
+    drop(folding);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut all_done = true;
+        for id in &ids {
+            let updated = sync::turns(
+                &core,
+                TurnsArgs {
+                    thread_id: Some(id.clone()),
+                    thread_ids: Vec::new(),
+                    before: None,
+                    limit_bytes: None,
+                    limit_rows: None,
+                },
+            )?;
+            if shown_ids(&updated) != ["ask", "later"] {
+                all_done = false;
+                break;
+            }
+        }
+        if all_done {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "coalesced background catch_up never folded all threads"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let total_runs = runs.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&total_runs),
+        "10 clicks must coalesce into at most 2 background catch_up passes, got {total_runs}"
+    );
+    assert_eq!(
+        max_concurrent_workers.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "distinct stale threads must drain through a single bounded background worker"
+    );
+
+    turn_rows::set_test_background_catch_up_observer(&core, None);
     caught_up(&core, after)?;
     core.state.agent.shutdown();
     Ok(())

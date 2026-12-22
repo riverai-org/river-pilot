@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import { KeyConfig, label, resolve } from './keys';
+import { ranVia, trackCommand } from './usage';
 import type { Config } from './types';
 
 const SIZE = 28;
@@ -89,6 +90,7 @@ export function quotePreviewSelection(
   if (resolve(keys, event)?.action !== 'quote_selection') return false;
   if (!selection.trim()) return false;
   event.preventDefault();
+  trackCommand('quote_selection', ranVia(event));
   clear();
   quoteInMessage(target.threadId, selection);
   return true;
@@ -248,6 +250,7 @@ export const QuoteSelection = memo(function QuoteSelection({
       const text = scroller.current && selectedText(scroller.current);
       if (!text) return;
       event.preventDefault();
+      trackCommand('quote_selection', ranVia(event));
       take(text);
     };
   });

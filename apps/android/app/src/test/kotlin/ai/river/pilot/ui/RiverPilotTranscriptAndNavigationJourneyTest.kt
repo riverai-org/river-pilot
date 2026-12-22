@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.ThreadSyncStatus
 import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -76,15 +77,16 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
             }
         }
 
-        // A fast prefetch can skip the sync strip. Check the controls with it present, then
-        // measure the question only after the temporary “Up to date” line has gone.
+        // Hold a refresh open to check the controls both during and immediately after it.
         host.holdSnapshots = true
         compose.runOnIdle { model.store.resync(host.id) }
         waitFor("sync-status")
         checkQuestionActions()
         accessibleTarget(compose.onNodeWithTag("send"))
         host.releaseSnapshots()
-        waitFor("sync-status", present = false)
+        val key = ThreadKey(host.id, host.waitingThread)
+        settled { model.store.currentSyncStatus(key) == ThreadSyncStatus.UpToDate }
+        compose.onNodeWithTag("sync-status").assertDoesNotExist()
 
         checkQuestionActions()
         compose.onNodeWithTag("read-question").assertDoesNotExist()
@@ -642,6 +644,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         }
         val macs = model.store.hosts.value
         compose.onNodeWithTag("tab-Search").performClick()
+        compose.onNodeWithTag("search-open").performClick()
         compose.onNodeWithTag("search-field").performTextInput(host.waitingTitle)
 
         for (mac in macs) {
@@ -682,7 +685,8 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithText("Reviewed the Android layout").performClick()
         compose.onNodeWithTag("composer").assertIsDisplayed()
         compose.onNodeWithTag("back").performClick()
-        val search = compose.onNodeWithTag("search-field")
+        compose.onNodeWithTag("search-open").performClick()
+        val search = compose.onNodeWithTag("search-field").assertIsFocused()
         search.performTextInput("p")
         waitFor("search-results")
         search.assertIsFocused().performTextClearance()

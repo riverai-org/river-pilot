@@ -909,21 +909,20 @@ private val Appearance.label: String get() = if (this == Appearance.System) "Aut
 @Composable
 private fun AppearancePicker(current: Appearance, onSelect: (Appearance) -> Unit, initiallyOpen: Boolean) {
     var open by remember { mutableStateOf(initiallyOpen) }
-    SettingsRow(Modifier.clickable(role = Role.DropdownList, onClick = { open = true })) {
-        Text("Appearance", Modifier.weight(1f))
-        Text(current.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Box {
+    PilotMenu(open, { open = false }, button = {
+        SettingsRow(Modifier.clickable(role = Role.DropdownList, onClick = { open = true })) {
+            Text("Appearance", Modifier.weight(1f))
+            Text(current.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            PilotMenu(open, { open = false }) {
-                Appearance.entries.forEach { mode ->
-                    PilotMenuItem(
-                        null, mode.label,
-                        modifier = Modifier.testTag("appearance-${mode.name}"),
-                        selected = mode == current,
-                        onClick = { open = false; onSelect(mode) },
-                    )
-                }
-            }
+        }
+    }) {
+        Appearance.entries.forEach { mode ->
+            PilotMenuItem(
+                null, mode.label,
+                modifier = Modifier.testTag("appearance-${mode.name}"),
+                selected = mode == current,
+                onClick = { open = false; onSelect(mode) },
+            )
         }
     }
 }

@@ -18,6 +18,9 @@ const SETTINGS: &[(&str, Check)] = &[
     // The sign-ins to a vendor's own account a build offers, beside API
     // keys (`SIGN_INS`): none unless named.
     ("RIVER_PILOT_PROVIDER_SIGNIN", provider_sign_in),
+    // The Mixpanel project the desktop app's usage analytics report to: none
+    // unless named, and then the app reports nothing.
+    ("RIVER_PILOT_MIXPANEL_TOKEN", mixpanel_token),
 ];
 
 /// Prints each setting for Cargo and returns them by name, empty when unset.
@@ -110,6 +113,15 @@ pub fn provider_sign_in(value: &str) -> Result<(), &'static str> {
         Ok(())
     } else {
         Err("must name only openai")
+    }
+}
+
+/// `RIVER_PILOT_MIXPANEL_TOKEN`: empty, or a Mixpanel project token.
+pub fn mixpanel_token(value: &str) -> Result<(), &'static str> {
+    if value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err("must be a Mixpanel project token: 32 hex digits")
     }
 }
 

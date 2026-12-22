@@ -106,6 +106,14 @@ function threadEntry(thread: Thread) {
   };
 }
 
+/** The commands usage analytics were told ran, each with how. */
+const commandsRun = () =>
+  native.invoke.mock.calls
+    .filter(([command]) => command === 'usage_track')
+    .map(([, args]) => (args as { event: Record<string, unknown> }).event)
+    .filter(({ event }) => event === 'command_run')
+    .map(({ command, via }) => `${String(command)} ${String(via)}`);
+
 function pressCmdOptArrow(
   direction: 'ArrowLeft' | 'ArrowRight',
   target: EventTarget = window,
@@ -327,6 +335,15 @@ describe('tab switching shortcuts', () => {
       send('focus_left_pane');
     });
     expect(selectedTab()).toBe('plans');
+
+    // Usage analytics count each switch once, as the tab's own command and as a key: the
+    // workspace runs it, past the window's key handler, which only passes the press on.
+    expect(commandsRun()).toEqual([
+      'next_tab key',
+      'next_tab key',
+      'previous_tab key',
+      'previous_tab key',
+    ]);
   });
 
   it('keeps Cmd+Opt+Left/Right for split panes when split view is open and lets custom previous_tab/next_tab work everywhere', async () => {
@@ -538,6 +555,8 @@ describe('tab switching shortcuts', () => {
       expect(runAction('next_tab')).toBe(false);
       expect(runAction('previous_tab')).toBe(false);
     });
+    // A command that changed nothing is not reported.
+    expect(commandsRun()).toEqual([]);
   });
 
   it('forwards Cmd+Opt+Left/Right tab switching from a focused HTML preview iframe', async () => {

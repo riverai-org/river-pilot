@@ -1,5 +1,7 @@
 <resources>
     <string name="pr_detail_title">Pull request</string>
+    <string name="pr_previous">Previous pull request</string>
+    <string name="pr_next">Next pull request</string>
     <string name="pr_open_owner">Open owning thread</string>
     <string name="pr_open_browser">Open in browser</string>
     <string name="pr_checks_passed_summary">Merge checks passed. Individual results aren’t available.</string>

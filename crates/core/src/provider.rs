@@ -471,6 +471,21 @@ pub enum Connect {
     Custom,
 }
 
+/// One launch card of an offer's picture: its display type, a line each, on
+/// its own ground.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OfferCard {
+    /// The model it is for, as the service's answer names it: the card shows
+    /// only while the service offers that model. Unset, it always shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub headline: Vec<String>,
+    /// Its ground's stops; unset, the offer's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ground: Vec<String>,
+}
+
 /// What a sign-in preset's service gives an account that signs up, as the
 /// first-run setup promotes it: a short label, a headline and a line.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -508,6 +523,11 @@ pub struct Offer {
     /// under it. Unset, the title.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headline: Vec<String>,
+    /// Its picture as several launch cards fanned together, one for each
+    /// thing it gives, in place of the one card `headline` and `ground`
+    /// draw. Unset, that one card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<OfferCard>,
     /// The models an account gets there, by name, as the offer shows them;
     /// `free` marks those the offer gives at no cost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

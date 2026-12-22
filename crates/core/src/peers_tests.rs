@@ -9959,6 +9959,7 @@ async fn synchronous_completion_during_backoff_emits_transcript_stale_when_backo
             thread_id: tid.clone(),
             before: None,
             allow_stale: false,
+            lean: false,
         },
     )
     .await?;

@@ -175,7 +175,15 @@ class ChatContextTest : RiverPilotJourneyBase() {
             )
         var selected = ""
         compose.setContent {
-            RiverPilotTheme { ThreadChips(active, pr, { selected = it }, { selected = pr.url }) }
+            RiverPilotTheme {
+                ThreadChips(
+                    active,
+                    listOf(pr),
+                    { selected = it },
+                    { selected = pr.url },
+                    live = true,
+                )
+            }
         }
         compose
             .onNodeWithTag("thread-plan-chip")

@@ -1,8 +1,9 @@
 # Privacy
 
-River Pilot runs on your machines, keeps your threads there, and sends no
-telemetry. The only usage analytics are the iPhone app's ([Usage analytics
-in the iPhone app](#usage-analytics-in-the-iphone-app)). Out of the box it
+River Pilot runs on your machines and keeps your threads there. The
+configured [desktop](#usage-analytics-in-the-desktop-app), [iPhone](#usage-analytics-in-the-iphone-app)
+and [Android](#usage-analytics-on-android) apps report which pages and actions
+are used, never your work. The daemon reports nothing. Beyond that, out of the box it
 sends nothing anywhere except what your model providers need to answer, the
 update checks described below, and, during first-run setup, one question
 about a hosted account's launch offer ([Launch offers at
@@ -11,8 +12,9 @@ off the machine, and how to delete what River Pilot keeps.
 
 ## What leaves your machine
 
-**Settings → Privacy** gathers every flow that takes data off the
-machine. The desktop app sends no telemetry or usage analytics. Everything else is listed with a link to its
+On desktop, **Settings → Privacy** gathers every flow that takes data off the
+machine. Its usage analytics switch controls this desktop installation only.
+Everything else is listed with a link to its
 own settings: model providers (each thread's messages, shared files and
 tool output go to its model's provider, which River Pilot also asks for its
 model list and checks answers; a provider you sign in to may also offer data
@@ -156,19 +158,30 @@ about it. A build that names no Mixpanel project
 (`RIVER_PILOT_MIXPANEL_TOKEN`, see [Build-time
 settings](releasing.md#build-time-settings)), as one you build yourself is
 unless you set it, makes no event and has no install id, and the sample
-computer never reports. The desktop app, its daemon and the Android app have
-no usage analytics at all.
+computer never reports.
 
-The app posts events straight to Mixpanel's US servers
+## Usage analytics on Android
+
+Signed, versioned Android releases use the same `RIVER_PILOT_MIXPANEL_TOKEN`
+as iPhone and desktop. Reporting starts when the app reaches the screen,
+not during a background-only refresh. Like iPhone, there is no prompt or
+switch. Debug, Lab, unsigned and unconfigured builds never create a usage
+ID, queue events or send them. Android keeps the random installation ID
+in private storage excluded from backups. Clearing app data resets it.
+
+## Mobile usage events
+
+Both mobile apps post events straight to Mixpanel's US servers
 (`api.mixpanel.com`), to the project the build names, with no Mixpanel
 library, no cookie and no advertising identifier. Each event carries:
 
 - its name and the properties in the table below, which are names written
   in the app's source, flags and small counts;
-- a random install id, made the first time the app runs and kept until you
-  delete the app. Installing it again makes a new one, so Mixpanel sees a
-  new install;
-- the time, `iOS`, and the app's version.
+- a random installation ID that links sessions on that installation.
+  Android creates it on first delivery and iPhone on first launch;
+- a random event ID, time, operating system (`$os`: `iOS` or `Android`),
+  app version and the public project token. Separate installations have
+  separate IDs, even when paired with the same computer.
 
 No event carries a thread's title, a message, a file name or path, a
 computer's name, an id of anything of yours, or anything you typed. The
@@ -193,9 +206,94 @@ cannot be sent is tried again while the app runs and is gone when it quits.
 | `theme_changed` | You change the app's look. | `setting`: `mode`, `palette` or `pure_black`, never what you chose. |
 
 To stop the reports, delete the app or block `api.mixpanel.com`: the app
-works the same without them. Deleting the app deletes the install id. What Mixpanel
-already received stays in the publisher's Mixpanel project under an install
-id that nothing on your phone or computer still holds.
+works the same without them. Uninstalling deletes the installation ID,
+not events already received by Mixpanel. Those events are subject to the
+publisher’s project retention settings.
+
+## Usage analytics in the desktop app
+
+The published desktop app reports which of its pages you open, which
+commands and actions you use, and which built-in providers' models you send
+messages to, so the ones nobody uses can be improved or
+removed. The card shown at first launch asks, with **Share usage analytics**
+already checked, and nothing is sent until you answer it. After that it is on
+until you turn it off: **Settings → Privacy → Share usage analytics**.
+If River Pilot cannot save your choice, or cannot read the one it saved, it
+reports nothing until it can.
+Clearing the box on the card or turning the setting off stops the reports,
+drops any still waiting, and deletes the install id; turning it on again
+makes a new one. A build that names no Mixpanel project
+(`RIVER_PILOT_MIXPANEL_TOKEN`, see [Build-time
+settings](releasing.md#build-time-settings)), as one you build yourself is
+unless you set it, makes no event, has no install id and shows no switch.
+The daemon never reports, on this computer or on a linked host.
+
+The app's own process posts events to Mixpanel's US servers
+(`api.mixpanel.com`), to the project the build names, with no Mixpanel
+library. The window still loads nothing from the internet: it hands the app
+a page or command name, and the app accepts only names on its list
+(`apps/desktop/src/usageAllowlist.json`). Each event carries:
+
+- its name and the properties in the table below, which are names written
+  in the app's source, flags and small counts, and for `model_used` a public
+  provider and model name;
+- a random install id, kept in `usage.json` in River Pilot's data directory
+  until you turn usage analytics off or do a full reset, which starts over
+  as a first launch: a new id, the card to answer again, and any event still
+  waiting dropped. River Pilot follows the reset's own record, so a reset
+  it could not finish at the time is finished at the next launch, and
+  nothing is sent until that record has been read. Both are read again
+  before each batch, so a reset or the switch turned off in another running
+  copy of the app that shares them stops this one too;
+- the time, the operating system's family (`Mac OS X`, `Windows` or `Linux`)
+  and the app's version.
+
+No event carries a thread's title, a message, a file name or path, a host's
+name, an id of anything of yours, or anything you typed. A provider or model
+is named only in `model_used`, and only where the name is public: a built-in
+hosted provider's id, and a model name only if it is one of the names this
+version of River Pilot was built with. A provider you added by its address,
+a local server, a fine-tune, a model under an account of your own and any
+model this version does not know by name are all sent as `other`. The
+request asks Mixpanel not to derive a location from your IP address
+(`ip=0`), though Mixpanel's servers still see the address the request comes
+from. Events wait in memory for a few seconds to go together; one that
+cannot be sent is tried again while the app runs and is gone when it quits.
+
+| Event | Sent when | Properties |
+| --- | --- | --- |
+| `app_opened` | The app starts. | none |
+| `app_foregrounded` | The window comes back to the front after a minute or more behind another app. | none |
+| `view_opened` | A page is shown. | `pane`: `main`, `workspace` or `settings`. `view`: for `main`, `inbox`, `prs`, `history` or `overview`; for `workspace`, the kind of tab (`work`, `changes`, `thread-prs`, `thread-answers`, `plans`, `briefs`, `instructions`, `scratchpad`, `daily`, `needs`, `analytics`, `simulator`, `browser`, `memory`, `plan`, `new-plan`, `external`, `image`, `pdf`, `file`, `reader`), never which file or plan; for `settings`, the page (`general`, `appearance`, `agent`, `endpoints`, `hosts`, `phones`, `sharing`, `privacy`, `keys`, `about`). |
+| `command_run` | A command runs: by its shortcut, or chosen from a menu or the command palette. A press or a choice that changes nothing, such as opening a page that already shows, is not reported. | `command`: its name in `keybindings.json`, such as `new_thread` or `toggle_sidebar`; commands that type (send, a new line, indenting the daily note) are not reported. `via`: `key`, or `menu` for a menu or the palette. |
+| `palette_picked` | A row of the command palette is run. | `kind`: `command`, `thread`, `setting` or `file`, never which. |
+| `message_sent` | You send a message to a thread. | `attachments`: how many. `delivery`: `queue`, `queue_after_turn`, `steer` or `now`. |
+| `thread_started` | You start a thread. | none |
+| `question_answered` | You answer a question. | none |
+| `approval_answered` | You allow or decline an approval. | `allow`: which. |
+| `setup_step_shown` | A step of first-run setup comes on screen. | `step`: `folder`, `appearance`, `connect` or `first_thread`. |
+| `setup_connect_chosen` | You answer setup's Connect step. | `choice`: `sign_in` or `own_provider`, never which. |
+| `setup_finished` | First-run setup ends. | `how`: `first_thread`, `import` or `later`. |
+| `sign_in` | A sign-in to an account is started, cancelled or finished with a code, or you sign out. | `step`: `started`, `code_started`, `code_finished`, `cancelled` or `signed_out`, never which account. |
+| `provider_added` | You add a provider. | `kind`: how it connects (`key`, `sign-in`, `local` or `custom`), never which. |
+| `sessions_imported` | You bring sessions over from another tool. | `imported` and `failed`: how many. |
+| `model_used` | You send a message from a thread's composer. | `provider`: the id of a built-in hosted provider (such as `openai` or `anthropic`), or `other` for a server of your own, a local one, a built-in provider you have pointed at another address, a thread that runs on another of your computers, or anything else. `model`: the model's name where it is one written into this version of River Pilot (the models its built-in providers recommend or are set up for), or `other` for every other model: a fine-tune, a model under an account of your own, one newer than this version, or any model of a provider reported as `other`. |
+| `thread_action` | You act on a thread. | `action`: `rename`, `stop`, `stop_all`, `resume`, `resume_all`, `kill`, `delete`, `fork`, `fork_to_host`, `retire`, `move_backlog`, `move_active`, `undo_move`, `persist`, `delegate`, `finish_delegation`, `make_independent`, `sleep`, `wake`, `restore`, `import` or `change_model`, never which thread or what it was renamed or changed to. |
+| `thread_opened_from` | You open a thread from outside the window. | `from`: `notification` or `tray`. |
+| `need_handled` | You settle a Needs-you item. | `action`: `dismiss`, `complete` or `restore`. |
+| `plan_action` | You act on a plan. | `action`: `create`, `build`, `trash` or `restore`. |
+| `pr_action` | You attach a pull request to a thread or detach one. | `action`: `attach` or `detach`. |
+| `artifact_shared` | You share an artifact or change a share. | `action`: `create`, `update`, `live_sync` or `revoke`. |
+| `memory_action` | You change a memory. | `action`: `approve`, `edit`, `invalidate`, `promote` or `purge`. |
+| `search_result_opened` | You open a search result. | none |
+| `suggestion_accepted` | You take the composer's suggested message. | none |
+| `phone_action` | You pair or unpair a phone. | `action`: `pair`, `allow`, `deny`, `revoke` or `unpair_all`. |
+| `host_action` | You add, remove or reconnect another computer, or install River Pilot on one. | `action`: `add`, `remove`, `reconnect` or `install`. |
+| `update_action` | You ask the updater for something. | `action`: `check`, `install`, `channel` or `go_back`. |
+
+What Mixpanel already received stays in the publisher's Mixpanel project
+under an install id that nothing on your computer still holds once you turn
+usage analytics off.
 
 ## Host links over Iroh
 

@@ -14,7 +14,7 @@ private fun PullRequests1Preview(@PreviewParameter(PullRequests1States::class) i
 
 internal class PullRequests2States : SceneParameters(Group.PullRequests, 7)
 
-@Preview(group = "Pull requests", name = "8–9", widthDp = 402, heightDp = 874)
+@Preview(group = "Pull requests", name = "8–13", widthDp = 402, heightDp = 874)
 @Composable
 private fun PullRequests2Preview(@PreviewParameter(PullRequests2States::class) id: String) {
     PreviewScene(id)

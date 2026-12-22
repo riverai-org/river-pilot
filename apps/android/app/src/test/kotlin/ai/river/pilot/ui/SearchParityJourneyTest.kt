@@ -19,16 +19,17 @@ import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.toJson
 import android.app.Application
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextReplacement
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
@@ -243,14 +244,29 @@ class SearchParityJourneyTest {
         connect()
         compose.onNodeWithTag("tab-Search").performClick()
         settled { compose.onAllNodes(hasText(historyText)).fetchSemanticsNodes().isNotEmpty() }
-        compose
-            .onNode(
-                hasText("Search") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
-            )
-            .assertIsDisplayed()
-        compose.onNodeWithText("SEARCH").assertDoesNotExist()
+        compose.onNodeWithText("Search").assertDoesNotExist()
+        compose.onNodeWithTag("search-field").assertDoesNotExist()
+        val button = compose.onNodeWithTag("search-open").assertIsDisplayed()
+        val leading = compose.onNodeWithTag("settings").fetchSemanticsNode().boundsInRoot
+        val picker = compose.onNodeWithTag("sidebar-host").fetchSemanticsNode().boundsInRoot
+        val closed = button.fetchSemanticsNode().boundsInRoot
+        assertTrue(closed.left >= picker.right)
+        val historyTop = compose.onNodeWithText(historyText).fetchSemanticsNode().boundsInRoot.top
+        button.performClick()
+        val field = compose.onNodeWithTag("search-field").fetchSemanticsNode().boundsInRoot
+        compose.onNodeWithTag("sidebar-host").assertDoesNotExist()
+        compose.onNodeWithTag("settings").assertDoesNotExist()
+        assertEquals(leading.left, field.left, 1f)
+        assertEquals(closed.right, field.right, 1f)
+        assertEquals(closed.center.y, field.center.y, 1f)
+        assertEquals(
+            historyTop,
+            compose.onNodeWithText(historyText).fetchSemanticsNode().boundsInRoot.top,
+            1f,
+        )
         compose
             .onNodeWithTag("search-field")
+            .assertIsFocused()
             .assertContentDescriptionContains("briefs, plans", substring = true)
         fun bounds(text: String) =
             compose.onNodeWithText(text, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
@@ -266,10 +282,31 @@ class SearchParityJourneyTest {
     }
 
     @Test
+    fun closeClearsTheQueryAndRestoresHistoryAndComputerPicker() {
+        connect()
+        compose.onNodeWithTag("tab-Search").performClick()
+        compose.onNodeWithTag("search-open").performClick()
+        val field = compose.onNodeWithTag("search-field")
+        query("loss")
+        field.assertIsFocused().performImeAction()
+        field.assertIsNotFocused()
+        compose.onNodeWithTag("search-close").performClick()
+        field.assertDoesNotExist()
+        settled { compose.onAllNodes(hasText(historyText)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("sidebar-host").assertIsDisplayed()
+        compose.onNodeWithTag("search-open").performClick()
+        field.assertIsFocused().assertTextContains("")
+        compose.onNodeWithTag("search-results").assertDoesNotExist()
+        compose.onNodeWithTag("search-close").assertIsDisplayed().performClick()
+        field.assertDoesNotExist()
+    }
+
+    @Test
     fun coldSearchShowsTheFastHostsSnippetAndOpensTheChosenBrief() {
         holdMac = true
         connect()
         compose.onNodeWithTag("tab-Search").performClick()
+        compose.onNodeWithTag("search-open").performClick()
         query("shard")
         val vmResult = hasText("Loss explained") and hasText("Build VM · Restart")
         settled {
@@ -298,6 +335,7 @@ class SearchParityJourneyTest {
         failMac = true
         connect()
         compose.onNodeWithTag("tab-Search").performClick()
+        compose.onNodeWithTag("search-open").performClick()
         query("loss")
         settled { model.docs.state(mac).error != null && mac in model.dashboard.snapshots.value }
         compose.onNodeWithTag("search-retry-docs/$mac").assertIsDisplayed()
@@ -313,6 +351,7 @@ class SearchParityJourneyTest {
         failMac = true
         connect()
         compose.onNodeWithTag("tab-Search").performClick()
+        compose.onNodeWithTag("search-open").performClick()
         query("loss")
         settled {
             model.docs.state(mac).error != null &&
@@ -331,6 +370,7 @@ class SearchParityJourneyTest {
     fun ownerSearchOpensThePlanOnItsComputerAndPreservesPrLookup() {
         connect()
         compose.onNodeWithTag("tab-Search").performClick()
+        compose.onNodeWithTag("search-open").performClick()
         query("restart")
         settled {
             compose.onAllNodes(hasText("Run again")).fetchSemanticsNodes().size == 1 &&

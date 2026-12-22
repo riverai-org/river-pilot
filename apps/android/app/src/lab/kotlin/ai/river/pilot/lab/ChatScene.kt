@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
@@ -41,6 +42,7 @@ internal fun chatReady(id: String): String =
         "model-choice" -> "model-sample-fast"
         "model-none" -> "model-empty"
         "find-start" -> "find-field"
+        "find-list" -> "find-list"
         "find",
         "find-notes",
         "find-next" -> "find-match"
@@ -74,7 +76,6 @@ internal fun chatReady(id: String): String =
     }
 
 private enum class Overlay {
-    Attach,
     FilePreview,
     Model,
     ForceStop,
@@ -119,7 +120,6 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
     var overlay by
         mutableStateOf(
             when (id) {
-                "attach" -> Overlay.Attach
                 "file-preview" -> Overlay.FilePreview
                 "model",
                 "model-choice",
@@ -253,29 +253,60 @@ internal fun ChatScene(id: String) {
             open("chat-docs")
         }
     }
-    ConversationScaffold(
+    val entries = remember(chat.items) { TranscriptEntry.blocks(chat.items) }
+    val source = NavigationSource(entries, emptySet(), emptySet())
+    val initialFind =
+        remember(id) {
+            val query =
+                when (id) {
+                    "find-next",
+                    "find-list" -> "step"
+                    "find-empty" -> "cobalt"
+                    "find-notes",
+                    "find" -> "shard"
+                    else -> ""
+                }
+            val search = if (query.isNotEmpty()) ThreadSearch(query) else null
+            val rows = ArrayList<LoadedRow>()
+            val snippets = HashMap<String, SearchSnippet>()
+            val listItems = ArrayList<FindListItem>()
+            entries.forEachIndexed { index, entry ->
+                val item = source.message(entry)
+                val text = item?.text
+                if (search != null && text != null && text.contains(query, ignoreCase = true)) {
+                    val row = LoadedRow(entry.id, index)
+                    val snippet = buildSearchSnippet(text, query, search)
+                    rows.add(row)
+                    snippets[entry.id] = snippet
+                    listItems.add(FindListItem(row, senderKind(item), item.from, item.at, snippet))
+                }
+            }
+            FindMatches(query, rows, rows.indices.associateBy { rows[it].id }, snippets, listItems)
+        }
+    val findSession =
+        rememberThreadFindSession(
+            id,
+            active = chat.finding,
+            initial = initialFind,
+            initialIndex = 0,
+            initialMode = if (id == "find-list") FindViewMode.List else FindViewMode.Chat,
+        )
+    DetailScaffold(
         onBack = { open("threads") },
         reconnecting = !chat.online,
+        find = findSession,
+        finding = chat.finding,
+        onFindingChange = { chat.finding = it },
         title = {
             ThreadHeading(
                 heading,
                 host,
                 null,
                 reconnecting = if (chat.online) null else ThreadSyncStatus.Reconnecting("offline"),
+                onConnection = { chat.overlay = Overlay.Offline },
             )
         },
         actions = {
-            if (!chat.online)
-                ConnectionStatusButton(
-                    host.name,
-                    connected = false,
-                    offline = true,
-                    syncing = false,
-                    showHost = false,
-                    compact = true,
-                    onSettings = { open("settings-offline") },
-                    onOffline = { chat.overlay = Overlay.Offline },
-                )
             ConversationMenu(
                 sample.key,
                 host,
@@ -285,9 +316,7 @@ internal fun ChatScene(id: String) {
                 false,
                 chat.showTimes,
                 onToggleTimes = { chat.showTimes = !chat.showTimes },
-                onFind = { chat.finding = !chat.finding },
                 setUnread = { open("threads") },
-                openPr = openPr,
                 notifications = { ThreadNotificationOptions(chat.alert, true) { chat.alert = it } },
                 onRename = { chat.overlay = Overlay.Rename },
                 onSettings = { open("settings") },
@@ -311,31 +340,34 @@ internal fun ChatScene(id: String) {
         },
     ) {
         Column(Modifier.weight(1f).fillMaxWidth()) {
-            ChatTranscript(chat, focus, openPr)
-            chat.request?.let { request ->
-                RequestDock(
-                    sample.request ?: request,
-                    0,
-                    1,
-                    chat.minimized,
-                    hasHistory = true,
-                    onStep = {},
-                    onToggle = { chat.minimized = !chat.minimized },
-                ) {
-                    if (it.kind == ItemKind.Question)
-                        SampleQuestion(
-                            it,
-                            chat.answers,
-                            docked = true,
-                            expanded = id == "question-expanded",
-                            onExplain = { prompt -> chat.append(prompt) },
-                            onAnswered = chat::answer,
-                        )
-                    else SampleApproval(it, host.name, docked = true, onRespond = chat::approval)
+            ChatTranscript(chat, entries, source, findSession, focus, openPr)
+            if (!chat.finding) {
+                chat.request?.let { request ->
+                    RequestDock(
+                        sample.request ?: request,
+                        0,
+                        1,
+                        chat.minimized,
+                        hasHistory = true,
+                        onStep = {},
+                        onToggle = { chat.minimized = !chat.minimized },
+                    ) {
+                        if (it.kind == ItemKind.Question)
+                            SampleQuestion(
+                                it,
+                                chat.answers,
+                                docked = true,
+                                expanded = id == "question-expanded",
+                                onExplain = { prompt -> chat.append(prompt) },
+                                onAnswered = chat::answer,
+                            )
+                        else
+                            SampleApproval(it, host.name, docked = true, onRespond = chat::approval)
+                    }
                 }
             }
         }
-        ChatComposer(chat, focus)
+        if (chat.finding) ThreadFindBottomBar(findSession) else ChatComposer(chat, focus)
     }
     ChatOverlay(chat, host.name)
 }
@@ -343,14 +375,15 @@ internal fun ChatScene(id: String) {
 @Composable
 private fun ColumnScope.ChatTranscript(
     chat: SampleChat,
+    entries: List<TranscriptEntry>,
+    source: NavigationSource,
+    findSession: ThreadFindSession,
     focus: FocusRequester,
     openPr: (() -> Unit)?,
 ) {
     val id = chat.id
     val sample = chat.sample
     val open = LocalOpenScene.current
-    val entries = remember(chat.items) { TranscriptEntry.blocks(chat.items) }
-    val source = NavigationSource(entries, emptySet(), emptySet())
     val conclusions =
         remember(chat.items, chat.thread.status) {
             TurnReading.conclusions(chat.items, chat.thread.status.turnUnfinished)
@@ -375,171 +408,177 @@ private fun ColumnScope.ChatTranscript(
     }
     var highlight by remember(chat.finding) { mutableStateOf<FindHighlight?>(null) }
     if (chat.finding) {
-        val initial = remember {
-            val query =
-                when (id) {
-                    "find-next" -> "step"
-                    "find-empty" -> "cobalt"
-                    "find-notes",
-                    "find" -> "shard"
-                    else -> ""
-                }
-            val rows =
-                entries.mapIndexedNotNull { index, entry ->
-                    if (
-                        query.isNotEmpty() &&
-                            source.message(entry)?.text?.contains(query, ignoreCase = true) == true
-                    )
-                        LoadedRow(entry.id, index)
-                    else null
-                }
-            FindMatches(query, rows, rows.indices.associateBy { rows[it].id })
-        }
-        FindBar(
-            source,
-            entries.size,
+        ThreadFindEffect(
+            session = findSession,
+            source = source,
+            revision = entries.size,
             onTarget = { target ->
                 highlight = target?.let { FindHighlight(it, list) }
                 if (target != null) jump(target.row.index)
             },
             onDone = { chat.finding = false },
-            initial = initial,
-            initialIndex = 0,
         )
-    } else ThreadChips(sample.plan, sample.pr, openPlan = { open("plan") }, openPr = openPr)
+    } else
+        ThreadChips(
+            sample.plan,
+            listOfNotNull(sample.pr),
+            openPlan = { open("plan") },
+            openPr = openPr,
+            live = chat.online,
+        )
     val last = entries.size + chat.queued.size + chat.pending.size
     LaunchedEffect(last) { if (!chat.finding && chat.expanded == null) list.scrollToItem(last) }
-    TranscriptViewport(
-        Modifier.weight(1f).fillMaxWidth(),
-        Modifier,
-        list,
-        showJump = list.canScrollForward,
-        jump = { jump(last) },
-        scrubber = { TurnScrubber(source, entries.size) { jump(it.index) } },
-    ) {
-        items(entries, key = { it.id }) { entry ->
-            when (entry) {
-                is TranscriptEntry.Message -> {
-                    val message = entry.item
-                    FoundMessage(highlight?.takeIf { it.target.row.id == entry.id }) {
-                        if (message.kind == ItemKind.Question) {
-                            Column(Modifier.testTag("answered-${message.id}")) {
-                                SampleQuestion(message) {}
-                            }
-                        } else {
-                            val display =
-                                if (message.id == "spike-5")
-                                    CodeDisplay(
-                                        id == "code-wrap" || id == "code-expanded",
-                                        id == "code-expanded",
+    if (chat.finding && findSession.mode == FindViewMode.List) {
+        ThreadFindList(
+            session = findSession,
+            titles = emptyMap(),
+            remoteFromTitles = emptyMap(),
+            onSelect = { row -> findSession.selectFromList(row.id) },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
+    } else {
+        TranscriptViewport(
+            Modifier.weight(1f).fillMaxWidth(),
+            Modifier,
+            list,
+            showJump = !chat.finding && list.canScrollForward,
+            jump = { jump(last) },
+            scrubber = { if (!chat.finding) TurnScrubber(source, entries.size) { jump(it.index) } },
+            overlay = {
+                if (chat.finding) {
+                    ThreadFindStepButtons(
+                        session = findSession,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                    )
+                }
+            },
+        ) {
+            items(entries, key = { it.id }) { entry ->
+                when (entry) {
+                    is TranscriptEntry.Message -> {
+                        val message = entry.item
+                        FoundMessage(highlight?.takeIf { it.target.row.id == entry.id }) {
+                            if (message.kind == ItemKind.Question) {
+                                Column(Modifier.testTag("answered-${message.id}")) {
+                                    SampleQuestion(message) {}
+                                }
+                            } else {
+                                val display =
+                                    if (message.id == "spike-5")
+                                        CodeDisplay(
+                                            id == "code-wrap" || id == "code-expanded",
+                                            id == "code-expanded",
+                                        )
+                                    else CodeDisplay()
+                                CompositionLocalProvider(LocalCodeDisplay provides display) {
+                                    TextMessage(
+                                        message,
+                                        null,
+                                        TurnPlace(
+                                            conclusion = entry.id in conclusions,
+                                            footer = turnTotals[entry.id]?.label,
+                                        ),
+                                        chat.showTimes,
+                                        onQuote = { text, header ->
+                                            chat.draft = appendQuote(chat.draft, text, header)
+                                            chat.finding = false
+                                            if (chat.request != null) chat.minimized = true
+                                            scope.launch {
+                                                withFrameNanos {}
+                                                focus.requestFocus()
+                                            }
+                                        },
+                                        onOpenThread = { open("threads") },
+                                        recorded = {
+                                            RecordedReply(message.id, message.recordedQuestions)
+                                        },
+                                        onCut = {},
                                     )
-                                else CodeDisplay()
-                            CompositionLocalProvider(LocalCodeDisplay provides display) {
-                                TextMessage(
-                                    message,
-                                    null,
-                                    TurnPlace(
-                                        conclusion = entry.id in conclusions,
-                                        footer = turnTotals[entry.id]?.label,
-                                    ),
-                                    chat.showTimes,
-                                    onQuote = { text, header ->
-                                        chat.draft = appendQuote(chat.draft, text, header)
-                                        chat.finding = false
-                                        if (chat.request != null) chat.minimized = true
-                                        scope.launch {
-                                            withFrameNanos {}
-                                            focus.requestFocus()
-                                        }
-                                    },
-                                    onOpenThread = { open("threads") },
-                                    recorded = {
-                                        RecordedReply(message.id, message.recordedQuestions)
-                                    },
-                                    onCut = {},
-                                )
+                                }
                             }
                         }
                     }
-                }
-                is TranscriptEntry.Work -> {
-                    val activity = workActivities[entry.id] ?: TurnReading.WorkActivity(emptyList())
-                    val members = activity.items
-                    val expanded = chat.expanded == entry.id
-                    val details = { chat.details = entry.id }
-                    val toggle = { chat.expanded = if (expanded) null else entry.id }
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        WorkLine(
-                            entry.id,
-                            activity,
-                            entry.running && chat.thread.isRunning,
-                            expanded,
-                            toggle,
-                        )
-                        if (expanded)
-                            InlineWorkContent(
+                    is TranscriptEntry.Work -> {
+                        val activity =
+                            workActivities[entry.id] ?: TurnReading.WorkActivity(emptyList())
+                        val members = activity.items
+                        val expanded = chat.expanded == entry.id
+                        val details = { chat.details = entry.id }
+                        val toggle = { chat.expanded = if (expanded) null else entry.id }
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            WorkLine(
                                 entry.id,
-                                members.map { WorkRow.Step(it) },
-                                members.size,
-                                details,
+                                activity,
+                                entry.running && chat.thread.isRunning,
+                                expanded,
                                 toggle,
-                                retry = {},
-                                tool = {
-                                    ToolDetailContent(
-                                        sample.key,
-                                        it,
-                                        inline = true,
-                                        readMore = { _, _, _ -> },
-                                    )
-                                },
-                                readFullText = { it.text },
                             )
+                            if (expanded)
+                                InlineWorkContent(
+                                    entry.id,
+                                    members.map { WorkRow.Step(it) },
+                                    members.size,
+                                    details,
+                                    toggle,
+                                    retry = {},
+                                    tool = {
+                                        ToolDetailContent(
+                                            sample.key,
+                                            it,
+                                            inline = true,
+                                            readMore = { _, _, _ -> },
+                                        )
+                                    },
+                                    readFullText = { it.text },
+                                )
+                        }
                     }
                 }
             }
-        }
-        items(chat.queued, key = { it.id }) { message ->
-            val edit = chat.editing
-            if (edit != null && edit.id == message.id) {
-                QueuedEditorContent(
-                    message,
-                    edit.prompt,
-                    enabled = true,
-                    ready = true,
-                    saving = false,
-                    unsaved = false,
-                    onEdit = { chat.editing = edit.copy(prompt = it) },
-                    onCancel = { chat.editing = null },
-                    onSave = {
-                        chat.queued =
-                            chat.queued.map {
-                                if (it.id == edit.id) edit.copy(prompt = edit.prompt.trim()) else it
-                            }
-                        chat.editing = null
-                    },
-                    problem = {},
+            items(chat.queued, key = { it.id }) { message ->
+                val edit = chat.editing
+                if (edit != null && edit.id == message.id) {
+                    QueuedEditorContent(
+                        message,
+                        edit.prompt,
+                        enabled = true,
+                        ready = true,
+                        saving = false,
+                        unsaved = false,
+                        onEdit = { chat.editing = edit.copy(prompt = it) },
+                        onCancel = { chat.editing = null },
+                        onSave = {
+                            chat.queued =
+                                chat.queued.map {
+                                    if (it.id == edit.id) edit.copy(prompt = edit.prompt.trim())
+                                    else it
+                                }
+                            chat.editing = null
+                        },
+                        problem = {},
+                    )
+                } else
+                    QueuedBubbleContent(
+                        message,
+                        enabled = true,
+                        change = null,
+                        onChange = { action ->
+                            chat.queued = chat.queued - message
+                            if (action == QueuedChange.Sending)
+                                chat.append(message.prompt, files = message.attachments.orEmpty())
+                        },
+                        onEdit = { chat.editing = message },
+                    )
+            }
+            items(chat.pending, key = { it.id }) {
+                UserBubble(
+                    it.prompt,
+                    stringResource(R.string.conversation_waiting_to_send),
+                    it.attachments.orEmpty(),
                 )
-            } else
-                QueuedBubbleContent(
-                    message,
-                    enabled = true,
-                    change = null,
-                    onChange = { action ->
-                        chat.queued = chat.queued - message
-                        if (action == QueuedChange.Sending)
-                            chat.append(message.prompt, files = message.attachments.orEmpty())
-                    },
-                    onEdit = { chat.editing = message },
-                )
+            }
+            item {}
         }
-        items(chat.pending, key = { it.id }) {
-            UserBubble(
-                it.prompt,
-                stringResource(R.string.conversation_waiting_to_send),
-                it.attachments.orEmpty(),
-            )
-        }
-        item {}
     }
     val work =
         entries.filterIsInstance<TranscriptEntry.Work>().firstOrNull { it.id == chat.details }
@@ -587,10 +626,17 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
     val canSend = text.isNotBlank() || chat.attachments.isNotEmpty()
     val attacher =
         Attacher(
-            false,
-            if (chat.pasteFailed) stringResource(R.string.attach_paste_unavailable) else null,
-        ) {
-            chat.overlay = Overlay.Attach
+            error = if (chat.pasteFailed) stringResource(R.string.attach_paste_unavailable) else null,
+            initiallyOpen = chat.id == "attach",
+            hasImage = { true },
+        ) { source ->
+            if (source == AttachmentSource.Paste && !chat.pasteFailed) {
+                chat.pasteFailed = true
+            } else {
+                val file = if (source == AttachmentSource.Files) reviewNotes else samplePastedImage
+                chat.attachments = (chat.attachments + file).distinctBy { it.path }
+                chat.pasteFailed = false
+            }
         }
     fun send(queue: Boolean) {
         chat.send(queue)
@@ -616,7 +662,7 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
         stop = ActionFeedback.Ready.takeIf { thread.isRunning },
         canStop = true,
         onStop = { chat.stop(false) },
-        onAttach = attacher.attach.takeIf { canAttach },
+        attacher = attacher.takeIf { canAttach },
         canAttach = chat.online,
         modelLabel =
             composerModelLabel(
@@ -666,23 +712,6 @@ private fun ChatOverlay(chat: SampleChat, computer: String) {
                         contextWindow = it.contextWindow,
                     )
             }
-        Overlay.Attach ->
-            AttachmentDialog(
-                dismiss,
-                chooseFiles = {
-                    chat.attachments = (chat.attachments + reviewNotes).distinctBy { it.path }
-                    chat.pasteFailed = false
-                    dismiss()
-                },
-                paste = {
-                    if (chat.pasteFailed) {
-                        chat.attachments =
-                            (chat.attachments + samplePastedImage).distinctBy { it.path }
-                    }
-                    chat.pasteFailed = !chat.pasteFailed
-                    dismiss()
-                },
-            )
         Overlay.FilePreview ->
             AttachmentPreviewSheet(
                 runNotes,

@@ -61,6 +61,7 @@ mod themes;
 mod thread_references;
 mod tray;
 mod update;
+mod usage;
 mod window_events;
 mod window_fit;
 

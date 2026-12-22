@@ -1,12 +1,18 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.AppModel
 import ai.river.pilot.kit.GitHubReferences
 import ai.river.pilot.kit.MarkdownBlock
+import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageSink
 import android.app.Application
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -17,11 +23,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.style.TextDecoration
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -159,6 +167,68 @@ class MarkdownViewStreamingTest {
         assertEquals(1, compositionsByKind["completed-paragraph"])
         assertEquals(1, compositionsByKind["code"])
         assertEquals(26, compositionsByKind["tail-paragraph"])
+    }
+
+    @Test
+    fun onlySuccessfulMessageLinksReportTheirKind() {
+        val events = mutableListOf<UsageEvent>()
+        val model =
+            AppModel(
+                RuntimeEnvironment.getApplication(),
+                network = {},
+                createUsage = { UsageSink { events.add(it) } },
+            )
+        val handler =
+            object : UriHandler {
+                override fun openUri(uri: String) {
+                    require(!uri.endsWith("unhandled"))
+                }
+            }
+        var inMessage by mutableStateOf(false)
+        try {
+            compose.runOnUiThread { model.foregrounded() }
+            compose.setContent {
+                RiverPilotTheme {
+                    CompositionLocalProvider(LocalUriHandler provides handler) {
+                        ThreadLinks(
+                            model,
+                            ThreadKey("private-host", "source"),
+                            reportMessageLinks = inMessage,
+                        ) {
+                            MarkdownView(
+                                "[site](https://example.org/private) [pr]($repository/pull/43) [files]($repository/pull/43/files?x=2#diff) [bad](https://example.org/unhandled) [task](thread:private)"
+                            )
+                        }
+                    }
+                }
+            }
+            fun links() =
+                compose
+                    .onNodeWithText("site pr files bad task")
+                    .fetchSemanticsNode()
+                    .config[SemanticsProperties.Text]
+                    .single()
+            // A document uses the same Markdown renderer but its web taps are not message events.
+            val document = links()
+            assertEquals(
+                null,
+                document.getLinkAnnotations(0, document.length).first().item.linkInteractionListener,
+            )
+            compose.runOnIdle { inMessage = true }
+            val text = links()
+            assertEquals(listOf(UsageEvent.AppOpened), events)
+            compose.runOnIdle {
+                for (range in text.getLinkAnnotations(0, text.length)) {
+                    range.item.linkInteractionListener!!.onClick(range.item)
+                }
+            }
+            assertEquals(
+                listOf(UsageEvent.LinkKind.Web, UsageEvent.LinkKind.Pr, UsageEvent.LinkKind.Pr),
+                events.filterIsInstance<UsageEvent.LinkOpened>().map { it.kind },
+            )
+        } finally {
+            runBlocking { model.close() }
+        }
     }
 
     @Test

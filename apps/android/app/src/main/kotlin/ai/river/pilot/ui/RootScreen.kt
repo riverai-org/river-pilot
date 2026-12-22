@@ -16,6 +16,8 @@ import ai.river.pilot.kit.StopAllReport
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageEvent.Screen
 import ai.river.pilot.kit.WarpSection
 import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.isUnpairedHost
@@ -60,8 +62,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -79,7 +79,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -110,7 +109,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -121,6 +119,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withStarted
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
@@ -132,37 +131,64 @@ private val bodyRadius = 28.dp
 @Composable
 internal fun Modifier.pilotBody() = fillMaxSize()
     .clip(RoundedCornerShape(topStart = bodyRadius, topEnd = bodyRadius))
-    .background(RiverPilotPalette.tabBody).padding(top = 8.dp)
+    .background(RiverPilotPalette.tabBody)
 
-private class ScreenFrame(val tab: AppTab?, val route: AppRoute?, val layer: GraphicsLayer) {
+private class ScreenFrame<T : Any>(val tab: AppTab?, val route: T?, val layer: GraphicsLayer) {
     var origin = Offset.Zero
 }
 
 /** Animate the last drawing, not a second live chat with its own draft and Back handler. */
 @Composable
-internal fun Modifier.screenMotion(tab: AppTab?, route: AppRoute?, retains: (AppRoute) -> Boolean): Modifier {
+internal fun <T : Any> Modifier.screenMotion(tab: AppTab?, route: T?, retains: (T) -> Boolean): Modifier {
+    return frameMotion(tab, route) { previous ->
+        when {
+            // pageBrief copies the route but keeps the reader's original page list.
+            previous is AppRoute.Brief && route is AppRoute.Brief && previous.pages === route.pages -> Motion.Still
+            previous != null && (route == null || !retains(previous)) -> Motion.Pop
+            else -> Motion.Push
+        }
+    }
+}
+
+// Keep the outgoing page's drawing outside the per-document state and draft owners.
+@Composable
+internal fun Modifier.readerPageMotion(index: Int): Modifier = frameMotion(null, index) { previous ->
+    if (previous != null && index < previous) Motion.Previous else Motion.Next
+}
+
+private enum class Motion { Still, Push, Pop, Previous, Next }
+
+@Composable
+private fun <T : Any> Modifier.frameMotion(tab: AppTab?, route: T?, transition: (T?) -> Motion): Modifier {
     val first = rememberGraphicsLayer()
     val second = rememberGraphicsLayer()
-    var previous by remember { mutableStateOf<ScreenFrame?>(null) }
+    var previous by remember { mutableStateOf<ScreenFrame<T>?>(null) }
     val outgoing = remember(tab, route) { previous }
     val frame = remember(tab, route) {
         ScreenFrame(tab, route, if (outgoing?.layer === first) second else first)
     }
     SideEffect { previous = frame }
-    val popping = remember(frame) {
-        outgoing?.route != null && outgoing.tab == tab && (route == null || !retains(outgoing.route))
+    val motion = remember(frame) {
+        when {
+            outgoing == null -> Motion.Still
+            outgoing.tab != tab -> Motion.Push
+            else -> transition(outgoing.route)
+        }
     }
-    val fromStart = tab != null && outgoing?.tab != null && tab.ordinal < outgoing.tab.ordinal
-    val progress = remember(frame) { Animatable(if (outgoing == null) 1f else 0f) }
+    val popping = motion == Motion.Pop
+    val sliding = motion == Motion.Previous || motion == Motion.Next
+    val fromStart = motion == Motion.Previous || (tab != null && outgoing?.tab != null && tab.ordinal < outgoing.tab.ordinal)
+    val progress = remember(frame) { Animatable(if (motion == Motion.Still) 1f else 0f) }
     val density = LocalDensity.current
     val layout = LocalLayoutDirection.current
     LaunchedEffect(frame) {
         if (outgoing == null) return@LaunchedEffect
-        progress.animateTo(1f, tween(270, easing = FastOutSlowInEasing))
+        if (motion != Motion.Still) progress.animateTo(1f, tween(if (sliding) 230 else 270, easing = FastOutSlowInEasing))
         // Release references to the old screen's draw commands, including picture data.
         outgoing.layer.record(density, layout, androidx.compose.ui.unit.IntSize(1, 1)) {}
     }
-    val travel = with(density) { 56.dp.toPx() } * if (fromStart != (layout == LayoutDirection.Rtl)) -1f else 1f
+    val direction = if (fromStart != (layout == LayoutDirection.Rtl)) -1f else 1f
+    val travel = with(density) { 56.dp.toPx() } * direction
     return onPlaced { frame.origin = it.positionInRoot() }
         .pointerInput(frame) {
             // A press on the outgoing drawing must not act on the new thread, even if released later.
@@ -177,12 +203,16 @@ internal fun Modifier.screenMotion(tab: AppTab?, route: AppRoute?, retains: (App
             }
         }
         .drawWithContent {
-            // Only the top page moves. Back lifts it away from the stationary page below.
+            // A page turn moves both bodies; Back uncovers the stationary screen below.
             if (popping) drawContent()
             val fraction = progress.value
             if (outgoing != null && fraction < 1f && outgoing.layer.size.width == size.width.toInt()) {
                 val delta = outgoing.origin - frame.origin
-                outgoing.layer.translationX = delta.x + if (popping) travel * fraction else 0f
+                outgoing.layer.translationX = delta.x + when {
+                    sliding -> -direction * size.width * fraction
+                    popping -> travel * fraction
+                    else -> 0f
+                }
                 outgoing.layer.translationY = delta.y
                 outgoing.layer.alpha = if (popping) 1f - fraction else 1f
                 drawLayer(outgoing.layer)
@@ -191,8 +221,8 @@ internal fun Modifier.screenMotion(tab: AppTab?, route: AppRoute?, retains: (App
         }
         .graphicsLayer {
             val remaining = if (popping) 0f else 1f - progress.value
-            translationX = travel * remaining
-            alpha = 1f - remaining * remaining
+            translationX = (if (sliding) direction * size.width else travel) * remaining
+            alpha = if (sliding) 1f else 1f - remaining * remaining
         }
         .drawWithContent {
             frame.layer.apply { alpha = 1f; translationX = 0f; translationY = 0f }
@@ -201,12 +231,24 @@ internal fun Modifier.screenMotion(tab: AppTab?, route: AppRoute?, retains: (App
         }
 }
 
+/** At the visible call site, outside saved page state and the outgoing animation layer. */
+@Composable
+internal fun ReportScreen(model: AppModel, screen: Screen) {
+    val usage = model.usage ?: return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(usage, screen, lifecycle) {
+        lifecycle.withStarted { usage.track(UsageEvent.ViewOpened(screen)) }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RootScreen(model: AppModel) {
     val picturePicker = rememberPicturePicker()
-    if (!model.connects) PairingScreen(model)
-    else {
+    if (!model.connects) {
+        ReportScreen(model, Screen.Pairing)
+        PairingScreen(model)
+    } else {
         val sheets = remember { mutableIntStateOf(0) }
         CompositionLocalProvider(LocalSheetCount provides sheets, LocalPicturePicker provides picturePicker) {
             Column(Modifier.fillMaxSize()) {
@@ -228,6 +270,7 @@ fun RootScreen(model: AppModel) {
 private fun ColumnScope.PairedShell(model: AppModel) {
     var placement by rememberSaveable { mutableStateOf(Placement.Active) }
     val screens = rememberSaveableStateHolder()
+    val search = rememberTabSearch()
     val listWidth = rememberSaveable { mutableFloatStateOf(0f) }
     val currentRoute = model.currentRoute
     val motion = Modifier.screenMotion(null, currentRoute, model::retains)
@@ -257,9 +300,16 @@ private fun ColumnScope.PairedShell(model: AppModel) {
             detailOpen = visibleRoute != null,
             preferredWidth = listWidth,
             list = {
+                if (!covered && !composing) ReportScreen(model, when (model.selectedTab) {
+                    AppTab.Threads -> Screen.Threads
+                    AppTab.Docs -> Screen.Docs
+                    AppTab.PullRequests -> Screen.PullRequests
+                    AppTab.Search -> Screen.Search
+                })
                 RootTabsShell(
                     model = model,
                     placement = placement,
+                    search = search,
                     modifier = if (currentRoute == null) motion else Modifier,
                     onPlacement = { placement = it },
                     screens = screens,
@@ -272,11 +322,17 @@ private fun ColumnScope.PairedShell(model: AppModel) {
             },
             detail = {
                 if (visibleRoute == null) Text(stringResource(R.string.wide_select_thread), color = RiverPilotPalette.muted)
-                else key(visibleRoute) {
-                    Box(Modifier.fillMaxSize().clipToBounds().then(motion)) {
-                        RouteDetail(model, visibleRoute, screens) {
-                            closeInbox()
-                            model.showThreadListAfterMove()
+                else {
+                    val pageMotion = if (visibleRoute is AppRoute.Brief && visibleRoute.pages.size > 1) {
+                        key(visibleRoute.pages) { Modifier.readerPageMotion(visibleRoute.pages.indexOf(visibleRoute.ref)) }
+                    } else Modifier
+                    // Paging changes the saved body, not the reader controls or their keyboard focus.
+                    key((visibleRoute as? AppRoute.Brief)?.pages ?: visibleRoute) {
+                        Box(Modifier.fillMaxSize().clipToBounds().then(motion)) {
+                            RouteDetail(model, visibleRoute, screens, pageMotion, visible = !covered && !composing) {
+                                closeInbox()
+                                model.showThreadListAfterMove()
+                            }
                         }
                     }
                 }
@@ -284,6 +340,7 @@ private fun ColumnScope.PairedShell(model: AppModel) {
         )
     }
     if (questions && currentRoute == null) {
+        if (!utility && model.selectedPR == null) ReportScreen(model, Screen.Needs)
         fun back() {
             if (selectedRequest != null) selectedRequest = null else closeInbox()
         }
@@ -293,7 +350,10 @@ private fun ColumnScope.PairedShell(model: AppModel) {
             }
         }
     }
-    model.selectedPR?.let { PullRequestDetail(model, it) { model.selectedPR = null } }
+    model.selectedPR?.let {
+        if (!utility) ReportScreen(model, Screen.PullRequest)
+        PullRequestDetail(model, it) { model.selectedPR = null }
+    }
     if (model.showSettings) {
         val done = {
             model.closeAddComputer()
@@ -303,6 +363,7 @@ private fun ColumnScope.PairedShell(model: AppModel) {
             SettingsScreen(model, onDone = done)
         }
     } else if (model.showAddComputer) {
+        ReportScreen(model, Screen.Pairing)
         PilotSheet(model::closeAddComputer, dismissOnBack = false) {
             BackHandler(onBack = model::closeAddComputer)
             AddComputerScreen(model, onBack = model::closeAddComputer)
@@ -330,6 +391,8 @@ private fun RouteDetail(
     model: AppModel,
     currentRoute: AppRoute,
     screens: androidx.compose.runtime.saveable.SaveableStateHolder,
+    modifier: Modifier,
+    visible: Boolean,
     onPlacementMove: () -> Unit,
 ) {
     BackHandler(onBack = model::back)
@@ -341,17 +404,18 @@ private fun RouteDetail(
     DisposableEffect(currentRoute) {
         onDispose { if (!model.retains(currentRoute)) screens.removeState(page) }
     }
-    screens.SaveableStateProvider(page) {
-        when (currentRoute) {
-            is AppRoute.Thread -> ThreadScreen(
-                model,
-                currentRoute.key,
-                onBack = model::back,
-                onSettings = { model.showSettings = true },
-                onPlacementMove = onPlacementMove,
-            )
-            is AppRoute.Plan -> PlanDetailScreen(model = model, hostId = currentRoute.host, planId = currentRoute.id, onBack = model::back)
-            is AppRoute.Brief -> BriefDetailScreen(model = model, hostId = currentRoute.host, briefId = currentRoute.id, onBack = model::back)
+    val save: @Composable (@Composable () -> Unit) -> Unit = { screens.SaveableStateProvider(page, it) }
+    when (currentRoute) {
+        is AppRoute.Thread -> save {
+            ThreadScreen(model, currentRoute.key, onBack = model::back, onSettings = { model.showSettings = true }, onPlacementMove = onPlacementMove, visible = visible)
+        }
+        is AppRoute.Plan -> save {
+            if (visible) ReportScreen(model, Screen.Plan)
+            PlanDetailScreen(model = model, hostId = currentRoute.host, planId = currentRoute.id, onBack = model::back)
+        }
+        is AppRoute.Brief -> {
+            if (visible) ReportScreen(model, Screen.Brief)
+            BriefDetailScreen(model, currentRoute.host, currentRoute.id, model::back, modifier, saveBody = save)
         }
     }
 }
@@ -360,6 +424,7 @@ private fun RouteDetail(
 @Composable
 private fun RootTabsShell(
     model: AppModel,
+    search: TabSearch,
     placement: Placement,
     modifier: Modifier,
     onPlacement: (Placement) -> Unit,
@@ -397,7 +462,6 @@ private fun RootTabsShell(
     val selected = computers.selected
     val owner = selected.takeUnless { computers.unified }
     val page = if (tab == AppTab.Threads) "tab/Threads/$placement/${model.orderingHost}" else "tab/${tab.name}"
-    var headerScrolled by remember(page) { mutableStateOf(false) }
     val history = model.store.placementUndo
     val moves by history.moves.collectAsStateWithLifecycle()
     val batch = remember(moves) { moves.filter { it.visible } }
@@ -414,24 +478,27 @@ private fun RootTabsShell(
             model.clearStopAllNotice(message)
         }
     }
+    val rootHostId = resolveRootHostId(selected, hosts, model.pairings)
+    val hasPicker = computers.entries.size > 1 || (owner != null && owner != rootHostId)
     RootTabsFrame(
         tab = tab,
         modifier = modifier,
-        headerScrolled = headerScrolled,
+        search = search.takeIf { tab == AppTab.Search },
+        searchesDocuments = hosts.any { it.snapshot?.capabilities?.documents == true },
         notices = notices,
         pillCount = if (showPill) requests else 0,
         onQuestions = onQuestions,
         controls = {
-            val rootHostId = resolveRootHostId(selected, hosts, model.pairings)
-            val hasPicker = computers.entries.size > 1 || (owner != null && owner != rootHostId)
             Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                ConnectionStatus(model, rootHostId, onSettings = { model.showSettings = true }, showHost = true, compact = hasPicker)
+                ConnectionStatus(model, rootHostId, onSettings = { model.showSettings = true }, showHost = true, compact = hasPicker,
+                    activity = computers.activity?.let { syncLabel(it) })
                 if (hasPicker) {
                     Spacer(Modifier.width(4.dp))
                     Box(Modifier.weight(1f)) {
                         ComputerPickerContent(computers.entries, selected, rootHostId,
                             pairedName = { model.pairingFor(it)?.hostName },
                             onSelect = model::chooseOrderingHost,
+                            onSettings = { model.showSettings = true },
                         ) {
                             { id -> effectiveHostConnection(id, computers.connection, computers.hostConnections, computers.pairingStatuses) }
                         }
@@ -463,9 +530,9 @@ private fun RootTabsShell(
         screens.SaveableStateProvider(page) {
             when (tab) {
                 AppTab.Threads -> ThreadListScreen(model, placement, bottomClearance, notices) { onPlacement(Placement.Active) }
-                AppTab.Docs -> DocsScreen(model, bottomClearance, ownerFilter = owner) { headerScrolled = it }
-                AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance, owner) { headerScrolled = it }
-                AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, onCachedSearchIndex, owner) { headerScrolled = it }
+                AppTab.Docs -> DocsScreen(model, bottomClearance, ownerFilter = owner)
+                AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance, owner)
+                AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, onCachedSearchIndex, owner, search.activeQuery)
             }
         }
     }
@@ -476,12 +543,13 @@ private fun RootTabsShell(
 @Composable
 internal fun RootTabsFrame(
     tab: AppTab,
-    headerScrolled: Boolean,
     notices: SnackbarHostState,
     pillCount: Int,
     onQuestions: () -> Unit,
     controls: @Composable RowScope.() -> Unit,
     modifier: Modifier = Modifier,
+    search: TabSearch? = null,
+    searchesDocuments: Boolean = false,
     banner: @Composable () -> Unit = {},
     bar: (@Composable (Dp) -> Unit)? = null,
     dock: @Composable () -> Unit,
@@ -504,23 +572,10 @@ internal fun RootTabsFrame(
                     .padding(horizontal = headerMargin),
                 contentAlignment = Alignment.Center,
             ) {
-                val stacked = tab != AppTab.Threads && density.fontScale >= 1.4f
-                Column(Modifier.fillMaxWidth()) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        controls()
-                        if (!stacked && tab != AppTab.Threads) Text(
-                            stringResource(tab.titleResource),
-                            modifier = Modifier.weight(.65f).semantics { heading() },
-                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                            style = if (headerScrolled) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
-                            color = RiverPilotPalette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (stacked) Text(
-                        stringResource(tab.titleResource),
-                        Modifier.padding(vertical = 4.dp).semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium, color = RiverPilotPalette.ink,
-                    )
+                if (search == null) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, content = controls)
+                } else {
+                    SearchHeader(search, searchesDocuments, controls)
                 }
             }
         },
@@ -531,7 +586,7 @@ internal fun RootTabsFrame(
             observer?.let { SideEffect { it.onRootTabsContentComposed() } }
             Column(Modifier.pilotBody()) {
                 banner()
-                val tabMotion = Modifier.screenMotion(tab, null) { false }
+                val tabMotion = Modifier.screenMotion<AppRoute>(tab, null) { false }
                 key(tab) {
                     Box(Modifier.weight(1f).fillMaxWidth().then(tabMotion).background(RiverPilotPalette.tabBody)) {
                         content(if (showBar) 8.dp else bottomClearance)
@@ -561,6 +616,7 @@ internal fun ComputerPickerContent(
     connectedHost: String?,
     pairedName: (String) -> String?,
     onSelect: (String) -> Unit,
+    onSettings: () -> Unit,
     initiallyOpen: Boolean = false,
     connections: @Composable () -> (String) -> ConnectionState,
 ) {
@@ -581,14 +637,20 @@ internal fun ComputerPickerContent(
         return
     }
     var open by remember { mutableStateOf(initiallyOpen) }
-    TextButton(onClick = { open = true }, modifier = Modifier.testTag("sidebar-host"), contentPadding = PaddingValues(horizontal = 4.dp)) {
-        Column(Modifier.weight(1f, fill = false)) {
-            Text(label, style = MaterialTheme.typography.titleSmall, color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (missing && current != null) Caption(stringResource(R.string.sidebar_saved))
+    PilotMenu(open, { open = false }, button = {
+        TextButton(onClick = { open = true }, modifier = Modifier.testTag("sidebar-host"), contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Column(Modifier.weight(1f, fill = false)) {
+                Text(label, style = MaterialTheme.typography.titleSmall, color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (missing && current != null) Caption(stringResource(R.string.sidebar_saved))
+            }
+            Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
         }
-        Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
-    }
-    PilotMenu(open, { open = false }) {
+    }) {
+        PilotMenuItem(ThreadGlyph.Settings, stringResource(R.string.nav_settings), Modifier.testTag("sidebar-host-settings")) {
+            open = false
+            onSettings()
+        }
+        PilotMenuDivider()
         ComputerChoices(entries, saved, pairedName, connections(), onSelect) { open = false }
     }
 }
@@ -695,15 +757,19 @@ internal fun SidebarOptionsContent(
     }
     val explicitTarget = when { !unified -> hosts.firstOrNull { it.id == saved }; !multiComputer -> hosts.singleOrNull(); else -> null }
     val reachable = (if (unified && multiComputer) onlineHosts.isNotEmpty() else explicitTarget != null && onlineHosts.any { it.id == explicitTarget.id }) && !stopAllBusy
-    HeaderButton("sidebar-options", if (joined) HeaderSlot.End else HeaderSlot.Single, onClick = { open = true }) {
-        Icon(
-            painterResource(R.drawable.ic_more_horiz),
-            contentDescription = stringResource(R.string.sidebar_options),
-            modifier = Modifier.size(24.dp),
-            tint = RiverPilotPalette.ink,
-        )
-    }
-    PilotMenu(open, { open = false }, width = 336.dp, page = choosingComputer) {
+    PilotMenu(open, { open = false }, width = 336.dp, page = choosingComputer,
+        source = if (joined) MenuButton.Joined else MenuButton.Header,
+        button = {
+            HeaderButton("sidebar-options", if (joined) HeaderSlot.End else HeaderSlot.Single, onClick = { open = true }) {
+                Icon(
+                    painterResource(R.drawable.ic_more_horiz),
+                    contentDescription = stringResource(R.string.sidebar_options),
+                    modifier = Modifier.size(24.dp),
+                    tint = RiverPilotPalette.ink,
+                )
+            }
+        },
+    ) {
         if (choosingComputer) {
             PilotMenuItem(ThreadGlyph.Back, stringResource(R.string.settings_computers)) { choosingComputer = false }
             PilotMenuDivider()
@@ -959,7 +1025,7 @@ internal fun isHostSyncing(
     pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
 ): Boolean =
     effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open &&
-        host.online && host.error == null && (host.syncing || host.snapshot == null)
+        host.online && host.error == null && (host.syncing || (!host.hubCopy && !host.hasCurrentSnapshot))
 
 /** The settings button; after a sustained outage it says so instead. */
 @Composable
@@ -970,6 +1036,7 @@ fun ConnectionStatus(
     showHost: Boolean = false,
     compact: Boolean = false,
     nowMillis: () -> Long = System::currentTimeMillis,
+    activity: String? = null,
 ) {
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
@@ -1009,7 +1076,7 @@ fun ConnectionStatus(
     }
     val knownCount = remember(hosts, model.pairings) { (hosts.map { it.id } + model.pairings.map { it.hostId }).toSet().size }
     val hostName = if (hostId == null && knownCount > 1) stringResource(R.string.sidebar_all_computers) else cleanHostDisplayName(host?.name) ?: cleanHostDisplayName(pairedName) ?: stringResource(R.string.app_name)
-    ConnectionStatusButton(hostName, connected, offline, syncing, showHost, compact, onSettings) { showingOffline = true }
+    ConnectionStatusButton(hostName, connected, offline, syncing, showHost, compact, onSettings, activity) { showingOffline = true }
     if (showingOffline) OfflineSheet(model, hostId, onDismiss = { showingOffline = false }, onSettings = {
         showingOffline = false
         onSettings()
@@ -1025,15 +1092,17 @@ internal fun ConnectionStatusButton(
     showHost: Boolean,
     compact: Boolean,
     onSettings: () -> Unit,
+    activity: String? = null,
     onOffline: () -> Unit,
 ) {
     if (showHost || compact) {
-        val state = stringResource(when {
-            offline -> R.string.connection_offline
-            connected -> R.string.connection_connected
-            syncing -> R.string.connection_syncing
-            else -> R.string.connection_connecting
-        })
+        val state = when {
+            offline -> stringResource(R.string.connection_offline)
+            activity != null -> activity
+            connected -> stringResource(R.string.connection_connected)
+            syncing -> stringResource(R.string.connection_syncing)
+            else -> stringResource(R.string.connection_connecting)
+        }
         val settingsLabel = stringResource(if (offline) R.string.connection_settings else R.string.nav_settings)
         val dot = when {
             offline -> RiverPilotPalette.error
@@ -1051,32 +1120,30 @@ internal fun ConnectionStatusButton(
             }
             return
         }
-        Surface(
+        Row(
             modifier = target.height(RiverPilotMetrics.touchTarget)
                 .clip(CircleShape)
-                .clickable(role = Role.Button, onClick = if (offline) onOffline else onSettings)
-                .padding(headerInset),
-            shape = CircleShape,
-            color = RiverPilotPalette.headerControl,
+                .clickable(role = Role.Button, onClick = if (offline) onOffline else onSettings),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                Modifier.padding(start = rootControlInset, end = if (compact) rootControlInset else 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Box(
+                Modifier.size(RiverPilotMetrics.touchTarget).padding(headerInset)
+                    .background(RiverPilotPalette.headerControl, CircleShape).padding(rootControlInset)
+                    .background(RiverPilotPalette.ink, CircleShape),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(Modifier.size(rootControlSize).background(RiverPilotPalette.ink, CircleShape), contentAlignment = Alignment.Center) {
-                    Icon(painterResource(R.drawable.ic_river_pilot_mark), null, Modifier.size(22.dp), tint = RiverPilotPalette.page)
-                    // Keep the status ring inside the curved edge of the icon-only pill.
-                    val dotOffset = if (compact) (-2).dp else 1.dp
-                    Spacer(Modifier.align(Alignment.BottomEnd).offset(x = dotOffset, y = dotOffset)
-                        .size(13.dp).background(RiverPilotPalette.headerControl, CircleShape).padding(2.dp).background(dot, CircleShape))
-                }
-                if (!compact) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(hostName, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall,
-                        color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.width(6.dp))
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
-                }
+                if (activity != null) ComputerSyncRing(Modifier.matchParentSize())
+                Icon(painterResource(R.drawable.ic_river_pilot_mark), null, Modifier.size(22.dp), tint = RiverPilotPalette.page)
+                Spacer(Modifier.align(Alignment.BottomEnd).offset(x = (-2).dp, y = (-2).dp)
+                    .size(13.dp).background(RiverPilotPalette.headerControl, CircleShape).padding(2.dp).background(dot, CircleShape))
+            }
+            if (!compact) {
+                Spacer(Modifier.width(8.dp))
+                Text(hostName, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall,
+                    color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
+                Spacer(Modifier.width(4.dp))
             }
         }
     } else if (offline) {
@@ -1088,15 +1155,4 @@ internal fun ConnectionStatusButton(
             Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.nav_settings))
         }
     }
-}
-
-@Composable
-internal fun rememberRootListState(onHeaderScrolled: (Boolean) -> Unit): LazyListState {
-    val state = rememberLazyListState()
-    val threshold = with(LocalDensity.current) { 96.dp.roundToPx() }
-    val scrolled by remember(state, threshold) {
-        derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > threshold }
-    }
-    LaunchedEffect(scrolled) { onHeaderScrolled(scrolled) }
-    return state
 }

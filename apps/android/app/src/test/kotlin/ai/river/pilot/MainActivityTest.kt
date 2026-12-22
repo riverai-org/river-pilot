@@ -4,6 +4,8 @@ import ai.river.pilot.kit.Lookup
 import ai.river.pilot.kit.PairingLink
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageSink
 import ai.river.pilot.kit.base64Url
 import ai.river.pilot.ui.fastRelayTiming
 import android.content.Intent
@@ -28,6 +30,9 @@ class MainActivityTest {
         get() = RuntimeEnvironment.getApplication() as RiverPilotApplication
 
     private lateinit var model: AppModel
+    private val events = mutableListOf<UsageEvent>()
+    private var flushes = 0
+    private var clients = 0
     private val parsedLinks = mutableListOf<String>()
 
     private fun fakeLink(host: String, name: String) =
@@ -50,6 +55,18 @@ class MainActivityTest {
             AppModel(
                 app,
                 network = {},
+                createUsage = {
+                    clients++
+                    object : UsageSink {
+                        override fun track(event: UsageEvent) {
+                            events.add(event)
+                        }
+
+                        override fun backgrounded() {
+                            flushes++
+                        }
+                    }
+                },
                 parseLink = { raw ->
                     parsedLinks.add(raw)
                     fakeLink("host-1", "Ada's Mac")
@@ -63,6 +80,35 @@ class MainActivityTest {
     fun tearDown() {
         app.modelOverride = null
         runBlocking { model.close() }
+    }
+
+    @Test
+    fun backgroundRefreshDoesNotActivateUsageAndForegroundTransitionsCountOnce() {
+        assertEquals("", BuildConfig.USAGE_TOKEN)
+        assertNull(app.refreshModel.usage)
+        assertEquals(0, clients)
+        model.backgrounded()
+        assertEquals(0, flushes)
+        model.foregrounded()
+        model.foregrounded()
+        model.backgrounded()
+        model.backgrounded()
+        model.foregrounded()
+        assertEquals(1, clients)
+        assertEquals(1, flushes)
+        assertEquals(listOf(UsageEvent.AppOpened, UsageEvent.AppForegrounded), events)
+        val appearance = Appearance.entries.first { it != model.appearance }
+        val palette = PaletteChoice.entries.first { it != model.palette }
+        val black = !model.pureBlack
+        repeat(2) {
+            model.chooseAppearance(appearance)
+            model.choosePalette(palette)
+            model.choosePureBlack(black)
+        }
+        assertEquals(
+            UsageEvent.ThemeSetting.entries.map { UsageEvent.ThemeChanged(it) },
+            events.drop(2),
+        )
     }
 
     @Test
@@ -115,5 +161,6 @@ class MainActivityTest {
         assertEquals(listOf(launchUri, secondUri), parsedLinks)
         assertEquals("Ada's Mac", model.offeredLink?.name)
         recreated.destroy()
+        assertEquals(0, clients) // Created and restored but never visible.
     }
 }

@@ -496,7 +496,7 @@ private fun WarpEditor(
                 },
             )
             if (!canReorder) return@Row
-            Box {
+            PilotMenu(menu && movable, { menu = false }, source = MenuButton.Icon, button = {
                 IconButton(
                     onClick = { menu = true },
                     enabled = movable,
@@ -522,26 +522,25 @@ private fun WarpEditor(
                 ) {
                     Icon(Icons.Default.Menu, description, tint = colors.onSurfaceVariant)
                 }
-                PilotMenu(menu && movable, { menu = false }) {
-                    if (index > 0)
-                        PilotMenuItem(
-                            ThreadGlyph.Up,
-                            up,
-                            onClick = {
-                                menu = false
-                                move(index - 1)
-                            },
-                        )
-                    if (index + 1 < count)
-                        PilotMenuItem(
-                            ThreadGlyph.Down,
-                            down,
-                            onClick = {
-                                menu = false
-                                move(index + 1)
-                            },
-                        )
-                }
+            }) {
+                if (index > 0)
+                    PilotMenuItem(
+                        ThreadGlyph.Up,
+                        up,
+                        onClick = {
+                            menu = false
+                            move(index - 1)
+                        },
+                    )
+                if (index + 1 < count)
+                    PilotMenuItem(
+                        ThreadGlyph.Down,
+                        down,
+                        onClick = {
+                            menu = false
+                            move(index + 1)
+                        },
+                    )
             }
         }
     }

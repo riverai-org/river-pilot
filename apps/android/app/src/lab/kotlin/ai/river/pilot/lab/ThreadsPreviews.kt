@@ -30,8 +30,16 @@ private fun Threads3Preview(@PreviewParameter(Threads3States::class) id: String)
 
 internal class Threads4States : SceneParameters(Group.Threads, 21)
 
-@Preview(group = "Threads & warps", name = "22–27", widthDp = 402, heightDp = 874)
+@Preview(group = "Threads & warps", name = "22–28", widthDp = 402, heightDp = 874)
 @Composable
 private fun Threads4Preview(@PreviewParameter(Threads4States::class) id: String) {
+    PreviewScene(id)
+}
+
+internal class Threads5States : SceneParameters(Group.Threads, 28)
+
+@Preview(group = "Threads & warps", name = "29–30", widthDp = 402, heightDp = 874)
+@Composable
+private fun Threads5Preview(@PreviewParameter(Threads5States::class) id: String) {
     PreviewScene(id)
 }

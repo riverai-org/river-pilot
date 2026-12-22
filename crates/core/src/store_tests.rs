@@ -1030,6 +1030,168 @@ fn transcript_pages_cover_history_once_in_order_with_stable_cursors() -> Result<
 }
 
 #[test]
+fn lean_transcript_page_omits_completed_tool_output_and_keeps_default_full() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+
+    let big_output = "hello é world\n".repeat(1500);
+    let plan_output = json!({"id": "plan-1", "title": "Plan", "summary": "Summary"}).to_string();
+    let brief_output = json!({"id": "brief-1", "title": "Brief", "summary": "Summary"}).to_string();
+
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "reply-old",
+        "threadId": id,
+        "kind": "assistant",
+        "state": "complete",
+        "text": "Earlier reply",
+        "reply": true
+    }}))?;
+    for i in 0..105 {
+        store.event(&json!({"threadId": id, "kind": "item", "item": {
+            "id": format!("pad-{i}"),
+            "threadId": id,
+            "kind": "reasoning",
+            "state": "complete",
+            "text": "thinking"
+        }}))?;
+    }
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "bash-done",
+        "threadId": id,
+        "kind": "tool",
+        "state": "complete",
+        "text": format!("bash {{\"command\":\"ls\"}}\n{big_output}"),
+        "tool": {"name": "bash", "arguments": {"command": "ls"}, "output": big_output, "exitCode": 0}
+    }}))?;
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "bash-empty",
+        "threadId": id,
+        "kind": "tool",
+        "state": "complete",
+        "text": "bash {\"command\":\"true\"}",
+        "tool": {"name": "bash", "arguments": {"command": "true"}, "output": "", "exitCode": 0}
+    }}))?;
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "bash-running",
+        "threadId": id,
+        "kind": "tool",
+        "state": "running",
+        "text": "bash {\"command\":\"sleep\"}\nstreaming...",
+        "tool": {"name": "bash", "arguments": {"command": "sleep"}, "output": "streaming..."}
+    }}))?;
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "plan-call",
+        "threadId": id,
+        "kind": "tool",
+        "state": "complete",
+        "text": format!("create_plan {{}}\n{plan_output}"),
+        "tool": {"name": "create_plan", "arguments": {}, "output": plan_output}
+    }}))?;
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "brief-call",
+        "threadId": id,
+        "kind": "tool",
+        "state": "complete",
+        "text": format!("create_brief {{}}\n{brief_output}"),
+        "tool": {"name": "create_brief", "arguments": {}, "output": brief_output}
+    }}))?;
+    let pr_output = json!({
+        "pr": {"url": "https://github.com/acme/repo/pull/138", "state": "OPEN"},
+        "checks": "x".repeat(4000)
+    })
+    .to_string();
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "pr-status-no-url-arg",
+        "threadId": id,
+        "kind": "tool",
+        "state": "complete",
+        "text": format!("pr_status {{}}\n{pr_output}"),
+        "tool": {"name": "pr_status", "arguments": {}, "output": pr_output}
+    }}))?;
+
+    // Default (`lean = false`) preserves full tool.output and text for backwards compatibility.
+    let full = store.transcript_page(&id, None)?;
+    assert_eq!(full["latestReplyId"], "reply-old");
+    let full_items = full["items"].as_array().unwrap();
+    let full_bash = full_items.iter().find(|i| i["id"] == "bash-done").unwrap();
+    assert_eq!(full_bash["tool"]["output"], big_output);
+    assert!(full_bash["tool"]["outputBytes"].is_null());
+
+    // Lean mode strips completed tool.output + duplicate text and records exact UTF-8 byte length.
+    let lean = store.transcript_page_with_options(&id, None, false, true)?;
+    assert_eq!(lean["latestReplyId"], "reply-old");
+    let lean_items = lean["items"].as_array().unwrap();
+    let lean_bash = lean_items.iter().find(|i| i["id"] == "bash-done").unwrap();
+    assert!(lean_bash["tool"]["output"].is_null());
+    assert_eq!(lean_bash["tool"]["outputBytes"], json!(big_output.len()));
+    assert_eq!(lean_bash["text"], "");
+    assert_eq!(lean_bash["tool"]["exitCode"], 0);
+    assert_eq!(lean_bash["tool"]["arguments"]["command"], "ls");
+    assert!(
+        serde_json::to_vec(&lean)?.len() < serde_json::to_vec(&full)?.len() / 2,
+        "lean page must be substantially smaller than full page"
+    );
+
+    // Empty output, running tools, and create_plan/create_brief stay unstripped.
+    let lean_empty = lean_items.iter().find(|i| i["id"] == "bash-empty").unwrap();
+    assert_eq!(lean_empty["tool"]["output"], "");
+    assert!(lean_empty["tool"]["outputBytes"].is_null());
+
+    let lean_running = lean_items
+        .iter()
+        .find(|i| i["id"] == "bash-running")
+        .unwrap();
+    assert_eq!(lean_running["tool"]["output"], "streaming...");
+    assert!(lean_running["tool"]["outputBytes"].is_null());
+
+    let lean_plan = lean_items.iter().find(|i| i["id"] == "plan-call").unwrap();
+    assert_eq!(lean_plan["tool"]["output"], plan_output);
+    let lean_brief = lean_items.iter().find(|i| i["id"] == "brief-call").unwrap();
+    assert_eq!(lean_brief["tool"]["output"], brief_output);
+
+    // PR tool calls whose URL came only from tool.output preserve `tool.prUrl` while stripping output.
+    let lean_pr = lean_items
+        .iter()
+        .find(|i| i["id"] == "pr-status-no-url-arg")
+        .unwrap();
+    assert!(lean_pr["tool"]["output"].is_null());
+    assert_eq!(lean_pr["tool"]["outputBytes"], json!(pr_output.len()));
+    assert_eq!(
+        lean_pr["tool"]["prUrl"],
+        "https://github.com/acme/repo/pull/138"
+    );
+    assert_eq!(
+        store.tool_output(&id, "pr-status-no-url-arg")?.as_deref(),
+        Some(pr_output.as_str())
+    );
+
+    // Single-item lazy fetch returns full stored output and None for non-tool / missing items.
+    assert_eq!(
+        store.tool_output(&id, "bash-done")?.as_deref(),
+        Some(big_output.as_str())
+    );
+    assert_eq!(store.tool_output(&id, "bash-empty")?.as_deref(), Some(""));
+    assert_eq!(store.tool_output(&id, "pad-0")?, None);
+    assert_eq!(store.tool_output(&id, "no-such-item")?, None);
+
+    // When a newer reply is within the latest 100 items, latestReplyId resolves from the page.
+    store.event(&json!({"threadId": id, "kind": "item", "item": {
+        "id": "reply-new",
+        "threadId": id,
+        "kind": "assistant",
+        "state": "complete",
+        "text": "Latest reply",
+        "reply": true
+    }}))?;
+    assert_eq!(
+        store.transcript_page_with_options(&id, None, false, true)?["latestReplyId"],
+        "reply-new"
+    );
+    Ok(())
+}
+
+#[test]
 fn startup_migration_skips_event_bodies_when_timestamps_are_present() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;

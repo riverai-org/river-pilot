@@ -596,6 +596,8 @@ class ThreadStoreTest {
                 })
             val store = harness.store
             harness.connect(this)
+            val events = mutableListOf<UsageEvent>()
+            store.usage = UsageSink { events += it }
             val answers = mapOf("q1" to Answer(selected = listOf("Roots")))
 
             store.answer(Fixtures.MAC, Fixtures.REVIEW, "q1", answers)
@@ -609,6 +611,7 @@ class ThreadStoreTest {
                 store.answer(Fixtures.MINI, Fixtures.REVIEW, "batch", answers + ("q2" to Answer(text = "x")))
             }
             assertFailsWith<StoreError.DismissUnsupported> { store.dismiss(Fixtures.MINI, Fixtures.REVIEW, "q1") }
+            assertEquals(List<UsageEvent>(2) { UsageEvent.QuestionAnswered }, events)
         }
 
     @Test
@@ -636,6 +639,8 @@ class ThreadStoreTest {
             val harness = Harness(this)
             val store = harness.store
             harness.connect(this)
+            val events = mutableListOf<UsageEvent>()
+            store.usage = UsageSink { events += it }
             assertTrue(store.act(Fixtures.MAC, Action.Stop(Fixtures.SHIP)))
             assertTrue(store.act(Fixtures.MAC, Action.Approve(Fixtures.JANITOR, "req-ap1", allow = false)))
             val sent = harness.socket.calls("act").map { it.args().getValue("action") }
@@ -643,6 +648,8 @@ class ThreadStoreTest {
             harness.socket.responder = FakeHost.responder(failing = setOf("act"))
             assertFalse(store.act(Fixtures.MAC, Action.Stop(Fixtures.SHIP)))
             assertEquals("act on host ${Fixtures.MAC} failed: act failed on purpose", store.error.value)
+            assertFalse(store.act(Fixtures.MAC, Action.Approve(Fixtures.JANITOR, "req-ap1", allow = true)))
+            assertEquals(listOf(UsageEvent.ThreadMenuAction(UsageEvent.ThreadAction.Stop), UsageEvent.ApprovalAnswered(false)), events)
         }
 
     @Test

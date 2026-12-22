@@ -3122,6 +3122,7 @@ async fn answer_peer(
                     thread_id: thread_id.clone(),
                     before,
                     allow_stale,
+                    lean: false,
                 })
                 .await
             {

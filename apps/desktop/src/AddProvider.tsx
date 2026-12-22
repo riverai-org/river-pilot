@@ -26,6 +26,7 @@ import {
   presetSignIn,
   singleAccountProvider,
 } from './ProviderSettings';
+import { track } from './usage';
 import type { ModelList, ProviderApi, ProviderConfig, ProviderPreset, SignInConfig } from './types';
 
 /** How the picker groups presets, in this order: by how one connects. */
@@ -596,6 +597,8 @@ function ConnectStep({
       setError({ message: 'Couldn’t save the provider. Try again.' });
       return;
     }
+    // How it connects, never which provider.
+    track({ event: 'provider_added', kind: preset.connect });
     setDone({
       id: next[0].id,
       name: next[0].name || next[0].id,

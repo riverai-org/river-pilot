@@ -115,7 +115,7 @@ class LabBrowserTest {
     }
 
     @Test
-    fun productionPanesSplitAt840AndLargeTypeReflowsTheGrid() {
+    fun productionPanesSplitAt840AndLargeTypeReflowsStackedPlans() {
         var display by mutableStateOf(Display(viewport = Viewport.BelowSplit))
         var id by mutableStateOf("chat")
         compose.runOnUiThread {
@@ -134,9 +134,11 @@ class LabBrowserTest {
                     node.config.getOrElse(SemanticsProperties.TestTag) { "" }.startsWith("plan-")
                 }
             )
-        fun firstWidth() = cards.fetchSemanticsNodes().first().boundsInRoot.width
-        val normal = firstWidth()
+        fun firstCard() = cards.fetchSemanticsNodes().first().boundsInRoot
+        val normal = firstCard()
         compose.runOnIdle { display = display.copy(font = 150) }
-        assertTrue(firstWidth() > 1.5f * normal)
+        val large = firstCard()
+        assertTrue(large.width == normal.width && large.height > normal.height)
+        assertTrue(large.bottom < cards.fetchSemanticsNodes()[1].boundsInRoot.top)
     }
 }

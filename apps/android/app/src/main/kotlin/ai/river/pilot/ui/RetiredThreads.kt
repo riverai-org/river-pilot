@@ -10,6 +10,7 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.cleanHostDisplayName
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -151,6 +152,11 @@ internal fun RetiredThreads(
         ::restore,
         pullRequests = pullRequests,
         onRefresh = { hosts.forEach { model.store.resync(it.id) } },
+        onRetry = {
+            val owner = computers.selected.takeUnless { computers.unified }
+            model.reconnect(owner)
+            model.store.resync(owner)
+        },
     )
 }
 
@@ -174,6 +180,7 @@ internal fun RetiredThreadList(
     restoring: Map<ThreadKey, Boolean>,
     restore: (ThreadKey) -> Unit,
     onRefresh: () -> Unit,
+    onRetry: () -> Unit = onRefresh,
     pullRequests: Map<ThreadKey, List<DashboardPR>> = emptyMap(),
     now: () -> Instant = Instant::now,
 ) {
@@ -195,6 +202,7 @@ internal fun RetiredThreadList(
     Refreshable(onRefresh = onRefresh) {
         LazyColumn(
             Modifier.fillMaxSize().testTag("thread-list"),
+            verticalArrangement = if (groups.isEmpty()) EmptyPageArrangement else Arrangement.Top,
             contentPadding =
                 PaddingValues(
                     start = RiverPilotMetrics.pageMargin,
@@ -215,18 +223,38 @@ internal fun RetiredThreadList(
                     modifier =
                         Modifier.fillMaxWidth().padding(top = 12.dp).testTag("archive-search"),
                 )
-                if (groups.isEmpty()) {
-                    Unavailable(
-                        when {
-                            matches == null || hosts.any { it.syncing } -> "Loading threads…"
-                            query.isNotBlank() && hasArchive -> "No matches"
-                            hosts.none { it.hasCurrentSnapshot } -> "Retired threads unavailable"
-                            else -> "No retired threads"
-                        },
-                        Modifier.testTag("archive-empty"),
-                    )
-                }
             }
+            if (groups.isEmpty())
+                item {
+                    val area = Modifier.testTag("archive-empty")
+                    when {
+                        matches == null || hosts.any { it.syncing } ->
+                            LoadingPage(stringResource(R.string.threads_syncing), area)
+                        hosts.none { it.hasCurrentSnapshot } ->
+                            EmptyPage(
+                                EmptyArt.Offline,
+                                stringResource(R.string.retired_unavailable),
+                                area,
+                                compact = true,
+                                retry = onRetry,
+                            )
+                        query.isNotBlank() && hasArchive ->
+                            EmptyPage(
+                                EmptyArt.Search,
+                                stringResource(R.string.retired_no_matches),
+                                area,
+                                stringResource(R.string.retired_no_matches_detail),
+                                compact = true,
+                            )
+                        else ->
+                            EmptyPage(
+                                EmptyArt.Archive,
+                                stringResource(R.string.retired_empty),
+                                area,
+                                stringResource(R.string.retired_empty_detail),
+                            )
+                    }
+                }
             for ((heading, entries) in groups) {
                 item {
                     Text(
@@ -320,12 +348,6 @@ internal fun RetiredThreadList(
                             }
                             Box {
                                 var menu by remember(key) { mutableStateOf<ThreadMenuPage?>(null) }
-                                IconButton(onClick = { menu = ThreadMenuPage.Actions }) {
-                                    Icon(
-                                        Icons.Filled.MoreVert,
-                                        stringResource(R.string.thread_archive_options, entry.title),
-                                    )
-                                }
                                 ThreadPopup(
                                     menu,
                                     {
@@ -334,6 +356,14 @@ internal fun RetiredThreadList(
                                         else null
                                     },
                                     { menu = it },
+                                    button = {
+                                        IconButton(onClick = { menu = ThreadMenuPage.Actions }) {
+                                            Icon(
+                                                Icons.Filled.MoreVert,
+                                                stringResource(R.string.thread_archive_options, entry.title),
+                                            )
+                                        }
+                                    },
                                 ) { choice ->
                                     PilotMenuItem(
                                         ThreadGlyph.Peek,

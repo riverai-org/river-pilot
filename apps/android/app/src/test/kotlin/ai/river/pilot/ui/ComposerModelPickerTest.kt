@@ -99,7 +99,7 @@ class ComposerModelPickerTest {
                         stop = null,
                         canStop = false,
                         onStop = {},
-                        onAttach = { attachClicks += 1 },
+                        attacher = Attacher { attachClicks += 1 },
                         canAttach = true,
                         modelLabel = ComposerModelLabel("claude-opus-5", "xhigh"),
                         canChooseModel = true,
@@ -143,6 +143,11 @@ class ComposerModelPickerTest {
         assertTrue("Model pill stays clear of Send", model.right <= expandedSend.left + 1.dp)
 
         compose.onNodeWithTag("attach").performClick()
+        compose.onNodeWithTag("attach-photos").assertIsDisplayed()
+        compose.onNodeWithTag("attach-files").assertIsDisplayed()
+        assertEquals(0, attachClicks)
+        compose.onNodeWithTag("attach-photos").performClick()
+        compose.onNodeWithTag("attach-files").assertDoesNotExist()
         compose.onNodeWithTag("composer-model").performClick()
         assertEquals(1, attachClicks)
         assertEquals(1, modelClicks)
@@ -172,7 +177,7 @@ class ComposerModelPickerTest {
                     stop = ActionFeedback.Ready,
                     canStop = true,
                     onStop = { stopClicks += 1 },
-                    onAttach = { attachClicks += 1 },
+                    attacher = Attacher { attachClicks += 1 },
                     canAttach = true,
                     modelLabel = ComposerModelLabel("claude-opus-5", "xhigh"),
                     canChooseModel = true,
@@ -212,6 +217,7 @@ class ComposerModelPickerTest {
         assertAccessibleTarget("send")
 
         compose.onNodeWithTag("attach").performClick()
+        compose.onNodeWithTag("attach-files").performClick()
         compose.onNodeWithTag("composer-model").performClick()
         compose.onNodeWithTag("stop").performClick()
         compose.onNodeWithTag("send").performClick()
@@ -238,7 +244,7 @@ class ComposerModelPickerTest {
                     stop = null,
                     canStop = false,
                     onStop = {},
-                    onAttach = if (writtenAnswer.value) null else ({}),
+                    attacher = if (writtenAnswer.value) null else Attacher {},
                     canAttach = online.value,
                     modelLabel = ComposerModelLabel("gpt-6-astra"),
                     canChooseModel = online.value,
@@ -287,7 +293,7 @@ class ComposerModelPickerTest {
                         stop = ActionFeedback.Pending,
                         canStop = true,
                         onStop = {},
-                        onAttach = {},
+                        attacher = Attacher {},
                         canAttach = true,
                         modelLabel = longLabel,
                         canChooseModel = true,
@@ -385,7 +391,7 @@ class ComposerModelPickerTest {
                         stop = ActionFeedback.Ready,
                         canStop = true,
                         onStop = {},
-                        onAttach = {},
+                        attacher = Attacher {},
                         onQueueAfterTurn = {},
                     )
                 }
@@ -417,7 +423,7 @@ class ComposerModelPickerTest {
                         stop = ActionFeedback.Ready,
                         canStop = true,
                         onStop = {},
-                        onAttach = {},
+                        attacher = Attacher {},
                         canAttach = true,
                         modelLabel = ComposerModelLabel("claude-opus-5"),
                         canChooseModel = true,
@@ -453,6 +459,7 @@ class ComposerModelPickerTest {
     @Test
     fun shortViewportRecoversBothRowsWithoutTyping() {
         val height = mutableStateOf(180.dp)
+        val selections = mutableListOf<AttachmentSource>()
         compose.setContent {
             RiverPilotTheme(dark = true) {
                 Box(Modifier.width(360.dp).height(height.value)) {
@@ -466,7 +473,7 @@ class ComposerModelPickerTest {
                         stop = null,
                         canStop = false,
                         onStop = {},
-                        onAttach = {},
+                        attacher = Attacher { selections.add(it) },
                         canAttach = true,
                         modelLabel = ComposerModelLabel("claude-opus-5"),
                         canChooseModel = true,
@@ -482,7 +489,13 @@ class ComposerModelPickerTest {
         val field = compose.onNodeWithTag("composer").getBoundsInRoot()
         assertTrue(field.left >= compose.onNodeWithTag("attach").getBoundsInRoot().right)
         assertTrue(field.right <= compose.onNodeWithTag("send").getBoundsInRoot().left)
+        compose.onNodeWithTag("attach").performClick()
+        compose.onNodeWithTag("attach-photos").assertIsDisplayed()
+        compose.onNodeWithTag("attach-files").assertIsDisplayed().performClick()
         compose.runOnIdle { height.value = 180.dp }
         assertEquals(initial, selector.assertIsDisplayed().getBoundsInRoot())
+        compose.onNodeWithTag("attach").performClick()
+        compose.onNodeWithTag("attach-photos").performClick()
+        assertEquals(listOf(AttachmentSource.Files, AttachmentSource.Photos), selections)
     }
 }

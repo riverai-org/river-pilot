@@ -27,6 +27,7 @@ import {
   parseChord,
   resolve as resolveKey,
 } from './keys';
+import { trackCommand } from './usage';
 import { quoteSelectionClicked, rememberSelectionClicked, selectedItem } from './QuoteSelection';
 import { report } from './report';
 import { elementClipboard, selectionClipboard, type RichClipboardData } from './richCopy';
@@ -641,6 +642,7 @@ export function ContentContextMenu({
                   resolveKey(keys, keyEvent)?.action === 'quote_selection',
                 run: () =>
                   quoteSelectionClicked(() => {
+                    trackCommand('quote_selection', 'menu');
                     document.getSelection()?.removeAllRanges();
                     quote(selected);
                   }),

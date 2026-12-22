@@ -13,6 +13,11 @@ if [ $# -ne 1 ] || ! [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] || [ "$1" -gt 2100000000 ]; t
 fi
 version_code=$1
 
+if [[ ! ${RIVER_PILOT_MIXPANEL_TOKEN:-} =~ ^[[:space:]]*([0-9a-fA-F]{32})?[[:space:]]*$ ]]; then
+    echo "RIVER_PILOT_MIXPANEL_TOKEN must be empty or 32 hexadecimal digits" >&2
+    exit 2
+fi
+
 for name in RIVER_PILOT_ANDROID_KEYSTORE_PATH RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD RIVER_PILOT_ANDROID_KEY_ALIAS RIVER_PILOT_ANDROID_KEY_PASSWORD; do
     if [ -z "${!name:-}" ]; then
         echo "$name is not set; a release needs the keystore, its password, the key alias and the key password" >&2

@@ -1691,23 +1691,32 @@ async fn a_turn_fold_made_while_copying_is_invalidated_when_the_fork_completes()
         "projector::tail must schedule a refold when the fork completes"
     );
 
-    let after = crate::sync::turns(
-        &core,
-        crate::sync::TurnsArgs {
-            thread_id: Some(fork_id.clone()),
-            thread_ids: Vec::new(),
-            before: None,
-            limit_bytes: None,
-            limit_rows: None,
-        },
-    )?;
-    let serialized = after.to_string();
-    for text in ["first", "second", "third"] {
-        assert!(
-            serialized.contains(text),
-            "completed fork turns must include {text}: {serialized}"
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let after = crate::sync::turns(
+            &core,
+            crate::sync::TurnsArgs {
+                thread_id: Some(fork_id.clone()),
+                thread_ids: Vec::new(),
+                before: None,
+                limit_bytes: None,
+                limit_rows: None,
+            },
+        )?;
+        let serialized = after.to_string();
+        if ["first", "second", "third"]
+            .iter()
+            .all(|text| serialized.contains(text))
+        {
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "completed fork turns must include all copied items after background catch_up: {serialized}"
         );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    core.state.agent.shutdown();
     Ok(())
 }
 

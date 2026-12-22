@@ -70,6 +70,7 @@ pub mod delegation;
 mod delegation_tests;
 #[cfg(test)]
 mod delete_tests;
+pub(crate) mod dir_watch;
 pub mod errors;
 #[cfg(all(test, unix))]
 mod errors_tests;

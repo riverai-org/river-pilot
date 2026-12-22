@@ -12,7 +12,10 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts.GetMultipleContents
+import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
+import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -196,21 +200,20 @@ internal fun readPastedImage(resolver: ContentResolver, uri: Uri): PickedFile? {
     return file.takeIf { it.mediaType.startsWith("image/") && bounds.outWidth > 0 && bounds.outHeight > 0 }
 }
 
-@Composable
-internal fun AttachmentDialog(onDismiss: () -> Unit, chooseFiles: () -> Unit, paste: () -> Unit) {
-    CompactDialog(onDismissRequest = onDismiss, title = stringResource(R.string.conversation_attach_files)) {
-        DialogAction(stringResource(R.string.conversation_attach_files), chooseFiles)
-        DialogAction(stringResource(R.string.attach_paste_image), paste, Modifier.testTag("paste-image"), primary = true)
-    }
+internal enum class AttachmentSource { Photos, Files, Paste }
+
+internal class Attacher(
+    val error: String? = null,
+    val pending: List<DraftUploads.Pending> = emptyList(),
+    val target: String? = null,
+    val initiallyOpen: Boolean = false,
+    val hasImage: () -> Boolean = { false },
+    val choose: (AttachmentSource) -> Unit,
+) {
+    val busy = pending.isNotEmpty()
 }
 
-/** The attach button's state: `attach` offers available sources. */
-internal class Attacher(
-    val busy: Boolean,
-    val error: String?,
-    val pending: List<DraftUploads.Pending> = emptyList(),
-    val attach: () -> Unit,
-)
+private const val PHOTO_PICK_LIMIT = 10
 
 /** A picker belongs to the current screen. Its results belong to the draft. */
 @Composable
@@ -220,62 +223,88 @@ internal fun rememberAttacher(
     draft: MessageDraft,
     enabled: Boolean,
     limit: Int = Int.MAX_VALUE,
+    onUpload: () -> Unit = {},
 ): Attacher {
     val context = LocalContext.current
     val resolver = context.applicationContext.contentResolver
     val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val resources = LocalResources.current
     val unavailable = stringResource(R.string.attach_paste_unavailable)
-    var choosing by remember(host, enabled) { mutableStateOf(false) }
+    val pickerUnavailable = stringResource(R.string.attach_picker_unavailable)
     val pending = draft.uploads.items
     var error by remember(draft, host) { mutableStateOf<String?>(null) }
     val target = "$host:${draft.pickerOwner.orEmpty()}"
     var pickerTarget by rememberSaveable { mutableStateOf<String?>(null) }
-    var returned by remember { mutableStateOf<List<Uri>?>(null) }
+    var pickerLimit by rememberSaveable { mutableStateOf(0) }
+    var returned by rememberSaveable { mutableStateOf<List<Uri>?>(null) }
 
-    fun upload(uris: List<Uri>, paste: Boolean = false) {
-        val room = limit - draft.attachments.size - pending.size
-        if (uris.size > room) {
-            error = "Choose at most $room more files."
+    fun room() = (limit - draft.attachments.size - pending.size).coerceAtLeast(0)
+
+    fun upload(uris: List<Uri>, maximum: Int, paste: Boolean = false) {
+        // The document picker fallback need not honor a photo picker's selection limit.
+        val available = minOf(maximum, room())
+        if (uris.size > available) {
+            error = resources.getString(R.string.attach_pick_limit, available)
             return
         }
-        if (uris.isEmpty()) return
         error = null
+        onUpload()
         for (uri in uris) draft.uploads.add(store, host, resolver, uri, paste)
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { returned = it }
+    fun receive(uris: List<Uri>) {
+        if (pickerTarget == null) return
+        if (uris.isEmpty()) pickerTarget = null else returned = ArrayList(uris)
+    }
+
+    val photoLimit = minOf(room(), PHOTO_PICK_LIMIT)
+    val files = rememberLauncherForActivityResult(remember { GetMultipleContents() }, ::receive)
+    val photo = rememberLauncherForActivityResult(remember { PickVisualMedia() }) { receive(listOfNotNull(it)) }
+    val multiple = remember(photoLimit) { PickMultipleVisualMedia(photoLimit.coerceAtLeast(2)) }
+    val photos = rememberLauncherForActivityResult(multiple, ::receive)
+
     // Returning from the picker may reconnect the phone or reload the draft. Wait
     // for the same editor, not for its host to finish reconnecting.
     LaunchedEffect(returned, draft.ready, target) {
         val uris = returned ?: return@LaunchedEffect
         if (!draft.ready) return@LaunchedEffect
-        if (uris.isNotEmpty() && pickerTarget != target) error = "The destination changed. Choose the files again."
-        else upload(uris)
+        if (pickerTarget != target) error = resources.getString(R.string.attach_destination_changed)
+        else upload(uris, pickerLimit)
         returned = null
         pickerTarget = null
     }
-    fun chooseFiles() {
-        choosing = false
-        pickerTarget = target
-        picker.launch("*/*")
-    }
-    if (choosing) {
-        AttachmentDialog(onDismiss = { choosing = false }, chooseFiles = ::chooseFiles) {
-            choosing = false
-            // The clipboard may have changed while the chooser was open. Never coerce text to a URI.
+
+    fun choose(source: AttachmentSource) {
+        if (!enabled || pickerTarget != null || room() == 0) return
+        if (source == AttachmentSource.Paste) {
+            // The clipboard may have changed while the menu was open. Never coerce text to a URI.
             val uri = runCatching {
                 clipboard.primaryClip?.takeIf { it.itemCount == 1 && it.description.hasMimeType("image/*") }
                     ?.getItemAt(0)?.uri
             }.getOrNull()
-            if (uri == null) error = unavailable else upload(listOf(uri), paste = true)
+            if (uri == null) error = unavailable else upload(listOf(uri), 1, paste = true)
+            return
+        }
+        pickerTarget = target
+        pickerLimit = if (source == AttachmentSource.Photos) photoLimit else room()
+        try {
+            if (source == AttachmentSource.Files) files.launch("*/*")
+            else {
+                val request = PickVisualMediaRequest(PickVisualMedia.ImageAndVideo)
+                if (pickerLimit == 1) photo.launch(request) else photos.launch(request)
+            }
+        } catch (_: RuntimeException) {
+            pickerTarget = null
+            error = pickerUnavailable
         }
     }
+
     val problem = pending.firstNotNullOfOrNull { it.problem }
-    return Attacher(pending.isNotEmpty(), error ?: problem?.let { stringResource(it) }, pending) {
-        // Only inspect metadata on Attach. Reading the clip itself requires a separate Paste tap.
-        if (enabled && draft.attachments.size + pending.size < limit) {
-            if (runCatching { clipboard.primaryClipDescription?.hasMimeType("image/*") == true }.getOrDefault(false)) choosing = true
-            else chooseFiles()
-        }
-    }
+    return Attacher(
+        error = error ?: problem?.let { stringResource(it) },
+        pending = pending,
+        target = target,
+        hasImage = { runCatching { clipboard.primaryClipDescription?.hasMimeType("image/*") == true }.getOrDefault(false) },
+        choose = ::choose,
+    )
 }

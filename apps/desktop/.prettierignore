@@ -10,3 +10,4 @@ package-lock.json
 target
 justfile
 src/threadRefs.json
+src/usageAllowlist.json

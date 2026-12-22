@@ -68,6 +68,7 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.InboxNeed
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.ThreadStore
+import ai.river.pilot.kit.UsageEvent.Screen
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -106,11 +107,13 @@ fun QuestionsScreen(model: AppModel, selected: String?, select: (String?) -> Uni
     val hosts by store.hosts.collectAsStateWithLifecycle()
     val needs by store.needs.collectAsStateWithLifecycle()
     val currentNeeds by store.needsCurrent.collectAsStateWithLifecycle()
+    val loadingNeeds by store.needsLoading.collectAsStateWithLifecycle()
     val connection by store.connection.collectAsStateWithLifecycle()
     val snoozed by model.snoozes.state.collectAsStateWithLifecycle()
     val snoozeNow = remember(snoozed) { model.snoozeNowMillis() }
     QuestionsContent(
         hosts, needs, currentNeeds, connection, selected, select,
+        loadingNeeds = loadingNeeds,
         onRefresh = store::resync,
         onOpen = model::open,
         retain = { RetainInboxTranscript(store, it) },
@@ -139,6 +142,7 @@ internal fun QuestionsContent(
     preview: @Composable (ThreadKey, Item?, () -> Unit) -> Unit,
     review: @Composable (InboxNeed, Boolean) -> Unit,
     dismissed: @Composable (NeedCard, Boolean) -> Unit,
+    loadingNeeds: Set<String> = emptySet(),
     initialFilter: NeedFilter = NeedFilter.All,
     initialPeek: InboxNeed? = null,
     initialChipOffset: Int = 0,
@@ -168,6 +172,8 @@ internal fun QuestionsContent(
     val chipScroll = rememberScrollState(initialChipOffset)
     val rows = remember(inbox, filter) { inbox.filtered(filter) }
     val history = remember(inbox, filter) { inbox.dismissedFor(filter) }
+    val hasSnoozed = filter == NeedFilter.All && inbox.snoozed.isNotEmpty()
+    val clear = rows.isEmpty() && cut.isEmpty() && hosts.isNotEmpty() && missing.isEmpty() && !hasSnoozed
     var showDismissed by rememberSaveable(filter, history.isNotEmpty()) { mutableStateOf(initiallyShowDismissed) }
     val ids = remember(rows) { rows.map { it.id } }
     var previous by remember { mutableStateOf(ids) }
@@ -204,46 +210,42 @@ internal fun QuestionsContent(
         }
         return
     }
-    InboxList({ onRefresh(null) }, inbox, filter, chipScroll, onFilter = { filter = it }) {
+    // A snapshot and its Needs you reply are two stages of the same refresh.
+    val problems = missing.filterNot { host ->
+        connected && host.online && host.error == null && (host.syncing || host.id in loadingNeeds)
+    }
+    InboxList({ onRefresh(null) }, problems.size < missing.size, inbox, filter, chipScroll, onFilter = { filter = it }) {
         LazyColumn(
             Modifier.fillMaxSize().testTag("needs-list"),
             state = list,
             contentPadding = PaddingValues(horizontal = RiverPilotMetrics.pageMargin, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = if (clear && history.isEmpty()) EmptyPageArrangement else Arrangement.spacedBy(10.dp),
         ) {
             if (hosts.isEmpty()) item {
                 val message = if (connection is ConnectionState.Offline) R.string.inbox_relay_offline else R.string.inbox_no_hosts
                 Unavailable(stringResource(message), Modifier.fillParentMaxSize().testTag("inbox-unavailable"))
             }
-            if (missing.isNotEmpty()) item {
+            if (problems.isNotEmpty()) item {
                 Column(Modifier.testTag("inbox-unavailable")) {
-                    Text(pluralStringResource(R.plurals.inbox_unconfirmed, missing.size, missing.size), style = MaterialTheme.typography.titleSmall)
-                    for (host in missing) {
-                        val waitingForNeeds = host.hasCurrentSnapshot && host.id !in currentNeeds
-                        val message = when {
-                            connection != ConnectionState.Open || !host.online -> R.string.inbox_host_offline
-                            host.error != null -> R.string.inbox_host_error
-                            waitingForNeeds -> R.string.needs_waiting
-                            else -> R.string.inbox_host_loading
-                        }
+                    for (host in problems) {
+                        val online = connected && host.online
+                        val message = if (online) R.string.inbox_host_error else R.string.inbox_host_offline
                         Caption(stringResource(message, host.name))
-                        if ((host.error != null || waitingForNeeds) && host.online && connection == ConnectionState.Open) {
+                        if (online) {
                             TextButton(onClick = { onRefresh(host.id) }) { Text(stringResource(R.string.inbox_retry)) }
                         }
                     }
                 }
             }
-            if (rows.isEmpty() && cut.isEmpty() && hosts.isNotEmpty() && missing.isEmpty()) item {
-                if (filter != NeedFilter.All || inbox.snoozed.isEmpty()) InboxClear(filter)
-            }
+            if (clear) item { InboxClear(filter) }
             items(rows, key = { it.id }) { row ->
                 InboxRow(
-                    byHost[row.threadKey.host], connected, onOpen, row, row.threadKey.host !in unavailable,
+                    byHost[row.threadKey.host], connected, onOpen, row,
                     onReview = { select(row.id) },
                     onPeek = { peek = row },
                 )
             }
-            if (filter == NeedFilter.All && inbox.snoozed.isNotEmpty()) {
+            if (hasSnoozed) {
                 item(key = "snoozed") {
                     TextButton(onClick = { showSnoozed = !showSnoozed }, modifier = Modifier.testTag("needs-snoozed")) {
                         Text(if (showSnoozed) stringResource(R.string.needs_hide_snoozed) else pluralStringResource(R.plurals.needs_snoozed, inbox.snoozed.size, inbox.snoozed.size))
@@ -254,7 +256,7 @@ internal fun QuestionsContent(
                         val until = row.item?.let { snoozed.untilMillis(row.threadKey.host, row.threadKey.thread, it.id, snoozeNowMillis) }
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             InboxRow(
-                                byHost[row.threadKey.host], connected, onOpen, row, row.threadKey.host !in unavailable,
+                                byHost[row.threadKey.host], connected, onOpen, row,
                                 onReview = { onUnsnooze?.invoke(row); select(row.id) },
                                 onPeek = { peek = row },
                             )
@@ -441,27 +443,35 @@ fun SettingsScreen(model: AppModel, onDone: () -> Unit) {
     val overviewScroll = rememberScrollState()
     val detailScroll = key(page.scrollKey) { rememberScrollState() }
     var showLicenses by rememberSaveable { mutableStateOf(false) }
-    if (showLicenses) {
-        BackHandler { showLicenses = false }
-        ThirdPartyLicensesScreen(onBack = { showLicenses = false })
-        return
+    val screen = when {
+        showLicenses -> Screen.Licenses
+        model.showAddComputer -> Screen.Pairing
+        else -> page.usageScreen
     }
-    if (model.showAddComputer) {
-        BackHandler { model.closeAddComputer() }
-        AddComputerScreen(model, onBack = model::closeAddComputer)
-        return
-    }
-    val parent = if (page == model.settingsEntry) null else page.parent
-    SettingsScaffold(page, onBack = { if (parent == null) onDone() else page = parent }) { modifier ->
-        SettingsForm(
-            model,
-            modifier,
-            if (page == SettingsPage.Overview) overviewScroll else detailScroll,
-            page = page,
-            onOpen = { page = it },
-            onAddComputer = model::openAddComputer,
-            onLicenses = { showLicenses = true },
-        )
+    screen?.let { ReportScreen(model, it) }
+    SettingsNavigation(page, childOpen = showLicenses || model.showAddComputer) {
+        if (showLicenses) {
+            BackHandler { showLicenses = false }
+            ThirdPartyLicensesScreen(onBack = { showLicenses = false })
+            return@SettingsNavigation
+        }
+        if (model.showAddComputer) {
+            BackHandler { model.closeAddComputer() }
+            AddComputerScreen(model, onBack = model::closeAddComputer)
+            return@SettingsNavigation
+        }
+        val parent = if (page == model.settingsEntry) null else page.parent
+        SettingsScaffold(page, onBack = { if (parent == null) onDone() else page = parent }) { modifier ->
+            SettingsForm(
+                model,
+                modifier,
+                if (page == SettingsPage.Overview) overviewScroll else detailScroll,
+                page = page,
+                onOpen = { page = it },
+                onAddComputer = model::openAddComputer,
+                onLicenses = { showLicenses = true },
+            )
+        }
     }
 }
 

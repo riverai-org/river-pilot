@@ -844,6 +844,10 @@ export interface Item {
     name: string;
     arguments: unknown;
     output?: string;
+    /** Byte length of omitted output on a lean transcript page; fetched lazily on expand. */
+    outputBytes?: number;
+    /** Resolved PR URL preserved on lean PR tool headers when arguments omitted `url`. */
+    prUrl?: string;
     /** How a shell command ended; missing when unknown, as from an earlier host. */
     exitCode?: number;
   };
@@ -1373,6 +1377,12 @@ export interface Offer {
   tagline?: string;
   /** Its picture's display type, a line each: the first large. Unset, the title. */
   headline?: string[];
+  /**
+   * Its picture as several launch cards fanned together, each with its own display type and,
+   * where it gives one, ground. Unset, the one card `headline` and `ground` draw. A card that
+   * names a `model` shows only while the service's answer offers that model.
+   */
+  cards?: { model?: string; headline: string[]; ground?: string[] }[];
   /** The models an account gets there; `free` marks those the offer gives at no cost. */
   models?: { name: string; free?: boolean }[];
   /** Display names for IDs in the service's answer. Feature the first if offered. */

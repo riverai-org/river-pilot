@@ -211,6 +211,9 @@ tasks.test {
     // replies of `turns`, `items` and `body` it writes for its sync client. Named relative to the
     // project and declared as inputs, so a cached result follows the fixtures, not the checkout's
     // path.
+    val usageFixture = rootDir.resolve("../ios/RiverPilotKit/Tests/RiverPilotKitTests/Resources/usage-allowlist.json").normalize()
+    inputs.file(usageFixture).withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("riverPilot.usageFixture", usageFixture.relativeTo(projectDir).path)
     val sharedFixtures = mapOf(
         "riverPilot.fixtures" to "../ios/Fixtures",
         "riverPilot.syncFixtures" to "../../crates/sync/fixtures",

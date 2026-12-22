@@ -34,6 +34,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import java.util.IdentityHashMap
@@ -49,7 +50,30 @@ internal class FindHighlight(val target: FindTarget, val list: LazyListState) {
 }
 
 internal val LocalFindHighlight = compositionLocalOf<FindHighlight?> { null }
-private val amber = Color(0xFFE4A318)
+internal val FindHighlightColor = Color(0xFFE4A318)
+
+internal fun highlightFindMatches(
+    text: String,
+    ranges: List<IntRange>,
+    matchTextColor: Color = Color.Unspecified,
+    matchFontWeight: FontWeight? = null,
+): AnnotatedString {
+    if (ranges.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        append(text)
+        val fill =
+            SpanStyle(
+                background = FindHighlightColor.copy(alpha = 0.52f),
+                color = matchTextColor,
+                fontWeight = matchFontWeight,
+            )
+        for (range in ranges) {
+            if (range.first >= 0 && range.last < text.length) {
+                addStyle(fill, range.first, range.last + 1)
+            }
+        }
+    }
+}
 
 @Composable
 internal fun FoundMessage(highlight: FindHighlight?, content: @Composable () -> Unit) {
@@ -65,7 +89,12 @@ internal fun FoundMessage(highlight: FindHighlight?, content: @Composable () -> 
                         val x =
                             if (layoutDirection == LayoutDirection.Ltr) -8.dp.toPx()
                             else size.width + 8.dp.toPx()
-                        drawLine(amber, Offset(x, 0f), Offset(x, size.height), 3.dp.toPx())
+                        drawLine(
+                            FindHighlightColor,
+                            Offset(x, 0f),
+                            Offset(x, size.height),
+                            3.dp.toPx(),
+                        )
                     }
             }
         Box(modifier) { content() }
@@ -150,7 +179,7 @@ internal fun MarkableText(
         remember(text, ranges) {
             buildAnnotatedString {
                 append(text)
-                val fill = SpanStyle(background = amber.copy(alpha = 0.52f))
+                val fill = SpanStyle(background = FindHighlightColor.copy(alpha = 0.52f))
                 for (range in ranges) if (range.last < text.length)
                     addStyle(fill, range.first, range.last + 1)
             }

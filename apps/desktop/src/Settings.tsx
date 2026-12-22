@@ -72,6 +72,7 @@ import {
   useSettingsSearch,
 } from './settingsSearch';
 import type { SettingTarget } from './settingsIndex';
+import { resetUsage, track } from './usage';
 
 const THREAD_LIST_SIDES = [false, true].map((mirrored) => ({
   value: mirrored,
@@ -300,6 +301,8 @@ export function Settings({
     );
     group?.scrollIntoView?.({ block: 'start' });
   }, [searching, section, initial, revealAsked]);
+  // Usage analytics: the page of Settings shown, and each one moved to.
+  useEffect(() => track({ event: 'view_opened', pane: 'settings', view: section }), [section]);
   useEffect(() => {
     const find = (event: KeyboardEvent) => {
       // As in the app: an unmodified chord types in a text field instead.
@@ -1388,7 +1391,13 @@ export function Settings({
                       ensure: () => invoke('ensure_daemon'),
                       seal: () => invoke('compose_seal'),
                       unseal: () => invoke('compose_unseal'),
-                      beforeReload: closeAllTaggedBrowserTabs,
+                      // A full reset leaves usage analytics nothing to count
+                      // what follows with what came before.
+                      beforeReload: () =>
+                        Promise.all([
+                          closeAllTaggedBrowserTabs(),
+                          scope === 'everything' ? resetUsage() : undefined,
+                        ]),
                     })
                   }
                   go={(target) => reveal(target.page, target.group)}

@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use notify::{RecursiveMode, Watcher};
+use notify::RecursiveMode;
 use serde_json::json;
 
 use river_pilot_harness::{Auto, Credential};
@@ -2822,13 +2822,14 @@ fn reading_the_config_file_never_reloads_it() {
     let settings = crate::config::WatchedSettings::beside(&path);
     let (seen, handled) = mpsc::channel();
     let watching = core.clone();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if let Ok(event) = event {
-            settings.handle(&watching, &event);
-            let _ = seen.send(event.paths);
-        }
-    })
-    .unwrap();
+    let mut watcher =
+        crate::dir_watch::DirWatcher::new(move |event: notify::Result<notify::Event>| {
+            if let Ok(event) = event {
+                settings.handle(&watching, &event);
+                let _ = seen.send(event.paths);
+            }
+        })
+        .unwrap();
     watcher
         .watch(&directory, RecursiveMode::NonRecursive)
         .unwrap();

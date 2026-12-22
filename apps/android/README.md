@@ -13,8 +13,8 @@ Send join a running turn (`steers`) without supporting an explicit queue
 [below](#differences-from-ios).
 
 Tap the computer name at the top left to choose a computer or **All computers**.
-Threads, Docs, Pull Requests, Search and Settings share one saved selection.
-You can also change it in **Threads → More → Computers**. Docs and pull requests
+Threads, Documents, Pull Requests, Search and Settings share one saved selection.
+You can also change it in **Threads → More → Computers**. Documents and pull requests
 follow the owning computer even when another computer supplies a copy.
 Threads follows the selected computer’s warp and family order.
 The Chief of Staff shortcut in the header shows an unread
@@ -44,32 +44,38 @@ Open **Retired** in the sidebar menu to browse retired threads or search by titl
 Threads with only a title appear under **Earlier**. Tap **Restore** to move one
 back to Active when its computer is online and supports placement changes.
 
-Docs lists Plans and Briefs across computers or just the one you select. Each
-card loads its preview when it comes on screen. **Build** requires a supported,
+The Documents tab lists Plans and Briefs across computers or just the one you select.
+Each full-width card loads its preview when it comes on screen. Plan cards show
+progress and up to two steps. Briefs show a summary or excerpt. **Build** requires a supported,
 idle thread with an empty queue. Confirm the plan revision and thread before starting.
 
 Filter briefs by read status or archive them from the card menu. These marks
 stay on the phone. The reader arrows follow the list you opened, even when
-reading a brief removes it from **Unread**. Tap the source thread above the
-title or answer its pending questions below the brief. **Rich** renders text,
+reading a brief removes it from **Unread**. The arrows slide the content, not
+the navigation bar. Tap the source thread below the title or answer its pending
+questions below the brief. **Rich** renders text,
 cards, bars and tables without scripts, navigation or network loads. Switch to
 **Markdown** when both formats are available.
 
 Pull requests groups open PRs by what happens next. Open one to review checks,
-search a failed check’s log or continue on GitHub. When the computer supports
+search a failed check’s log or continue on GitHub. The arrows follow the order
+of the filtered list you opened, even when checks change. Links from elsewhere
+open just that PR. When the computer supports
 merging, choose a method and confirm. A queued merge or one waiting for checks
 is distinct from a completed merge. You can copy the PR link or a check log.
 **Needs you** offers a separate merge confirmation for a ready PR with fresh status.
 
-Search opens on recent results. It matches threads, PRs, results, plans and
-briefs, including document summaries and owning thread titles. Back returns
-to the list or search that opened a thread or document.
+Search opens on recent results. Tap the magnifying glass at the top right to
+search threads, PRs, results, plans and briefs, including document summaries
+and owning thread titles. The field replaces the computer picker without changing
+which computer you search. Tap × to clear the query and show recent results.
+Back from a thread or document returns to its list or search.
 
 Tap **+** to start a thread. Choose the computer, warp, folder, worktree and
 model, or keep the defaults. On older computers without `newThreads`, **+**
 asks you to choose an existing thread instead.
-You can search recent folders from thread history. While connected,
-attach files or choose **Paste image** from the attachment menu.
+You can search recent folders from thread history. While connected, tap **+**
+beside the message box to attach up to four items to a new thread.
 If the computer is away, a queued start waits on this phone for that computer.
 Reopening an unchanged draft and retrying after a lost reply uses the original
 request and thread IDs. Changing the draft or destination starts a new request.
@@ -90,7 +96,8 @@ computers. Stop is available during a running turn on a connected computer.
 - **Read code.** Choose **Wrap** for long lines or **Expand** for a full-screen view.
   Copy keeps the original line breaks.
 - **Find and revisit messages.** Choose **Find in thread** to search the loaded
-  conversation. Choose **Load earlier history** in the thread menu to search
+  conversation. The field fills the header. Tap × to clear the query and return
+  to the thread controls. Choose **Load earlier history** in the thread menu to search
   farther back. Drag the handle at the edge to jump between your turns.
   Select text and choose **Quote in chat** to append the message to your draft
   without sending it. A pending answer stays separate.
@@ -98,8 +105,9 @@ computers. Stop is available during a running turn on a connected computer.
   to preview its arguments or request its output. The list button opens the
   full work details.
 - **Open related work.** Tap the plan progress or pull request above the
-  conversation for details. **Plans & Briefs** in the thread menu opens the
-  document grid for that computer without switching tabs.
+  conversation for details. If the thread has several open pull requests, tap
+  the count and use the arrows to move between them. **Plans & Briefs** in
+  the thread menu opens that computer’s documents without switching tabs.
 - **Dictate a draft.** Tap the microphone, speak, then tap the checkmark. Or
   hold the microphone as you speak and release to finish. Slide toward the text or tap
   **Cancel dictation** to discard it. Check the text before tapping **Send**.
@@ -124,10 +132,11 @@ computers. Stop is available during a running turn on a connected computer.
   the computer next loads. If a
   save is not confirmed, the editor stays open and says so. One left open on
   the desktop reads "Being edited"; Edit then Cancel releases it.
-- **Attach files.** The **+** beside the message box opens the system's file
-  picker, on a computer that advertises `attachments`. Each file, up to 8 MB,
-  goes to the computer when it is picked, so attaching needs a connected
-  computer. Files go one at a time, each confirmed before the next, and a file
+- **Attach files.** Tap **+** beside the message box and choose **Photos**
+  for pictures and videos or **Files** for the system file picker. **Paste image**
+  appears when the clipboard offers an image. Each file, up to 8 MiB, goes to
+  the computer when you pick it. The computer must be connected and support
+  attachments. Files go one at a time, each confirmed before the next, and a file
   picked while the computer is still reloading waits for it, up to 30 seconds.
   A file waits for the computer's answer as long as the connection lives; if
   the connection drops, the file fails with it and the next goes on the new
@@ -371,6 +380,13 @@ To build a signed APK without the workflow, set `RIVER_PILOT_ANDROID_KEYSTORE_PA
 the keystore's absolute path and the other three variables to the values above,
 then run `scripts/android-release.sh <version code>`.
 
+### Optional usage reporting
+
+Signed, versioned releases use the same `RIVER_PILOT_MIXPANEL_TOKEN` as iOS
+and desktop. Like iOS, a configured release reports [usage](../../docs/privacy.md#mobile-usage-events)
+automatically, with no prompt or switch. Debug, Lab, unsigned and unconfigured
+builds do not report. See [release settings](../../docs/releasing.md#build-time-settings).
+
 ## Android UI Lab
 
 Preview real screens with synthetic data and no pairing. Select **lab** for `:app`
@@ -565,16 +581,16 @@ certificate are refused.
   the failures of the background attempts do not lengthen it.
 - **A thread says whether it is current.** The thread title shows connection
   progress underneath it as soon as the phone starts connecting or reconnecting.
-  The offline button still waits 8 seconds, as on iOS. A line above the composer
-  shows when the phone is waiting for a computer or checking for new messages.
-  After a check it reads "Up to date" for 2 seconds, then disappears.
+  In an open conversation, a thin line above the messages shows sync activity
+  without moving the text. It briefly turns green on success. Home and the other
+  tabs show activity around the computer icon instead. The connection dot still
+  waits 8 seconds before showing an outage. Tap the offline notice for help.
 - **Pull up to refresh.** Dragging up past the newest message reloads the
   thread's desktop and checks the connection, once per drag. A check already
   running is left to finish.
 - **Why River Pilot is unreachable.** The message names the step that failed: the
   name did not resolve, there is no route, or River Pilot did not answer in time.
-  **Storage & diagnostics → Connection details** shows when it failed. The thread
-  shows whether messages are reconnecting, loading, or up to date.
+  **Storage & diagnostics → Connection details** shows when it failed.
 - **Pairing codes are scanned in the app.** Android's camera apps do not open
   `river-pilot://` links reliably, so the app scans the code itself with ZXing
   (Apache-2.0), which asks for the camera only then. iOS uses the Camera app.

@@ -1,4 +1,11 @@
-import { useContext, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useContext,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import { isContextMenuOnSpanningLinkSelection } from './contextMenuGuard';
 import { FileThread, OpenBrief, OpenThread, ThreadDirectory } from './hooks';
 import { copyLinkReference, shouldIgnoreLinkClick } from './linkActions';
@@ -6,6 +13,7 @@ import { LinkContextMenu } from './LinkContextMenu';
 import { planLabel } from './PlanList';
 import { isPlanIndexUnavailable, usePlanReference } from './planStore';
 import { report } from './report';
+import { peerThreadsStore, useRows } from './rows';
 
 export { planReference, remarkPlanIds } from './planIds';
 
@@ -27,6 +35,22 @@ export function PlanReference({
   children: ReactNode;
 }) {
   const plan = usePlanReference(reference);
+  const planThreadId = plan?.threadId;
+  const liveLocalOwner = useRows((rows) =>
+    planThreadId ? rows.threads.get(planThreadId) : undefined,
+  );
+  const getPeerOwner = useCallback(
+    () =>
+      planThreadId && !liveLocalOwner
+        ? peerThreadsStore.get().find((entry) => entry.id === planThreadId)
+        : undefined,
+    [planThreadId, liveLocalOwner],
+  );
+  const livePeerOwner = useSyncExternalStore(
+    peerThreadsStore.subscribe,
+    getPeerOwner,
+    getPeerOwner,
+  );
   const openThread = useContext(OpenThread);
   const openBrief = useContext(OpenBrief);
   const directory = useContext(ThreadDirectory);
@@ -57,7 +81,8 @@ export function PlanReference({
     }
     return children;
   }
-  const owner = directory.find((thread) => thread.id === plan.threadId);
+  const owner =
+    liveLocalOwner ?? livePeerOwner ?? directory.find((thread) => thread.id === plan.threadId);
   const kind: 'plan' | 'brief' = plan.kind === 'brief' ? 'brief' : 'plan';
   const copyValue = `[${plan.title}](${kind}:${plan.id})`;
   const disabled = plan.kind === 'brief' ? !openBrief && !openThread : !openThread;

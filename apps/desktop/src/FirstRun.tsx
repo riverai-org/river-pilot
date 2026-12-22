@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, type ReactNode } from 're
 import { HowItWorks } from './HowItWorks';
 import { ThemePicker } from './ThemePicker';
 import { WorkingFolder } from './WorkingFolder';
+import { SETUP_STEPS, track } from './usage';
 import riverPilotIcon from '../icon.png';
 
 const steps = ['Folder', 'Appearance', 'Connect', 'First thread'] as const;
@@ -54,6 +55,10 @@ export function SetupFrame({
   children: ReactNode;
 }) {
   const offer = useContext(SetupBack);
+  // Each step is reported once as it comes on screen, by its place in the trail.
+  useEffect(() => {
+    track({ event: 'setup_step_shown', step: SETUP_STEPS[steps.indexOf(step)] });
+  }, [step]);
   // The window is told when there starts or stops being a way back, and calls the latest one.
   const way = useRef(back);
   useEffect(() => {

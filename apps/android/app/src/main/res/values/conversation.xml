@@ -21,6 +21,8 @@
     <string name="conversation_loading_messages">Loading messages…</string>
     <string name="conversation_open_work">Open work details</string>
     <string name="conversation_open_pr">Open pull request</string>
+    <string name="conversation_open_prs">Open pull requests</string>
+    <string name="conversation_pr_count">%1$d PRs</string>
     <string name="conversation_refresh_messages">Refresh messages</string>
     <string name="conversation_hide_times">Hide timestamps</string>
     <string name="conversation_show_times">Show timestamps</string>
@@ -31,7 +33,6 @@
     <string name="conversation_load_earlier">Load earlier</string>
     <string name="conversation_pr_title">Pull request</string>
     <string name="conversation_force_stop">Force stop…</string>
-    <string name="conversation_sync_current">Up to date</string>
     <string name="conversation_deleting">Deleting…</string>
     <string name="conversation_finished">Finished</string>
     <string name="dictation_mic">Dictate a message. Audio stays on this device.</string>
@@ -83,6 +84,11 @@
     <string name="conversation_model_default">Model</string>
     <string name="conversation_choose_model">Choose model</string>
     <string name="conversation_attach_files">Attach files</string>
+    <string name="attach_photos">Photos</string>
+    <string name="attach_files">Files</string>
+    <string name="attach_picker_unavailable">Couldn’t open the picker. Try another source.</string>
+    <string name="attach_destination_changed">The destination changed. Choose the files again.</string>
+    <string name="attach_pick_limit">Too many files. Select up to %1$d.</string>
     <string name="conversation_can_resume">Resume picks up from the saved conversation. A message does too.</string>
     <string name="conversation_resume">Resume</string>
     <string name="conversation_resuming">Resuming…</string>

@@ -10,10 +10,12 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.view.View
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -25,6 +27,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -40,6 +43,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import java.io.File
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -574,6 +578,34 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("approve").assertIsEnabled()
     }
 
+    private fun inboxSpinner() = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+
+    @Test
+    fun pullingTheInboxKeepsCardsStillUntilTheNeedsReply() {
+        connect()
+        openInbox()
+        settled { host.id in model.store.needsCurrent.value }
+        val card = compose.onNodeWithTag("inbox-ap1")
+        val top = card.assertIsDisplayed().getBoundsInRoot().top
+        host.holdNeeds = true
+        compose.onNodeWithTag("needs-list").performTouchInput { swipeDown() }
+        settled { host.heldNeeds.isNotEmpty() }
+        inboxSpinner().assertIsDisplayed()
+        compose.onNodeWithTag("inbox-unavailable").assertDoesNotExist()
+        compose.onAllNodesWithTag("needs-offline").assertCountEquals(0)
+        assertEquals(top, card.assertIsDisplayed().getBoundsInRoot().top)
+
+        host.failHeldNeeds()
+        waitFor("inbox-unavailable")
+        inboxSpinner().assertDoesNotExist()
+        host.holdNeeds = false
+        compose.onNodeWithText(RuntimeEnvironment.getApplication().getString(R.string.inbox_retry)).performClick()
+        settled { host.id in model.store.needsCurrent.value }
+        inboxSpinner().assertDoesNotExist()
+        compose.onNodeWithTag("inbox-unavailable").assertDoesNotExist()
+        card.assertIsDisplayed()
+    }
+
     @Test
     fun theInboxConfirmsEmptyOnlyAfterEveryKnownHostHasRefreshed() {
         connect()
@@ -581,7 +613,8 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         host.publishMacs(includeSecond = true)
         openInbox()
         settled { model.store.hosts.value.any { it.id != host.id && it.syncing } }
-        compose.onNodeWithTag("inbox-unavailable").assertIsDisplayed()
+        inboxSpinner().assertIsDisplayed()
+        compose.onNodeWithTag("inbox-unavailable").assertDoesNotExist()
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("inbox-ap1"))
         compose.onNodeWithTag("inbox-ap1").assertIsDisplayed()
         host.resolveRequest("ap1")
@@ -620,7 +653,8 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         host.holdNeeds = true
         host.publishNeeds(emptyList())
         settled { host.heldNeeds.isNotEmpty() }
-        compose.onNodeWithTag("inbox-unavailable").assertIsDisplayed()
+        inboxSpinner().assertIsDisplayed()
+        compose.onNodeWithTag("inbox-unavailable").assertDoesNotExist()
         empty.assertDoesNotExist()
 
         host.failHeldNeeds()
@@ -715,7 +749,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         assertEquals(root.center.x, (dock.left + button.right) / 2, 1f)
         assertEquals(button.width, button.height, 1f)
         compose.onNodeWithText("New message").assertDoesNotExist()
-        for (name in listOf("Threads", "Docs", "Pull requests", "Search")) {
+        for (name in listOf("Threads", "Documents", "Pull requests", "Search")) {
             val tab =
                 compose.onNode(
                     hasContentDescription(name) and

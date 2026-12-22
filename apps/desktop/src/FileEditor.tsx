@@ -66,6 +66,7 @@ import { copyShownRichText } from './contentActions';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { KeyConfig, pressed } from './keys';
+import { ranVia, trackCommand } from './usage';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 
 window.addEventListener('beforeunload', (event) => {
@@ -535,7 +536,7 @@ export default function FileEditor({
         if (pressed(keys, 'save', event.nativeEvent)) {
           event.preventDefault();
           event.stopPropagation();
-          save();
+          if (save()) trackCommand('save', ranVia(event.nativeEvent));
         }
       }}
     >

@@ -5765,3 +5765,454 @@ async fn details_rpc_reads_without_waiting_for_store_write_lock() -> Result<()> 
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[test]
+fn read_thread_state_batches_queries_independently_of_child_count_and_skips_unrelated_threads()
+-> Result<()> {
+    use crate::delegation::{Caller, PeerKind};
+    use crate::model::Delegation;
+    use crate::records::{ReadThread, ThreadView};
+
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let captain = create(&mut store, data.path())?;
+    let other_peer = create(&mut store, data.path())?;
+    let warp = store.create_warp("batch-test")?.id;
+    store.assign_warp(&captain, Some(&warp))?;
+
+    // Verify every batched query uses its index (zero full-table SCANs).
+    let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<String> {
+        let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let lines: Vec<String> = stmt
+            .query_map(params, |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(lines.join("\n"))
+    };
+    let ids_param = serde_json::to_string(&[&captain])?;
+    assert!(
+        explain(crate::records::DIRECT_CHILDREN_SQL, &[&captain])?
+            .contains("USING INDEX threads_parent")
+    );
+    assert!(
+        explain(crate::records::BATCH_PENDING_QUESTIONS_SQL, &[&ids_param])?
+            .contains("USING INDEX items_pending_questions")
+    );
+    assert!(
+        explain(crate::records::BATCH_ACTIVE_REQUESTS_SQL, &[&ids_param])?
+            .contains("USING INDEX requests_pending_by_thread")
+    );
+    assert!(
+        explain(
+            crate::records::BATCH_UNCONSUMED_PEER_INBOX_SQL,
+            &[&ids_param]
+        )?
+        .contains("USING INDEX peer_inbox_pending")
+    );
+    assert!(
+        explain(crate::records::BATCH_QUEUED_MESSAGES_SQL, &[&ids_param])?
+            .contains("USING INDEX queued_messages_thread")
+    );
+    assert!(
+        explain(crate::records::BATCH_UNRESOLVED_CHILDREN_SQL, &[&ids_param])?
+            .contains("USING INDEX threads_parent")
+    );
+    assert!(
+        explain(crate::records::BATCH_UNRESOLVED_OUTGOING_SQL, &[&ids_param])?
+            .contains("USING INDEX requests_outstanding_peers")
+    );
+
+    // Helper to count SQL `SELECT` statements prepared during a closure.
+    fn count_selects(
+        store: &mut Store,
+        run: impl FnOnce(&Store) -> Result<Value>,
+    ) -> Result<(usize, Value)> {
+        let selects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = selects.clone();
+        store
+            .conn
+            .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                rusqlite::hooks::Authorization::Allow
+            }))?;
+        let res = run(store);
+        store.conn.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        )?;
+        Ok((selects.load(std::sync::atomic::Ordering::Relaxed), res?))
+    }
+
+    // Seed 2 delegated children first, then grow to 40 and assert constant query count.
+    let spawn_child = |store: &mut Store, idx: usize| -> Result<String> {
+        let cid = create(store, data.path())?;
+        store.assign_warp(&cid, Some(&warp))?;
+        store.delegate(&cid, &captain)?;
+        if idx.is_multiple_of(4) {
+            // Pending blocking question.
+            store.ask_question(
+                &cid,
+                json!({"questions": [{"question": format!("Q-{idx}?")}]}),
+            )?;
+        }
+        if idx % 4 == 1 {
+            // Active request + queued message + unconsumed peer inbox event.
+            store.enqueue_request(
+                &cid,
+                format!("work-{idx}"),
+                vec![],
+                vec![],
+                Caller::Thread {
+                    thread: captain.clone(),
+                },
+                None,
+            )?;
+            store.post_peer(
+                &cid,
+                &other_peer,
+                None,
+                PeerKind::Message,
+                &format!("msg-{idx}"),
+            )?;
+        }
+        if idx % 4 == 2 {
+            // Grandchild makes `unresolvedWork = true`.
+            let grand = create(store, data.path())?;
+            store.assign_warp(&grand, Some(&warp))?;
+            store.delegate(&grand, &cid)?;
+        }
+        if idx % 4 == 3 {
+            // Finished grandchild makes `unresolvedWork = false`, unless outgoing request exists.
+            let grand = create(store, data.path())?;
+            store.assign_warp(&grand, Some(&warp))?;
+            store.delegate(&grand, &cid)?;
+            let mut g = store.thread(&grand)?;
+            g.delegation = Some(Delegation::Finished);
+            store.save_thread(&g)?;
+            if idx == 3 {
+                store.enqueue_request(
+                    &other_peer,
+                    "outgoing-from-child-3".into(),
+                    vec![],
+                    vec![],
+                    Caller::Thread {
+                        thread: cid.clone(),
+                    },
+                    None,
+                )?;
+            }
+        }
+        Ok(cid)
+    };
+
+    let mut child_ids = Vec::new();
+    for i in 0..2 {
+        child_ids.push(spawn_child(&mut store, i)?);
+    }
+
+    let read_state = |store: &Store| {
+        store.read_thread(
+            "",
+            ReadThread {
+                id: Some(captain.clone()),
+                view: Some(ThreadView::State),
+                before: None,
+            },
+        )
+    };
+    let batch_only = |store: &Store| {
+        let parent = store.thread(&captain)?;
+        let children = store.direct_children(&captain)?;
+        let mut targets: Vec<&crate::model::Thread> = Vec::with_capacity(1 + children.len());
+        targets.push(&parent);
+        targets.extend(children.iter());
+        Ok(json!(store.thread_states_for(&targets, false, &|_| true)?))
+    };
+
+    let (batch_selects_2, _) = count_selects(&mut store, batch_only)?;
+    let (selects_2, state_2) = count_selects(&mut store, read_state)?;
+    assert_eq!(state_2["children"].as_array().unwrap().len(), 2);
+
+    // Add 38 more children (indices 2..40) with questions, requests, peer inbox,
+    // queued messages, grandchildren, and outgoing requests.
+    for i in 2..40 {
+        child_ids.push(spawn_child(&mut store, i)?);
+    }
+
+    // Insert an undecodable unrelated thread row so any full `store.threads()` scan fails loudly.
+    store.conn.execute(
+        "INSERT INTO threads(id, body) VALUES('undecodable-unrelated', '{}')",
+        [],
+    )?;
+    assert!(
+        store.threads().is_err(),
+        "undecodable row catches accidental store.threads() calls"
+    );
+
+    let (batch_selects_40, _) = count_selects(&mut store, batch_only)?;
+    assert_eq!(
+        batch_selects_40, batch_selects_2,
+        "thread_states_for SQL query count must be strictly constant regardless of child count (2 children: {batch_selects_2}, 40 children: {batch_selects_40})"
+    );
+
+    let (selects_40, state_40) = count_selects(&mut store, read_state)?;
+    // Adding 38 children (9 with pending Needs-you questions) adds at most 1 owner
+    // PK lookup per open Needs-you question in `listed_needs`, zero per child in `view=state`.
+    let added_questions = (2_usize..40).filter(|idx| idx.is_multiple_of(4)).count();
+    assert_eq!(
+        selects_40,
+        selects_2 + added_questions,
+        "read_thread(view=state) must not scale with child count (2 children: {selects_2}, 40 children: {selects_40}, added open questions: {added_questions})"
+    );
+
+    let children = state_40["children"].as_array().unwrap();
+    assert_eq!(children.len(), 40);
+    assert_eq!(state_40["unresolvedWork"], true);
+
+    // Verify per-child state parity across all 40 children.
+    let by_id: std::collections::HashMap<&str, &Value> = children
+        .iter()
+        .map(|c| (c["threadId"].as_str().unwrap(), c))
+        .collect();
+    for (idx, cid) in child_ids.iter().enumerate() {
+        let entry = by_id[cid.as_str()];
+        assert_eq!(
+            entry["blockedOnQuestion"],
+            idx.is_multiple_of(4),
+            "child {idx}"
+        );
+        assert_eq!(
+            entry["pendingQuestion"].is_object(),
+            idx.is_multiple_of(4),
+            "child {idx}"
+        );
+        assert_eq!(
+            entry["queued"].as_array().unwrap().len(),
+            usize::from(idx % 4 == 1),
+            "child {idx}"
+        );
+        assert_eq!(
+            entry["peerInbox"].as_array().unwrap().len(),
+            usize::from(idx % 4 == 1),
+            "child {idx}"
+        );
+        assert_eq!(
+            entry["requests"].as_array().unwrap().len(),
+            usize::from(idx % 4 == 1),
+            "child {idx}"
+        );
+        let expected_unresolved = idx % 4 == 2 || idx == 3;
+        assert_eq!(
+            entry["unresolvedWork"], expected_unresolved,
+            "child {idx} unresolvedWork mismatch"
+        );
+    }
+    // Verify agent-scoped `read_thread` also succeeds without touching unrelated threads.
+    let scoped_state = store.read_thread(
+        &captain,
+        ReadThread {
+            id: None,
+            view: Some(ThreadView::State),
+            before: None,
+        },
+    )?;
+    assert_eq!(scoped_state["children"].as_array().unwrap().len(), 40);
+    assert_eq!(scoped_state["children"], state_40["children"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_inbox_outstanding_uses_indexed_fast_path_and_tracks_orphans_across_upgrade_and_restore()
+-> Result<()> {
+    use crate::delegation::PeerKind;
+
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let id = create(&mut store, data.path())?;
+    let sender = create(&mut store, data.path())?;
+
+    // Check EXPLAIN QUERY PLAN for both indexed paths.
+    let explain = |conn: &rusqlite::Connection,
+                   sql: &str,
+                   params: &[&dyn rusqlite::ToSql]|
+     -> Result<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let lines: Vec<String> = stmt
+            .query_map(params, |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(lines.join("\n"))
+    };
+    let fast_plan = explain(&store.conn, crate::records::PEER_INBOX_UNCONSUMED, &[&id])?;
+    assert!(
+        fast_plan.contains("USING INDEX peer_inbox_pending (recipient=? AND consumed=?)"),
+        "expected peer_inbox_pending seek, got: {fast_plan}"
+    );
+    let bounded_plan = explain(
+        &store.conn,
+        crate::records::PEER_INBOX_OUTSTANDING_BOUNDED,
+        &[&id, &5_i64],
+    )?;
+    assert!(
+        bounded_plan
+            .contains("USING INDEX peer_inbox_pending (recipient=? AND consumed=? AND seq<?)")
+            || bounded_plan
+                .contains("USING INDEX peer_inbox_pending (recipient=? AND consumed=? AND seq<=?)"),
+        "expected bounded seq seek on peer_inbox_pending, got: {bounded_plan}"
+    );
+
+    // Fresh store: 200 modern consumed events keep orphan bound at Some(0) and
+    // `read_thread(view=records)` scans zero consumed rows.
+    for i in 0..200 {
+        store.post_peer(
+            &id,
+            &sender,
+            None,
+            PeerKind::Message,
+            &format!("modern-{i}"),
+        )?;
+    }
+    let mut consumed_total = 0;
+    loop {
+        let taken = store.take_peers(&id, None)?.0.len();
+        if taken == 0 {
+            break;
+        }
+        consumed_total += taken;
+    }
+    assert_eq!(consumed_total, 200);
+    assert_eq!(store.peer_inbox_orphan_bound()?, Some(0));
+
+    let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = steps.clone();
+    store.conn.progress_handler(
+        50,
+        Some(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        }),
+    )?;
+    let records = store.read_thread(&id, serde_json::from_value(json!({}))?)?;
+    store.conn.progress_handler(0, None::<fn() -> bool>)?;
+    assert_eq!(records["peerInbox"], json!([]));
+    assert!(
+        steps.load(std::sync::atomic::Ordering::Relaxed) < 50,
+        "fast path must not scan 200 consumed rows (got {} progress ticks)",
+        steps.load(std::sync::atomic::Ordering::Relaxed)
+    );
+
+    // Restoring a modern archive preserves `Some(0)`.
+    store.archive_thread(&id)?;
+    let archive_dir = store.archive_dir(&id);
+    let restored_dir = tempfile::tempdir()?;
+    let mut restored = Store::open(restored_dir.path())?;
+    restored.restore_archive(&archive_dir)?;
+    assert_eq!(restored.peer_inbox_orphan_bound()?, Some(0));
+
+    // Deleting an item belonging to a soft-deleted thread (as `purge` does) must
+    // NOT raise the orphan bound.
+    let doomed = create(&mut store, data.path())?;
+    let doomed_ev = store.post_peer(&doomed, &sender, None, PeerKind::Message, "doomed")?;
+    store.take_peers(&doomed, None)?;
+    store.delete_thread(&doomed)?;
+    store.conn.execute(
+        "DELETE FROM items WHERE thread_id=?1 AND id=?2",
+        rusqlite::params![&doomed, &doomed_ev.id],
+    )?;
+    assert_eq!(store.peer_inbox_orphan_bound()?, Some(0));
+
+    // Simulate an upgraded store with pre-existing `peer_inbox` rows (no maintenance marker):
+    // reopening leaves `peer_inbox_orphan_bound() == None`, fallback still works, and
+    // `verify_peer_inbox_orphans_if_needed` transitions it to `Some(max_orphan_seq)`.
+    store.conn.execute(
+        "INSERT INTO peer_inbox(recipient, body, consumed) VALUES(?1, json_object('id','legacy-orphan','kind','message','from',?2,'text','legacy','at','2026-01-01T00:00:00Z'), 1)",
+        rusqlite::params![&id, &sender],
+    )?;
+    let orphan_seq: i64 = store.conn.last_insert_rowid();
+    // Add 50 more modern consumed rows AFTER the legacy orphan.
+    for i in 0..50 {
+        store.post_peer(&id, &sender, None, PeerKind::Message, &format!("after-{i}"))?;
+    }
+    while !store.take_peers(&id, None)?.0.is_empty() {}
+    store.conn.execute(
+        "DELETE FROM maintenance WHERE task=?1",
+        [crate::records::PEER_INBOX_ORPHANS_TASK],
+    )?;
+    drop(store);
+
+    let core = crate::projector_tests::core(data.path())?;
+    assert_eq!(core.state.reader.lock().peer_inbox_orphan_bound()?, None);
+
+    // Calling `read_thread` via workflow ("details" with agentRead=true) triggers the
+    // one-time chunked verification and returns the exact legacy orphan row.
+    let via_workflow = crate::workflow::execute(
+        &core,
+        &id,
+        "details",
+        json!({"id": id, "view": "records", "agentRead": true}),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        core.state.reader.lock().peer_inbox_orphan_bound()?,
+        Some(orphan_seq)
+    );
+    let inbox_ids: Vec<&str> = via_workflow["peerInbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event"]["id"].as_str())
+        .collect();
+    assert_eq!(inbox_ids, vec!["legacy-orphan"]);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[test]
+fn pr_context_projects_only_urls_using_indexes_and_ignores_non_string_urls() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let owner = create(&mut store, data.path())?;
+    let child = create(&mut store, data.path())?;
+    let warp = store.create_warp("pr-ctx")?.id;
+    store.assign_warp(&owner, Some(&warp))?;
+    store.assign_warp(&child, Some(&warp))?;
+    store.delegate(&child, &owner)?;
+
+    store.save_pr(
+        &owner,
+        json!({
+            "id": "https://github.com/acme/repo/pull/10",
+            "url": "https://github.com/acme/repo/pull/10",
+            "number": 10,
+            "state": "MERGED",
+            "checkDetails": [{"name": "huge", "summary": "x".repeat(4096)}],
+        }),
+    )?;
+    store.save_pr(
+        &child,
+        json!({
+            "id": "https://github.com/acme/repo/pull/11",
+            "url": "https://github.com/acme/repo/pull/11",
+            "number": 11,
+            "state": "OPEN",
+        }),
+    )?;
+    // Malformed row with non-string `$.url` must be skipped cleanly, not error.
+    store.conn.execute(
+        "INSERT INTO prs(id, thread_id, body) VALUES('bad-pr', ?1, '{\"url\":123}')",
+        [&owner],
+    )?;
+
+    assert_eq!(
+        store.pr_context(&owner)?,
+        crate::pr_report::PrContext::Known(vec![
+            "https://github.com/acme/repo/pull/11".into(),
+            "https://github.com/acme/repo/pull/10".into(),
+        ])
+    );
+    assert_eq!(
+        store.pr_context(&child)?,
+        crate::pr_report::PrContext::Known(vec!["https://github.com/acme/repo/pull/11".into(),])
+    );
+    Ok(())
+}

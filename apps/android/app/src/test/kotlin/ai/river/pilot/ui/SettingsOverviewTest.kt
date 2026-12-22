@@ -1,10 +1,13 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.AppTab
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.IrohPath
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadStore
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageEvent.Screen
 import android.app.Application
 import android.text.format.Formatter
 import androidx.compose.ui.test.assertIsDisplayed
@@ -23,12 +26,54 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
 class SettingsOverviewTest : RiverPilotJourneyBase() {
     private val app
         get() = RuntimeEnvironment.getApplication() as Application
+
+    @Test
+    fun usageFollowsVisibleDestinationsRatherThanRecompositionOrHiddenTabs() {
+        connect(captureUsage = true)
+        compose.runOnIdle { model.select(AppTab.Docs) }
+        compose.runOnIdle { model.select(AppTab.Docs) }
+        compose.runOnIdle { model.showSettings = true }
+        compose.onNodeWithTag("settings-appearance").performClick()
+        backOnTheSheet()
+        backOnTheSheet()
+        compose.waitForIdle()
+        val screens = usageEvents.filterIsInstance<UsageEvent.ViewOpened>()
+        assertEquals(
+            listOf(
+                Screen.Threads,
+                Screen.Docs,
+                Screen.Settings,
+                Screen.Appearance,
+                Screen.Settings,
+                Screen.Docs,
+            ),
+            screens.map { it.screen },
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "w900dp-h891dp")
+    fun splitNavigationDoesNotRecountTheStationaryList() {
+        connect(captureUsage = true)
+        open(host.runningThread)
+        compose.runOnIdle { model.back() }
+        compose.waitForIdle()
+        assertEquals(
+            listOf(
+                UsageEvent.AppOpened,
+                UsageEvent.ViewOpened(Screen.Threads),
+                UsageEvent.ViewOpened(Screen.Thread),
+            ),
+            usageEvents,
+        )
+    }
 
     @Test
     fun groupedOverviewOpensComputerRoutesAndKeepsRecoveryOffTheMainPage() {
@@ -100,6 +145,40 @@ class SettingsOverviewTest : RiverPilotJourneyBase() {
         summary.assertTextContains(connected)
         sync.assertDoesNotExist()
         assertTrue(model.isUnifiedSidebar)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun settingsPushSlidesTheNewPageInAndBackRevealsItsParentInPlace() {
+        connect()
+        compose.onNodeWithTag("settings").performClick()
+        val storage = compose.onNodeWithTag("settings-storage").performScrollTo()
+        val back = compose.onNodeWithTag("settings-back")
+        fun left() = back.fetchSemanticsNode().boundsInRoot.left
+        val resting = left()
+        compose.mainClock.autoAdvance = false
+        try {
+            for (row in listOf(storage, compose.onNodeWithTag("connection-details"))) {
+                row.performClick()
+                compose.mainClock.advanceTimeBy(96)
+                row.assertDoesNotExist()
+                assertTrue(
+                    "The incoming Settings page should still be sliding in",
+                    left() > resting,
+                )
+                compose.mainClock.advanceTimeBy(300)
+                assertEquals(resting, left(), 0.01f)
+            }
+            for (row in listOf(compose.onNodeWithTag("connection-details"), storage)) {
+                back.performClick()
+                compose.mainClock.advanceTimeBy(96)
+                row.assertIsDisplayed()
+                assertEquals(resting, left(), 0.01f)
+                compose.mainClock.advanceTimeBy(300)
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
     }
 
     @Test

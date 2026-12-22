@@ -3,6 +3,7 @@ import {
   DEFAULT_BUDGET,
   applyTranscriptEvent,
   createTranscriptCache,
+  rereadStale,
   itemSize,
   mergeItems,
   shouldStartupPrefetch,
@@ -2493,5 +2494,54 @@ describe('startup metadata', () => {
     await Promise.resolve();
     expect(cache3.get('fork3').items.some((entry) => entry.text === 'revoked-latest')).toBe(false);
     stop3();
+  });
+
+  const parentPages = (threadId: string, before?: number) =>
+    before
+      ? page(
+          [item(1, { originThreadId: 'parent' }), item(2, { originThreadId: 'parent' })],
+          null,
+          threadId,
+        )
+      : page(
+          Array.from({ length: 100 }, (_, index) => item(index + 101)),
+          101,
+          threadId,
+        );
+  const fork = { id: 'fork', forkedFrom: { threadId: 'parent', eventSeq: 1 } };
+
+  it.each([
+    ['only refreshes a fork', { inherited: [] }, 1],
+    ['names a fork whose inherited history changed', { inherited: ['fork'] }, 101],
+    ['comes from a daemon that does not say why', {}, 101],
+  ])(
+    'a stale notice that %s keeps every page of another thread, and inherited ones only if nothing changed there',
+    async (_name, notice, oldest) => {
+      const cache = createTranscriptCache(vi.fn(async (id, before) => parentPages(id, before)));
+      const first = (id: string) => cache.get(id).items[0].seq;
+      const stops = ['own', 'fork'].map((id) => cache.subscribe(id, vi.fn()));
+      for (const id of ['own', 'fork']) {
+        await cache.ensure(id);
+        await cache.earlier(id);
+        expect(first(id)).toBe(1);
+      }
+      rereadStale(cache, [{ id: 'own' }, fork], { threads: ['own', 'fork'], ...notice });
+      expect(first('fork')).toBe(oldest);
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(first('fork')).toBe(oldest);
+      expect(cache.get('fork').before).toBe(oldest === 1 ? null : 101);
+      expect(first('own')).toBe(1);
+      expect(cache.get('own').before).toBeNull();
+      stops.forEach((stop) => stop());
+    },
+  );
+
+  it('a warm fork nobody shows drops changed inherited history before it is opened again', async () => {
+    const cache = createTranscriptCache(vi.fn(async (id, before) => parentPages(id, before)));
+    await cache.ensure('fork');
+    await cache.earlier('fork');
+    rereadStale(cache, [fork], { threads: ['fork'], inherited: ['fork'] });
+    expect(cache.get('fork').loaded).toBe(true);
+    expect(cache.get('fork').items.some((entry) => entry.originThreadId)).toBe(false);
   });
 });

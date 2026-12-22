@@ -3,9 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.R
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.PlanSummary
-import ai.river.pilot.kit.PullRequestBadge
 import ai.river.pilot.kit.badges
-import ai.river.pilot.kit.stage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,11 +54,12 @@ internal fun activePlan(thread: String, plans: List<PlanSummary>): PlanSummary? 
 @Composable
 internal fun ThreadChips(
     plan: PlanSummary?,
-    pr: DashboardPR?,
+    prs: List<DashboardPR>,
     openPlan: (String) -> Unit,
     openPr: (() -> Unit)?,
+    live: Boolean,
 ) {
-    if (plan == null && pr == null) return
+    if (plan == null && prs.isEmpty()) return
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -116,36 +115,42 @@ internal fun ThreadChips(
                 }
             }
         }
-        if (pr != null) ThreadPullRequestStrip(pr, openPr)
+        ThreadPullRequestStrip(prs, live, openPr)
     }
 }
 
 @Composable
-internal fun ThreadPullRequestStrip(pr: DashboardPR, open: (() -> Unit)?) {
-    val number = pr.number?.let { stringResource(R.string.conversation_pr_number, it) }
-    val pullRequest = stringResource(R.string.conversation_pr_title)
-    val badges = pr.badges
+internal fun ThreadPullRequestStrip(prs: List<DashboardPR>, live: Boolean, open: (() -> Unit)?) {
+    val badge = threadPRBadge(prs, live) ?: return
+    val single = prs.singleOrNull()
+    val label =
+        when {
+            single == null -> stringResource(R.string.conversation_pr_count, prs.size)
+            single.number != null ->
+                stringResource(R.string.conversation_pr_number, single.number!!)
+            else -> stringResource(R.string.conversation_pr_title)
+        }
     val description =
-        (listOfNotNull(
-                listOfNotNull(pullRequest, number).joinToString(" "),
-                pr.title.takeIf { it.isNotBlank() },
-            ) + badges.map { it.label })
-            .joinToString(", ")
+        if (single == null) "$label, ${badge.description}"
+        else {
+            val status =
+                (listOfNotNull(label, single.title.takeIf { it.isNotBlank() }) +
+                        single.badges.map { it.label })
+                    .joinToString(", ")
+            if (badge.stale) stringResource(R.string.thread_pr_stale, status) else status
+        }
     val action =
         if (open == null) Modifier
         else
             Modifier.clickable(
                 role = Role.Button,
-                onClickLabel = stringResource(R.string.conversation_open_pr),
+                onClickLabel =
+                    stringResource(
+                        if (single == null) R.string.conversation_open_prs
+                        else R.string.conversation_open_pr
+                    ),
                 onClick = open,
             )
-    val dotColor =
-        when {
-            badges.any { it.tone == PullRequestBadge.Tone.Bad } -> RiverPilotPalette.error
-            badges.any { it.tone == PullRequestBadge.Tone.Running } -> RiverPilotPalette.warning
-            badges.any { it.tone == PullRequestBadge.Tone.Good } -> RiverPilotPalette.success
-            else -> RiverPilotPalette.subtle
-        }
     Box(
         Modifier.clip(CircleShape)
             .then(action)
@@ -167,17 +172,17 @@ internal fun ThreadPullRequestStrip(pr: DashboardPR, open: (() -> Unit)?) {
                 painterResource(R.drawable.ic_pull_request),
                 null,
                 Modifier.size(14.dp),
-                tint = pr.stage.tint,
+                tint = RiverPilotPalette.muted,
             )
             Text(
-                number ?: pullRequest,
+                label,
                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 color = RiverPilotPalette.primaryText,
             )
-            Spacer(Modifier.size(7.dp).background(dotColor, CircleShape).testTag("thread-pr-dot"))
+            Spacer(Modifier.size(7.dp).background(badge.tint, CircleShape).testTag("thread-pr-dot"))
         }
     }
 }

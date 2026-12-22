@@ -1,6 +1,7 @@
 import { choosePalette, palettes } from './colorTheme';
 import { isLocal } from './hosts';
 import { KEY_ACTIONS, label, runAction } from './keys';
+import { trackCommand } from './usage';
 import type { Config, KeyAction, Thread } from './types';
 
 export type CommandGroup =
@@ -152,9 +153,11 @@ export function buildCommands(context: CommandContext): Command[] {
         shortcut: label(context.config, id),
         enabled: entry.enabled?.(context) ?? true,
         // One the window runs as its shortcut is reported by the handler
-        // that runs it (`reportKey`), as started from the palette.
+        // that runs it, as started from the palette; one run here is
+        // reported here.
         run: run
           ? () => {
+              trackCommand(id, 'menu');
               run(context);
             }
           : () => void runAction(id),

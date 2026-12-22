@@ -915,41 +915,64 @@ async fn execute_inner(
                                     };
                                     let (children, outgoing, owned_ids, owned_req_ids) = if is_state
                                     {
-                                        let threads = reader.threads()?;
-                                        let can_read = |tid: &str| {
-                                            merge_caller.is_empty()
-                                                || crate::modules::allow_thread_read(
-                                                    &reader,
-                                                    &merge_caller,
-                                                    tid,
-                                                )
-                                                .is_ok()
+                                        let readable_set = if !merge_caller.is_empty() {
+                                            crate::modules::readable_threads(
+                                                &reader,
+                                                &merge_caller,
+                                            )?
+                                        } else {
+                                            None
                                         };
-                                        let visible: Vec<crate::model::Thread> = threads
-                                            .iter()
-                                            .filter(|thread| can_read(&thread.id))
-                                            .cloned()
-                                            .collect();
-                                        let caller_opt =
-                                            (!merge_caller.is_empty()).then_some(merge_caller.as_str());
-                                        let mut children = Vec::new();
+                                        let can_read_cache = std::cell::RefCell::new(
+                                            std::collections::HashMap::<String, bool>::new(),
+                                        );
+                                        let can_read = |tid: &str| {
+                                            if merge_caller.is_empty() {
+                                                return true;
+                                            }
+                                            if let Some(allowed) = &readable_set {
+                                                return allowed.contains(tid);
+                                            }
+                                            if let Some(&cached) = can_read_cache.borrow().get(tid)
+                                            {
+                                                return cached;
+                                            }
+                                            let ok = crate::modules::allow_thread_read(
+                                                &reader,
+                                                &merge_caller,
+                                                tid,
+                                            )
+                                            .is_ok();
+                                            can_read_cache
+                                                .borrow_mut()
+                                                .insert(tid.to_owned(), ok);
+                                            ok
+                                        };
                                         let mut owned_ids = std::collections::HashSet::new();
-                                        for thread in &threads {
-                                            if reader.owns(thread) {
-                                                owned_ids.insert(thread.id.clone());
-                                                if thread.parent.as_deref()
-                                                    == Some(merge_tid.as_str())
-                                                    && can_read(&thread.id)
-                                                {
-                                                    children.push(reader.thread_state_for(
-                                                        &thread.id,
-                                                        &visible,
-                                                        caller_opt,
-                                                        false,
-                                                    )?);
-                                                }
+                                        {
+                                            let mut stmt = reader.conn.prepare(
+                                                "SELECT id FROM threads INDEXED BY threads_host_id WHERE json_extract(body,'$.host')=?1",
+                                            )?;
+                                            for row in stmt.query_map([&reader.host], |row| {
+                                                row.get::<_, String>(0)
+                                            })? {
+                                                owned_ids.insert(row?);
                                             }
                                         }
+                                        let local_children: Vec<crate::model::Thread> = reader
+                                            .direct_children(&merge_tid)?
+                                            .into_iter()
+                                            .filter(|thread| {
+                                                reader.owns(thread) && can_read(&thread.id)
+                                            })
+                                            .collect();
+                                        let child_refs: Vec<&crate::model::Thread> =
+                                            local_children.iter().collect();
+                                        let children = reader.thread_states_for(
+                                            &child_refs,
+                                            !merge_caller.is_empty(),
+                                            &can_read,
+                                        )?;
                                         // Only select requests whose callee (`r.thread_id`) is
                                         // owned by this host: cached remote request rows are
                                         // non-authoritative and must never resurrect completed
@@ -1310,6 +1333,12 @@ async fn execute_inner(
                     let reconcile_core = core.clone();
                     tokio::task::spawn_blocking(move || {
                         crate::needs_human::reconcile(&reconcile_core)?;
+                        if matches!(
+                            request.view.unwrap_or_default(),
+                            crate::records::ThreadView::Records
+                        ) {
+                            crate::records::verify_peer_inbox_orphans_if_needed(&reconcile_core)?;
+                        }
                         let reader = reconcile_core.state.reader.lock();
                         let _snapshot = read_snapshot(&reader.conn)?;
                         reader.read_thread(&caller, request)
@@ -1337,6 +1366,12 @@ async fn execute_inner(
                 let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
                 let (reply, captured) = tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&run_core)?;
+                    if matches!(
+                        request.view.unwrap_or_default(),
+                        crate::records::ThreadView::Records
+                    ) {
+                        crate::records::verify_peer_inbox_orphans_if_needed(&run_core)?;
+                    }
                     let reader = run_core.state.reader.lock();
                     let _snapshot = read_snapshot(&reader.conn)?;
                     if require_owned {
@@ -2284,41 +2319,53 @@ async fn execute_inner(
             resolved
         }
         "resolved_decisions" => {
-            crate::needs_human::reconcile(core)?;
-            let reader = state.reader.lock();
-            let _snapshot = read_snapshot(&reader.conn)?;
-            let captured = match peer_policy {
-                Some((pa, pp)) => {
-                    let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
-                    if !id.is_empty() && w.contains(id) {
-                        bail!("Peer does not support all flags on thread {id}");
+            let run_core = core.clone();
+            let thread_id = id.to_owned();
+            let brief = input["brief"].as_str().map(str::to_owned);
+            let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
+            let (decisions, captured) = tokio::task::spawn_blocking(move || {
+                crate::needs_human::reconcile(&run_core)?;
+                let reader = run_core.state.reader.lock();
+                let _snapshot = read_snapshot(&reader.conn)?;
+                let captured = match &peer_ctx {
+                    Some((pa, pp)) => {
+                        let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+                        if !thread_id.is_empty() && w.contains(&thread_id) {
+                            bail!("Peer does not support all flags on thread {thread_id}");
+                        }
+                        Some(w)
                     }
-                    Some(w)
-                }
-                None => None,
-            };
-            let mut decisions = reader.resolved_decisions(id, input["brief"].as_str())?;
-            if let Some(ref w) = captured
-                && !w.is_empty()
-            {
-                let withheld_pr_keys = reader.withheld_pr_url_keys(w)?;
-                decisions.retain(|entry| {
-                    !(entry["threadId"]
-                        .as_str()
-                        .is_some_and(|tid| w.contains(tid))
-                        || entry["url"]
+                    None => None,
+                };
+                let mut decisions = reader.resolved_decisions(&thread_id, brief.as_deref())?;
+                if let Some(ref w) = captured
+                    && !w.is_empty()
+                {
+                    let withheld_pr_keys = reader.withheld_pr_url_keys(w)?;
+                    decisions.retain(|entry| {
+                        !(entry["threadId"]
                             .as_str()
-                            .and_then(|u| u.strip_prefix("thread:"))
                             .is_some_and(|tid| w.contains(tid))
-                        || entry["url"]
-                            .as_str()
-                            .or_else(|| entry["prUrl"].as_str())
-                            .or_else(|| entry["declaration"]["url"].as_str())
-                            .is_some_and(|u| {
-                                crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
-                            }))
-                });
-            }
+                            || entry["url"]
+                                .as_str()
+                                .and_then(|u| u.strip_prefix("thread:"))
+                                .is_some_and(|tid| w.contains(tid))
+                            || entry["url"]
+                                .as_str()
+                                .or_else(|| entry["prUrl"].as_str())
+                                .or_else(|| entry["declaration"]["url"].as_str())
+                                .is_some_and(|u| {
+                                    crate::pr_mentions::pr_url_is_withheld_in_keys(
+                                        u,
+                                        &withheld_pr_keys,
+                                    )
+                                }))
+                    });
+                }
+                Ok::<_, anyhow::Error>((decisions, captured))
+            })
+            .await
+            .context("Joining resolved_decisions")??;
             if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
                 *slot = Some(w);
             }

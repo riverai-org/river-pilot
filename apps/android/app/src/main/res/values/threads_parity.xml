@@ -14,8 +14,8 @@
     <string name="thread_rename_failed">Couldn’t save the title. Check the connection and try again.</string>
     <string name="thread_rename_unavailable">This computer is unavailable for renaming. Reconnect or update River Pilot on the computer.</string>
     <string name="thread_archive_options">Options for %1$s</string>
-    <string name="thread_backlog_empty">No threads in Backlog</string>
-    <string name="thread_backlog_help">In Active, touch and hold a thread, then choose Move to Backlog.</string>
+    <string name="thread_backlog_empty">Nothing saved for later</string>
+    <string name="thread_backlog_help">Touch and hold an active thread, then choose Move to Backlog.</string>
     <string name="thread_warp_options">Options for %1$s</string>
     <string name="thread_warp_arrange">Arrange warps…</string>
     <string name="thread_warp_rename">Rename warp…</string>

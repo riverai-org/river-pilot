@@ -191,7 +191,7 @@ pub async fn feed(
             stale = false;
             match read(&core, from.clone(), turns, skip_fork_items, stale_reset).await? {
                 Read::Batch(next, _) if next.through == from.after => {}
-                Read::Batch(next, completed) if next.entries.is_empty() && completed.is_empty() => {
+                Read::Batch(next, forks) if next.entries.is_empty() && forks.is_empty() => {
                     at = Some(Cursor {
                         after: next.through,
                         generation: from.generation,
@@ -199,7 +199,7 @@ pub async fn feed(
                     stale = true;
                     continue;
                 }
-                Read::Batch(next, completed) => {
+                Read::Batch(next, forks) => {
                     // A frame sent before these rows committed waits in
                     // `events` by now. Take it first, so a row that shows
                     // its item finished drops the live copy the frame
@@ -235,13 +235,15 @@ pub async fn feed(
                     // Deliver `TRANSCRIPT_STALE` strictly before `batch` so the
                     // client never advances its persisted resume cursor past a
                     // completed fork without having received the invalidation.
-                    if !completed.is_empty() {
+                    if !forks.is_empty() {
                         pre_batch = Some(
                             encode(&Line::Msg(DataMsg::Event {
                                 name: crate::peers::TRANSCRIPT_STALE.into(),
-                                payload: serde_json::value::to_raw_value(
-                                    &json!({"host": host, "threads": completed}),
-                                )
+                                payload: serde_json::value::to_raw_value(&json!({
+                                    "host": host,
+                                    "threads": forks.all(),
+                                    "inherited": forks.inherited,
+                                }))
                                 .expect("a JSON object encodes"),
                             }))
                             .into(),
@@ -347,7 +349,7 @@ fn lagged(missed: u64) -> anyhow::Error {
 }
 
 enum Read {
-    Batch(log::Batch, Vec<String>),
+    Batch(log::Batch, StaleForks),
     Rebase,
 }
 
@@ -376,7 +378,7 @@ async fn read(
             if !stale_reset && !stale.inherited.is_empty() {
                 return Ok(Read::Rebase);
             }
-            Ok(Read::Batch(batch, stale.into_all()))
+            Ok(Read::Batch(batch, stale))
         })
         .await
         .context("joining a tail read")?
@@ -392,15 +394,19 @@ pub(crate) struct StaleForks {
 }
 
 impl StaleForks {
-    pub(crate) fn into_all(mut self) -> Vec<String> {
-        let mut seen: std::collections::HashSet<String> =
-            self.copy_completed.iter().cloned().collect();
-        for id in self.inherited {
-            if seen.insert(id.clone()) {
-                self.copy_completed.push(id);
-            }
-        }
+    fn is_empty(&self) -> bool {
+        self.copy_completed.is_empty() && self.inherited.is_empty()
+    }
+
+    fn all(&self) -> Vec<&String> {
         self.copy_completed
+            .iter()
+            .chain(
+                self.inherited
+                    .iter()
+                    .filter(|id| !self.copy_completed.contains(id)),
+            )
+            .collect()
     }
 }
 

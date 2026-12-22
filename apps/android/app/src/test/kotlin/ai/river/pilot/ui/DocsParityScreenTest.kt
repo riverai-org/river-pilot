@@ -35,6 +35,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -265,6 +266,7 @@ class DocsParityScreenTest {
         waitFor("pr-change-b")
         compose.onNodeWithTag("pr-change-a").assertDoesNotExist()
         visit(AppTab.Search, "Laptop")
+        compose.onNodeWithTag("search-open").performClick()
         compose.onNodeWithTag("search-field").performTextReplacement("Change")
         waitFor("pr-change-b")
         compose.onNodeWithTag("pr-change-a").assertDoesNotExist()
@@ -279,10 +281,13 @@ class DocsParityScreenTest {
         waitFor("plan-pa")
         visit(AppTab.PullRequests, "Desk")
         waitFor("pr-change-a")
-        visit(AppTab.Search, "Desk")
+        compose.onNodeWithTag("tab-Search").performClick()
+        picker.assertDoesNotExist()
         compose.onNodeWithTag("search-field").assertTextContains("Change")
         waitFor("pr-change-a")
         compose.onNodeWithTag("pr-change-b").assertDoesNotExist()
+        compose.onNodeWithTag("search-close").performClick()
+        picker.assertTextContains("Desk")
         visit(AppTab.Threads, "Desk")
         compose.onNodeWithTag("sidebar-options").performClick()
         compose.onNodeWithTag("sidebar-computers").performScrollTo().performClick()
@@ -372,6 +377,44 @@ class DocsParityScreenTest {
         compose.onNodeWithTag("brief-next").assertDoesNotExist()
         compose.onNodeWithTag("doc-back").performClick()
         assertEquals(null, model.currentRoute)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pageTurnsSlideOnlyTheBodyAndReverseDirectionWithoutPushingHistory() {
+        relay.plainTitle =
+            "A much longer document title that wraps to three lines on this phone. ".repeat(2)
+        start()
+        waitFor("plan-pa")
+        waitFor("plan-pb")
+        compose.onNodeWithTag("docs-briefs").performClick()
+        compose.onNodeWithTag("brief-ra").performClick()
+        waitFor("brief-detail")
+        fun bounds(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+        val resting = bounds("document-body")
+        val badge = compose.onNodeWithText("1 of 2").fetchSemanticsNode().boundsInRoot
+        val controls = listOf("doc-back", "brief-previous", "brief-next").associateWith(::bounds)
+        compose.mainClock.autoAdvance = false
+        try {
+            for ((tag, id) in listOf("brief-next" to "rb", "brief-previous" to "ra")) {
+                compose.onNodeWithTag(tag).performClick()
+                compose.mainClock.advanceTimeBy(96)
+                assertEquals(id, (model.currentRoute as AppRoute.Brief).id)
+                for ((control, before) in controls) assertEquals(before, bounds(control))
+                val count = if (id == "rb") "2 of 2" else "1 of 2"
+                assertEquals(badge, compose.onNodeWithText(count).fetchSemanticsNode().boundsInRoot)
+                val moving = bounds("document-body")
+                if (tag == "brief-next") assertTrue("Next: $moving", moving.left > resting.left)
+                else assertTrue("Previous: $moving", moving.right < resting.right)
+                compose.mainClock.advanceTimeBy(300)
+                assertEquals(resting, bounds("document-body"))
+                assertEquals(badge, compose.onNodeWithText(count).fetchSemanticsNode().boundsInRoot)
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        compose.onNodeWithTag("doc-back").performClick()
+        compose.onNodeWithTag("docs-grid").assertIsDisplayed()
     }
 
     @Test
@@ -495,6 +538,15 @@ class DocsParityScreenTest {
         waitFor("plan-pa")
         compose.onNodeWithTag("plan-pa").performClick()
         waitFor("plan-detail")
+        val title = compose.onNodeWithText("Plan a").assertIsDisplayed().fetchSemanticsNode()
+        assertTrue(title.config.contains(SemanticsProperties.Heading))
+        val back = compose.onNodeWithTag("doc-back").fetchSemanticsNode().boundsInRoot
+        assertTrue(back.right <= title.boundsInRoot.left)
+        assertEquals(back.center.y, title.boundsInRoot.center.y, 1f)
+        assertTrue(
+            title.boundsInRoot.bottom <=
+                compose.onNodeWithTag("plan-detail").fetchSemanticsNode().boundsInRoot.top
+        )
         compose.onNodeWithTag("plan-source").assertTextContains("Revision 2 · Desk")
         compose.onNodeWithTag("plan-owner").assertDoesNotExist()
     }
@@ -502,25 +554,50 @@ class DocsParityScreenTest {
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Config(qualifiers = "w320dp-h800dp")
-    fun pagedPlainBriefKeepsTheWholeTitleAboveItsOwnerAndPagerControlsUsable() {
-        relay.plainTitle = "A long report about how to reproduce the change across two computers"
+    fun pagedPlainBriefLimitsLongTitlesToThreeLinesWithoutCrowdingControls() {
+        relay.plainTitle =
+            "A long report about how to reproduce the change across two computers. "
+                .repeat(3)
+                .trim()
         start()
         waitFor("plan-pb")
         waitFor("plan-pa")
         compose.onNodeWithTag("docs-briefs").performClick()
         compose.onNodeWithTag("brief-rb").performClick()
         waitFor("brief-detail")
+        fun target(tag: String) =
+            compose.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot().also {
+                assertTrue(it.right - it.left >= 48.dp && it.bottom - it.top >= 48.dp)
+            }
+        val back = target("doc-back")
+        val previous = target("brief-previous")
+        val next = target("brief-next")
+        assertTrue(back.right <= previous.left)
+        assertEquals(back.top, previous.top)
+        assertEquals(previous.right, next.left)
+        assertEquals(previous.top, next.top)
         val heading = compose.onNodeWithText(relay.plainTitle).assertIsDisplayed()
         val layouts = mutableListOf<TextLayoutResult>()
         heading.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
-        assertTrue(layouts.single().lineCount > 1 && !layouts.single().hasVisualOverflow)
+        assertEquals(3, layouts.single().lineCount)
+        assertTrue(layouts.single().isLineEllipsized(2))
         val title = heading.fetchSemanticsNode()
         assertTrue(title.config.contains(SemanticsProperties.Heading))
+        val titleBounds = heading.getUnclippedBoundsInRoot()
+        assertTrue(titleBounds.left >= back.right && titleBounds.right <= previous.left)
+        assertTrue(titleBounds.top < back.bottom && titleBounds.bottom > back.top)
+        assertTrue(
+            title.boundsInRoot.bottom <=
+                compose.onNodeWithTag("brief-detail").fetchSemanticsNode().boundsInRoot.top
+        )
         assertTrue(
             title.boundsInRoot.bottom <=
                 compose.onNodeWithTag("brief-owner").fetchSemanticsNode().boundsInRoot.top
         )
-        compose.onNodeWithText("2 of 2").assertIsDisplayed()
+        val badge = compose.onNodeWithText("2 of 2").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val owner = compose.onNodeWithTag("brief-owner").getUnclippedBoundsInRoot()
+        assertTrue(badge.top >= next.bottom && badge.left >= owner.right)
+        assertTrue(badge.top < owner.bottom && badge.bottom > owner.top)
         compose.onNodeWithTag("brief-next").assertIsNotEnabled()
         compose.onNodeWithTag("brief-previous").performClick()
         assertEquals("ra", (model.currentRoute as AppRoute.Brief).id)

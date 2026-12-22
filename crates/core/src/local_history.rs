@@ -754,6 +754,23 @@ fn read_receipt(root: &Path) -> Result<Option<Receipt>> {
     Ok(Some(receipt))
 }
 
+/// The id of the full reset the data directory at `root` records: the one
+/// asked for and not yet done, else the last deletion finished if that was a
+/// full reset. What keeps a record of its own beside the daemon's, as the
+/// desktop app's usage analytics does, starts over once for each id, at
+/// whichever launch first sees it. A record that cannot be read is an error,
+/// not no reset.
+pub fn last_full_reset(root: &Path) -> Result<Option<String>> {
+    if let Some(marker) = read_marker(root)?
+        && marker.scope == Scope::Everything
+    {
+        return Ok(Some(marker.id));
+    }
+    Ok(read_receipt(root)?
+        .filter(|receipt| receipt.scope == Scope::Everything)
+        .map(|receipt| receipt.id))
+}
+
 fn write_receipt(root: &Path, id: &str, scope: Scope) -> Result<()> {
     let receipt = Receipt {
         id: id.to_owned(),

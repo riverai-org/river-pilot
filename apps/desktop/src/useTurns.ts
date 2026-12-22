@@ -41,7 +41,13 @@ export function useTurns(threadId: string, wanted: boolean): TurnEntry[] | undef
   }, [threadId, reading, resets]);
   const rows = useRows((rows) => (reading ? rows.turns.get(threadId) : undefined));
   return useMemo(
-    () => rows && [...rows].sort(([a], [b]) => a - b).flatMap(([, entries]) => entries),
+    () =>
+      rows &&
+      [...rows]
+        .sort(([a], [b]) => a - b)
+        .flatMap(([rowSeq, entries]) =>
+          entries.map((entry) => (entry.kind === 'work' ? { ...entry, rowSeq } : entry)),
+        ),
     [rows],
   );
 }

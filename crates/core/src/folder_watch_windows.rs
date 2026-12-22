@@ -1,5 +1,5 @@
-//! Windows folder watcher backed by `notify::RecommendedWatcher`
-//! (`ReadDirectoryChangesW`, `RecursiveMode::NonRecursive`).
+//! Windows folder watcher backed by `crate::dir_watch::DirWatcher`
+//! (IOCP `ReadDirectoryChangesW`, `RecursiveMode::NonRecursive`).
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -8,13 +8,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::RecursiveMode;
 use parking_lot::Mutex;
+
+use crate::dir_watch::DirWatcher;
 
 type FolderId = (u64, u64);
 
 pub(crate) struct FolderWatch {
-    watcher: Mutex<RecommendedWatcher>,
+    watcher: Mutex<DirWatcher>,
     watched: Mutex<BTreeSet<PathBuf>>,
     #[cfg(test)]
     handed: Arc<std::sync::atomic::AtomicU64>,
@@ -28,7 +30,7 @@ impl FolderWatch {
         let handed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         #[cfg(test)]
         let handed_cb = Arc::clone(&handed);
-        let watcher = notify::recommended_watcher(move |event| {
+        let watcher = DirWatcher::new(move |event| {
             #[cfg(test)]
             handed_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             handler(event);

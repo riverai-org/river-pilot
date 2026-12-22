@@ -45,6 +45,7 @@ import { copyShownRichText } from './contentActions';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { KeyConfig, pressed } from './keys';
+import { ranVia, trackCommand } from './usage';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 import { buildPlanClicked, completePlanClicked, trashPlanClicked } from './planButtons';
 import {
@@ -666,7 +667,7 @@ function PlanSession({
         if (pressed(keys, 'save', event.nativeEvent)) {
           event.preventDefault();
           event.stopPropagation();
-          persist();
+          if (persist()) trackCommand('save', ranVia(event.nativeEvent));
         }
         if (pressed(keys, 'build_plan', event.nativeEvent) && canBuild) {
           event.preventDefault();

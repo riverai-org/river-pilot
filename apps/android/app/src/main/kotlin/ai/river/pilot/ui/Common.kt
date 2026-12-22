@@ -12,6 +12,10 @@ import ai.river.pilot.kit.MarkdownBlock
 import ai.river.pilot.kit.MarkdownParser
 import ai.river.pilot.kit.StreamingMarkdownParser
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.UsageEvent
+import ai.river.pilot.kit.UsageEvent.LinkKind
+import ai.river.pilot.kit.threadTitle
+import androidx.core.net.toUri
 import ai.river.pilot.kit.owner
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -97,9 +101,11 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
@@ -349,17 +355,26 @@ data class MarkdownLinks(
     val repository: String? = null,
     val openThread: ((String) -> Unit)? = null,
     val pictures: PictureSource? = null,
+    val openWeb: LinkInteractionListener? = null,
 )
 
 val LocalMarkdownLinks = staticCompositionLocalOf { MarkdownLinks() }
 
 internal val LocalMarkdownBlockObserver = staticCompositionLocalOf<((MarkdownBlock) -> Unit)?> { null }
 
-/** Resolves the links in `content`'s Markdown against the thread `key`, on its host. */
+/** Classify a tapped link only. Host actions still require the canonical PR URL. */
+private fun messageLinkKind(url: String): LinkKind {
+    val uri = url.toUri()
+    val parts = uri.pathSegments
+    return if (uri.host == "github.com" && parts.getOrNull(2) == "pull" && parts.getOrNull(3)?.toIntOrNull() != null) LinkKind.Pr else LinkKind.Web
+}
+
+/** Resolves links for every Markdown surface. Only transcript and work links count as message taps. */
 @Composable
 fun ThreadLinks(
     model: AppModel,
     key: ThreadKey,
+    reportMessageLinks: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     // A relative path in a reply starts in the thread's folder, as it does on the desktop. The
@@ -372,9 +387,32 @@ fun ThreadLinks(
     val linkContext by remember(model, key) { model.store.observeLinkContext(key) }.collectAsStateWithLifecycle(initial)
     val (repository, cwd) = linkContext
     // A mention may name a thread on another host; find its owner when it is tapped.
+    val usage = if (reportMessageLinks) model.usage else null
+    val handler = LocalUriHandler.current
     val links =
-        remember(model, key, repository, cwd) {
-            MarkdownLinks(repository, { id -> model.open(ThreadKey(model.store.hosts.value.owner(id, key.host), id)) }, PictureSource(model.store, key.host, cwd))
+        remember(model, key, repository, cwd, usage, handler) {
+            MarkdownLinks(
+                repository,
+                openThread = { id ->
+                    val hosts = model.store.hosts.value
+                    val target = ThreadKey(hosts.owner(id, key.host), id)
+                    val changed = target != key && model.route != target
+                    model.open(target)
+                    if (usage != null && changed && hosts.threadTitle(id) != null) usage.track(UsageEvent.LinkOpened(LinkKind.Thread))
+                },
+                pictures = PictureSource(model.store, key.host, cwd),
+                openWeb = usage?.let { sink ->
+                    LinkInteractionListener { annotation ->
+                        val url = (annotation as LinkAnnotation.Url).url
+                        try {
+                            handler.openUri(url)
+                        } catch (unsupported: IllegalArgumentException) {
+                            return@LinkInteractionListener
+                        }
+                        sink.track(UsageEvent.LinkOpened(messageLinkKind(url)))
+                    }
+                },
+            )
         }
     CompositionLocalProvider(LocalMarkdownLinks provides links, content = content)
 }
@@ -707,10 +745,10 @@ private fun InlineText(
 ) {
     val link = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline))
     val code = SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.9.em)
-    val openThread = LocalMarkdownLinks.current.openThread
+    val links = LocalMarkdownLinks.current
     val text =
-        remember(inline, link, code, openThread, picturesDrawn) {
-            buildAnnotatedString { append(inline, InlineStyles(link, code, openThread, picturesDrawn)) }
+        remember(inline, link, code, links.openThread, links.openWeb, picturesDrawn) {
+            buildAnnotatedString { append(inline, InlineStyles(link, code, links.openThread, picturesDrawn, links.openWeb)) }
         }
     if (picturesDrawn && text.isBlank()) return
     val pills = remember(text) { text.getStringAnnotations(PILL, 0, text.length) }
@@ -803,6 +841,7 @@ private class InlineStyles(
     val openThread: ((String) -> Unit)?,
     /** The caller draws the host's pictures under the text; a preview shows their descriptions. */
     val picturesDrawn: Boolean = false,
+    val openWeb: LinkInteractionListener? = null,
 )
 
 private fun AnnotatedString.Builder.append(
@@ -826,7 +865,7 @@ private fun AnnotatedString.Builder.append(
                     when {
                         styles.link == null -> null
                         part.destination.startsWith("https://") || part.destination.startsWith("http://") ->
-                            LinkAnnotation.Url(part.destination, styles.link)
+                            LinkAnnotation.Url(part.destination, styles.link, styles.openWeb)
                         thread != null && styles.openThread != null ->
                             LinkAnnotation.Clickable(part.destination, threadStyle) { styles.openThread.invoke(thread) }
                         // A file path or another scheme in a transcript stays text.
@@ -844,7 +883,7 @@ private fun AnnotatedString.Builder.append(
             }
             is Inline.Picture ->
                 when {
-                    part.isRemote -> withLink(LinkAnnotation.Url(part.destination, styles.link)) { append(part.label) }
+                    part.isRemote -> withLink(LinkAnnotation.Url(part.destination, styles.link, styles.openWeb)) { append(part.label) }
                     !styles.picturesDrawn -> append(part.label)
                 }
         }

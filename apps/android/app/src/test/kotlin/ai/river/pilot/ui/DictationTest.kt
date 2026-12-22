@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.PairingLink
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.UsageEvent
 import android.Manifest.permission.RECORD_AUDIO
 import android.app.Application
 import android.graphics.Bitmap
@@ -70,7 +71,7 @@ class DictationTest : RiverPilotJourneyBase() {
         ShadowSpeechRecognizer.setIsOnDeviceRecognitionAvailable(true)
         val app = shadowOf(RuntimeEnvironment.getApplication() as Application)
         if (granted) app.grantPermissions(RECORD_AUDIO) else app.denyPermissions(RECORD_AUDIO)
-        connect(owner = owner)
+        connect(owner = owner, captureUsage = true)
         open(host.runningThread)
         settled { ShadowSpeechRecognizer.getLatestSpeechRecognizer() != null }
         mic.assertDoesNotExist()
@@ -331,6 +332,7 @@ class DictationTest : RiverPilotJourneyBase() {
         mic.performTouchInput { click() }
         val listening = speech
         compose.runOnIdle { listening.triggerOnResults(result("Check this")) }
+        assertEquals(1, usageEvents.count { it == UsageEvent.DictationStarted })
         val tap = done.fetchSemanticsNode().boundsInRoot.center
         compose.onRoot().performTouchInput { click(tap) }
         field.assertTextContains("Check this")
@@ -364,6 +366,7 @@ class DictationTest : RiverPilotJourneyBase() {
             listening.triggerOnPartialResults(result("after"))
         }
         preview.assertTextEquals("Before after")
+        assertEquals(1, usageEvents.count { it == UsageEvent.DictationStarted })
         done.performTouchInput {
             advanceEventTime(1000)
             up()
@@ -625,6 +628,7 @@ class DictationTest : RiverPilotJourneyBase() {
         }
         compose.onNodeWithTag("dictation-problem").assertIsDisplayed()
         assertNull(speech.lastRecognizerIntent)
+        assertFalse(UsageEvent.DictationStarted in usageEvents)
         field.performTextInput("Typed")
         compose.onNodeWithTag("dictation-problem").assertDoesNotExist()
         field.assertTextEquals("Typed")
@@ -677,6 +681,27 @@ class DictationTest : RiverPilotJourneyBase() {
             compose.onNodeWithTag("stop").getUnclippedBoundsInRoot().right <=
                 mic.getUnclippedBoundsInRoot().left
         )
+    }
+
+    @Test
+    fun finalizedDictationDisablesFindAndPreservesPreview() {
+        prepare()
+        val service = speech
+        compose.runOnIdle {
+            service.triggerSupportError(SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT)
+        }
+        waitFor("dictate")
+        mic.performClick()
+        compose.runOnIdle { service.triggerOnResults(result("keep this dictation")) }
+        preview.assertTextEquals("keep this dictation")
+
+        // Opening Find must be disabled while an unaccepted dictation preview is open.
+        compose.onNodeWithTag("find-in-thread").assertIsNotEnabled()
+        preview.assertTextEquals("keep this dictation")
+
+        // Once dictation is accepted, Find re-enables cleanly.
+        done.performClick()
+        compose.onNodeWithTag("find-in-thread").assertIsEnabled()
     }
 
     @Test

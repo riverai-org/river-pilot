@@ -11,6 +11,7 @@ import { ProviderIcon } from './ProviderIcon';
 import { accountOf, fromPreset, singleAccountProvider } from './ProviderSettings';
 import type { Config, Offer, ProviderPreset } from './types';
 import { report } from './report';
+import { track } from './usage';
 
 export interface WelcomeState {
   threadId: string | null;
@@ -123,6 +124,7 @@ export function Welcome({
     setUp,
     chose: setChoice,
     addOwn: () => {
+      track({ event: 'setup_connect_chosen', choice: 'own_provider' });
       setSeen(config.providers.map((provider) => provider.id));
       addProvider();
     },
@@ -182,7 +184,9 @@ function useChoose({
     setBusy(preset.id);
     setError('');
     try {
-      chose({ kind: 'sign-in', preset: await setUpSignIn(preset, config, setUp) });
+      const signIn = await setUpSignIn(preset, config, setUp);
+      track({ event: 'setup_connect_chosen', choice: 'sign_in' });
+      chose({ kind: 'sign-in', preset: signIn });
     } catch (error) {
       setError(String(error));
     } finally {
@@ -440,6 +444,7 @@ function Online({
   const ready = current?.state === 'ready' || (online && current?.state === 'failed');
   // A service that is not live yet, or a key to add later, need not hold setup.
   const continueAnyway = () => {
+    track({ event: 'setup_finished', how: 'later' });
     void dismiss().catch((reason: unknown) => setError(String(reason)));
   };
   const start = async () => {
@@ -447,7 +452,10 @@ function Online({
     setStarting(true);
     setError('');
     try {
-      if (await startFirstThread()) await dismiss();
+      if (await startFirstThread()) {
+        track({ event: 'setup_finished', how: 'first_thread' });
+        await dismiss();
+      }
     } catch (error) {
       setError(String(error));
     } finally {
@@ -559,7 +567,10 @@ function Online({
       {/* Or begin from work already under way elsewhere: bringing it over ends setup too. */}
       {ready && !error && (
         <ImportRecent
-          finished={() => void dismiss().catch((reason: unknown) => setError(String(reason)))}
+          finished={() => {
+            track({ event: 'setup_finished', how: 'import' });
+            void dismiss().catch((reason: unknown) => setError(String(reason)));
+          }}
         />
       )}
     </SetupFrame>

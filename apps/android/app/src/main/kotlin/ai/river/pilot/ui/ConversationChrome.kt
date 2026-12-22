@@ -42,7 +42,6 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalDensity
@@ -111,16 +110,15 @@ internal val LocalChatRecompositionObserver =
     staticCompositionLocalOf<ChatRecompositionObserver?> { null }
 
 @Composable
-internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list: LazyListState, showJump: Boolean, jump: () -> Unit, scrubber: @Composable BoxScope.() -> Unit, entries: LazyListScope.() -> Unit) {
+internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list: LazyListState, showJump: Boolean, jump: () -> Unit, scrubber: @Composable BoxScope.() -> Unit, overlay: @Composable BoxScope.() -> Unit = {}, entries: LazyListScope.() -> Unit) {
     LocalChatRecompositionObserver.current?.let { observer ->
         SideEffect { observer.onTranscriptViewportComposed() }
     }
     Box(modifier) {
-        LazyColumn(listModifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        LazyColumn(listModifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp), content = entries)
-        val page = RiverPilotPalette.tabBody
-        Spacer(Modifier.fillMaxWidth().height(10.dp).background(Brush.verticalGradient(listOf(page, page.copy(alpha = 0f)))))
         scrubber()
+        overlay()
         if (showJump) JumpToLatest(Modifier.align(Alignment.BottomEnd).padding(12.dp), jump)
     }
 }
@@ -162,8 +160,8 @@ private enum class ComposerSlot {
 internal fun ConversationComposer(
     text: String, onChange: (String) -> Unit, writtenAnswer: Boolean, editable: Boolean,
     canSend: Boolean, onSend: () -> Unit, stop: ActionFeedback?, canStop: Boolean, onStop: () -> Unit,
-    /** Opens the file picker; null on a computer that takes no attachments, and while a question is being answered. */
-    onAttach: (() -> Unit)? = null, canAttach: Boolean = false,
+    /** Null on a computer that takes no attachments, and while a question is being answered. */
+    attacher: Attacher? = null, canAttach: Boolean = false,
     /** Inline model selector label; null when model selection is unavailable or while answering a question. */
     modelLabel: ComposerModelLabel? = null, canChooseModel: Boolean = false, onChooseModel: (() -> Unit)? = null,
     modelPickerOpen: Boolean = false,
@@ -234,10 +232,8 @@ internal fun ConversationComposer(
                             modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
                         )
                     }
-                    if (session == null && onAttach != null) {
-                        Box(Modifier.layoutId(ComposerSlot.Attach)) {
-                            ComposerAttachButton(onAttach, canAttach)
-                        }
+                    if (session == null && attacher != null) {
+                        ComposerAttachButton(attacher, canAttach, Modifier.layoutId(ComposerSlot.Attach))
                     }
                     if (session != null && canFitTwoRows) {
                         Box(Modifier.layoutId(ComposerSlot.ModelPill).clipToBounds()) { DictationMeter(session) }
@@ -405,27 +401,52 @@ private fun SteerHint(full: String) {
 
 @Composable
 internal fun ComposerAttachButton(
-    onAttach: () -> Unit,
+    attacher: Attacher,
     canAttach: Boolean,
+    modifier: Modifier = Modifier,
     tag: String = "attach",
 ) {
     val colors = MaterialTheme.colorScheme
     val attachTint = if (canAttach) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)
-    Box(
-        modifier =
-            Modifier
-                .size(RiverPilotMetrics.touchTarget)
-                .clip(CircleShape)
-                .clickable(enabled = canAttach, role = Role.Button, onClick = onAttach)
-                .testTag(tag),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            Icons.Filled.Add,
-            stringResource(R.string.conversation_attach_files),
-            Modifier.size(38.dp).background(ConversationColors.control, CircleShape).padding(6.dp),
-            tint = attachTint,
-        )
+    var expanded by remember(attacher.target, canAttach) { mutableStateOf(canAttach && attacher.initiallyOpen) }
+    var showPaste by remember { mutableStateOf(expanded && attacher.hasImage()) }
+    fun select(source: AttachmentSource) {
+        if (!expanded) return
+        expanded = false
+        attacher.choose(source)
+    }
+    Box(modifier) {
+        PilotMenu(expanded, onDismissRequest = { expanded = false }, width = 208.dp, source = MenuButton.Attach, button = {
+            Box(
+                Modifier.size(RiverPilotMetrics.touchTarget)
+                    .clip(CircleShape)
+                    .clickable(enabled = canAttach, role = Role.Button) {
+                        showPaste = attacher.hasImage()
+                        expanded = true
+                    }
+                    .testTag(tag),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Filled.Add,
+                    stringResource(R.string.conversation_attach_files),
+                    Modifier.size(38.dp).background(ConversationColors.control, CircleShape).padding(6.dp),
+                    tint = attachTint,
+                )
+            }
+        }) {
+            PilotMenuItem(ThreadGlyph.Photo, stringResource(R.string.attach_photos), Modifier.testTag("attach-photos")) {
+                select(AttachmentSource.Photos)
+            }
+            PilotMenuItem(ThreadGlyph.Folder, stringResource(R.string.attach_files), Modifier.testTag("attach-files")) {
+                select(AttachmentSource.Files)
+            }
+            if (showPaste) {
+                PilotMenuItem(ThreadGlyph.Copy, stringResource(R.string.attach_paste_image), Modifier.testTag("paste-image")) {
+                    select(AttachmentSource.Paste)
+                }
+            }
+        }
     }
 }
 

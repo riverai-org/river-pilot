@@ -17,8 +17,12 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -235,6 +239,29 @@ class ChatParityTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun firstTranscriptRowStartsAtTheContentEdgeBelowNavigation() {
+        compose.setContent {
+            RiverPilotTheme {
+                DetailScaffold(onBack = {}, title = {}, actions = {}) {
+                    TranscriptViewport(
+                        Modifier.weight(1f),
+                        Modifier,
+                        rememberLazyListState(),
+                        false,
+                        {},
+                        {},
+                    ) {
+                        item { Box(Modifier.width(100.dp).height(40.dp).testTag("first-row")) }
+                    }
+                }
+            }
+        }
+        val back = compose.onNodeWithTag("back").getUnclippedBoundsInRoot()
+        val first = compose.onNodeWithTag("first-row").getUnclippedBoundsInRoot()
+        assertEquals((back.top + back.bottom) / 2 + 32.dp, first.top)
+    }
+
+    @Test
     fun compactHeadersKeepDistinctFullSizeTapTargets() {
         connect()
         fun target(tag: String) =
@@ -400,12 +427,15 @@ class ChatParityTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun attachWithoutAnImageUsesTheSystemMultiContentPicker() {
+    fun attachWithoutAnImageOffersPhotosAndFilesBeforeLaunchingTheMultiContentPicker() {
         connect()
         open(host.runningThread)
         clipboard.setPrimaryClip(ClipData.newPlainText("note", "text"))
         compose.onNodeWithTag("attach").performClick()
         compose.onNodeWithTag("paste-image").assertDoesNotExist()
+        compose.onNodeWithTag("attach-photos").assertIsDisplayed()
+        assertNull(shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity)
+        compose.onNodeWithTag("attach-files").performClick()
         val intent = shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity
         assertEquals(Intent.ACTION_GET_CONTENT, intent.action)
         assertEquals("*/*", intent.type)

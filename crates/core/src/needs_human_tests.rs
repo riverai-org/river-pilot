@@ -4556,3 +4556,234 @@ fn peer_decision_timestamps_do_not_defeat_local_polling_cadence() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn resolved_decisions_and_listed_needs_use_indexed_plans_without_full_table_scans() -> Result<()> {
+    const BRIEF: &str = "b1c2d3e4-5678-4abc-9def-0123456789ab";
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let lane = create(&mut store, root.path())?;
+    let staff = create(&mut store, root.path())?;
+    let legacy_thread = create(&mut store, root.path())?;
+
+    // Check EXPLAIN QUERY PLAN for every hot query in `needs_human.rs`.
+    let explain = |conn: &rusqlite::Connection,
+                   sql: &str,
+                   params: &[&dyn rusqlite::ToSql]|
+     -> Result<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let lines: Vec<String> = stmt
+            .query_map(params, |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(lines.join("\n"))
+    };
+    let host = store.host.clone();
+    let brief_like = format!("brief:{BRIEF}");
+
+    assert!(
+        explain(&store.conn, crate::needs_human::FAMILY_IDS_SQL, &[&lane])?
+            .contains("USING INDEX threads_parent")
+    );
+    assert!(
+        explain(
+            &store.conn,
+            crate::needs_human::LISTED_RESOLUTIONS_THREAD_SQL,
+            &[&lane, &50_i64]
+        )?
+        .contains("USING INDEX human_decisions_resolved_thread")
+    );
+    assert!(
+        explain(
+            &store.conn,
+            crate::needs_human::LISTED_RESOLUTIONS_ALL_SQL,
+            &[&50_i64]
+        )?
+        .contains("USING INDEX human_decisions_resolved_at")
+    );
+    assert!(
+        explain(
+            &store.conn,
+            crate::needs_human::RESOLVED_DECISIONS_THREAD_SQL,
+            &[&lane]
+        )?
+        .contains("USING INDEX human_decisions_resolved_thread")
+    );
+    let brief_linked_plan = explain(
+        &store.conn,
+        crate::needs_human::RESOLVED_DECISIONS_BRIEF_LINKED_SQL,
+        &[&BRIEF, &lane, &host],
+    )?;
+    assert!(
+        brief_linked_plan.contains("USING INDEX sqlite_autoindex_brief_links_1 (brief_id=?)")
+            && brief_linked_plan.contains("USING INDEX human_decisions_question"),
+        "expected brief_links -> human_decisions_question plan, got: {brief_linked_plan}"
+    );
+    assert!(
+        !brief_linked_plan.contains("SCAN human_decisions"),
+        "brief_links query must not full-scan human_decisions: {brief_linked_plan}"
+    );
+    let legacy_plan = explain(
+        &store.conn,
+        crate::needs_human::RESOLVED_DECISIONS_BRIEF_LEGACY_SQL,
+        &[&lane, &host, &brief_like],
+    )?;
+    assert!(
+        legacy_plan.contains("USING INDEX human_decisions_resolved_legacy_no_question"),
+        "expected partial index on legacy no-question cards, got: {legacy_plan}"
+    );
+    assert!(
+        explain(
+            &store.conn,
+            crate::needs_human::RESOLVED_DECISIONS_HISTORICAL_ITEMS_SQL,
+            &[&lane]
+        )?
+        .contains("USING INDEX items_questions")
+    );
+    let replaced_plan = explain(
+        &store.conn,
+        crate::needs_human::RESOLVED_DECISIONS_BRIEF_REPLACED_LINKS_SQL,
+        &[&BRIEF, &lane, &host],
+    )?;
+    assert!(
+        replaced_plan.contains("USING INDEX sqlite_autoindex_brief_links_1 (brief_id=?)"),
+        "expected brief_links index seek, got: {replaced_plan}"
+    );
+    assert!(
+        explain(
+            &store.conn,
+            "SELECT body FROM prs WHERE lower(json_extract(body,'$.url'))=?1 LIMIT 1",
+            &[&"https://github.com/acme/repo/pull/1"]
+        )?
+        .contains("USING INDEX prs_lower_url")
+    );
+    assert!(
+        explain(
+            &store.conn,
+            crate::needs_human::BRIEF_LINKS_BACKFILL_CANDIDATES_SQL,
+            &[]
+        )?
+        .contains("USING INDEX human_decisions_brief_ref")
+    );
+
+    // 1) Pre-`brief_links` card (including one referencing the brief only in `declaration.context`):
+    //    clearing `brief_links` and reopening `Store::open` must repair it without
+    //    touching any maintenance marker.
+    store.declare_needs(
+        &staff,
+        Some("s-1"),
+        &[DeclaredNeed {
+            context: Some(format!("Details in brief:{BRIEF}")),
+            ..declaration(&format!("thread:{lane}"), "Pre-upgrade card")
+        }],
+    )?;
+    let need = store.needs_human(Some(&staff))?.remove(0);
+    store.resolve_need_id(&need.id, "answered")?;
+    // Move the brief mention strictly into `declaration.context` and wipe `brief_links`.
+    store.conn.execute(
+        "UPDATE human_decisions SET body=json_set(body,'$.context','Summary only') WHERE id=?1",
+        [&need.id],
+    )?;
+    store.conn.execute("DELETE FROM brief_links", [])?;
+
+    // 2) Legacy card with `questionId: null` naming `brief:<BRIEF>` directly.
+    store.conn.execute(
+        "INSERT INTO human_decisions(id, thread_id, body) VALUES(?1, ?2, ?3)",
+        params![
+            format!("decision:{legacy_thread}:Legacy no-question"),
+            &legacy_thread,
+            json!({
+                "id": format!("decision:{legacy_thread}:Legacy no-question"),
+                "kind": "decision",
+                "declaredKind": "decision",
+                "title": "Legacy no-question",
+                "url": format!("thread:{lane}"),
+                "context": format!("Legacy ref brief:{BRIEF}"),
+                "threadId": legacy_thread,
+                "since": "2026-12-01T00:00:00Z",
+                "resolved": true,
+                "resolvedAt": "2026-12-02T00:00:00Z",
+                "resolution": "answered",
+            })
+            .to_string(),
+        ],
+    )?;
+    drop(store);
+
+    let store = Store::open(root.path())?;
+    // Insert undecodable unrelated thread row to verify `listed_needs(Some(&lane))` uses `FAMILY_IDS_SQL`.
+    store.conn.execute(
+        "INSERT INTO threads(id, body) VALUES('undecodable-family-check', '{}')",
+        [],
+    )?;
+    assert!(store.threads().is_err());
+    let _ = store.listed_needs(Some(&lane))?;
+    store.conn.execute(
+        "DELETE FROM threads WHERE id='undecodable-family-check'",
+        [],
+    )?;
+
+    let resolved = store.resolved_decisions(&lane, Some(BRIEF))?;
+    let titles: Vec<&str> = resolved
+        .iter()
+        .filter_map(|entry| entry["title"].as_str())
+        .collect();
+    assert!(
+        titles.contains(&"Pre-upgrade card"),
+        "brief_links repair on open must recover pre-upgrade cards: {titles:?}"
+    );
+    assert!(
+        titles.contains(&"Legacy no-question"),
+        "legacy cards without questionId must still be found via partial index: {titles:?}"
+    );
+
+    // 3) Upgrade -> rollback archive restore (inserting a question-backed resolved
+    //    decision into `human_decisions` with NO `brief_links` row, leaving all
+    //    maintenance rows untouched) -> upgrade again: `Store::open` must repair
+    //    the missing `brief_links` row so cross-thread `resolved_decisions` sees it.
+    let rollback_thread = "rollback-0000-0000-4000-8000-000000000001";
+    let rollback_template: String =
+        store
+            .conn
+            .query_row("SELECT body FROM threads WHERE id=?1", [&staff], |row| {
+                row.get(0)
+            })?;
+    store.conn.execute(
+        "INSERT INTO threads(id, body) VALUES(?1, json_set(?2, '$.id', ?1, '$.title', 'Rollback'))",
+        params![rollback_thread, &rollback_template],
+    )?;
+    store.conn.execute(
+        "INSERT INTO human_decisions(id, thread_id, body) VALUES(?1, ?2, ?3)",
+        params![
+            format!("decision:{rollback_thread}:Rollback restored card"),
+            rollback_thread,
+            json!({
+                "id": format!("decision:{rollback_thread}:Rollback restored card"),
+                "kind": "decision",
+                "declaredKind": "decision",
+                "title": "Rollback restored card",
+                "url": format!("thread:{lane}"),
+                "context": format!("Restored during rollback: brief:{BRIEF}"),
+                "threadId": rollback_thread,
+                "questionId": "rollback-q-1",
+                "since": "2026-12-03T00:00:00Z",
+                "resolved": true,
+                "resolvedAt": "2026-12-04T00:00:00Z",
+                "resolution": "answered",
+            })
+            .to_string(),
+        ],
+    )?;
+    drop(store);
+
+    let upgraded_again = Store::open(root.path())?;
+    let after_reupgrade = upgraded_again.resolved_decisions(&lane, Some(BRIEF))?;
+    let titles_after: Vec<&str> = after_reupgrade
+        .iter()
+        .filter_map(|entry| entry["title"].as_str())
+        .collect();
+    assert!(
+        titles_after.contains(&"Rollback restored card"),
+        "re-upgrading after a rollback archive restore must repair brief_links: {titles_after:?}"
+    );
+    Ok(())
+}

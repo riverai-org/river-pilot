@@ -55,9 +55,10 @@ internal fun openThreadPRs(rows: List<HostedPR>): Map<ThreadKey, List<DashboardP
         }
 
 internal enum class CheckDot(@get:StringRes val label: Int) {
+    // The highest severity wins. Passing checks must not hide pending or unknown checks.
+    Passed(R.string.thread_checks_passed),
     Unknown(R.string.thread_checks_unknown),
     Pending(R.string.thread_checks_pending),
-    Passed(R.string.thread_checks_passed),
     Failed(R.string.thread_checks_failed),
 }
 
@@ -117,6 +118,16 @@ internal fun threadPRBadge(prs: List<DashboardPR>, live: Boolean): ThreadPRBadge
     )
 }
 
+internal val ThreadPRBadge.tint
+    @Composable
+    get() =
+        when (dot) {
+            CheckDot.Unknown -> RiverPilotPalette.subtle
+            CheckDot.Passed -> if (stale) RiverPilotPalette.subtle else RiverPilotPalette.success
+            CheckDot.Failed -> RiverPilotPalette.error
+            CheckDot.Pending -> RiverPilotPalette.needsYouMark
+        }
+
 @Composable
 internal fun ThreadBadges(pr: ThreadPRBadge?, waiting: Int, time: String? = null) {
     if (time == null && pr == null && waiting <= 0) return
@@ -125,13 +136,7 @@ internal fun ThreadBadges(pr: ThreadPRBadge?, waiting: Int, time: String? = null
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (pr != null) {
-            val tint =
-                when (pr.dot) {
-                    CheckDot.Unknown -> RiverPilotPalette.subtle
-                    CheckDot.Passed -> RiverPilotPalette.success
-                    CheckDot.Failed -> RiverPilotPalette.error
-                    CheckDot.Pending -> RiverPilotPalette.needsYouMark
-                }
+            val tint = pr.tint
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),

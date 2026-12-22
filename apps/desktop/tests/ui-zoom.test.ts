@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { attachUiZoom } from '../src/uiZoom';
-import { resolve } from '../src/keys';
+import { resolve, runAction } from '../src/keys';
 import { defaultConfig, type Config } from '../src/types';
 
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }));
 vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: vi.fn(() => ({ setZoom: vi.fn().mockResolvedValue(undefined) })),
 }));
@@ -220,4 +222,33 @@ it('removes the listener and cancels queued work on cleanup', async () => {
   expect(key('=')).toBe(false);
   await Promise.resolve();
   expect(setZoom).toHaveBeenCalledTimes(1);
+});
+
+/** The commands usage analytics were told ran, each with how. */
+const commandsRun = () =>
+  vi
+    .mocked(invoke)
+    .mock.calls.filter(([command]) => command === 'usage_track')
+    .map(([, args]) => (args as { event: { command: string; via: string } }).event)
+    .map(({ command, via }) => `${command} ${via}`);
+
+it('reports a zoom that changed, by key or menu, and none at its bound', async () => {
+  start();
+  await saved(100);
+  key('0');
+  expect(commandsRun()).toEqual([]);
+  key('=');
+  await saved(110);
+  runAction('zoom_out');
+  await saved(100);
+  key('-');
+  await saved(90);
+  runAction('zoom_reset');
+  await saved(100);
+  expect(commandsRun()).toEqual([
+    'zoom_in key',
+    'zoom_out menu',
+    'zoom_out key',
+    'zoom_reset menu',
+  ]);
 });

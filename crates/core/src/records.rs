@@ -3,10 +3,11 @@
     reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
 )]
 use std::{
-    cell::Cell,
-    collections::{BTreeMap, HashSet},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -560,19 +561,31 @@ impl Store {
         } else {
             None
         };
+        let can_read_cache = RefCell::new(HashMap::<String, bool>::new());
         let can_read = |target: &str| -> bool {
             if let Some(allowed) = &readable_set {
                 allowed.contains(target)
             } else if !caller.is_empty() {
-                crate::modules::allow_thread_read(self, caller, target).is_ok()
+                if let Some(&cached) = can_read_cache.borrow().get(target) {
+                    return cached;
+                }
+                let ok = crate::modules::allow_thread_read(self, caller, target).is_ok();
+                can_read_cache.borrow_mut().insert(target.to_owned(), ok);
+                ok
             } else if restricted_remote {
-                self.find_thread(target)
+                if let Some(&cached) = can_read_cache.borrow().get(target) {
+                    return cached;
+                }
+                let ok = self
+                    .find_thread(target)
                     .ok()
                     .flatten()
                     .is_some_and(|thread| {
                         crate::modules::allow_restricted_flags_for_host(&self.host, &thread.flags)
                             .is_ok()
-                    })
+                    });
+                can_read_cache.borrow_mut().insert(target.to_owned(), ok);
+                ok
             } else {
                 true
             }
@@ -618,25 +631,31 @@ impl Store {
                 page
             }
             ThreadView::State => {
-                let caller_opt = (!caller.is_empty()).then_some(caller);
-                let threads: Vec<Thread> = self
-                    .threads()?
-                    .into_iter()
-                    .filter(|thread| can_read(&thread.id))
-                    .collect();
-                let mut state =
-                    self.thread_state_for(id, &threads, caller_opt, restricted_remote)?;
-                let children: Vec<Value> = threads
-                    .iter()
-                    .filter(|thread| thread.parent.as_deref() == Some(id))
-                    .map(|thread| {
-                        self.thread_state_for(&thread.id, &threads, caller_opt, restricted_remote)
-                    })
-                    .collect::<Result<_>>()?;
-                state["children"] = json!(children);
+                let mut direct_children = self.direct_children(id)?;
+                if scoped {
+                    direct_children.retain(|thread| {
+                        if caller.is_empty() && restricted_remote {
+                            let ok = crate::modules::allow_restricted_flags_for_host(
+                                &self.host,
+                                &thread.flags,
+                            )
+                            .is_ok();
+                            can_read_cache.borrow_mut().insert(thread.id.clone(), ok);
+                            ok
+                        } else {
+                            can_read(&thread.id)
+                        }
+                    });
+                }
+                let mut targets: Vec<&Thread> = Vec::with_capacity(1 + direct_children.len());
+                targets.push(&target_thread);
+                targets.extend(direct_children.iter());
+                let mut states = self.thread_states_for(&targets, scoped, &can_read)?;
+                let mut state = states.remove(0);
+                state["children"] = json!(states);
                 let outgoing: Vec<Value> = rows(
                     &self.conn,
-                    "SELECT CASE WHEN json_extract(body,'$.threadId') IS NULL THEN json_set(body,'$.threadId',thread_id) ELSE body END FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed' ORDER BY rowid",
+                    "SELECT CASE WHEN json_extract(body,'$.threadId') IS NULL THEN json_set(body,'$.threadId',thread_id) ELSE body END FROM requests INDEXED BY requests_outstanding_peers WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed' ORDER BY rowid",
                     [id],
                 )?
                 .into_iter()
@@ -720,77 +739,185 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn thread_state_for(
+    /// Direct children of `parent`, in the same sidebar `(position, id)` order
+    /// as `Store::threads`, using `threads_parent` without reading unrelated
+    /// threads.
+    pub(crate) fn direct_children(&self, parent: &str) -> Result<Vec<Thread>> {
+        let mut stmt = self.conn.prepare(DIRECT_CHILDREN_SQL)?;
+        stmt.query_map([parent], |row| row.get::<_, String>(0))?
+            .map(|body| Ok(serde_json::from_str(&body?)?))
+            .collect()
+    }
+
+    /// Builds `view=state` snapshots for every thread in `targets` using a
+    /// constant number of batched indexed SQL queries regardless of how many
+    /// children are inspected, preserving exact per-thread output order and
+    /// scope filtering.
+    pub(crate) fn thread_states_for(
         &self,
-        id: &str,
-        threads: &[Thread],
-        caller: Option<&str>,
-        restricted_remote: bool,
-    ) -> Result<Value> {
-        let thread = self.thread(id)?;
-        let question = self.pending_question(id)?;
-        let mut requests = rows(
-            &self.conn,
-            "SELECT body FROM requests WHERE thread_id=?1 AND json_extract(body,'$.state')!='completed' ORDER BY rowid",
-            [id],
-        )?;
-        let mut peer_inbox = rows(
-            &self.conn,
-            "SELECT body FROM peer_inbox WHERE recipient=?1 AND consumed=0 ORDER BY seq",
-            [id],
-        )?;
-        let mut queued = self.queued(Some(id))?;
-        let mut pending_answers = self.pending_answers(id)?;
-        if caller.is_some() || restricted_remote {
-            let can_read = |target: &str| {
-                if let Some(caller) = caller {
-                    crate::modules::allow_thread_read(self, caller, target).is_ok()
-                } else {
-                    self.find_thread(target)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|thread| {
-                            crate::modules::allow_restricted_flags_for_host(
-                                &self.host,
-                                &thread.flags,
-                            )
-                            .is_ok()
-                        })
-                }
-            };
-            requests.retain(|row| row["caller"]["thread"].as_str().is_none_or(&can_read));
-            peer_inbox.retain(|entry| entry["from"].as_str().is_none_or(&can_read));
-            queued.retain(|row| row.from.as_deref().is_none_or(&can_read));
-            pending_answers.retain(|row| row.from.as_deref().is_none_or(&can_read));
+        targets: &[&Thread],
+        scoped: bool,
+        can_read: &impl Fn(&str) -> bool,
+    ) -> Result<Vec<Value>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(json!({
-            "threadId": id,
-            "title": thread.title,
-            "status": thread.status,
-            "activeTurn": thread.active_turn,
-            "placement": thread.placement,
-            "parent": thread.parent,
-            "warp": thread.warp,
-            "flags": thread.flags,
-            "delegation": thread.delegation,
-            "delivery": thread.delivery,
-            "requestId": thread.request_id,
-            "queuePaused": thread.queue_paused,
-            "blockedOnQuestion": question.is_some(),
-            "pendingQuestion": question,
-            "queued": queued,
-            "runningTools": thread.running_tools,
-            "waitingOnTools": thread.waiting_on_tools,
-            "compacting": thread.compacting,
-            "setup": thread.setup,
-            "sleep": thread.sleep,
-            "reminder": thread.reminder,
-            "retry": thread.retry,
-            "unresolvedWork": self.unresolved_work_for(id, threads, caller, restricted_remote)?,
-            "requests": requests,
-            "peerInbox": peer_inbox,
-            "pendingAnswers": pending_answers,
-        }))
+        let ids: Vec<&str> = targets.iter().map(|thread| thread.id.as_str()).collect();
+        let ids_json = serde_json::to_string(&ids)?;
+
+        // 1. First pending blocking (non-dismissed) question per thread.
+        let mut questions: HashMap<String, crate::model::Item> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(BATCH_PENDING_QUESTIONS_SQL)?;
+            for row in stmt.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (tid, body) = row?;
+                if let std::collections::hash_map::Entry::Vacant(entry) = questions.entry(tid) {
+                    let item: crate::model::Item =
+                        serde_json::from_str(&body).context("Reading unanswered question")?;
+                    entry.insert(item);
+                }
+            }
+        }
+
+        // 2. Non-completed requests per thread, ordered by rowid.
+        let mut requests_by_thread: HashMap<String, Vec<Value>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(BATCH_ACTIVE_REQUESTS_SQL)?;
+            for row in stmt.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (tid, body) = row?;
+                let value: Value = serde_json::from_str(&body)?;
+                if !scoped || value["caller"]["thread"].as_str().is_none_or(can_read) {
+                    requests_by_thread.entry(tid).or_default().push(value);
+                }
+            }
+        }
+
+        // 3. Unconsumed peer inbox events per thread, ordered by seq.
+        let mut peer_inbox_by_thread: HashMap<String, Vec<(i64, Value)>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(BATCH_UNCONSUMED_PEER_INBOX_SQL)?;
+            for row in stmt.query_map([&ids_json], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })? {
+                let (tid, seq, body) = row?;
+                let value: Value = serde_json::from_str(&body)?;
+                if !scoped || value["from"].as_str().is_none_or(can_read) {
+                    peer_inbox_by_thread
+                        .entry(tid)
+                        .or_default()
+                        .push((seq, value));
+                }
+            }
+        }
+        for events in peer_inbox_by_thread.values_mut() {
+            events.sort_unstable_by_key(|(seq, _)| *seq);
+        }
+
+        // 4. Queued messages and pending answers per thread in one query, ordered by rowid.
+        let mut queued_by_thread: HashMap<String, Vec<crate::queue::QueuedMessage>> =
+            HashMap::new();
+        let mut answers_by_thread: HashMap<String, Vec<crate::queue::QueuedMessage>> =
+            HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(BATCH_QUEUED_MESSAGES_SQL)?;
+            for row in stmt.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (tid, body) = row?;
+                let msg: crate::queue::QueuedMessage = serde_json::from_str(&body)?;
+                if scoped && !msg.from.as_deref().is_none_or(can_read) {
+                    continue;
+                }
+                if msg.answer_to.is_some() {
+                    answers_by_thread.entry(tid).or_default().push(msg);
+                } else {
+                    queued_by_thread.entry(tid).or_default().push(msg);
+                }
+            }
+        }
+
+        // 5. Unresolved work per thread: unfinished delegated children OR active outgoing requests.
+        let mut unresolved: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(BATCH_UNRESOLVED_CHILDREN_SQL)?;
+            for row in stmt.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (parent_id, child_id) = row?;
+                if unresolved.contains(&parent_id) {
+                    continue;
+                }
+                if !scoped || can_read(&child_id) {
+                    unresolved.insert(parent_id);
+                }
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(BATCH_UNRESOLVED_OUTGOING_SQL)?;
+            for row in stmt.query_map([&ids_json], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (caller_id, callee_id) = row?;
+                if unresolved.contains(&caller_id) {
+                    continue;
+                }
+                if !scoped || can_read(&callee_id) {
+                    unresolved.insert(caller_id);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(targets.len());
+        for thread in targets {
+            let id = thread.id.as_str();
+            let question = questions.remove(id);
+            let requests = requests_by_thread.remove(id).unwrap_or_default();
+            let peer_inbox: Vec<Value> = peer_inbox_by_thread
+                .remove(id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect();
+            let queued = queued_by_thread.remove(id).unwrap_or_default();
+            let pending_answers = answers_by_thread.remove(id).unwrap_or_default();
+            out.push(json!({
+                "threadId": id,
+                "title": thread.title,
+                "status": thread.status,
+                "activeTurn": thread.active_turn,
+                "placement": thread.placement,
+                "parent": thread.parent,
+                "warp": thread.warp,
+                "flags": thread.flags,
+                "delegation": thread.delegation,
+                "delivery": thread.delivery,
+                "requestId": thread.request_id,
+                "queuePaused": thread.queue_paused,
+                "blockedOnQuestion": question.is_some(),
+                "pendingQuestion": question,
+                "queued": queued,
+                "runningTools": thread.running_tools,
+                "waitingOnTools": thread.waiting_on_tools,
+                "compacting": thread.compacting,
+                "setup": thread.setup,
+                "sleep": thread.sleep,
+                "reminder": thread.reminder,
+                "retry": thread.retry,
+                "unresolvedWork": unresolved.contains(id),
+                "requests": requests,
+                "peerInbox": peer_inbox,
+                "pendingAnswers": pending_answers,
+            }));
+        }
+        Ok(out)
     }
 
     /// The PRs attached to thread `id`, newest first.
@@ -967,12 +1094,12 @@ impl Store {
         details["questions"] = json!(match scope {
             RecordScope::Archive => rows(
                 &self.conn,
-                "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' ORDER BY seq",
+                "SELECT body FROM items INDEXED BY items_questions WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' ORDER BY seq",
                 [id]
             )?,
             RecordScope::Agent => rows(
                 &self.conn,
-                "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' AND (json_extract(body,'$.state') IS NOT 'resolved' OR seq IN (SELECT seq FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' AND json_extract(body,'$.state')='resolved' ORDER BY seq DESC LIMIT ?2)) ORDER BY seq",
+                "SELECT body FROM items INDEXED BY items_questions WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' AND (json_extract(body,'$.state') IS NOT 'resolved' OR seq IN (SELECT seq FROM items INDEXED BY items_questions WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' AND json_extract(body,'$.state')='resolved' ORDER BY seq DESC LIMIT ?2)) ORDER BY seq",
                 params![id, READ_THREAD_RESOLVED_QUESTIONS_LIMIT as i64]
             )?,
         });
@@ -986,21 +1113,78 @@ impl Store {
     /// writes a sort that outgrows its memory to a temporary file. A thread
     /// that had received 29 MB of events wrote that file on every call.
     fn peer_inbox(&self, id: &str, events: PeerEvents) -> Result<Vec<Value>> {
-        let mut query = self.conn.prepare(match events {
-            PeerEvents::All => PEER_INBOX_HISTORY,
-            PeerEvents::Outstanding => PEER_INBOX_OUTSTANDING,
-        })?;
-        let mut events = query
-            .query_map([id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .map(|row| {
-                let (seq, event) = row?;
-                Ok((seq, serde_json::from_str::<Value>(&event)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut events = match events {
+            PeerEvents::All => {
+                let mut query = self.conn.prepare(PEER_INBOX_HISTORY)?;
+                query
+                    .query_map([id], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .map(|row| {
+                        let (seq, event) = row?;
+                        Ok((seq, serde_json::from_str::<Value>(&event)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            PeerEvents::Outstanding => match self.peer_inbox_orphan_bound()? {
+                Some(0) => {
+                    let mut query = self.conn.prepare(PEER_INBOX_UNCONSUMED)?;
+                    query
+                        .query_map([id], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                        })?
+                        .map(|row| {
+                            let (seq, event) = row?;
+                            Ok((seq, serde_json::from_str::<Value>(&event)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+                Some(max_orphan_seq) => {
+                    let mut query = self.conn.prepare(PEER_INBOX_OUTSTANDING_BOUNDED)?;
+                    query
+                        .query_map(params![id, max_orphan_seq], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                        })?
+                        .map(|row| {
+                            let (seq, event) = row?;
+                            Ok((seq, serde_json::from_str::<Value>(&event)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+                None => {
+                    let mut query = self.conn.prepare(PEER_INBOX_OUTSTANDING)?;
+                    query
+                        .query_map([id], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                        })?
+                        .map(|row| {
+                            let (seq, event) = row?;
+                            Ok((seq, serde_json::from_str::<Value>(&event)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+            },
+        };
         events.sort_unstable_by_key(|(seq, _)| *seq);
         Ok(events.into_iter().map(|(_, event)| event).collect())
+    }
+
+    /// Returns `Some(max_orphan_seq)` once the one-time historical check of
+    /// `peer_inbox` has completed (`0` when no consumed row lacks a transcript
+    /// item), or `None` while historical verification is still pending.
+    pub(crate) fn peer_inbox_orphan_bound(&self) -> Result<Option<i64>> {
+        let marker: Option<(i64, bool)> = self
+            .conn
+            .query_row(
+                "SELECT through, done FROM maintenance WHERE task=?1",
+                [PEER_INBOX_ORPHANS_TASK],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match marker {
+            Some((max_orphan_seq, true)) => Some(max_orphan_seq),
+            _ => None,
+        })
     }
 
     /// What a window's thread header and record pane show; it refetches on
@@ -3267,6 +3451,26 @@ impl Store {
                 params![brief, question, thread.id, value["card"].to_string()],
             )?;
         }
+        // Archives from before `brief_links` carry their cards in
+        // `humanDecisions` without `briefLinks`; link any decision card whose
+        // question belongs to this thread so `resolved_decisions` finds it
+        // through `brief_links` without scanning `human_decisions`.
+        for value in details
+            .get("humanDecisions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let is_decision = value["declaredKind"].as_str().unwrap_or("decision") == "decision"
+                && value["declaredAction"] != true;
+            if is_decision
+                && value["questionId"]
+                    .as_str()
+                    .is_some_and(|qid| questions.contains(qid))
+            {
+                crate::needs_human::link_briefs_if_missing(&tx, value, &thread.id)?;
+            }
+        }
         let mut quiesced_external_ids: Vec<String> = Vec::new();
         for value in details
             .get("requests")
@@ -3334,25 +3538,6 @@ impl Store {
                 thread.stopped_by_all = false;
                 thread.failed_on = None;
             }
-        }
-        for value in details
-            .get("peerInbox")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let event: crate::delegation::PeerEvent =
-                serde_json::from_value(value["event"].clone())?;
-            tx.execute(
-                "INSERT INTO peer_inbox(recipient,body,consumed) VALUES(?1,?2,?3)",
-                params![
-                    thread.id,
-                    serde_json::to_string(&event)?,
-                    value["consumed"]
-                        .as_i64()
-                        .context("Archived peer consumption state missing")?
-                ],
-            )?;
         }
         for (key, table, records) in [
             ("artifactRevisions", "artifact_revisions", "artifacts"),
@@ -3423,6 +3608,28 @@ impl Store {
             tx.execute(
                 "INSERT INTO items VALUES(?1,?2,?3,?4)",
                 params![thread.id, required(&item, "id")?, item.to_string(), seq],
+            )?;
+        }
+        // Restored after `items` so `peer_inbox_orphan_insert` sees each
+        // modern event's transcript item already present and only raises the
+        // orphan bound for genuine itemless legacy events.
+        for value in details
+            .get("peerInbox")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let event: crate::delegation::PeerEvent =
+                serde_json::from_value(value["event"].clone())?;
+            tx.execute(
+                "INSERT INTO peer_inbox(recipient,body,consumed) VALUES(?1,?2,?3)",
+                params![
+                    thread.id,
+                    serde_json::to_string(&event)?,
+                    value["consumed"]
+                        .as_i64()
+                        .context("Archived peer consumption state missing")?
+                ],
             )?;
         }
         if let Some(dismissals) = archive.get("dismissedNeeds") {
@@ -4000,13 +4207,106 @@ impl Store {
 
 const FINGERPRINT_FILE: &str = ".fingerprint";
 
+/// Direct children of a thread in `Store::threads` order, via `threads_parent`.
+pub(crate) const DIRECT_CHILDREN_SQL: &str = "SELECT body FROM threads INDEXED BY threads_parent WHERE json_extract(body,'$.parent')=?1 ORDER BY json_extract(body,'$.position'), id";
+
+/// Batched `view=state` queries across a thread and its direct children.
+pub(crate) const BATCH_PENDING_QUESTIONS_SQL: &str = "SELECT thread_id, body FROM items INDEXED BY items_pending_questions WHERE thread_id IN (SELECT value FROM json_each(?1)) AND json_extract(body,'$.kind')='question' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.request.blocking') IS NOT 0 AND NOT EXISTS(SELECT 1 FROM dismissed_needs WHERE kind='decision' AND version=items.id) ORDER BY thread_id, seq";
+pub(crate) const BATCH_ACTIVE_REQUESTS_SQL: &str = "SELECT thread_id, body FROM requests INDEXED BY requests_pending_by_thread WHERE thread_id IN (SELECT value FROM json_each(?1)) AND json_extract(body,'$.state')!='completed' ORDER BY rowid";
+pub(crate) const BATCH_UNCONSUMED_PEER_INBOX_SQL: &str = "SELECT recipient, seq, body FROM peer_inbox INDEXED BY peer_inbox_pending WHERE recipient IN (SELECT value FROM json_each(?1)) AND consumed=0";
+pub(crate) const BATCH_QUEUED_MESSAGES_SQL: &str = "SELECT thread_id, body FROM queued_messages INDEXED BY queued_messages_thread WHERE thread_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid";
+pub(crate) const BATCH_UNRESOLVED_CHILDREN_SQL: &str = "SELECT json_extract(body,'$.parent'), id FROM threads INDEXED BY threads_parent WHERE json_extract(body,'$.parent') IN (SELECT value FROM json_each(?1)) AND json_extract(body,'$.published') IS NULL AND coalesce(json_extract(body,'$.delegation'),'')!='finished'";
+pub(crate) const BATCH_UNRESOLVED_OUTGOING_SQL: &str = "SELECT DISTINCT json_extract(body,'$.caller.thread'), coalesce(json_extract(body,'$.threadId'), thread_id) FROM requests INDEXED BY requests_outstanding_peers WHERE json_extract(body,'$.caller.thread') IN (SELECT value FROM json_each(?1)) AND json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.state')!='completed'";
+
 /// A recipient's peer events with their `seq`, in no stated order, so the
 /// search of `peer_inbox_pending` answers it without a sort
 /// (`Store::peer_inbox` orders them).
 pub(crate) const PEER_INBOX_HISTORY: &str = "SELECT seq, json_object('event',json(body),'consumed',consumed) FROM peer_inbox WHERE recipient=?1";
 
-/// The same for the recipient's `PeerEvents::Outstanding` events.
+/// Fast path for `PeerEvents::Outstanding` when `maintenance(PEER_INBOX_ORPHANS_TASK)`
+/// proves no consumed row lacks a transcript item (`through == 0`, `done == 1`).
+pub(crate) const PEER_INBOX_UNCONSUMED: &str = "SELECT seq, json_object('event',json(body),'consumed',consumed) FROM peer_inbox INDEXED BY peer_inbox_pending WHERE recipient=?1 AND consumed=0";
+
+/// Bounded path for `PeerEvents::Outstanding` when itemless consumed rows exist
+/// up to `seq <= ?2`: uses `peer_inbox_pending` on both branches and skips all
+/// modern consumed rows past `?2`.
+pub(crate) const PEER_INBOX_OUTSTANDING_BOUNDED: &str = "SELECT seq, json_object('event',json(body),'consumed',consumed) FROM peer_inbox INDEXED BY peer_inbox_pending WHERE recipient=?1 AND consumed=0 UNION ALL SELECT seq, json_object('event',json(body),'consumed',consumed) FROM peer_inbox INDEXED BY peer_inbox_pending WHERE recipient=?1 AND consumed=1 AND seq<=?2 AND NOT EXISTS (SELECT 1 FROM items WHERE items.thread_id=peer_inbox.recipient AND items.id=json_extract(peer_inbox.body,'$.id'))";
+
+/// Fallback for `PeerEvents::Outstanding` before the one-time historical
+/// verification of `peer_inbox` finishes on an upgraded store.
 const PEER_INBOX_OUTSTANDING: &str = "SELECT seq, json_object('event',json(body),'consumed',consumed) FROM peer_inbox WHERE recipient=?1 AND (consumed=0 OR NOT EXISTS (SELECT 1 FROM items WHERE items.thread_id=peer_inbox.recipient AND items.id=json_extract(peer_inbox.body,'$.id')))";
+
+pub(crate) const PEER_INBOX_ORPHANS_TASK: &str = "peer_inbox_orphans";
+
+/// Guards the one-time chunked historical verification of `peer_inbox` orphans
+/// so concurrent `read_thread` calls fall back cleanly instead of duplicating
+/// the scan.
+static PEER_INBOX_ORPHAN_VERIFY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+const PEER_INBOX_ORPHAN_SCAN_CHUNK: i64 = 500;
+
+/// Completes the one-time historical `peer_inbox` orphan check for upgraded
+/// stores off `store.lock()`, releasing `reader.lock()` between bounded
+/// 500-row chunks so interactive UI reads are never starved.
+pub(crate) fn verify_peer_inbox_orphans_if_needed(core: &crate::app::Core) -> Result<()> {
+    {
+        let reader = core.state.reader.lock();
+        if reader.peer_inbox_orphan_bound()?.is_some() {
+            return Ok(());
+        }
+    }
+    let Ok(_guard) = PEER_INBOX_ORPHAN_VERIFY_LOCK.try_lock() else {
+        return Ok(());
+    };
+    let max_seq: i64 = {
+        let reader = core.state.reader.lock();
+        if reader.peer_inbox_orphan_bound()?.is_some() {
+            return Ok(());
+        }
+        reader
+            .conn
+            .query_row("SELECT coalesce(max(seq), 0) FROM peer_inbox", [], |r| {
+                r.get(0)
+            })?
+    };
+    let mut cursor = 0_i64;
+    let mut max_orphan = 0_i64;
+    while cursor < max_seq {
+        let (next, chunk_orphan): (Option<i64>, i64) = {
+            let reader = core.state.reader.lock();
+            reader.conn.query_row(
+                "WITH batch AS (
+                    SELECT seq, recipient, body, consumed FROM peer_inbox
+                    WHERE seq > ?1 AND seq <= ?2
+                    ORDER BY seq LIMIT ?3
+                )
+                SELECT
+                    (SELECT max(seq) FROM batch),
+                    (SELECT coalesce(max(seq), 0) FROM batch
+                     WHERE consumed = 1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM items
+                           WHERE items.thread_id = batch.recipient
+                             AND items.id = json_extract(batch.body, '$.id')
+                       ))",
+                params![cursor, max_seq, PEER_INBOX_ORPHAN_SCAN_CHUNK],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        };
+        max_orphan = max_orphan.max(chunk_orphan);
+        let Some(next) = next else {
+            break;
+        };
+        cursor = next;
+    }
+    let store = core.state.store.lock();
+    store.conn.execute(
+        "INSERT INTO maintenance(task, through, done) VALUES(?1, ?2, 1)
+         ON CONFLICT(task) DO UPDATE SET through = max(through, excluded.through), done = 1",
+        params![PEER_INBOX_ORPHANS_TASK, max_orphan],
+    )?;
+    Ok(())
+}
 
 /// Whether `Store::recorded` builds a full export/archive or a bounded view
 /// for `read_thread` (`view=records`).
@@ -4163,6 +4463,55 @@ pub(crate) fn ensure_latest_items_schema(conn: &rusqlite::Connection) -> Result<
                       AND (dirty > 0 OR item_id = OLD.id);
                 END",
         ),
+        // Tracks the highest `peer_inbox.seq` of any consumed event that lacks
+        // a matching transcript row in `items` (`maintenance(peer_inbox_orphans)`).
+        // Modern `post_peer` writes both in one transaction, so `through` stays
+        // `0` and `PEER_INBOX_UNCONSUMED` skips every consumed row.
+        (
+            "peer_inbox_orphan_insert",
+            "CREATE TRIGGER peer_inbox_orphan_insert AFTER INSERT ON peer_inbox
+                WHEN NEW.consumed = 1
+                 AND NOT EXISTS (SELECT 1 FROM items WHERE thread_id = NEW.recipient AND id = json_extract(NEW.body,'$.id')) BEGIN
+                    INSERT INTO maintenance(task, through, done) VALUES('peer_inbox_orphans', NEW.seq, 0)
+                    ON CONFLICT(task) DO UPDATE SET through = max(through, excluded.through);
+                END",
+        ),
+        (
+            "peer_inbox_orphan_update",
+            "CREATE TRIGGER peer_inbox_orphan_update AFTER UPDATE OF consumed, recipient, body ON peer_inbox
+                WHEN NEW.consumed = 1
+                 AND NOT EXISTS (SELECT 1 FROM items WHERE thread_id = NEW.recipient AND id = json_extract(NEW.body,'$.id')) BEGIN
+                    INSERT INTO maintenance(task, through, done) VALUES('peer_inbox_orphans', NEW.seq, 0)
+                    ON CONFLICT(task) DO UPDATE SET through = max(through, excluded.through);
+                END",
+        ),
+        (
+            "peer_inbox_orphan_item_delete",
+            "CREATE TRIGGER peer_inbox_orphan_item_delete AFTER DELETE ON items
+                WHEN OLD.thread_id IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM peer_inbox WHERE json_extract(body,'$.id') = +OLD.id AND recipient = OLD.thread_id AND consumed = 1)
+                 AND NOT EXISTS (SELECT 1 FROM threads WHERE id = OLD.thread_id AND json_extract(body,'$.deleted') = 1) BEGIN
+                    INSERT INTO maintenance(task, through, done)
+                    SELECT 'peer_inbox_orphans', seq, 0
+                    FROM peer_inbox
+                    WHERE json_extract(body,'$.id') = +OLD.id AND recipient = OLD.thread_id AND consumed = 1
+                    ON CONFLICT(task) DO UPDATE SET through = max(through, excluded.through);
+                END",
+        ),
+        (
+            "peer_inbox_orphan_item_update",
+            "CREATE TRIGGER peer_inbox_orphan_item_update AFTER UPDATE OF thread_id, id ON items
+                WHEN OLD.thread_id IS NOT NULL
+                 AND (OLD.thread_id IS NOT NEW.thread_id OR OLD.id IS NOT NEW.id)
+                 AND EXISTS (SELECT 1 FROM peer_inbox WHERE json_extract(body,'$.id') = +OLD.id AND recipient = OLD.thread_id AND consumed = 1)
+                 AND NOT EXISTS (SELECT 1 FROM threads WHERE id = OLD.thread_id AND json_extract(body,'$.deleted') = 1) BEGIN
+                    INSERT INTO maintenance(task, through, done)
+                    SELECT 'peer_inbox_orphans', seq, 0
+                    FROM peer_inbox
+                    WHERE json_extract(body,'$.id') = +OLD.id AND recipient = OLD.thread_id AND consumed = 1
+                    ON CONFLICT(task) DO UPDATE SET through = max(through, excluded.through);
+                END",
+        ),
     ];
     for (name, sql) in triggers {
         let current: Option<String> = conn
@@ -4213,6 +4562,22 @@ pub(crate) fn seed_latest_items_backfill(conn: &rusqlite::Connection) -> Result<
         conn.execute(
             "INSERT INTO maintenance(task, through, done) VALUES(?1, ?2, ?3)",
             params![THREAD_LATEST_ITEMS_BACKFILL, 0_i64, done],
+        )?;
+    }
+    let has_peer_orphan_marker: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM maintenance WHERE task=?1)",
+        [PEER_INBOX_ORPHANS_TASK],
+        |row| row.get(0),
+    )?;
+    if !has_peer_orphan_marker {
+        let has_peer_rows: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM peer_inbox)", [], |row| {
+                row.get(0)
+            })?;
+        let done = i64::from(!has_peer_rows);
+        conn.execute(
+            "INSERT INTO maintenance(task, through, done) VALUES(?1, 0, ?2)",
+            params![PEER_INBOX_ORPHANS_TASK, done],
         )?;
     }
     Ok(())

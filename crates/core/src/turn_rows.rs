@@ -12,11 +12,16 @@
 //! row's `shown` counts its entries other than `work`, so the newest
 //! thing said in a thread is found without reading its rows of tool calls.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use tracing::{debug, warn};
 
 use crate::{
     app::Core,
@@ -76,6 +81,181 @@ pub(crate) enum Change {
 /// One fold at a time: the projector and a reader's first `turns` call
 /// may both ask for the same thread.
 pub(crate) static FOLDING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+#[derive(Default)]
+struct CatchUpQueue {
+    /// Distinct threads queued for background `catch_up`, in FIFO order.
+    pending: VecDeque<String>,
+    /// Deduplication set matching the contents of `pending`.
+    queued: HashSet<String>,
+    /// Whether a single blocking worker is currently draining this store's queue.
+    running: bool,
+}
+
+/// Per-store bounded background `catch_up` dispatcher for non-blocking
+/// `pull("turns")` reads: at most one blocking worker per store drains queued
+/// threads in FIFO order (since `fold()` serializes on `FOLDING` anyway), so
+/// large `threadIds` batches and rapid clicks never flood Tokio's blocking pool.
+static CATCH_UP_QUEUES: LazyLock<parking_lot::Mutex<HashMap<usize, CatchUpQueue>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+type BackgroundCatchUpObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+static TEST_BG_OBSERVERS: LazyLock<parking_lot::Mutex<HashMap<usize, BackgroundCatchUpObserver>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn set_test_background_catch_up_observer(
+    core: &Core,
+    observer: Option<BackgroundCatchUpObserver>,
+) {
+    let key = Arc::as_ptr(&core.state) as usize;
+    let mut observers = TEST_BG_OBSERVERS.lock();
+    match observer {
+        Some(observer) => {
+            observers.insert(key, observer);
+        }
+        None => {
+            observers.remove(&key);
+        }
+    }
+}
+
+struct DispatcherGuard {
+    state_key: usize,
+    active: bool,
+}
+
+impl Drop for DispatcherGuard {
+    fn drop(&mut self) {
+        if self.active {
+            CATCH_UP_QUEUES.lock().remove(&self.state_key);
+        }
+    }
+}
+
+/// Queues an asynchronous `catch_up` for `thread` behind a single per-store
+/// background worker, coalescing duplicate requests for the same thread and
+/// bounding blocking-pool usage across distinct threads to one worker.
+pub(crate) fn schedule_catch_up(core: &Core, thread: &str) {
+    if core.state.agent.shutting_down() {
+        return;
+    }
+    let state_key = Arc::as_ptr(&core.state) as usize;
+    let should_spawn = {
+        let mut queues = CATCH_UP_QUEUES.lock();
+        let queue = queues.entry(state_key).or_default();
+        if queue.queued.insert(thread.to_owned()) {
+            queue.pending.push_back(thread.to_owned());
+        }
+        if queue.running {
+            false
+        } else {
+            queue.running = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    let worker = core.clone();
+    core.runtime().spawn_blocking(move || {
+        let mut guard = DispatcherGuard {
+            state_key,
+            active: true,
+        };
+        loop {
+            let next = {
+                let mut queues = CATCH_UP_QUEUES.lock();
+                if worker.state.agent.shutting_down() {
+                    queues.remove(&state_key);
+                    guard.active = false;
+                    return;
+                }
+                let Some(queue) = queues.get_mut(&state_key) else {
+                    guard.active = false;
+                    return;
+                };
+                match queue.pending.pop_front() {
+                    Some(thread_id) => {
+                        queue.queued.remove(&thread_id);
+                        thread_id
+                    }
+                    None => {
+                        queues.remove(&state_key);
+                        guard.active = false;
+                        return;
+                    }
+                }
+            };
+            #[cfg(test)]
+            if let Some(observer) = TEST_BG_OBSERVERS.lock().get(&state_key).cloned() {
+                observer(&next);
+            }
+            if let Err(error) = catch_up(&worker, &next) {
+                if worker.state.agent.shutting_down() {
+                    debug!(
+                        thread = %next,
+                        error = format!("{error:#}"),
+                        "background turn catch-up stopped during shutdown"
+                    );
+                    let mut queues = CATCH_UP_QUEUES.lock();
+                    queues.remove(&state_key);
+                    guard.active = false;
+                    return;
+                }
+                warn!(
+                    thread = %next,
+                    error = format!("{error:#}"),
+                    "background turn catch-up failed"
+                );
+            }
+        }
+    });
+}
+
+/// Whether `thread` is listed and its `turns` rows are behind its items,
+/// checked with bounded index lookups (stopping at the first changed item
+/// rather than scanning all changed items to compute a refold starting seq).
+pub(crate) fn is_stale(conn: &Connection, thread: &str, through: log::Seq) -> Result<bool> {
+    let (listed, moves, folded): (bool, Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directory WHERE id=?1),
+            (SELECT moves FROM items_moved WHERE thread_id=?1),
+            (SELECT folded FROM items_moved WHERE thread_id=?1)",
+        [thread],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if !listed {
+        return Ok(false);
+    }
+    let in_place = moves.is_some() && moves == folded;
+    let Some(position) = position(conn, thread)?.filter(|_| in_place) else {
+        return Ok(true);
+    };
+    if crate::fork::inheritance_cleared_after_conn(conn, thread, position)? {
+        return Ok(true);
+    }
+    for (ancestor_id, cutoff, _) in crate::fork::inherited_chain_conn(conn, thread)? {
+        if crate::fork::ancestor_inherited_item_changed_conn(
+            conn,
+            &ancestor_id,
+            position,
+            through.0,
+            cutoff,
+        )? {
+            return Ok(true);
+        }
+    }
+    let changed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM log
+            WHERE thread_id=?1 AND tbl='items' AND seq>?2 AND seq<=?3)",
+        params![thread, position, through.0],
+        |row| row.get(0),
+    )?;
+    Ok(changed)
+}
 
 /// The log seq `thread`'s rows are current to, or `None` for a thread not
 /// folded in this store generation.

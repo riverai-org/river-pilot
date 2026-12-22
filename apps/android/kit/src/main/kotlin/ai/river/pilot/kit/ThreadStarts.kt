@@ -30,6 +30,7 @@ internal constructor(
     private val io: CoroutineDispatcher,
     private val sync: (String) -> Any?,
     private val start: suspend (NewThreadRequest) -> ThreadKey,
+    private val onStarted: (Boolean) -> Unit,
 ) {
     private val writes = Mutex()
     private var loaded = disk == null
@@ -106,16 +107,20 @@ internal constructor(
             check(existing.start == request)
             return null
         }
-        if (!queues(request.host)) return start(request)
+        if (!queues(request.host)) return start(request).also { onStarted(false) }
+        var inserted = false
         change { previous ->
             val same = previous.firstOrNull { it.start.id == request.id }
             check(request.host !in forgetting)
-            if (same == null) previous + QueuedThread(request, device = pairedDevice(request.host))
-            else {
+            if (same == null) {
+                inserted = true
+                previous + QueuedThread(request, device = pairedDevice(request.host))
+            } else {
                 check(same.start == request)
                 previous
             }
         }
+        if (inserted) onStarted(true)
         drain(request.host) // A snapshot may have arrived during the write.
         return null
     }

@@ -1,5 +1,6 @@
 package ai.river.pilot.lab
 
+import ai.river.pilot.lab.fixtures.reviewNotes
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
@@ -7,6 +8,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -54,6 +56,20 @@ class NewWorkInteractionTest {
         tag("need-budget").performClick()
         tag("complete-need-budget").performClick()
         tag("inbox-empty").assertIsDisplayed()
+    }
+
+    @Test
+    fun newMessageStagesAndRemovesEachAttachmentSourceWithoutSending() {
+        start("new")
+        tag("new-message-text").performTextInput("Keep this draft")
+        for (source in listOf("attach-photos", "attach-files", "paste-image")) {
+            tag("new-thread-attach").performClick()
+            tag(source).assertIsDisplayed().performClick()
+            val file = if (source == "attach-files") reviewNotes else samplePastedImage
+            compose.onNodeWithContentDescription("Remove ${file.name}").performClick()
+            tag("remove-attachment").assertDoesNotExist()
+            tag("new-message-text").assertTextContains("Keep this draft")
+        }
     }
 
     @Test
