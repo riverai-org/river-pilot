@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.R
 import ai.river.pilot.kit.Admission
 import ai.river.pilot.kit.DirectRoute
 import ai.river.pilot.kit.Lookup
@@ -16,6 +17,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
@@ -263,6 +265,7 @@ class GuidedOnboardingTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun addComputerSkipsWelcomeNamesTargetHostAndClosesOnBack() {
         val model = track(AppModel(app))
         model.pairHost("vm-1", "Build VM")
@@ -271,7 +274,19 @@ class GuidedOnboardingTest {
             RiverPilotTheme { AddComputerScreen(model, onBack = { closed = true }) }
         }
         compose.onNodeWithTag("pairing-welcome").assertDoesNotExist()
-        compose.onNodeWithText("Add a computer").assertIsDisplayed()
+        val screen = compose.onNodeWithTag("pairing-screen")
+        assertEquals(
+            app.getString(R.string.settings_add_computer),
+            screen.fetchSemanticsNode().config[SemanticsProperties.PaneTitle],
+        )
+        val pixels = screen.captureToImage().asAndroidBitmap()
+        for (y in listOf(1, pixels.height - 2)) {
+            val color = pixels.getPixel(pixels.width / 2, y)
+            assertTrue(
+                "Pairing background ends before the screen edge at $y",
+                android.graphics.Color.blue(color) > android.graphics.Color.red(color),
+            )
+        }
         compose.onNodeWithTag("pairing-desktop-demo").assertIsDisplayed()
         compose
             .onNodeWithText(

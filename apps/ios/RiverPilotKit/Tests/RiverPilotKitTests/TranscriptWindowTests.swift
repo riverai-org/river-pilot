@@ -76,7 +76,9 @@ struct TranscriptWindowTests {
         var transcript = state(300)
         #expect(transcript.floor == 201)
         let stale = Item(id: "old-tool", seq: 1, threadId: "t", kind: .tool, text: "", state: .running)
-        let work = (201...300).map { Item(id: "w\($0)", seq: $0, threadId: "t", kind: .tool, text: "", state: .complete) }
+        let work = (201...300).map { (seq: Int) in
+            Item(id: "w\(seq)", seq: seq, threadId: "t", kind: .tool, text: "", state: .complete)
+        }
         transcript.items = [stale] + work
         #expect(transcript.floor == 201)
         #expect(transcript.shown == [.work(id: "old-tool", itemIDs: ["old-tool"] + work.map(\.id), running: true)])
@@ -93,6 +95,33 @@ struct TranscriptWindowTests {
         transcript.items = items
         #expect(transcript.shown.count == Self.window)
         #expect(transcript.shown.first == .item(items[450]))
+        #expect(transcript.entries == TranscriptEntry.blocks(items))
+    }
+
+    @Test func inPlaceStreamingUpdatesAdvanceRevisionAndMatchFullRegrouping() {
+        var items: [Item] = [
+            Item(id: "u1", seq: 1, threadId: "t", kind: .user, text: "hello", state: .complete),
+            Item(id: "t1", seq: 2, threadId: "t", kind: .tool, text: "", state: .running, tool: ToolCall(name: "bash", arguments: ["command": "ls"], output: "a")),
+            Item(id: "a1", seq: 3, threadId: "t", kind: .assistant, text: "hel", state: .running),
+        ]
+        var transcript = TranscriptState()
+        transcript.items = items
+
+        let rev0 = transcript.revision
+        items[1].tool?.output = "a\nb\nc"
+        transcript.items = items
+        #expect(transcript.revision > rev0)
+        #expect(transcript.entries == TranscriptEntry.blocks(items))
+
+        let rev1 = transcript.revision
+        items[2].text = "hello world"
+        transcript.items = items
+        #expect(transcript.revision > rev1)
+        #expect(transcript.entries == TranscriptEntry.blocks(items))
+
+        items[1].state = .complete
+        items[2].state = .complete
+        transcript.items = items
         #expect(transcript.entries == TranscriptEntry.blocks(items))
     }
 }

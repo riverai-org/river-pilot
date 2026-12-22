@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 
 use crate::{
     bundle::{self, Platform},
@@ -204,6 +204,17 @@ struct Machine {
     window: Cell<bool>,
     damaged: RefCell<Option<PathBuf>>,
     launches: Cell<u32>,
+    /// How often launchd's agents were asked for or removed.
+    agents: Cell<u32>,
+    /// Whether every build is from before renamed copies updated themselves.
+    before_copies: Cell<bool>,
+}
+
+impl Machine {
+    fn touch_agents(&self) -> Result<()> {
+        self.agents.set(self.agents.get() + 1);
+        Ok(())
+    }
 }
 
 impl crate::stale::Manager for Machine {
@@ -243,18 +254,22 @@ impl Platform for Machine {
         unreachable!("nothing is killed")
     }
     fn ensure_daemon_agent(&self, _: &Paths, _: &Path) -> Result<()> {
-        Ok(())
+        self.touch_agents()
     }
     fn start_daemon_agent(&self, _: &Paths, _: &Path) -> Result<()> {
-        Ok(())
+        self.touch_agents()
     }
     fn migrating(&self, _: &Paths) -> Option<String> {
         None
     }
     fn ensure_installer_agent(&self, _: &Paths) -> Result<()> {
-        Ok(())
+        self.touch_agents()
     }
     fn remove_installer_agent(&self, _: &Paths) -> Result<()> {
+        self.touch_agents()
+    }
+    fn verify_instance_updates(&self, _: &Path, build: &BuildId) -> Result<()> {
+        ensure!(!self.before_copies.get(), "{build} cannot update a copy");
         Ok(())
     }
 }
@@ -2534,4 +2549,288 @@ fn cdn_rollback_to_older_build_produces_identical_behind_prompt_as_github_only()
     assert_eq!(cdn_setup.app_build(), INSTALLED);
     assert_eq!(gh_setup.app_build(), INSTALLED);
     assert!(cdn_src.inner.fetched.borrow().is_empty());
+}
+
+/// A renamed copy of the installed app at `at`, on the profile its name
+/// gives it, beside `setup`'s main app under the same home.
+fn renamed_copy(setup: &Setup, at: &str) -> (Paths, PathBuf) {
+    let home = setup.root.path().join("home");
+    let app = setup.root.path().join(at);
+    write_bundle(&app, INSTALLED, Channel::Main);
+    let name = app.file_stem().unwrap();
+    let profile = home.join(".local/share/river-pilot-instances").join(name);
+    (Paths::instance(home, &profile, &app), app)
+}
+
+/// The window's own steps for the copy at `app`: it starts, and checks its
+/// channel.
+fn adopt_and_stage(setup: &Setup, paths: &Paths, app: &Path, mode: Mode) -> Result<Outcome> {
+    let version = build(INSTALLED, Channel::Main).version();
+    install::adopt(paths, &setup.machine, app, None, &version, false)?;
+    let (machine, channels) = (&setup.machine, &setup.channels);
+    install::stage_from(
+        paths,
+        machine,
+        channels,
+        Some(Channel::Release),
+        mode,
+        &mut |_| {},
+    )
+}
+
+/// Every file under `dir`, with what it holds.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![dir.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs_err::read_dir(folder).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                found.insert(path.clone(), fs_err::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// A renamed copy updates where it is, under its name, and leaves the main
+/// app, that app's update state and the launch agents as they are.
+#[test]
+fn a_renamed_copy_updates_without_touching_the_main_app() {
+    let setup = Setup::new();
+    setup.channels.publish(Channel::Release, NEWER, Ok("ahead"));
+    setup.stage(None, Mode::Update).0.unwrap();
+    let main = || (files(&setup.app), files(&setup.paths.root));
+    let before = main();
+
+    let (paths, app) = renamed_copy(&setup, "Applications/River Pilot Test.app");
+    let staged = adopt_and_stage(&setup, &paths, &app, Mode::Update).unwrap();
+    assert!(matches!(staged, Outcome::Ready(_)));
+    let newer = BuildId::parse(NEWER).unwrap();
+    install::apply(&paths, &setup.machine, 4242, &newer, &mut || {}).unwrap();
+
+    assert_eq!(bundle::installed(&app), Some(newer));
+    assert_eq!(crate::state::read(&paths).unwrap().app, Some(app));
+    assert_eq!(main(), before, "the main app and its waiting update stay");
+    assert_eq!(setup.machine.agents.get(), 0, "no agent is touched");
+    assert!(!paths.installer().exists(), "no installer is promoted");
+}
+
+/// The other way round: the main app updates, and a renamed copy, with the
+/// update waiting for it, stays as it is.
+#[test]
+fn the_main_app_updates_without_touching_a_renamed_copy() {
+    let setup = Setup::new();
+    setup.channels.publish(Channel::Release, NEWER, Ok("ahead"));
+    let (paths, app) = renamed_copy(&setup, "Applications/River Pilot Test.app");
+    adopt_and_stage(&setup, &paths, &app, Mode::Update).unwrap();
+    let copy = || (files(&app), files(&paths.root));
+    let before = copy();
+
+    let newer = BuildId::parse(NEWER).unwrap();
+    setup.stage(None, Mode::Update).0.unwrap();
+    install::apply(&setup.paths, &setup.machine, 4242, &newer, &mut || {}).unwrap();
+
+    assert_eq!(bundle::installed(&setup.app), Some(newer));
+    assert_eq!(copy(), before);
+}
+
+/// An update that turns out damaged is refused before it touches the copy.
+#[test]
+fn a_damaged_update_leaves_the_copy_as_it_was() {
+    let setup = Setup::new();
+    setup.channels.publish(Channel::Release, NEWER, Ok("ahead"));
+    let (paths, app) = renamed_copy(&setup, "Applications/River Pilot Test.app");
+    adopt_and_stage(&setup, &paths, &app, Mode::Update).unwrap();
+    let before = files(&app);
+    *setup.machine.damaged.borrow_mut() = Some(paths.staging(&app));
+
+    let newer = BuildId::parse(NEWER).unwrap();
+    let applied = install::apply(&paths, &setup.machine, 4242, &newer, &mut || {});
+
+    assert!(format!("{:#}", applied.unwrap_err()).contains("damaged"));
+    assert_eq!(files(&app), before);
+    assert_eq!(crate::state::read(&paths).unwrap().transaction, None);
+}
+
+/// Two copies of one name in two folders share a profile, not an update.
+#[test]
+fn copies_of_one_name_in_two_folders_update_apart() {
+    let setup = Setup::new();
+    setup.channels.publish(Channel::Release, NEWER, Ok("ahead"));
+    let (first, first_app) = renamed_copy(&setup, "Applications/River Pilot Test.app");
+    let (second, second_app) = renamed_copy(&setup, "Desktop/River Pilot Test.app");
+    adopt_and_stage(&setup, &first, &first_app, Mode::Update).unwrap();
+
+    let state = crate::state::read(&second).unwrap();
+    assert_eq!(state.app, Some(second_app), "never the first copy's path");
+    assert_eq!(state.staged, None, "nor its staged build");
+}
+
+/// A build from before renamed copies updated themselves never reports a
+/// copy's launch, so a copy is never moved to one.
+#[test]
+fn a_renamed_copy_never_goes_back_to_a_build_that_cannot_update_it() {
+    let setup = Setup::new();
+    setup
+        .channels
+        .publish(Channel::Release, OLDER, Ok("behind"));
+    setup.machine.before_copies.set(true);
+    let (paths, app) = renamed_copy(&setup, "Applications/River Pilot Test.app");
+    let back = Mode::Back(BuildId::parse(OLDER).unwrap());
+    let error = refused(adopt_and_stage(&setup, &paths, &app, back.clone()));
+    assert!(error.contains("cannot update a copy"), "{error}");
+    let state = crate::state::read(&paths).unwrap();
+    assert_eq!((state.staged, state.go_back), (None, None));
+
+    // The main app still goes back to it.
+    setup.stage(None, back).0.unwrap();
+}
+
+/// A renamed copy with an update to NEWER swapped in whose installer is
+/// gone.
+fn unsupervised_copy(setup: &Setup) -> (Paths, PathBuf) {
+    let (paths, app) = renamed_copy(setup, "Applications/River Pilot Test.app");
+    write_bundle(&paths.staging(&app), INSTALLED, Channel::Main);
+    write_bundle(&app, NEWER, Channel::Release);
+    edit(&paths, |state| {
+        state.transaction = Some(Transaction {
+            from: build(INSTALLED, Channel::Main),
+            to: build(NEWER, Channel::Release),
+            supervised: true,
+            swapped_at: 1,
+        });
+    });
+    (paths, app)
+}
+
+/// A copy has no hourly heal, so as it starts it puts its previous build
+/// back over one that crashed at its last launch.
+#[test]
+fn a_copy_left_on_a_crashing_build_recovers_as_it_starts() {
+    let setup = Setup::new();
+    let (paths, app) = unsupervised_copy(&setup);
+    let old = BuildId::parse(INSTALLED).unwrap();
+    let newer = BuildId::parse(NEWER).unwrap();
+    let recover = |own: &BuildId| install::recover_on(&paths, &setup.machine, own).unwrap();
+
+    assert!(!recover(&newer));
+    assert_eq!(bundle::installed(&app), Some(newer.clone()), "not yet run");
+
+    record_launch(&paths, &newer, 7).unwrap();
+    let supervising = Locked::require(&paths, std::time::Duration::ZERO).unwrap();
+    assert!(!recover(&newer));
+    drop(supervising);
+
+    assert!(recover(&newer));
+    assert_eq!(bundle::installed(&app), Some(old.clone()));
+    let state = crate::state::read(&paths).unwrap();
+    assert_eq!(state.transaction, None);
+    assert_eq!(state.rejected, std::slice::from_ref(&newer));
+    assert_eq!(setup.machine.agents.get(), 0);
+
+    assert!(
+        recover(&newer),
+        "one that started before the swap gives way"
+    );
+    assert!(!recover(&old), "the restored build runs");
+}
+
+/// So does one whose new build ends before it can record its launch.
+#[test]
+fn a_copy_whose_new_build_dies_at_once_recovers_at_the_next_start() {
+    let setup = Setup::new();
+    let (paths, app) = unsupervised_copy(&setup);
+    let newer = BuildId::parse(NEWER).unwrap();
+    let start = || install::recover_on(&paths, &setup.machine, &newer).unwrap();
+
+    assert!(!start(), "its first start is its chance");
+    assert_eq!(bundle::installed(&app), Some(newer.clone()));
+    assert!(start());
+    assert_eq!(bundle::installed(&app).unwrap().as_str(), INSTALLED);
+    assert_eq!(
+        crate::state::read(&paths).unwrap().rejected,
+        std::slice::from_ref(&newer)
+    );
+}
+
+/// With nothing to put back, the copy keeps the build it has: opening it
+/// again would only crash again.
+#[test]
+fn a_copy_whose_previous_build_is_gone_or_damaged_stays_as_it_is() {
+    for damaged in [false, true] {
+        let setup = Setup::new();
+        let (paths, app) = unsupervised_copy(&setup);
+        let newer = BuildId::parse(NEWER).unwrap();
+        record_launch(&paths, &newer, 7).unwrap();
+        if damaged {
+            *setup.machine.damaged.borrow_mut() = Some(paths.staging(&app));
+        } else {
+            fs_err::remove_dir_all(paths.staging(&app)).unwrap();
+        }
+        assert!(!install::recover_on(&paths, &setup.machine, &newer).unwrap());
+        assert_eq!(bundle::installed(&app), Some(newer));
+        assert_eq!(crate::state::read(&paths).unwrap().transaction, None);
+    }
+}
+
+/// One that loaded is kept, however its installer ended, and whatever
+/// becomes of a later launch.
+#[test]
+fn a_copy_that_loaded_its_new_build_keeps_it() {
+    let setup = Setup::new();
+    let (paths, app) = unsupervised_copy(&setup);
+    let newer = BuildId::parse(NEWER).unwrap();
+    record_launch(&paths, &newer, 7).unwrap();
+    mark_healthy(&paths, &newer, 7).unwrap();
+    for pid in [8, 9] {
+        assert!(!install::recover_on(&paths, &setup.machine, &newer).unwrap());
+        assert_eq!(bundle::installed(&app), Some(newer.clone()));
+        record_launch(&paths, &newer, pid).unwrap();
+    }
+}
+
+/// A second start waits for the first to put the previous build back, and
+/// then gives way too, rather than run on with the build that crashed.
+#[test]
+fn a_second_start_waits_for_the_first_to_recover() {
+    let setup = Setup::new();
+    let (paths, app) = unsupervised_copy(&setup);
+    let newer = BuildId::parse(NEWER).unwrap();
+    record_launch(&paths, &newer, 7).unwrap();
+    let first = crate::state::lock_start(&paths).unwrap();
+    let (gave_way, second) = std::sync::mpsc::channel();
+    let start = {
+        let (paths, newer) = (paths.clone(), newer.clone());
+        std::thread::spawn(move || {
+            let result = install::recover_on(&paths, &Machine::default(), &newer);
+            gave_way.send(result.unwrap()).unwrap();
+        })
+    };
+    let early = second.recv_timeout(std::time::Duration::from_millis(300));
+    assert!(early.is_err(), "it did not wait");
+    write_bundle(&app, INSTALLED, Channel::Main);
+    edit(&paths, |state| {
+        state.transaction = None;
+        state.rejected = vec![newer];
+    });
+    drop(first);
+    assert!(second.recv().unwrap());
+    start.join().unwrap();
+}
+
+/// Whatever its state says, a copy's app is the one at its own path.
+#[test]
+fn a_copys_state_never_names_another_app() {
+    let setup = Setup::new();
+    let (paths, app) = renamed_copy(&setup, "Applications/River Pilot Test.app");
+    let state = State {
+        app: Some(setup.app.clone()),
+        ..State::default()
+    };
+    fs_err::create_dir_all(&paths.root).unwrap();
+    crate::state::write_json(&paths.state(), &state).unwrap();
+    assert_eq!(crate::state::read(&paths).unwrap().app, Some(app));
 }

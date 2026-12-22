@@ -11,11 +11,9 @@ public struct MobileDashboard: Codable, Hashable, Sendable {
 
     @MainActor
     func visible(in store: ThreadStore, sourceHost: String) -> MobileDashboard {
-        let threads = Dictionary(uniqueKeysWithValues: store.hosts.compactMap { host in
-            host.syncGeneration > 0 ? host.snapshot.map { (host.id, Set($0.titles.keys)) } : nil
-        })
+        if prs.isEmpty && history.isEmpty { return self }
         func removed(_ id: String, _ host: String?) -> Bool {
-            store.isDeleted(id) || threads[host ?? sourceHost].map { !$0.contains(id) } == true
+            store.isDeleted(id) || !store.hostContainsAnyThread(hostId: host ?? sourceHost, threadId: id)
         }
         var visible = self
         visible.prs.removeAll { removed($0.threadId, $0.threadHost) }

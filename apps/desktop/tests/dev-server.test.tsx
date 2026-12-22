@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { devServerUrl, setOpenDevServers, useDevServerOpener } from '../src/devServer';
 import { dispatchBrowserTab } from '../src/linkActions';
+import { clearToolOutputCache } from '../src/transcripts';
 import type { Item, Thread } from '../src/types';
 
 vi.mock('../src/linkActions', () => ({ dispatchBrowserTab: vi.fn() }));
@@ -16,6 +17,7 @@ beforeEach(() => {
   vi.mocked(invoke).mockReset();
   // The app answers that the agent runs here and the address answers.
   vi.mocked(invoke).mockResolvedValue(true);
+  clearToolOutputCache();
 });
 afterEach(() => {
   document.body.innerHTML = '';
@@ -37,6 +39,15 @@ function run(id: string, output: string, state: Item['state'] = 'complete', exit
     },
   };
 }
+
+/** `run` as a reread page carries it once it finished: its output left out, its size kept. */
+function lean(id: string, exitCode = 0): Item {
+  const { output, ...tool } = run(id, VITE, 'complete', exitCode).tool!;
+  return { ...run(id, ''), tool: { ...tool, outputBytes: output!.length } };
+}
+
+const isOutputRead = (command: string, args: unknown) =>
+  command === 'backend' && (args as { method: string }).method === 'tool_output';
 
 const VITE =
   '\u001b[32m➜\u001b[39m  Local:   http://localhost:5175/\n➜  Network: http://192.168.1.4:5175/';
@@ -95,7 +106,7 @@ async function mount(host?: string) {
     act(async () =>
       root.render(<Opener host={host} items={items} status={status} threadId={threadId} />),
     );
-  return render;
+  return Object.assign(render, { unmount: () => act(async () => root.unmount()) });
 }
 
 it('opens a server once, when a call it saw start ends announcing it', async () => {
@@ -119,6 +130,69 @@ it('opens a server once, when a call it saw start ends announcing it', async () 
   await render([run('a', VITE), run('b', VITE), run('c', '', 'running')]);
   await render([run('a', VITE), run('b', VITE), run('c', VITE)]);
   expect(dispatchBrowserTab).toHaveBeenCalledTimes(2);
+});
+
+it('reads the output of a call a reread page finished without it, once, before opening', async () => {
+  vi.mocked(invoke).mockImplementation(async (command, args) =>
+    isOutputRead(command, args) ? { output: VITE } : true,
+  );
+  const reads = () =>
+    vi.mocked(invoke).mock.calls.filter(([command, args]) => isOutputRead(command, args));
+  const render = await mount();
+  await render([run('a', '', 'running')]);
+  await render([lean('a')]);
+  expect(reads()).toEqual([
+    ['backend', { method: 'tool_output', params: { threadId: 't', itemId: 'a' } }],
+  ]);
+  expect(dispatchBrowserTab).toHaveBeenCalledExactlyOnceWith('http://localhost:5175/', 't');
+  // The same call read again, and a failed one, read nothing more.
+  await render([lean('a'), run('b', '', 'running')]);
+  await render([lean('a'), lean('b', 1)]);
+  expect(reads()).toHaveLength(1);
+});
+
+it('opens nothing for a read that ends after its turn or thread, and still opens the next turn’s', async () => {
+  const answers: ((value: unknown) => void)[] = [];
+  vi.mocked(invoke).mockImplementation((command, args) =>
+    isOutputRead(command, args)
+      ? new Promise((resolve) => answers.push(resolve))
+      : Promise.resolve(true),
+  );
+  const render = await mount();
+  await render([run('late', '', 'running')]);
+  await render([lean('late')]);
+  await render([], 'idle');
+  await act(async () => answers[0]({ output: VITE }));
+  expect(dispatchBrowserTab).not.toHaveBeenCalled();
+  // The next turn starts the same server again.
+  await render([run('next', '', 'running')]);
+  await render([run('next', VITE)]);
+  expect(dispatchBrowserTab).toHaveBeenCalledExactlyOnceWith('http://localhost:5175/', 't');
+
+  // Moving to another thread unmounts this one's transcript, or hands the opener the new thread.
+  for (const leave of [
+    (render: Awaited<ReturnType<typeof mount>>) => render.unmount(),
+    (render: Awaited<ReturnType<typeof mount>>) => render([], 'running', 'other'),
+  ]) {
+    const left = await mount();
+    await left([run('s', '', 'running')]);
+    await left([lean('s')]);
+    await leave(left);
+    await act(async () => answers.at(-1)!({ output: VITE }));
+    clearToolOutputCache();
+  }
+  expect(dispatchBrowserTab).toHaveBeenCalledTimes(1);
+});
+
+it('opens nothing when a finished call’s output cannot be read', async () => {
+  const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  vi.mocked(invoke).mockRejectedValue(new Error('no output'));
+  const render = await mount();
+  await render([run('x', '', 'running')]);
+  await render([lean('x')]);
+  expect(dispatchBrowserTab).not.toHaveBeenCalled();
+  expect(debug).toHaveBeenCalled();
+  debug.mockRestore();
 });
 
 it('never opens history, a remote thread’s server, or when turned off', async () => {

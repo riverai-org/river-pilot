@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import stripAnsi from 'strip-ansi';
 import { dispatchBrowserTab } from './linkActions';
 import { storedPreference } from './storedPreference';
+import { fetchToolOutput, needsToolOutput } from './transcripts';
 import type { Item, Thread } from './types';
 
 /**
@@ -79,19 +80,20 @@ export function useDevServerOpener(
   status: Thread['status'],
 ) {
   const seen = useRef({ threadId, running: new Set<string>(), opened: new Set<string>() });
+  // Leaving the thread unmounts it: an output read still under way then opens nothing.
+  useEffect(
+    () => () => {
+      seen.current.opened = new Set();
+    },
+    [],
+  );
   useEffect(() => {
     if (seen.current.threadId !== threadId)
       seen.current = { threadId, running: new Set(), opened: new Set() };
     const { running, opened } = seen.current;
-    for (const item of items.slice(-LOOKED_AT)) {
-      if (item.kind !== 'tool' || !SHELL.has(item.tool?.name ?? '')) continue;
-      if (item.state === 'running' || item.state === 'pending') {
-        running.add(item.id);
-        continue;
-      }
-      if (!running.delete(item.id)) continue;
+    const open = (item: Item) => {
       const url = devServerUrl(item);
-      if (!url || host !== undefined || opened.has(url) || opening.get() !== 'on') continue;
+      if (!url || opened.has(url)) return;
       opened.add(url);
       invoke<boolean>('dev_server_here', { url }).then(
         (here) => {
@@ -103,12 +105,33 @@ export function useDevServerOpener(
           console.debug('checking a local server:', error);
         },
       );
+    };
+    for (const item of items.slice(-LOOKED_AT)) {
+      if (item.kind !== 'tool' || !item.tool || !SHELL.has(item.tool.name)) continue;
+      if (item.state === 'running' || item.state === 'pending') {
+        running.add(item.id);
+        continue;
+      }
+      if (!running.delete(item.id) || host !== undefined || opening.get() !== 'on') continue;
+      // A reread page carries a finished call without its output: read it, once.
+      const { tool } = item;
+      if (needsToolOutput(item) && item.state === 'complete' && tool.exitCode === 0)
+        fetchToolOutput(item).then(
+          // Only while the thread and turn it began in last, and opening is still on.
+          (output) => {
+            if (seen.current.opened === opened && opening.get() === 'on')
+              open({ ...item, tool: { ...tool, output } });
+          },
+          (error: unknown) => console.debug('reading a finished command’s output:', error),
+        );
+      else open(item);
     }
   }, [items, host, threadId]);
   useEffect(() => {
     // A server started again in a later turn opens again. A turn waiting on an approval or
     // on a helper is still the same turn.
     if (status === 'running' || status === 'waiting' || status === 'delegating') return;
-    seen.current.opened.clear();
+    // A new set: an output read the ended turn left under way then opens nothing.
+    seen.current.opened = new Set();
   }, [status]);
 }

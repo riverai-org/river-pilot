@@ -101,6 +101,9 @@ struct SettingsView: View {
             if entries.isEmpty {
                 Text("Open River Pilot on a paired computer to connect.").foregroundStyle(.secondary)
             }
+            if entries.count > 1 {
+                allComputersRow
+            }
             ForEach(entries) { host in
                 computerRow(host)
             }
@@ -137,11 +140,46 @@ struct SettingsView: View {
             if model.isSample {
                 Text("These threads are invented. Nothing you do here leaves this iPhone. Pairing a computer leaves the sample.")
             } else if entries.count > 1 {
-                Text(model.isUnifiedSidebar ? "Threads shows all computers together. Tap a computer to show only its threads." : "Threads shows the computer marked Shown.")
+                Text(model.isUnifiedSidebar ? "Threads shows all computers together. Tap a computer to filter to only its threads." : "Threads shows the computer marked Shown. Tap All computers to combine every computer again.")
             }
         }
         .listRowBackground(Theme.Palette.card)
         .labelStyle(SettingsLabelStyle())
+    }
+
+    private var allComputersRow: some View {
+        let shown = model.isUnifiedSidebar
+        return Button {
+            Haptics.control()
+            model.chooseOrderingHost(ThreadGrouping.allHosts)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.muted)
+                        .frame(width: 14)
+                    Text("All computers").font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                    Spacer(minLength: 6)
+                    if shown {
+                        Image(systemName: "checkmark")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                HStack {
+                    Text("Combine threads across \(entries.count) computers")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    if shown { Text("Shown").font(.caption.weight(.medium)).foregroundStyle(.primary) }
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(shown ? .isSelected : [])
+        .accessibilityIdentifier("computer-all")
     }
 
     private func computerRow(_ host: HostState) -> some View {
@@ -153,7 +191,10 @@ struct SettingsView: View {
         let shown = host.id == shownHostId && entries.count > 1
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Button { model.chooseOrderingHost(host.id) } label: {
+                Button {
+                    Haptics.control()
+                    model.chooseOrderingHost(shown ? ThreadGrouping.allHosts : host.id)
+                } label: {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
                             HostGlyph(name: host.name, online: host.online)
@@ -175,8 +216,10 @@ struct SettingsView: View {
                 if !model.isSample {
                     Menu {
                         if entries.count > 1 {
-                            Button { model.chooseOrderingHost(host.id) } label: {
-                                Label("Show in Threads", systemImage: "list.bullet")
+                            Button {
+                                model.chooseOrderingHost(shown ? ThreadGrouping.allHosts : host.id)
+                            } label: {
+                                Label(shown ? "Show all computers" : "Show in Threads", systemImage: shown ? "square.stack.3d.up" : "list.bullet")
                             }
                         }
                         if canDirect {

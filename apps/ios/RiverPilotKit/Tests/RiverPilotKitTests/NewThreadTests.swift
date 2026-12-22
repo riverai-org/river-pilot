@@ -3,6 +3,13 @@ import Testing
 
 @testable import RiverPilotKit
 
+private final class SlowGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var allow = false
+    func isAllowed() -> Bool { lock.withLock { allow } }
+    func open() { lock.withLock { allow = true } }
+}
+
 /// The New Thread sheet's calls: what each sends, which computers take
 /// them, and what waits for a computer that is away.
 @MainActor
@@ -36,13 +43,18 @@ struct NewThreadTests {
 
     private func connectedStore(
         outbox: Outbox? = nil, handover: ThreadStore.OutboxHandover? = nil,
+        createThreadTimeout: Duration = .seconds(18),
         responder: @escaping @Sendable (JSONValue) -> JSONValue? = NewThreadTests.responder()
     ) async throws -> (ThreadStore, ScriptedSocket) {
         let opener = ScriptedOpener()
         let socket = ScriptedSocket()
         socket.responder = responder
         opener.enqueue(socket)
-        let store = ThreadStore(relay: RelayClient(connector: opener, timing: storeTiming), outbox: outbox, handover: handover)
+        let store = ThreadStore(
+            relay: RelayClient(connector: opener, timing: storeTiming),
+            outbox: outbox,
+            handover: handover,
+            createThreadTimeout: createThreadTimeout)
         store.start()
         try #require(await eventually { store.connection == .open })
         socket.deliver(FakeHost.hostsFrame)
@@ -235,6 +247,95 @@ struct NewThreadTests {
         store.discardQueuedThread("n1")
         #expect(store.queuedThreads.isEmpty)
         #expect(await savedThreads(outbox).isEmpty)
+    }
+
+    @Test func offlineQueuedThreadWithImplicitFallbackCwdFallsBackOnLegacyHostWhileExplicitCwdRefuses() async throws {
+        let outbox = outbox()
+        let (store, socket) = try await connectedStore(outbox: outbox, responder: Self.responder(old: true))
+        defer { store.stop() }
+        socket.deliver(Self.noHosts)
+        try #require(await eventually { store.host(Fixtures.mac)?.online == false })
+
+        let implicit = NewThreadRequest(host: Fixtures.mac, id: "n-imp", request: "r-imp", prompt: "In ~", fallbackCwd: "~")
+        let explicit = NewThreadRequest(host: Fixtures.mac, id: "n-exp", request: "r-exp", prompt: "In /chosen", cwd: "/chosen")
+        #expect(try await store.submitThread(implicit) == .queued)
+        #expect(try await store.submitThread(explicit) == .queued)
+
+        socket.deliver(FakeHost.hostsFrame)
+        try #require(await eventually { store.queuedThreads.map(\.id) == ["n-exp"] && store.queuedThreads.first?.error != nil })
+        #expect(store.queuedThreads.first?.error == NewThreadError.updateNeeded.localizedDescription)
+        let plainCalls = socket.sentFrames.filter { $0["call"]?.stringValue == "create_thread" }
+        #expect(plainCalls.map { $0["args"] } == [["id": "n-imp", "request": "r-imp", "prompt": "In ~"]])
+    }
+
+    @Test func queuedThreadTimeoutRetriesWithSameIdsSurfacesErrorAndKeepsPartiallyCreatedThreadsRetryable() async throws {
+        let gate = SlowGate()
+        let outbox = outbox()
+        let base = Self.responder()
+        let (store, socket) = try await connectedStore(
+            outbox: outbox,
+            createThreadTimeout: .milliseconds(60),
+            responder: { frame in
+                if frame["type"]?.stringValue == "call",
+                   frame["call"]?.stringValue == "create_thread",
+                   frame["args"]?["id"]?.stringValue == "n-slow",
+                   !gate.isAllowed()
+                {
+                    // Delay / drop the reply while keeping the connection open!
+                    return nil
+                }
+                return base(frame)
+            })
+        defer { store.stop() }
+
+        socket.deliver(Self.noHosts)
+        try #require(await eventually { store.host(Fixtures.mac)?.online == false })
+
+        let first = NewThreadRequest(host: Fixtures.mac, id: "n-slow", request: "r-slow", prompt: "Slow one")
+        let second = NewThreadRequest(host: Fixtures.mac, id: "n-fast", request: "r-fast", prompt: "Fast two")
+        #expect(try await store.submitThread(first) == .queued)
+        #expect(try await store.submitThread(second) == .queued)
+
+        socket.deliver(FakeHost.hostsFrame)
+        try #require(await eventually {
+            store.queuedThreads.map(\.id) == ["n-slow"] && store.queuedThreads.first?.error != nil
+        })
+        #expect(store.queuedThreads.first?.error == NewThreadError.timedOut.localizedDescription)
+        let sentIDs = creations(socket).compactMap { $0["args"]?["id"]?.stringValue }
+        #expect(sentIDs == ["n-slow", "n-slow", "n-fast"], "retries n-slow once with same IDs, then drains n-fast")
+
+        // A partially created thread row arriving before its initial message advanced (and across reconnect)
+        // must NOT discard `n-slow` from `queuedThreads`: it remains retryable with its exact `(id, request)`!
+        socket.deliver([
+            "type": "event",
+            "host": .string(Fixtures.mac),
+            "event": "river-pilot-event",
+            "payload": [
+                "kind": "thread",
+                "threadId": "n-slow",
+                "thread": [
+                    "id": "n-slow",
+                    "title": "New thread",
+                    "cwd": "/Users/me/code",
+                    "model": "gpt-6",
+                    "status": "idle",
+                    "unread": false,
+                    "placement": "active",
+                    "position": 0,
+                ],
+            ],
+        ])
+        socket.deliver(Self.noHosts)
+        try #require(await eventually { store.host(Fixtures.mac)?.online == false })
+        socket.deliver(FakeHost.hostsFrame)
+        try #require(await eventually { store.host(Fixtures.mac)?.syncGeneration == 2 })
+        #expect(store.queuedThreads.map(\.request) == [first], "partially created thread remains retryable across reconnect")
+
+        gate.open()
+        store.retryQueuedThread("n-slow")
+        try #require(await eventually { store.queuedThreads.isEmpty })
+        let finalCall = try #require(creations(socket).last)
+        #expect(finalCall["args"] == first.args)
     }
 
     /// Holds one write of the queued threads, and can make every write of them fail.

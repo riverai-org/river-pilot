@@ -236,7 +236,7 @@ struct ReducerTests {
             ("scrollAnchor", { $0.scrollAnchor = TranscriptAnchor(entryID: "a", itemID: "a", seq: 1) }),
         ]
         let fields = Set(Mirror(reflecting: TranscriptState()).children.compactMap(\.label))
-        #expect(fields == Set(mutations.map(\.0) + ["entries", "entrySeqs", "shown", "floor", "revision"]), "a new field needs a mutation here")
+        #expect(fields == Set(mutations.map(\.0) + ["entries", "entrySeqs", "shown", "floor", "revision", "renderRevision"]), "a new field needs a mutation here")
         #expect(TranscriptState() == TranscriptState())
         var state = TranscriptState()
         state.items = [item]

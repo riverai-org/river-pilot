@@ -176,6 +176,31 @@ skips the failed build in automatic installs. `decide` in
 `crates/installer/src/decide.rs` holds this policy as one pure function.
 Exhaustive tests check it over every combination of observations.
 
+## Renamed copies on a Mac
+
+A copy of River Pilot under another name, such as `River Pilot Test.app`, updates
+itself while it is open: it checks as often as the main app does, and
+**Restart** installs the new build in place, under the copy's own name. Several
+copies, on either channel, update side by side.
+
+- Each copy keeps its own update channel, and its own installer state, lock and
+  staged build, in its profile
+  (`~/.local/share/river-pilot-instances/<copy>/installer/<place>/`, one folder
+  for each place a copy of that name sits). It never changes the main app, its
+  state or its launch agents.
+- A copy does not update while it is closed. It has no launch agent, so moving
+  it to the Trash removes it for good.
+- With no agent to finish an interrupted update, a copy whose new build crashed
+  puts its previous build back the next time it opens.
+- A copy does not go back to a build from before copies updated themselves.
+- A copy opened through a link of another name does not update itself, nor does
+  one started with `RIVER_PILOT_HOME`, `RIVER_PILOT_DATA_DIR`,
+  `RIVER_PILOT_CONFIG_DIR`, `RIVER_PILOT_HUB_COMMAND` or `XDG_DATA_HOME` set.
+
+A copy from before this cannot update itself: replace it once with a newer
+build under the same name, and it keeps its threads and settings. Renamed copies
+on Linux and Windows do not update themselves.
+
 ## Installer state
 
 State lives in `~/.local/state/river-pilot/installer-ai.river.pilot/state.json`,
@@ -183,9 +208,9 @@ with logs in `installer.log`; both are named for the app's bundle
 identifier, and an app's first launch moves its state there from
 `~/.local/state/river-pilot/installer`, which River Pilot apps shared before, when that
 state recorded installing the build at the path it names. The state
-records the app where it runs, under whatever name, and updates and repairs
-keep it there. The installer never installs over, swaps or repairs a bundle
-with another identifier.
+records the app where it runs, and updates and repairs keep it there. A
+renamed copy [keeps its own](#renamed-copies-on-a-mac). The installer never
+installs over, swaps or repairs a bundle with another identifier.
 
 ### Replacing an app of another bundle identifier
 

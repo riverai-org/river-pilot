@@ -58,22 +58,36 @@ struct PairingScanner: UIViewRepresentable {
         let view = PreviewView()
         view.preview.videoGravity = .resizeAspectFill
         view.preview.session = context.coordinator.session
+        context.coordinator.attachPreview(view)
         return view
     }
 
     func updateUIView(_ view: PreviewView, context: Context) {
         context.coordinator.found = found
+        context.coordinator.attachPreview(view)
         context.coordinator.run(running)
     }
 
     static func dismantleUIView(_ view: PreviewView, coordinator: QRCapture) {
         coordinator.found = nil
+        coordinator.detachPreview(view)
         coordinator.run(false)
     }
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        var onLayoutOrWindowChange: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onLayoutOrWindowChange?()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onLayoutOrWindowChange?()
+        }
     }
 }
 
@@ -86,32 +100,109 @@ final class QRCapture: NSObject, AVCaptureMetadataOutputObjectsDelegate {
     nonisolated private let queue = DispatchQueue(label: "ai.river.pilot.pairing-scanner")
     var found: (@MainActor (String) -> Void)?
     private var running = false
+    private weak var previewView: PairingScanner.PreviewView?
+    private var cameraDevice: AVCaptureDevice?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
+
+    func attachPreview(_ view: PairingScanner.PreviewView) {
+        guard previewView !== view else {
+            applyPreviewRotation()
+            return
+        }
+        previewView = view
+        view.onLayoutOrWindowChange = { [weak self] in
+            self?.rebuildRotationCoordinatorIfNeeded()
+            self?.applyPreviewRotation()
+        }
+        rebuildRotationCoordinatorIfNeeded()
+        applyPreviewRotation()
+    }
+
+    func detachPreview(_ view: PairingScanner.PreviewView) {
+        guard previewView === view else { return }
+        view.onLayoutOrWindowChange = nil
+        previewView = nil
+        rotationObservation?.invalidate()
+        rotationObservation = nil
+        rotationCoordinator = nil
+    }
+
+    private func rebuildRotationCoordinatorIfNeeded() {
+        guard let view = previewView, let camera = cameraDevice else { return }
+        if rotationCoordinator == nil {
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: view.preview)
+            rotationCoordinator = coordinator
+            rotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.applyPreviewRotation()
+                }
+            }
+        }
+    }
+
+    private func applyPreviewRotation() {
+        guard let view = previewView, let connection = view.preview.connection else { return }
+        let angle: CGFloat
+        if let coordinator = rotationCoordinator {
+            angle = coordinator.videoRotationAngleForHorizonLevelPreview
+        } else {
+            let orientation = view.window?.windowScene?.effectiveGeometry.interfaceOrientation ?? .portrait
+            angle = switch orientation {
+            case .portrait: 90
+            case .portraitUpsideDown: 270
+            case .landscapeLeft: 180
+            case .landscapeRight: 0
+            default: 90
+            }
+        }
+        guard connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        connection.videoRotationAngle = angle
+        CATransaction.commit()
+    }
 
     func run(_ on: Bool) {
         guard on != running else { return }
         running = on
         queue.async { [self] in
             if on {
-                configure()
+                let device = configure()
                 session.startRunning()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let device, self.cameraDevice !== device {
+                        self.cameraDevice = device
+                        self.rotationObservation?.invalidate()
+                        self.rotationObservation = nil
+                        self.rotationCoordinator = nil
+                    }
+                    self.rebuildRotationCoordinatorIfNeeded()
+                    self.applyPreviewRotation()
+                }
             } else {
                 session.stopRunning()
             }
         }
     }
 
-    nonisolated private func configure() {
-        guard session.inputs.isEmpty, let camera = AVCaptureDevice.default(for: .video),
+    nonisolated private func configure() -> AVCaptureDevice? {
+        if let existing = (session.inputs.first as? AVCaptureDeviceInput)?.device {
+            return existing
+        }
+        guard let camera = AVCaptureDevice.default(for: .video),
             let input = try? AVCaptureDeviceInput(device: camera)
-        else { return }
+        else { return nil }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         let output = AVCaptureMetadataOutput()
-        guard session.canAddInput(input), session.canAddOutput(output) else { return }
+        guard session.canAddInput(input), session.canAddOutput(output) else { return camera }
         session.addInput(input)
         session.addOutput(output)
         output.setMetadataObjectsDelegate(self, queue: .main)
         if output.availableMetadataObjectTypes.contains(.qr) { output.metadataObjectTypes = [.qr] }
+        return camera
     }
 
     nonisolated func metadataOutput(

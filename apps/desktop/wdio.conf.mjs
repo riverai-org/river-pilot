@@ -124,6 +124,7 @@ export const config = {
         './tests/hosts-look.e2e.mjs',
         './tests/host-glyph-column.e2e.mjs',
         './tests/peer-history.e2e.mjs',
+        './tests/finished-tool-output.e2e.mjs',
         './tests/peer-prs.e2e.mjs',
         './tests/peer-image.e2e.mjs',
         './tests/retire-flicker.e2e.mjs',

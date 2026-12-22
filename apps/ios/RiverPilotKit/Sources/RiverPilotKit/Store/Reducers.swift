@@ -38,11 +38,10 @@ public enum SnapshotReducer {
         if event.kind == "call" { return state }
         if event.kind == "retry" {
             let discarded = Set(event.discarded ?? [])
-            state.threads = state.threads.map { thread in
-                guard thread.id == event.threadId else { return thread }
-                var updated = thread
-                updated.retry = event.retry
-                return updated
+            if let idx = state.threads.firstIndex(where: { $0.id == event.threadId }),
+               state.threads[idx].retry != event.retry
+            {
+                state.threads[idx].retry = event.retry
             }
             if !discarded.isEmpty {
                 state.items.removeAll { $0.threadId == event.threadId && discarded.contains($0.id) }
@@ -72,14 +71,21 @@ public enum SnapshotReducer {
             if let items = event.items {
                 state.items = state.items.filter { $0.threadId != event.threadId } + items
             }
-            state.threads = (state.threads.filter { $0.id != event.threadId } + [thread]).sorted {
-                ($0.position ?? .max, $0.id) < ($1.position ?? .max, $1.id)
+            if let existingIndex = state.threads.firstIndex(where: { $0.id == event.threadId }),
+               state.threads[existingIndex].position == thread.position
+            {
+                if state.threads[existingIndex] != thread {
+                    state.threads[existingIndex] = thread
+                }
+            } else {
+                state.threads = (state.threads.filter { $0.id != event.threadId } + [thread]).sorted {
+                    ($0.position ?? .max, $0.id) < ($1.position ?? .max, $1.id)
+                }
             }
             return state
         }
-        state.threads = state.threads.map { thread in
-            guard thread.id == event.threadId else { return thread }
-            var updated = thread
+        if let existingIndex = state.threads.firstIndex(where: { $0.id == event.threadId }) {
+            var updated = state.threads[existingIndex]
             if event.kind == "compacting" { updated.compacting = event.compacting }
             if event.kind == "tools" {
                 updated.runningTools = event.running
@@ -93,7 +99,9 @@ public enum SnapshotReducer {
                     updated.waitingOnTools = false
                 }
             }
-            return updated
+            if updated != state.threads[existingIndex] {
+                state.threads[existingIndex] = updated
+            }
         }
         if let item = event.item {
             let index = state.items.firstIndex { $0.id == item.id && $0.threadId == event.threadId }

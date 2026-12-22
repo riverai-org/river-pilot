@@ -31,8 +31,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -268,7 +268,7 @@ class UnpairedThreadHostTest {
         assertTrue(model.showAddComputer)
         assertFalse(model.showSettings)
         assertEquals(PairingTarget(vmId, null), model.pairingTarget)
-        compose.onNodeWithText("Add a computer").assertIsDisplayed()
+        compose.onNodeWithTag("pairing-desktop-demo").assertIsDisplayed()
 
         compose.onNodeWithTag("add-computer-back").performClick()
         compose.waitForIdle()
@@ -450,13 +450,14 @@ class UnpairedThreadHostTest {
         compose.onNodeWithText("Offline", substring = true).assertDoesNotExist()
         compose.onNodeWithText("River Pilot · Offline").assertDoesNotExist()
         compose.onNodeWithTag("settings").performClick()
-        val summary = compose.onNodeWithTag("settings-computers")
-        summary.assertTextContains("Saved sidebar")
-        compose.onNodeWithTag("settings-usage").assertDoesNotExist()
-        compose.onNodeWithText("Last synced", substring = true).assertDoesNotExist()
-        summary.performClick()
-        compose.onNodeWithTag("settings-computer-$macId").assertIsNotSelected()
-        repeat(2) { compose.onNodeWithTag("settings-back").performClick() }
+        compose
+            .onNodeWithTag("settings-computer-$macId")
+            .assertTextContains("Studio Mac")
+            .assertHasClickAction()
+            .performClick()
+        compose.onNodeWithText("Usage").assertDoesNotExist()
+        compose.onNodeWithTag("settings-back").performClick()
+        compose.onNodeWithTag("settings-back").performClick()
         assertEquals(vmId, model.orderingHost)
         compose.onNodeWithTag("sidebar-host").assertTextContains("Saved sidebar")
     }

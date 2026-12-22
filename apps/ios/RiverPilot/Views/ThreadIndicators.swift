@@ -34,12 +34,24 @@ struct ThreadIndicators {
         Set(store.hosts.compactMap { connectionLabel(store: store, host: $0.id) == nil ? $0.id : nil })
     }
 
+    static func liveHostsNonReactive(_ store: ThreadStore) -> Set<String> {
+        Set(store.nonReactiveHosts.compactMap { connectionLabelNonReactive(store: store, host: $0.id) == nil ? $0.id : nil })
+    }
+
     static func connectionLabel(store: ThreadStore, host: String) -> String? {
         guard let owner = store.host(host), owner.online, !owner.hubCopy, store.connectionState(for: host) == .open else {
             return "Computer offline"
         }
         if owner.error != nil { return "Sync error" }
         return store.hasCurrentSnapshot(host) && !store.isSyncing(host: host) ? nil : "Syncing…"
+    }
+
+    static func connectionLabelNonReactive(store: ThreadStore, host: String) -> String? {
+        guard let owner = store.nonReactiveHost(host), owner.online, !owner.hubCopy, store.connectionState(for: host) == .open else {
+            return "Computer offline"
+        }
+        if owner.error != nil { return "Sync error" }
+        return store.hasCurrentSnapshotNonReactive(host) && !store.isSyncingNonReactive(host: host) ? nil : "Syncing…"
     }
 
     init(

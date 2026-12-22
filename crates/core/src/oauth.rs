@@ -683,8 +683,34 @@ struct TokenResponse {
 enum TokenError {
     /// The server refused the grant: the session is over.
     Refused,
+    /// Access to the token endpoint was denied (HTTP 403): keep the saved
+    /// session intact so a later attempt can succeed once the network or
+    /// access changes, but do not retry this attempt.
+    Blocked(String),
     /// No answer, or one that says nothing about the grant: try later.
     Transient(CredentialError),
+}
+
+fn oauth_blocked_message(
+    label: &str,
+    url: &str,
+    status: reqwest::StatusCode,
+    html: bool,
+) -> String {
+    let host = river_pilot_harness::responses::error_host(url);
+    if html {
+        format!(
+            "The request to {host} was blocked before it reached {label} (HTTP {status}). \
+             A network, proxy, firewall, or regional restriction may be blocking access. \
+             Check your network, VPN, or proxy, then try again."
+        )
+    } else {
+        format!(
+            "{label} denied access at {host} (HTTP {status}). \
+             A network, proxy, firewall, regional, or account restriction may be blocking access. \
+             Check your network, VPN, or proxy, then try again."
+        )
+    }
 }
 
 impl Session {
@@ -954,6 +980,21 @@ impl Session {
             })?;
         let status = response.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::FORBIDDEN {
+                let html_content_type =
+                    river_pilot_harness::responses::is_html_content_type(response.headers());
+                let body = response.text().await.unwrap_or_default();
+                let html =
+                    river_pilot_harness::responses::is_html_error(status, html_content_type, &body);
+                warn!(
+                    status = status.as_u16(),
+                    host = %river_pilot_harness::responses::error_host(&url_str),
+                    html,
+                    excerpt = %river_pilot_harness::responses::capped_error_excerpt(&body, 200),
+                    "sign-in metadata request blocked"
+                );
+                bail!(oauth_blocked_message(&self.label(), &url_str, status, html));
+            }
             return Err(CredentialError::Unavailable {
                 message: format!(
                     "{} is not taking sign-ins right now (HTTP {}). Try again later.",
@@ -1152,6 +1193,7 @@ impl Session {
                         TokenError::Refused => {
                             anyhow!("{} did not accept the sign-in. Try again.", session.label())
                         }
+                        TokenError::Blocked(message) => anyhow!(message),
                         TokenError::Transient(error) => error.into(),
                     })?;
                 session.stored(&config.issuer, &config.client_id, tokens, None)
@@ -1434,7 +1476,13 @@ impl Session {
     /// the same account for the computer `device` (RFC 8693): that
     /// computer's own, to send it over the link and never keep here.
     pub async fn exchange(&self, device: &str) -> Result<Exchanged, ExchangeError> {
-        let transient = |error: anyhow::Error| ExchangeError::Transient(format!("{error:#}"));
+        let map_server = |error: anyhow::Error| {
+            if error.downcast_ref::<CredentialError>().is_some() {
+                ExchangeError::Transient(format!("{error:#}"))
+            } else {
+                ExchangeError::Refused(format!("{error:#}"))
+            }
+        };
         let subject = SessionAuth::credentials(self, None)
             .await
             .map_err(|error| ExchangeError::Refused(format!("{error:#}")))?;
@@ -1463,12 +1511,12 @@ impl Session {
         let mut metadata = self
             .server(&config, &issuer, false)
             .await
-            .map_err(transient)?;
+            .map_err(map_server)?;
         if !metadata.exchanges() && config.endpoints.is_none() {
             metadata = self
                 .server(&config, &issuer, true)
                 .await
-                .map_err(transient)?;
+                .map_err(map_server)?;
         }
         if !metadata.exchanges() {
             return Err(ExchangeError::Unsupported(format!(
@@ -1500,12 +1548,28 @@ impl Session {
             })?;
         let status = response.status();
         if !status.is_success() {
+            let html_content_type =
+                river_pilot_harness::responses::is_html_content_type(response.headers());
+            let text = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::FORBIDDEN {
+                let html =
+                    river_pilot_harness::responses::is_html_error(status, html_content_type, &text);
+                warn!(
+                    status = status.as_u16(),
+                    host = %river_pilot_harness::responses::error_host(&metadata.token_endpoint),
+                    html,
+                    "token exchange request blocked"
+                );
+                return Err(ExchangeError::Refused(oauth_blocked_message(
+                    &self.label(),
+                    &metadata.token_endpoint,
+                    status,
+                    html,
+                )));
+            }
             // Only the error code is read: a server's description is free
             // text that may echo what was sent, so none of it is kept.
-            let body = response
-                .json::<serde_json::Value>()
-                .await
-                .unwrap_or_default();
+            let body = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
             let error = body["error"].as_str().unwrap_or_default();
             let label = self.label();
             return Err(match (status.as_u16(), error) {
@@ -1972,9 +2036,28 @@ impl Session {
                 })
             });
         }
-        let error = response
-            .json::<serde_json::Value>()
-            .await
+        let html_content_type =
+            river_pilot_harness::responses::is_html_content_type(response.headers());
+        let text = response.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::FORBIDDEN {
+            let html =
+                river_pilot_harness::responses::is_html_error(status, html_content_type, &text);
+            // Never log or echo the body from a token endpoint: a server error
+            // response can echo posted form parameters.
+            warn!(
+                status = status.as_u16(),
+                host = %river_pilot_harness::responses::error_host(endpoint),
+                html,
+                "token request blocked"
+            );
+            return Err(TokenError::Blocked(oauth_blocked_message(
+                &self.label(),
+                endpoint,
+                status,
+                html,
+            )));
+        }
+        let error = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|body| body["error"].as_str().map(str::to_owned));
         if matches!(status.as_u16(), 400 | 401)
@@ -2221,6 +2304,7 @@ impl Session {
                 self.require_reauth(epoch, current).await;
                 bail!(self.reauth());
             }
+            Err(TokenError::Blocked(message)) => bail!(message),
             Err(TokenError::Transient(error)) => return Err(error.into()),
         };
         let request = stored.for_request();

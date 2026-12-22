@@ -20,7 +20,6 @@ import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
@@ -385,22 +384,18 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun settingsSwitchesSidebarAndAppearanceAndReturnsFromAdvanced() {
+    fun settingsKeepsHeaderScopeAcrossAppearanceDiagnosticsAndDisconnect() {
         connect()
-        compose.onNodeWithTag("settings").performClick()
         host.publishMacs(includeSecond = true)
         settled {
             model.store.hosts.value.size == 2 && model.store.hosts.value.all { it.snapshot != null }
         }
-        compose.onNodeWithTag("settings-computers").performClick()
-        val primary = compose.onNodeWithText("Ada's MacBook Pro")
-        val second = compose.onNodeWithText("Mac mini")
-        // The unified sidebar has no single selected computer until the user picks one.
-        primary.assertIsNotSelected()
-        second.assertIsNotSelected()
-        primary.performClick().assertIsSelected()
-        second.assertIsNotSelected()
-        compose.onNodeWithTag("forget-computer-${host.id}").assertExists()
+        compose.onNodeWithTag("sidebar-host").performClick()
+        compose.onNodeWithTag("sidebar-host-${host.secondHost}").performClick()
+        compose.onNodeWithTag("settings").performClick()
+        compose.onNodeWithText("Ada's MacBook Pro").assertHasClickAction()
+        val second = compose.onNodeWithText("Mac mini").assertHasClickAction()
+        compose.onNodeWithTag("computer-actions-${host.id}").assertDoesNotExist()
         assertTrue(
             compose.onNodeWithTag("add-computer").getBoundsInRoot().top >=
                 second.getBoundsInRoot().bottom
@@ -414,10 +409,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
                 .asAndroidBitmap()
                 .compress(Bitmap.CompressFormat.PNG, 100, it)
         }
-        second.performClick().assertIsSelected()
-        primary.assertIsNotSelected()
-        backOnTheSheet()
-        compose.onNodeWithTag("settings-computers").assertTextContains("Mac mini")
+        assertEquals(host.secondHost, model.orderingHost)
         compose.onNodeWithTag("settings-appearance").performScrollTo().performClick()
         compose.onNodeWithText("Automatic").performScrollTo().performClick()
         compose.onNodeWithText("Dark").performClick()
@@ -430,11 +422,12 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("sidebar-host").assertIsDisplayed().assertTextContains("Mac mini")
         compose.onNodeWithTag("settings").assertContentDescriptionEquals("Mac mini").performClick()
         compose.onNodeWithText("Dark").assertHasClickAction()
-        compose.onNodeWithTag("settings-computers").performClick()
-        second.assertIsSelected()
+        second.assertHasClickAction()
         host.publishMacs(includeSecond = false)
         settled { model.store.hosts.value.any { it.name == "Mac mini" && !it.online } }
-        second.assertIsSelected().assertTextContains("Last seen", substring = true)
+        second.assertTextContains("Offline").performClick()
+        compose.onNodeWithText("Last seen", substring = true).assertIsDisplayed()
+        assertEquals(host.secondHost, model.orderingHost)
     }
 
     @Test

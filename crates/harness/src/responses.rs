@@ -948,6 +948,12 @@ pub const CAPACITY_EXHAUSTED: &str = "capacity_exhausted";
 /// The service error code when inference is temporarily paused by operators.
 pub const SERVICE_PAUSED: &str = "service_paused";
 
+/// The service error code when a request body exceeds the server's size limit.
+pub const REQUEST_TOO_LARGE: &str = "request_too_large";
+
+/// Plain user-facing error when a request is still too large after recovery.
+pub const REQUEST_TOO_LARGE_MESSAGE: &str = "This request is too large for the model service. Remove large images or attachments, compact the conversation, or start a new thread.";
+
 /// The code of a refusal `usage_refusal` recognized.
 pub const USAGE_REFUSAL: &str = "usage";
 
@@ -1001,8 +1007,9 @@ fn usage_refused(dialect: &Dialect, message: &str) -> Option<RequestError> {
 /// as OpenAI's, Anthropic's or Google's own, which carry no `retryable`),
 /// and for a 401, which the credential's driver decides. A spent quota
 /// (`quota_exhausted`, or another quota code) is final, even on a 429 the
-/// body calls retryable. `after` is the response's `Retry-After`, which
-/// wins over the body's.
+/// body calls retryable. An HTTP 413 or `request_too_large` refusal maps to
+/// `ContextLimit` so the coordinator can compact or fall back before failing.
+/// `after` is the response's `Retry-After`, which wins over the body's.
 ///
 /// The service's own `message` is written for people, so every error but a
 /// refusal leads with it, a blank line ahead of `message`'s detail (the
@@ -1044,6 +1051,17 @@ pub fn service_error(
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return None;
+    }
+    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE || code == REQUEST_TOO_LARGE {
+        warn!(
+            status = status.as_u16(),
+            code,
+            detail = %message,
+            "model service rejected request as too large"
+        );
+        return Some(RequestError::ContextLimit(
+            REQUEST_TOO_LARGE_MESSAGE.to_owned(),
+        ));
     }
     let message = if said.is_empty() {
         message
@@ -1112,7 +1130,13 @@ impl RequestError {
                 ),
                 after,
             },
-            413 => Self::ContextLimit(message),
+            413 => {
+                warn!(
+                    detail = %message,
+                    "model service rejected request as too large"
+                );
+                Self::ContextLimit(REQUEST_TOO_LARGE_MESSAGE.to_owned())
+            }
             429 => Self::RateLimited {
                 message,
                 after,
@@ -1655,14 +1679,197 @@ fn whole_number(text: &str) -> Option<(u64, &str)> {
     Some((text[..end].parse().ok()?, &text[end..]))
 }
 
-pub(crate) async fn read_error_body(
+pub(crate) struct HttpErrorBody {
+    pub(crate) text: Option<String>,
+    pub(crate) html_content_type: bool,
+}
+
+/// Whether `headers` declare an HTML media type (`text/html` or
+/// `application/xhtml+xml`), ignoring MIME parameters such as `; charset=...`.
+pub fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|media| {
+            media.eq_ignore_ascii_case("text/html")
+                || media.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+}
+
+/// Whether `body` structurally starts like an HTML document (`<!doctype html>`,
+/// `<html>`, `<head>`, or `<body>`, after optional BOM, whitespace, and HTML
+/// comments), without matching natural-language words or generic XML payloads.
+fn looks_like_html_document(body: &str) -> bool {
+    let mut trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    while let Some(rest) = trimmed.strip_prefix("<!--") {
+        let Some(end) = rest.find("-->") else {
+            return false;
+        };
+        trimmed = rest[end + 3..].trim_start();
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes.starts_with(b"<") || !bytes.contains(&b'>') {
+        return false;
+    }
+    if bytes
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+        && bytes.get(9).is_some_and(u8::is_ascii_whitespace)
+    {
+        let after = bytes[10..].trim_ascii_start();
+        return after
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"html"))
+            && after
+                .get(4)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+    }
+    [
+        b"<html".as_slice(),
+        b"<head".as_slice(),
+        b"<body".as_slice(),
+    ]
+    .iter()
+    .any(|tag| {
+        bytes
+            .get(..tag.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))
+            && bytes
+                .get(tag.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+    })
+}
+
+/// Whether an HTTP error response is an HTML page rather than a JSON API
+/// payload. Valid JSON objects and arrays always win even when a proxy
+/// mislabels `Content-Type`, and empty-body 404s stay plain so rolling-out-route
+/// retries keep working.
+pub fn is_html_error(status: reqwest::StatusCode, html_content_type: bool, body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return html_content_type && status != reqwest::StatusCode::NOT_FOUND;
+    }
+    if matches!(
+        serde_json::from_str::<Value>(trimmed),
+        Ok(Value::Object(_) | Value::Array(_))
+    ) {
+        return false;
+    }
+    html_content_type || looks_like_html_document(trimmed)
+}
+
+/// The `host[:port]` authority of `url`, falling back to `url` if unparseable.
+pub fn error_host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            let host = parsed.host_str()?;
+            Some(match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        })
+        .unwrap_or_else(|| url.to_owned())
+}
+
+/// A single-line, whitespace-collapsed, UTF-8-safe excerpt for debug logs.
+pub fn capped_error_excerpt(body: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in body.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    if truncated {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push_str("...");
+    }
+    out
+}
+
+/// Plain-language error shown when an HTTP error returned an HTML page instead
+/// of an API response, naming the host, HTTP status, likely reason, and next
+/// step without dumping raw HTML.
+pub fn html_error_message(status: reqwest::StatusCode, url: &str) -> String {
+    let host = error_host(url);
+    if status == reqwest::StatusCode::FORBIDDEN {
+        format!(
+            "The request to {host} was blocked before it reached the service (HTTP {status}). \
+             A network, proxy, firewall, or regional restriction may be blocking access. \
+             Check your network, VPN, or proxy, then try again."
+        )
+    } else {
+        format!(
+            "{host} returned an HTML error page instead of an API response (HTTP {status}). \
+             A network, proxy, firewall, or gateway may have intercepted or failed the request. \
+             Check your network, VPN, or proxy, then try again."
+        )
+    }
+}
+
+pub(crate) async fn read_http_error(
     response: reqwest::Response,
     timeout: Duration,
-) -> Option<String> {
-    match tokio::time::timeout(timeout, response.text()).await {
+) -> HttpErrorBody {
+    let html_content_type = is_html_content_type(response.headers());
+    let text = match tokio::time::timeout(timeout, response.text()).await {
         Ok(Ok(text)) => Some(text),
         Ok(Err(_)) => Some(String::new()),
         Err(_) => None,
+    };
+    HttpErrorBody {
+        text,
+        html_content_type,
+    }
+}
+
+pub(crate) fn format_http_error(
+    path: &str,
+    status: reqwest::StatusCode,
+    base_url: &str,
+    error_body: &HttpErrorBody,
+    idle_timeout: Duration,
+    late: &str,
+) -> String {
+    match error_body.text.as_deref() {
+        Some(text) if is_html_error(status, error_body.html_content_type, text) => {
+            let host = error_host(base_url);
+            warn!(
+                status = status.as_u16(),
+                host = %host,
+                path,
+                excerpt = %capped_error_excerpt(text, 200),
+                "model endpoint returned an HTML error page"
+            );
+            format!("{}{late}", html_error_message(status, base_url))
+        }
+        Some(text) => format!("{path}: HTTP {status}: {}{late}", text.trim()),
+        None => format!("{path}: HTTP {status} body not received within {idle_timeout:?}{late}"),
     }
 }
 
@@ -1905,15 +2112,16 @@ impl HttpClient {
         }
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
-        let text = read_error_body(response, self.retry.idle_timeout).await;
-        let message = match &text {
-            Some(text) => format!("{path}: HTTP {status}: {}", text.trim()),
-            None => format!(
-                "{path}: HTTP {status} body not received within {:?}",
-                self.retry.idle_timeout
-            ),
-        };
-        let text = text.unwrap_or_default();
+        let error_body = read_http_error(response, self.retry.idle_timeout).await;
+        let message = format_http_error(
+            path,
+            status,
+            &self.endpoint().base_url,
+            &error_body,
+            self.retry.idle_timeout,
+            "",
+        );
+        let text = error_body.text.unwrap_or_default();
         if let Some(error) = usage_refusal(&self.dialect, &text) {
             return Err(error);
         }
@@ -5149,5 +5357,91 @@ mod tests {
             err.downcast_ref::<RequestError>(),
             Some(RequestError::Terminal(msg)) if msg == "missing confirmation header"
         ));
+    }
+
+    #[test]
+    fn html_error_detection_uses_structure_and_caps_log_excerpts() {
+        use reqwest::StatusCode;
+        use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+
+        let mut html_headers = HeaderMap::new();
+        html_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("TEXT/HTML; charset=utf-8"),
+        );
+        assert!(is_html_content_type(&html_headers));
+
+        let mut xhtml_headers = HeaderMap::new();
+        xhtml_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/xhtml+xml"),
+        );
+        assert!(is_html_content_type(&xhtml_headers));
+
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(!is_html_content_type(&json_headers));
+
+        let gfe_403 = r#"<!doctype html><meta charset="utf-8"><meta name=viewport content="width=device-width, initial-scale=1"><title>403</title>403 Forbidden"#;
+        assert!(is_html_error(StatusCode::FORBIDDEN, true, gfe_403));
+        assert!(is_html_error(StatusCode::FORBIDDEN, false, gfe_403));
+        assert!(is_html_error(
+            StatusCode::FORBIDDEN,
+            false,
+            "\u{feff}<!-- edge -->\n<HTML lang=\"en\"><body>403</body></HTML>"
+        ));
+        assert!(is_html_error(StatusCode::FORBIDDEN, true, ""));
+        // Bare JSON scalar primitives with text/html are still treated as HTML.
+        assert!(is_html_error(StatusCode::FORBIDDEN, true, "403"));
+        // Multi-byte UTF-8 bodies near byte boundaries must never panic.
+        assert!(is_html_error(
+            StatusCode::FORBIDDEN,
+            false,
+            "<html>\n拒绝</html>"
+        ));
+        assert!(!is_html_error(StatusCode::FORBIDDEN, false, "<错误>"));
+        assert!(!is_html_error(
+            StatusCode::FORBIDDEN,
+            false,
+            "<错误信息></错误信息>"
+        ));
+        assert!(!is_html_error(
+            StatusCode::FORBIDDEN,
+            false,
+            "<!doctype a🎉>"
+        ));
+        // Empty 404 keeps rolling-out-route detection even with text/html.
+        assert!(!is_html_error(StatusCode::NOT_FOUND, true, "  "));
+        // Valid JSON never becomes HTML even if Content-Type is mislabeled.
+        assert!(!is_html_error(
+            StatusCode::FORBIDDEN,
+            true,
+            r#"{"error":{"code":"blocked","retryable":false}}"#
+        ));
+        // Generic XML / plain text without HTML Content-Type stays untouched.
+        assert!(!is_html_error(
+            StatusCode::FORBIDDEN,
+            false,
+            "<!DOCTYPE xml><Error><Code>AccessDenied</Code></Error>"
+        ));
+        assert!(!is_html_error(
+            StatusCode::FORBIDDEN,
+            false,
+            "<Error><Message>AccessDenied</Message></Error>"
+        ));
+        assert!(!is_html_error(StatusCode::FORBIDDEN, false, "Forbidden"));
+
+        assert_eq!(error_host("https://api.example.com/v1"), "api.example.com");
+        assert_eq!(error_host("http://127.0.0.1:8080/v1"), "127.0.0.1:8080");
+
+        assert_eq!(
+            capped_error_excerpt("  hello\r\n\tworld  ", 20),
+            "hello world"
+        );
+        assert_eq!(capped_error_excerpt("hello\n", 5), "hello");
+        assert_eq!(capped_error_excerpt("hello ", 5), "hello");
+        assert_eq!(capped_error_excerpt("hello world", 5), "hello...");
+        assert_eq!(capped_error_excerpt("a  b", 2), "a...");
+        assert_eq!(capped_error_excerpt("абвгдеёж", 4), "абвг...");
     }
 }

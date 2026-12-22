@@ -31,22 +31,39 @@
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   overflow: hidden;
 }
-.dock-heading {
+.dock-header {
   display: flex;
   align-items: center;
   flex: none;
   gap: 8px;
   width: 100%;
   height: 34px;
+}
+.dock-heading {
+  display: flex;
+  align-items: center;
+  flex: 1 0 auto;
+  gap: 8px;
+  height: 100%;
   padding: 0 calc(14px + var(--scrollbar-size)) 0 14px;
   border: 0;
   background: none;
   color: var(--muted);
   font-size: 12px;
   text-align: left;
+  white-space: nowrap;
+}
+.dock-header[data-has-hint] .dock-heading {
+  padding-right: 4px;
+}
+.dock-header[data-has-hint] .dock-heading .chevron {
+  margin-left: 0;
 }
 .dock-heading:hover {
   color: var(--text);
+}
+.dock-heading:focus-visible {
+  outline-offset: -2px;
 }
 .dock-count {
   min-width: 16px;
@@ -186,15 +203,63 @@ button.dock-question:focus-visible::after {
   margin: 4px 0 0 8px;
   pointer-events: none;
 }
+.dock-body[data-more-below] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+.dock-scroll-hint {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  gap: 5px;
+  min-width: 0;
+  height: 22px;
+  margin-right: calc(14px + var(--scrollbar-size));
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 88%, var(--canvas));
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.dock-scroll-hint svg {
+  flex: none;
+}
+.dock-scroll-hint span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dock-scroll-hint:hover {
+  background: var(--hover);
+}
+.dock-scroll-hint:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .dock-detail {
   grid-column: 1 / -1;
   min-width: 0;
   padding: 0 calc(42px - var(--scrollbar-size)) 12px 42px;
 }
 .dock-context {
+  max-height: min(180px, 24vh);
   margin: 0 0 10px;
+  padding-right: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   color: var(--muted);
   font-size: 13px;
+}
+.dock-context[tabindex]:focus {
+  border-radius: 6px;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.dock-context[data-more-below] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
 }
 .dock-context > :first-child {
   margin-top: 0;

@@ -6,15 +6,17 @@ import ai.river.pilot.kit.AccountLimitWindow
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DirectPairing
+import ai.river.pilot.kit.GitHubCliStatus
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.IrohDiagnostics
 import ai.river.pilot.kit.IrohPath
 import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.PlanCredits
 import ai.river.pilot.kit.ProviderLimits
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.ThreadKey
-import ai.river.pilot.ui.AccountLimitsRow
 import ai.river.pilot.ui.AppearanceSection
+import ai.river.pilot.ui.ComputerDetails
 import ai.river.pilot.ui.ComputersContent
 import ai.river.pilot.ui.ConnectionDetailsContent
 import ai.river.pilot.ui.DiagnosticsActions
@@ -50,7 +52,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Density
+import java.time.Instant
 
 private const val now = 1_750_000_000_000L
 private val unavailable = ConnectionState.Offline("Computer unavailable")
@@ -73,10 +77,6 @@ internal fun SettingsScene(id: String) {
                 "storage",
                 "clear-cache" -> SettingsPage.Storage
                 "advanced" -> SettingsPage.ConnectionDetails
-                "computers",
-                "settings-many",
-                "settings-offline",
-                "forget-computer" -> SettingsPage.Computers
                 "settings-more",
                 "licenses" -> SettingsPage.About
                 "notifications",
@@ -93,7 +93,6 @@ internal fun SettingsScene(id: String) {
     var initialOverlay by remember { mutableStateOf<String?>(id) }
     var offline by remember { mutableStateOf(id in setOf("settings-offline", "clear-cache")) }
     var cache by remember { mutableLongStateOf(203_000L) }
-    var selected by remember { mutableStateOf("studio") }
     var appearance by remember { mutableStateOf(Appearance.System) }
     val labPalette = LocalLabPalette.current
     val labBlack = LocalPureBlack.current
@@ -114,15 +113,12 @@ internal fun SettingsScene(id: String) {
     }
     val density = LocalDensity.current
     val scroll = rememberScrollState()
-    val detailScroll =
-        androidx.compose.runtime.key(page.scrollKey) {
-            // At large type the five-computer fixture needs to start at the end of the list.
-            rememberScrollState(
-                if (id == "settings-many" && density.fontScale >= 1.5f) Int.MAX_VALUE else 0
-            )
-        }
+    val detailScroll = androidx.compose.runtime.key(page.scrollKey) { rememberScrollState() }
+    var computerId by remember { mutableStateOf("studio".takeIf { id == "forget-computer" }) }
+    var lastSync by
+        remember(offline) { mutableStateOf(if (offline) null else System.currentTimeMillis()) }
     val hosts =
-        remember(id, longText, offline) {
+        remember(id, longText, offline, lastSync) {
             val count =
                 when (id) {
                     "settings-many",
@@ -131,6 +127,8 @@ internal fun SettingsScene(id: String) {
                     else -> 1
                 }
             sampleComputers.take(count).map { (key, name) ->
+                val paired = key == "studio" || key == "laptop"
+                val synced = lastSync?.let(Instant::ofEpochMilli)
                 SettingsComputer(
                     id = key,
                     name =
@@ -138,9 +136,63 @@ internal fun SettingsScene(id: String) {
                         else name,
                     state = if (offline) unavailable else ConnectionState.Open,
                     online = !offline,
-                    lastSeen = now - 180_000,
+                    lastSeen = System.currentTimeMillis() - 180_000,
                     activeThreads = 7,
-                    paired = key == "studio",
+                    paired = paired,
+                    canConnectDirectly = key == "mini" && !offline,
+                    supportsLimits = paired,
+                    githubCheck =
+                        if (paired && synced != null)
+                            suspend {
+                                GitHubCliStatus(
+                                    "connected",
+                                    synced.toString(),
+                                    login = "ada",
+                                    version = "2.4",
+                                    path = "/bin/gh",
+                                    lastSyncAt = synced.toString(),
+                                )
+                            }
+                        else null,
+                    loadLimits =
+                        if (paired && synced != null)
+                            suspend {
+                                listOf(
+                                    ProviderLimits(
+                                        "Hosted",
+                                        listOf(
+                                            AccountLimitWindow(
+                                                "5h",
+                                                72,
+                                                resetsAt = synced.plusSeconds(9000).toString(),
+                                            ),
+                                            AccountLimitWindow(
+                                                "7d",
+                                                38,
+                                                resetsAt = synced.plusSeconds(244800).toString(),
+                                            ),
+                                        ),
+                                    ),
+                                    ProviderLimits(
+                                        "ChatGPT",
+                                        listOf(
+                                            AccountLimitWindow(
+                                                "5h",
+                                                86,
+                                                resetsAt = synced.plusSeconds(11700).toString(),
+                                            ),
+                                            AccountLimitWindow(
+                                                "7d",
+                                                54,
+                                                resetsAt = synced.plusSeconds(429300).toString(),
+                                            ),
+                                        ),
+                                        PlanCredits(true, false, "42.50"),
+                                    ),
+                                )
+                            }
+                        else null,
+                    lastSync = lastSync,
                     path =
                         if (key == "studio" && !offline) ai.river.pilot.kit.IrohPath.Kind.Direct
                         else null,
@@ -154,14 +206,33 @@ internal fun SettingsScene(id: String) {
             dismissOnBack = false,
             containerColor = RiverPilotPalette.page,
         ) {
-            SettingsNavigation(page, childOpen = licenses) {
+            SettingsNavigation(page, childOpen = licenses || computerId != null) {
+                hosts
+                    .firstOrNull { it.id == computerId }
+                    ?.let { host ->
+                        ComputerDetails(
+                            host,
+                            onBack = {
+                                computerId = null
+                                initialOverlay = null
+                            },
+                            onRefresh = {
+                                offline = false
+                                lastSync = System.currentTimeMillis()
+                            },
+                            onConnect = { open("pair-confirm") },
+                            onForget = { open("welcome") },
+                            initiallyForgetting = initialOverlay == "forget-computer",
+                        )
+                        return@SettingsNavigation
+                    }
                 if (licenses) {
                     BackHandler { licenses = false }
                     ThirdPartyLicensesContent(ThirdPartyNotices.State.Missing) { licenses = false }
                     return@SettingsNavigation
                 }
                 SettingsScaffold(
-                    page = page,
+                    title = stringResource(page.title),
                     onBack = {
                         page.parent?.let { page = it } ?: open("threads")
                         initialOverlay = null
@@ -198,7 +269,6 @@ internal fun SettingsScene(id: String) {
                                 replies,
                             )
                         },
-                        lastSync = if (offline) null else remember { System.currentTimeMillis() },
                         onOpen = {
                             page = it
                             initialOverlay = null
@@ -216,35 +286,12 @@ internal fun SettingsScene(id: String) {
                                 }
                             }
                         },
-                        computers = { openDetails ->
+                        computers = {
                             ComputersContent(
-                                openDetails = openDetails,
-                                limits = { _, host ->
-                                    AccountLimitsRow(host.name, host.online) {
-                                        listOf(
-                                            ProviderLimits(
-                                                "Hosted",
-                                                listOf(AccountLimitWindow("5h", 82)),
-                                            ),
-                                            ProviderLimits(
-                                                "ChatGPT",
-                                                listOf(AccountLimitWindow("7d", 72)),
-                                            ),
-                                        )
-                                    }
-                                },
                                 hosts = hosts,
-                                now = now,
-                                selected = selected,
-                                connectingId = null,
-                                busy = false,
-                                onSelect = { selected = it },
+                                onComputer = { computerId = it },
                                 onAddComputer = { open("add-computer") },
-                                onConnect = { open("pair-confirm") },
-                                onForget = { open("welcome") },
                                 onReconnect = { offline = false },
-                                initiallyForgetting =
-                                    "studio".takeIf { initialOverlay == "forget-computer" },
                             )
                         },
                         alerts = {

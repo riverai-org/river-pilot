@@ -21,6 +21,8 @@ pub struct Paths {
     pub home: PathBuf,
     /// The installer the hourly heal runs.
     installer: PathBuf,
+    /// The renamed copy these paths belong to ([`Paths::instance`]).
+    instance: Option<PathBuf>,
 }
 
 impl Paths {
@@ -67,7 +69,34 @@ impl Paths {
                 .join("installer"),
             installer: home.join(".local/bin").join(flavor.installer_name),
             home,
+            instance: None,
         }
+    }
+
+    /// The paths of the renamed copy of the app at `app`, whose own profile
+    /// is `profile` (`river_pilot_core::instance`), for this machine's
+    /// `$HOME`.
+    pub fn instance_from_env(profile: &Path, app: &Path) -> Result<Self> {
+        Ok(Self::instance(home()?, profile, app))
+    }
+
+    /// `instance_from_env`, under `home`. Everything is inside the copy's
+    /// profile, in a folder for the place the copy sits, so it shares no
+    /// state, lock, health or staging with the main app, with a copy of
+    /// another name, or with one of its own name elsewhere. A copy updates
+    /// only while it runs: it has no agents and no promoted installer.
+    pub fn instance(home: PathBuf, profile: &Path, app: &Path) -> Self {
+        let root = profile.join("installer").join(staging_slot_key(app));
+        Self {
+            installer: root.join(crate::flavor::current().installer_name),
+            root,
+            home,
+            instance: Some(app.to_owned()),
+        }
+    }
+
+    pub fn is_instance(&self) -> bool {
+        self.instance.is_some()
     }
 
     /// The app's paths, scoped to the active flavor's slug and bundle identifier
@@ -84,6 +113,7 @@ impl Paths {
                     .join(".local/bin")
                     .join(format!("{}-{}", flavor.installer_name, flavor.bundle_id)),
                 home,
+                instance: None,
             };
         }
         if cfg!(target_os = "windows") {
@@ -96,6 +126,7 @@ impl Paths {
                 installer: root.join(format!("{}.exe", flavor.installer_name)),
                 root,
                 home,
+                instance: None,
             };
         }
         Self {
@@ -108,6 +139,7 @@ impl Paths {
                 .join(flavor.slug)
                 .join(flavor.installer_name),
             home,
+            instance: None,
         }
     }
 
@@ -201,8 +233,12 @@ impl Paths {
 
     /// Where the app installs when the state names no path: the macOS
     /// `/Applications/River Pilot.app`, Windows `%LOCALAPPDATA%\River Pilot`,
-    /// or on Linux `~/.local/lib/river-pilot/River Pilot`.
+    /// or on Linux `~/.local/lib/river-pilot/River Pilot`. A renamed copy
+    /// has only its own path.
     pub fn default_app(&self) -> PathBuf {
+        if let Some(app) = &self.instance {
+            return app.clone();
+        }
         let flavor = crate::flavor::current();
         if cfg!(target_os = "macos") {
             PathBuf::from("/Applications").join(flavor.macos_app_name)
@@ -1091,8 +1127,18 @@ impl Drop for Locked {
 }
 
 /// A snapshot of the state, readable without the lock. A corrupt file is set
-/// aside so the installer starts over instead of failing forever.
+/// aside so the installer starts over instead of failing forever. A renamed
+/// copy's always names that copy, whatever was or was not recorded, so no
+/// step falls back to the main app's path (`State::app`).
 pub fn read(paths: &Paths) -> Result<State> {
+    let mut state = read_recorded(paths)?;
+    if let Some(app) = &paths.instance {
+        state.app = Some(app.clone());
+    }
+    Ok(state)
+}
+
+fn read_recorded(paths: &Paths) -> Result<State> {
     let path = paths.state();
     let text = match read_to_string(&path) {
         Ok(text) => text,
@@ -1124,6 +1170,23 @@ pub fn read_health(paths: &Paths) -> Result<Option<Health>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Notes that `build`, on trial after an update, is starting as `pid`, ahead
+/// of its launch record, which counts the launch (`record_launch`).
+pub(crate) fn note_start(paths: &Paths, build: &BuildId, pid: u32) -> Result<()> {
+    let _held = HealthLock::hold(paths)?;
+    write_json(
+        &paths.health(),
+        &Health {
+            build: build.clone(),
+            launches: 0,
+            launched_at: now(),
+            pid,
+            healthy: false,
+            extra: Map::new(),
+        },
+    )
 }
 
 /// Called first thing when a signed build starts.
@@ -1213,6 +1276,20 @@ pub fn mark_healthy_if_current(
     }
     mark_healthy(paths, build, pid)?;
     Ok(true)
+}
+
+/// Waits, without a deadline, for this copy's other starts to settle its last
+/// update (`install::recover`), and keeps later ones waiting while it lives.
+pub(crate) fn lock_start(paths: &Paths) -> Result<fs_err::File> {
+    let file = fs_err::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.root.join("start.lock"))?;
+    file.file()
+        .lock()
+        .context("Waiting for another start of River Pilot")?;
+    Ok(file)
 }
 
 /// Holding `Paths::health_lock`: a launch's health is read and written by
@@ -1436,6 +1513,12 @@ mod tests {
         record_launch(&paths, &build, 7)?;
         forget_launch(&paths, &build, 7)?;
         assert_eq!(launches()?, None, "as if it was never launched");
+
+        super::note_start(&paths, &build, 7)?;
+        record_launch(&paths, &build, 7)?;
+        assert_eq!(launches()?, Some(1), "a noted start is one launch");
+        forget_launch(&paths, &build, 7)?;
+        assert_eq!(launches()?, None);
 
         record_launch(&paths, &build, 7)?;
         record_launch(&paths, &build, 8)?;

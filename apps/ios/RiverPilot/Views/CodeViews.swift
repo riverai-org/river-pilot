@@ -96,6 +96,11 @@ nonisolated struct CodeLine: Identifiable, Sendable {
     }
 }
 
+nonisolated struct PrebuiltDiff: Sendable {
+    let diff: FileDiff
+    let lines: [CodeLine]
+}
+
 /// Colouring done once for each text, off the main actor, and kept while there is room.
 @MainActor
 enum CodeHighlight {
@@ -111,6 +116,11 @@ enum CodeHighlight {
     }()
     private static let diffs: NSCache<NSString, Box<[FileDiff]>> = {
         let cache = NSCache<NSString, Box<[FileDiff]>>()
+        cache.countLimit = 120
+        return cache
+    }()
+    private static let prebuilt: NSCache<NSString, Box<[PrebuiltDiff]>> = {
+        let cache = NSCache<NSString, Box<[PrebuiltDiff]>>()
         cache.countLimit = 120
         return cache
     }()
@@ -145,6 +155,23 @@ enum CodeHighlight {
         let id = item.id
         let made = await Task.detached(priority: .userInitiated) { FileDiff.diffs(id: id, tool) }.value
         diffs.setObject(Box(made), forKey: key)
+        return made
+    }
+
+    static func cachedPrebuiltDiffs(_ item: Item, limit: Int) -> [PrebuiltDiff]? {
+        prebuilt.object(forKey: "\(diffKey(item))\u{0}\(limit)" as NSString)?.value
+    }
+
+    static func prebuiltDiffs(_ item: Item, limit: Int) async -> [PrebuiltDiff] {
+        guard item.tool != nil else { return [] }
+        let pKey = "\(diffKey(item))\u{0}\(limit)" as NSString
+        if let hit = prebuilt.object(forKey: pKey) { return hit.value }
+        let fileDiffs = await diffs(item)
+        let palette = SyntaxPalette.current
+        let made = await Task.detached(priority: .userInitiated) {
+            fileDiffs.map { PrebuiltDiff(diff: $0, lines: CodeLine.diff($0, palette: palette, limit: limit)) }
+        }.value
+        prebuilt.setObject(Box(made), forKey: pKey)
         return made
     }
 
@@ -194,33 +221,91 @@ struct CodeLines: View {
         return CGFloat(gutter + columns + 2) * advance + 24 + (gutter > 0 ? 10 : 0)
     }
 
+    private struct LineBand: Identifiable {
+        let id: Int
+        let ground: CodeLine.Ground
+        let gutterText: String
+        let codeText: AttributedString
+    }
+
+    private static func coalesceBands(_ lines: [CodeLine]) -> [LineBand] {
+        var bands: [LineBand] = []
+        var idx = 0
+        while idx < lines.count {
+            let start = idx
+            let currentGround = lines[idx].ground
+            var gutters: [String] = []
+            var combined = AttributedString()
+            while idx < lines.count, lines[idx].ground == currentGround {
+                if idx > start {
+                    combined.append(AttributedString("\n"))
+                }
+                gutters.append(lines[idx].gutter)
+                combined.append(lines[idx].text)
+                idx += 1
+            }
+            bands.append(LineBand(
+                id: lines[start].id,
+                ground: currentGround,
+                gutterText: gutters.joined(separator: "\n"),
+                codeText: combined))
+        }
+        return bands
+    }
+
     @ViewBuilder
     private func rows(width: CGFloat?) -> some View {
         let gutter = lines.reduce(0) { max($0, $1.gutter.count) }
         let gutterWidth = CGFloat(gutter) * CodeMetrics.advance(size)
-        let content = ForEach(lines) { line in
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                if gutter > 0 {
-                    Text(line.gutter)
-                        .foregroundStyle(Self.gutterColor(line.ground))
-                        .frame(width: gutterWidth, alignment: .trailing)
-                        .accessibilityHidden(line.ground == .none || line.ground == .marked)
-                }
-                Text(line.text)
-                    .lineLimit(wrap ? nil : 1)
-                    .fixedSize(horizontal: !wrap, vertical: true)
-                    .foregroundStyle(line.ground == .gap ? Theme.Palette.subtle : Color.primary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 1.5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Self.ground(line.ground))
-        }
         Group {
-            if lazy {
-                LazyVStack(alignment: .leading, spacing: 0) { content }
+            if !wrap && !lazy {
+                let bands = Self.coalesceBands(lines)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(bands) { band in
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            if gutter > 0 {
+                                Text(band.gutterText)
+                                    .lineSpacing(3)
+                                    .multilineTextAlignment(.trailing)
+                                    .foregroundStyle(Self.gutterColor(band.ground))
+                                    .frame(width: gutterWidth, alignment: .trailing)
+                                    .accessibilityHidden(band.ground == .none || band.ground == .marked)
+                            }
+                            Text(band.codeText)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: true, vertical: true)
+                                .foregroundStyle(band.ground == .gap ? Theme.Palette.subtle : Color.primary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 1.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Self.ground(band.ground), in: Rectangle())
+                    }
+                }
             } else {
-                VStack(alignment: .leading, spacing: 0) { content }
+                let content = ForEach(lines) { line in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        if gutter > 0 {
+                            Text(line.gutter)
+                                .foregroundStyle(Self.gutterColor(line.ground))
+                                .frame(width: gutterWidth, alignment: .trailing)
+                                .accessibilityHidden(line.ground == .none || line.ground == .marked)
+                        }
+                        Text(line.text)
+                            .lineLimit(wrap ? nil : 1)
+                            .fixedSize(horizontal: !wrap, vertical: true)
+                            .foregroundStyle(line.ground == .gap ? Theme.Palette.subtle : Color.primary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 1.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Self.ground(line.ground), in: Rectangle())
+                }
+                if lazy {
+                    LazyVStack(alignment: .leading, spacing: 0) { content }
+                } else {
+                    VStack(alignment: .leading, spacing: 0) { content }
+                }
             }
         }
         .font(.system(size: size, design: .monospaced))
@@ -374,6 +459,16 @@ extension View {
         background(Theme.Palette.panel)
             .clipShape(Theme.shape(Theme.Radius.block))
             .overlay(Theme.shape(Theme.Radius.block).stroke(Theme.Palette.border, lineWidth: 0.5))
+    }
+
+    /// Recessed code/diff/shell card used inside `WorkEntryRow` (whose surface is already `panel`),
+    /// giving diffs and command outputs a crisp `canvas` well with a `0.5 pt` hairline and tight `8 pt`
+    /// corners so square-cornered red/green diff stripes never blend into `panel` or clip into rounded blobs.
+    func insetOutputCard() -> some View {
+        let shape = Theme.shape(8)
+        return background(Theme.Palette.canvas, in: shape)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Theme.Palette.border, lineWidth: 0.5))
     }
 }
 

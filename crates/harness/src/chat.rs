@@ -25,8 +25,8 @@ use crate::{
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, Request, RequestError,
         ResponsesClient, RetryPolicy, Routing, SentResponse, SessionAuth, SharedBackoff, SseFrames,
-        StreamEvent, StreamPhase, Usage, affordable_output, http_client_awaiting_headers,
-        quota_error, read_error_body, retry_after, with_retries_with,
+        StreamEvent, StreamPhase, Usage, affordable_output, format_http_error,
+        http_client_awaiting_headers, quota_error, read_http_error, retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -173,15 +173,16 @@ impl ChatClient {
         let response = sent.response;
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
-        let text = read_error_body(response, self.retry.idle_timeout).await;
-        let message = match &text {
-            Some(text) => format!("chat/completions: HTTP {status}: {}", text.trim()),
-            None => format!(
-                "chat/completions: HTTP {status} body not received within {:?}",
-                self.retry.idle_timeout
-            ),
-        };
-        let text = text.unwrap_or_default();
+        let error_body = read_http_error(response, self.retry.idle_timeout).await;
+        let message = format_http_error(
+            "chat/completions",
+            status,
+            &self.endpoint().base_url,
+            &error_body,
+            self.retry.idle_timeout,
+            "",
+        );
+        let text = error_body.text.unwrap_or_default();
         if let Some(error) = crate::responses::usage_refusal(&self.dialect, &text) {
             return Err(error);
         }

@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.AppModel
 import ai.river.pilot.DirectPairOffer
 import ai.river.pilot.PairingPreferences
+import ai.river.pilot.R
 import ai.river.pilot.kit.Admission
 import ai.river.pilot.kit.Capabilities
 import ai.river.pilot.kit.ConnectionState
@@ -115,7 +116,7 @@ class ConnectDirectlyTest {
 
     private fun openComputers(model: AppModel) {
         compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
-        compose.onNodeWithTag("settings-computers").performClick()
+        compose.onNodeWithTag("settings-computers").assertIsDisplayed()
     }
 
     private fun track(model: AppModel): AppModel = model.also { models.add(it) }
@@ -259,7 +260,12 @@ class ConnectDirectlyTest {
     private fun autoSnap(): Snapshot = snap(directPair = true, recoverable = true)
 
     @Test
-    fun happyPathTapConnectDirectlyPromotesToDirectAndSavesStandardPairing() {
+    fun happyPathTapConnectDirectlyPromotesToDirectAndSavesStandardPairing() =
+        connectFromSettings(selected = peerId)
+
+    @Test fun connectDirectlyFromSettingsKeepsSelectedHub() = connectFromSettings(selected = hubId)
+
+    private fun connectFromSettings(selected: String) {
         PairingPreferences(app).saveAll(listOf(hubPairing))
         val gateRpc = CompletableDeferred<Unit>()
         val gateDial = CompletableDeferred<Admission>()
@@ -312,14 +318,18 @@ class ConnectDirectlyTest {
         openComputers(model)
 
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
-        compose.runOnIdle { model.chooseOrderingHost(peerId) }
+        compose.runOnIdle { model.chooseOrderingHost(selected) }
         val completionsBefore = model.pairingCompletions
         compose.waitForIdle()
 
-        // Proxied peer shows explanation and "Connect directly"; hub does not.
+        // Only the proxied peer offers direct pairing.
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
         compose
             .onNodeWithText(
-                "Pairs this phone directly with this computer so it works even when your desktop is off."
+                app.getString(
+                    ai.river.pilot.R.string.settings_connect_detail,
+                    checkNotNull(model.store.host(peerId)).name,
+                )
             )
             .assertIsDisplayed()
         compose.onNodeWithTag("connect-directly-$peerId").assertIsDisplayed()
@@ -365,7 +375,16 @@ class ConnectDirectlyTest {
         // Action disappears once directly paired; preserves orderingHost and QR pairing state.
         compose.onNodeWithTag("connect-directly-$peerId").assertDoesNotExist()
         compose.onNodeWithTag("forget-computer-$peerId").assertIsDisplayed()
-        assertEquals(peerId, model.orderingHost)
+        assertEquals(selected, model.orderingHost)
+        assertEquals(
+            selected,
+            resolveRootHostId(model.orderingHost, model.store.hosts.value, model.pairings),
+        )
+        assertEquals(
+            selected,
+            app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+                .getString("sidebarOrderingHost", null),
+        )
         assertEquals(AppModel.PairingState.Idle, model.pairingState)
         assertEquals(completionsBefore, model.pairingCompletions)
         assertNull(model.directPairErrors[peerId])
@@ -379,6 +398,65 @@ class ConnectDirectlyTest {
         settled { model.store.host(hubId)?.online == false }
         assertTrue(model.store.host(peerId)?.online == true)
         assertFalse(peerConn.closed)
+    }
+
+    @Test
+    fun refreshRetriesOnlyTheSuspendedDirectPairingWhileItsProxyIsOnline() {
+        PairingPreferences(app).saveAll(listOf(hubPairing, peerPairing))
+        val hub =
+            ScriptedConnection(
+                listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                mapOf(hubId to snap(null), peerId to snap(null)),
+            )
+        val peer = ScriptedConnection(listOf(peerId to "Build VM"), mapOf(peerId to snap(null)))
+        val hubAttempts = AtomicInteger()
+        val peerAttempts = AtomicInteger()
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission {
+                                if (address == epHub) {
+                                    hubAttempts.incrementAndGet()
+                                    return Admission(hub, hubPairing)
+                                }
+                                if (peerAttempts.incrementAndGet() == 1)
+                                    throw DirectRefusal(Direct.CLOSE_OFF, "", "phones off")
+                                return Admission(peer, peerPairing)
+                            }
+                        }
+                    },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled {
+            model.pairingStatuses.value[peerId]?.suspended == true &&
+                model.store.host(peerId)?.hasCurrentSnapshot == true
+        }
+        openComputers(model)
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
+        val viaProxy =
+            app.getString(R.string.settings_online) +
+                app.getString(R.string.conversation_detail_separator) +
+                app.getString(R.string.settings_via_computer)
+        compose.onNodeWithText(viaProxy).assertIsDisplayed()
+        compose.onNodeWithTag("settings-computer-refresh").performClick()
+        settled {
+            model.pairingStatuses.value[peerId]?.state == ConnectionState.Open &&
+                synchronized(peer.snapshotCalls) { peerId in peer.snapshotCalls }
+        }
+        assertEquals(2, peerAttempts.get())
+        assertEquals(1, hubAttempts.get())
+        assertFalse(hub.closed)
     }
 
     @Test
@@ -415,6 +493,8 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         settled { model.store.hosts.value.count { it.hasCurrentSnapshot } == 2 }
         openComputers(model)
+        assertTrue(peer.githubRequests.tryReceive().isFailure)
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
         fun request(): Long {
             var id: Long? = null
             settled {
@@ -435,9 +515,10 @@ class ConnectDirectlyTest {
         val first = request()
         displayed("Checking…")
         reply(first, "connected")
-        displayed("Connected as @ada")
+        displayed("Connected")
         compose.onNodeWithText("Path: /bin/gh").assertDoesNotExist()
         compose.onNodeWithText("GitHub").performClick()
+        displayed("Connected as @ada")
         displayed("Path: /bin/gh")
         displayed("GitHub CLI: 2.4")
         compose.onNodeWithText("Checked:", substring = true).assertIsDisplayed()
@@ -525,9 +606,12 @@ class ConnectDirectlyTest {
         settled { model.store.hosts.value.count { it.online && it.snapshot != null } == 4 }
         compose.waitForIdle()
 
-        compose.onNodeWithTag("connect-directly-$hubId").assertDoesNotExist()
-        compose.onNodeWithTag("connect-directly-host-false").assertDoesNotExist()
-        compose.onNodeWithTag("connect-directly-host-omitted").assertDoesNotExist()
+        for (id in listOf(hubId, "host-false", "host-omitted")) {
+            compose.onNodeWithTag("settings-computer-$id").performClick()
+            compose.onNodeWithTag("connect-directly-$id").assertDoesNotExist()
+            compose.onNodeWithTag("settings-back").performClick()
+        }
+        compose.onNodeWithTag("settings-computer-host-true").performClick()
         compose.onNodeWithTag("connect-directly-host-true").assertIsDisplayed()
     }
 
@@ -580,6 +664,7 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
 
         // (a) reply.host != targetHostId rejected before dialing.
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
@@ -685,6 +770,7 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
 
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
         settled { model.directPairingHost == null && model.directPairErrors[peerId] != null }
@@ -753,6 +839,7 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
 
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
         settled {
@@ -846,6 +933,7 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
 
         // (a) RPC error (e.g. phones off / revoked) shows inline error, never store.error, zero
         // retries.
@@ -928,6 +1016,7 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
 
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
         settled { model.directPairingHost == null && model.directPairErrors[peerId] != null }
@@ -994,6 +1083,7 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
 
         // First trigger a direct-pair error on peerId.
         compose.onNodeWithTag("connect-directly-$peerId").performClick()
@@ -1105,6 +1195,7 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.store.start() }
         openComputers(model)
         settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        compose.onNodeWithTag("settings-computer-$peerId").performClick()
         val firstHub = synchronized(hubConnections) { hubConnections.single() }
 
         // (a) Background while direct_pair RPC is pending, then deliver a delayed reply before the
@@ -2697,6 +2788,7 @@ class ConnectDirectlyTest {
                 model1.directPairIsAutomatic
         }
         compose.waitForIdle()
+        compose.onNodeWithTag("settings-computer-$vmA").performClick()
         // Background auto does NOT disable or turn the manual button into a spinner.
         compose.onNodeWithTag("connect-directly-$vmA").assertIsEnabled()
         compose.onNodeWithText("Connect directly").assertIsDisplayed()

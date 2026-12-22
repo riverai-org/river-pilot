@@ -396,7 +396,10 @@ function ThreadChatInner({
   /** The thread a send was refused for, as its host never created it: said in the composer, never silently. */
   const [notSent, setNotSent] = useState<string>();
   const copyingFork = isCopyingFork(thread);
-  const history = useTranscript(transcripts, thread.id, controlItems);
+  const beforePageCommit = useRef<(() => void) | undefined>(undefined);
+  const history = useTranscript(transcripts, thread.id, controlItems, () =>
+    beforePageCommit.current?.(),
+  );
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   // A message in the transcript is one the host has taken: it records the
   // message's item as it takes the message off its queue. So the transcript's
@@ -405,9 +408,6 @@ function ThreadChatInner({
   // after the reply to it: drawn from that row, the message would sit below
   // its reply, then move above it.
   const items = history.items;
-  // Rows with earlier history above them stand on the dock, and stay there once it all loads.
-  const [tail, setTail] = useState(false);
-  if (!tail && history.loaded && history.before !== null) setTail(true);
   const [latestTarget, setLatestTarget] = useState<string>();
   const latestItem =
     revealLatest && !latestTarget && history.loaded ? latestHumanItem(items)?.id : undefined;
@@ -448,9 +448,16 @@ function ThreadChatInner({
   }, [restoring, history]);
   const opensAtLatest =
     !requestedReveal && !jump && !revealLatest && !savedAnchor && !thread.scroll;
-  const previewing = (!history.loaded || restoring) && opensAtLatest;
-  const turns = useTurns(thread.id, previewing && !provisional && !copyingFork);
+  // The saved turns stand in while the messages load, and while they fail to, as with their host
+  // offline. A failed reset keeps `resetPending`, so a fork's dropped history never comes back.
+  const previewing = (!history.loaded || restoring) && !history.resetPending && opensAtLatest;
+  const turnsPreview = useTurns(thread.id, previewing && !provisional && !copyingFork);
+  const turns = turnsPreview.entries;
   const turnsShown = previewing && !!turns?.length;
+  // Rows with earlier history above them stand on the dock, and stay there once it all loads.
+  const [tail, setTail] = useState(false);
+  if (!tail && history.loaded && history.before !== null) setTail(true);
+  const showTail = tail || (turnsShown && turnsPreview.hasEarlier);
   const heldItems = useMemo(
     () => (turnsShown ? mergeItems(items, controlItems) : items),
     [turnsShown, items, controlItems],
@@ -1413,6 +1420,7 @@ function ThreadChatInner({
     return () => {
       hide?.();
       controller.dispose();
+      if (motion.current === controller) motion.current = undefined;
     };
   }, [
     history.loaded,
@@ -1447,25 +1455,32 @@ function ThreadChatInner({
     turnsShown,
     lastVisibleItemId,
   });
-  /** `restoring` as of the latest commit, for a page that started loading earlier. */
+  /** `history.loaded` and `restoring` as of the latest commit, for a page that started loading earlier. */
+  const historyLoadedNow = useRef(history.loaded);
   const restoringNow = useRef(restoring);
-  useLayoutEffect(() => {
-    restoringNow.current = restoring;
-  }, [restoring]);
+  const snapToLatest = useRef(false);
   const restoreAnchor = useRef<(() => void) | undefined>(undefined);
-  function loadEarlier() {
-    void history.load(() => {
-      // A reveal waiting for an older item places the view itself once the
-      // item loads, even one asked for while this page was loading; keeping
-      // the old position would scroll it away again.
-      if (restoringNow.current || !list.current || !content.current) return;
+  useLayoutEffect(() => {
+    historyLoadedNow.current = history.loaded;
+    restoringNow.current = restoring;
+    beforePageCommit.current = () => {
+      // Only page commits onto an already-loaded transcript need motion
+      // coordination here: initial loads (`loaded: false -> true`) and reveal
+      // or saved-anchor restorations place the view in the setup effect above.
+      if (!historyLoadedNow.current || restoringNow.current || !list.current || !content.current)
+        return;
       if (motion.current?.following()) {
-        motion.current.reflow();
+        restoreAnchor.current = undefined;
+        snapToLatest.current = true;
         return;
       }
-      motion.current?.reflow(true);
+      snapToLatest.current = false;
+      motion.current?.reflow('preserve');
       restoreAnchor.current = captureTranscriptAnchor(list.current, content.current);
-    });
+    };
+  }, [history.loaded, restoring]);
+  function loadEarlier() {
+    void history.load();
   }
   function approachHistory() {
     const viewport = list.current;
@@ -1487,8 +1502,15 @@ function ThreadChatInner({
       restoreAnchor.current = undefined;
       motion.current?.scrolled();
     }
+    if (snapToLatest.current) {
+      snapToLatest.current = false;
+      if (motion.current?.following()) {
+        motion.current.latest(false);
+        return;
+      }
+    }
     motion.current?.update();
-  }, [items, busy, queuedIds, outbox, history.before]);
+  }, [history.state, items, busy, queuedIds, outbox, history.before]);
   const submissionToReveal = pending.find((message) => message.state !== 'failed')?.item.id;
   useLayoutEffect(() => {
     if (!submissionToReveal) return;
@@ -1769,7 +1791,7 @@ function ThreadChatInner({
           id={transcriptId}
           className={config.chatTables?.fullWidth ? 'messages full-width-tables' : 'messages'}
           data-history-loaded={history.loaded && !restoring}
-          data-tail={tail ? '' : undefined}
+          data-tail={showTail ? '' : undefined}
           // An enlarged image steps through the thread's images with the arrow keys.
           data-image-gallery=""
           ref={list}
@@ -1829,8 +1851,10 @@ function ThreadChatInner({
                   </p>
                 )}
                 {history.error && (
-                  <p role="alert">
-                    {history.error}{' '}
+                  <p role={turnsShown ? 'status' : 'alert'}>
+                    {turnsShown
+                      ? 'Showing saved messages. Newer ones could not load.'
+                      : history.error}{' '}
                     <button type="button" onClick={loadEarlier}>
                       Retry loading messages
                     </button>

@@ -213,7 +213,7 @@ struct MultiRelayTests {
         }
         let deletionThread = "t-deleted"
         socket.deliver(threadDeletedEvent(host: "h1", threadId: deletionThread))
-        while await relay.bufferedUpdateCount < RelayClient.updateCapacity {
+        while relay.bufferedUpdateCount < RelayClient.updateCapacity {
             try await Task.sleep(for: .milliseconds(5))
         }
 
@@ -804,7 +804,7 @@ struct MultiRelayTests {
             session.enqueue(textEvent(host: "h1", threadId: "fill-\(i)", label: "fill"))
         }
         session.enqueue(threadDeletedEvent(host: "h1", threadId: "t-in-native-inbox"))
-        while await relay.bufferedUpdateCount < RelayClient.updateCapacity {
+        while relay.bufferedUpdateCount < RelayClient.updateCapacity {
             try await Task.sleep(for: .milliseconds(5))
         }
 

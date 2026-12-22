@@ -173,7 +173,7 @@ extension EnvironmentValues {
 extension Theme {
     /// The desktop uses its text colour for the arc and the Mac palette
     /// for a default iPhone. The sidebar alone overrides warning marks.
-    static let threadInk = threadColor { palette, dark in
+    static let threadInkUI = threadUIColor { palette, dark in
         switch palette {
         case .standard, .clearwater: dark ? 0xededef : 0x17191c
         case .riverPilot: dark ? 0xe5e5e5 : 0x262626
@@ -181,22 +181,27 @@ extension Theme {
         case .genesis: dark ? 0xffe6c4 : 0x0c0618
         }
     }
-    static let threadMuted = threadColor { $0.colors(dark: $1)?.muted ?? ($1 ? 0xb8bbc2 : 0x4d535c) }
-    static let threadSubtle = threadColor { $0.colors(dark: $1)?.subtle ?? ($1 ? 0xa3a7b0 : 0x5a606a) }
-    static let threadWarning = threadColor { palette, dark in
+    static let threadMutedUI = threadUIColor { $0.colors(dark: $1)?.muted ?? ($1 ? 0xb8bbc2 : 0x4d535c) }
+    static let threadSubtleUI = threadUIColor { $0.colors(dark: $1)?.subtle ?? ($1 ? 0xa3a7b0 : 0x5a606a) }
+    static let threadWarningUI = threadUIColor { palette, dark in
         palette == .genesis ? (dark ? 0xff3d2e : 0xd10f1f) : (dark ? 0xeeb02e : 0xb07200)
     }
 
-    private nonisolated static func threadColor(_ value: @escaping @Sendable (PaletteID, Bool) -> UInt32) -> Color {
-        Color(uiColor: UIColor { traits in
+    static let threadInk = Color(uiColor: threadInkUI)
+    static let threadMuted = Color(uiColor: threadMutedUI)
+    static let threadSubtle = Color(uiColor: threadSubtleUI)
+    static let threadWarning = Color(uiColor: threadWarningUI)
+
+    nonisolated static func threadUIColor(_ value: @escaping @Sendable (PaletteID, Bool) -> UInt32) -> UIColor {
+        UIColor { traits in
             let hex = value(traits.palette, traits.userInterfaceStyle == .dark)
             return UIColor(red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
-        })
+        }
     }
 
-    /// A colour that follows the theme, or `standard`, the phone's own, under the default one.
-    nonisolated static func themed(_ role: PaletteRole, _ standard: UIColor) -> Color {
-        Color(uiColor: UIColor { traits in
+    /// Dynamic `UIColor` that follows the active `PaletteTrait` and `PureBlackTrait`.
+    nonisolated static func themedUI(_ role: PaletteRole, _ standard: UIColor) -> UIColor {
+        UIColor { traits in
             if traits.userInterfaceStyle == .dark, traits.pureBlack, let hex = role.pureBlack {
                 return UIColor(red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
             }
@@ -205,7 +210,12 @@ extension Theme {
             }
             let hex = colors.hex(role)
             return UIColor(red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
-        })
+        }
+    }
+
+    /// A colour that follows the theme, or `standard`, the phone's own, under the default one.
+    nonisolated static func themed(_ role: PaletteRole, _ standard: UIColor) -> Color {
+        Color(uiColor: themedUI(role, standard))
     }
 
 }

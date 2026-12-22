@@ -21,6 +21,12 @@ Applications. Drag it in Finder: moving it with `mv` in Terminal can make
 macOS run it from a temporary read-only location (App Translocation), from
 which it cannot update itself.
 
+A renamed River Pilot is a separate copy: it has its own settings, threads and
+daemon, and [updates itself](updates.md#renamed-copies-on-a-mac). If you rename
+the only River Pilot you have, it opens empty, and within the hour River Pilot
+installs itself again under its old name. To see your existing threads, open
+that one, or give the app its old name back.
+
 ### From a terminal
 
 `install.sh` installs the same release from a terminal over direct HTTPS (no

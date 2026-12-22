@@ -4,6 +4,7 @@ import ai.river.pilot.AppModel.PairingState
 import ai.river.pilot.kit.Lookup
 import ai.river.pilot.kit.PairingLink
 import ai.river.pilot.kit.RiverPilotAddress
+import ai.river.pilot.ui.LaunchTheme
 import ai.river.pilot.ui.LocalPairingCameraTestOverride
 import ai.river.pilot.ui.OfferedLinkContent
 import ai.river.pilot.ui.PairingCameraState
@@ -39,7 +40,7 @@ internal fun setupReady(id: String): String =
         "settings" -> "settings-computers"
         "settings-more" -> "third-party-licenses"
         "computers" -> "settings-computer-mini"
-        "settings-many" -> "settings-computer-test"
+        "settings-many" -> "settings-computer-studio"
         "settings-offline" -> "settings-reconnect"
         "forget-computer" -> "forget-computer-confirm"
         "notifications",
@@ -186,7 +187,12 @@ private fun PairingScene(id: String) {
     }
     if (adding) {
         ThreadsScene("threads")
-        PilotSheet(onDismiss = { open("settings") }, dismissOnBack = false) {
+        PilotSheet(
+            onDismiss = { open("settings") },
+            dismissOnBack = false,
+            edgeToEdge = true,
+            containerColor = LaunchTheme.ground.first(),
+        ) {
             BackHandler { open("settings") }
             body()
         }

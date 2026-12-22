@@ -201,6 +201,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private var seen: [String: [String: Seen]] = [:]
     /// Each computer's snapshot as last looked at (`HostState.syncGeneration`).
     private var synced: [String: Int] = [:]
+    private var lastBadgeCount: Int?
+    private var activeTellTask: Task<Void, Never>?
     private var looking = false
     private var started = false
 
@@ -231,35 +233,84 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         look()
     }
 
-    /// Reads the threads once, and again after the next change to any of them.
+    /// Reads the threads once, and again after the next sidebar or notice change (ignoring `tools` churn).
     private func look() {
-        let hosts = withObservationTracking {
-            model.store.hosts
+        withObservationTracking {
+            _ = model.store.sidebarRevision
+            _ = model.store.noticesRevision
         } onChange: { [weak self] in
             Task { @MainActor in self?.changed() }
         }
-        Task { await tell(of: hosts) }
+        enqueueTell()
     }
 
     /// Tells now of what changed, and returns once it is told: before the app is suspended
     /// again, a debounced look would come too late.
     func flush() async {
-        await tell(of: model.store.hosts)
+        await enqueueTell().value
+    }
+
+    /// Serializes all notification evaluations in FIFO order, reading the latest `model.store.hosts`
+    /// once any in-flight evaluation completes so overlapping `look()` and `flush()` calls never
+    /// overwrite `seen`, `synced`, or `lastBadgeCount` out of order.
+    @discardableResult
+    private func enqueueTell() -> Task<Void, Never> {
+        let previous = activeTellTask
+        let next = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.tell(of: self.model.store.hosts)
+        }
+        activeTellTask = next
+        return next
     }
 
     /// `hosts` is one reading of the store: the threads and the snapshots they came from belong together.
+    /// Only live-synced authoritative snapshots (`!hubCopy && syncGeneration > 0 && snapshot != nil`)
+    /// participate in `seen` tracking: excluding `SavedSidebar` disk caches (`syncGeneration == 0`) and
+    /// `hubCopy` replicas prevents false baselines on launch/update, while keeping post-sync offline hosts
+    /// (`syncGeneration > 0` after `MultiRelay.pause()` drains final events) preserves background-drain alerts.
+    static func liveAuthoritativeHosts(_ hosts: [HostState]) -> [HostState] {
+        hosts.filter { !$0.hubCopy && $0.syncGeneration > 0 && $0.snapshot != nil }
+    }
+
     private func tell(of hosts: [HostState]) async {
-        let threads = Fleet.ownedThreads(hosts: hosts)
-        let generations = Dictionary(hosts.map { ($0.id, $0.syncGeneration) }, uniquingKeysWith: { first, _ in first })
-        let resynced = Set(generations.filter { synced[$0.key] != $0.value }.keys)
-        synced = generations
+        let liveHosts = Self.liveAuthoritativeHosts(hosts)
+        let (liveThreads, allThreads) = await Task.detached(priority: .utility) {
+            (Fleet.ownedThreads(hosts: liveHosts), Fleet.ownedThreads(hosts: hosts))
+        }.value
+
+        let generations = Dictionary(liveHosts.map { ($0.id, $0.syncGeneration) }, uniquingKeysWith: { first, _ in first })
+        let resynced = Set(generations.filter { synced[$0.key] != nil && synced[$0.key] != $0.value }.keys)
+        for (hostId, gen) in generations {
+            synced[hostId] = gen
+        }
+
         let onScreen = appActive() ? model.threadOnScreen : nil
-        let alerts = Self.alerts(for: threads, seen: &seen, onScreen: onScreen, resynced: resynced)
-        let wanted = Self.wanted(alerts, defaults: model.defaults)
-        let waiting = NotifyPreference.badge.isOn(in: model.defaults) ? Self.waiting(threads, defaults: model.defaults) : 0
+        // Preserve `seen` baselines for hosts that are temporarily offline/reconnecting so a brief drop
+        // never wipes `seen[hostId]` or re-notifies old threads.
+        var updatedSeen = seen
+        let liveHostIds = Set(liveHosts.map(\.id))
+        var activeSeenSubset = updatedSeen.filter { liveHostIds.contains($0.key) }
+        let rawAlerts = Self.alerts(for: liveThreads, seen: &activeSeenSubset, onScreen: onScreen, resynced: resynced)
+        for (hostId, hostSeen) in activeSeenSubset {
+            updatedSeen[hostId] = hostSeen
+        }
+        // Prune hosts that were explicitly forgotten from the store.
+        let knownStoreHostIds = Set(hosts.map(\.id))
+        updatedSeen = updatedSeen.filter { knownStoreHostIds.contains($0.key) }
+        synced = synced.filter { knownStoreHostIds.contains($0.key) }
+        seen = updatedSeen
+
+        let wanted = Self.wanted(rawAlerts, defaults: model.defaults)
+        let waiting = NotifyPreference.badge.isOn(in: model.defaults) ? Self.waiting(allThreads, defaults: model.defaults) : 0
+        guard wanted.isEmpty == false || lastBadgeCount != waiting else { return }
         // Neither an alert nor the badge asks for leave to show itself.
         guard await poster.allowed() else { return }
-        await poster.setBadge(waiting)
+        if lastBadgeCount != waiting {
+            lastBadgeCount = waiting
+            await poster.setBadge(waiting)
+        }
         let confirmed = await Self.confirmed(wanted) { [weak self] key in
             await self?.endsInAReply(key) ?? false
         }
@@ -417,11 +468,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// Sets the badge again after its switch, or a thread's own choice, changes.
     func preferencesChanged() {
-        let threads = Fleet.ownedThreads(hosts: model.store.hosts)
-        let count = NotifyPreference.badge.isOn(in: model.defaults) ? Self.waiting(threads, defaults: model.defaults) : 0
+        let hosts = model.store.hosts
         Task {
+            let threads = await Task.detached(priority: .utility) {
+                Fleet.ownedThreads(hosts: hosts)
+            }.value
+            let count = NotifyPreference.badge.isOn(in: model.defaults) ? Self.waiting(threads, defaults: model.defaults) : 0
             // The badge is set only once the user has allowed notifications: it never asks.
             guard await poster.allowed() else { return }
+            lastBadgeCount = count
             await poster.setBadge(count)
         }
     }

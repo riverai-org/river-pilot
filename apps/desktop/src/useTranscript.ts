@@ -1,10 +1,27 @@
-import { useCallback, useEffect, useEffectEvent, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import type { Item } from './types';
 import type { TranscriptCache } from './transcripts';
 
-export function useTranscript(cache: TranscriptCache, threadId: string, initial: Item[]) {
+export function useTranscript(
+  cache: TranscriptCache,
+  threadId: string,
+  initial: Item[],
+  onBeforeCommit?: () => void,
+) {
+  const beforeCommitRef = useRef(onBeforeCommit);
+  useLayoutEffect(() => {
+    beforeCommitRef.current = onBeforeCommit;
+  }, [onBeforeCommit]);
   const subscribe = useCallback(
-    (listener: () => void) => cache.subscribe(threadId, listener),
+    (listener: () => void) =>
+      cache.subscribe(threadId, listener, () => beforeCommitRef.current?.()),
     [cache, threadId],
   );
   const get = useCallback(() => cache.get(threadId), [cache, threadId]);
@@ -18,5 +35,5 @@ export function useTranscript(cache: TranscriptCache, threadId: string, initial:
       state.loaded ? cache.earlier(threadId, beforeCommit) : cache.ensure(threadId, initial),
     [cache, threadId, initial, state.loaded],
   );
-  return { ...state, load };
+  return { ...state, state, load };
 }

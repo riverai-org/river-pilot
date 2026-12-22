@@ -98,9 +98,39 @@ pub trait Platform: crate::stale::Manager {
     ) -> Result<()> {
         Ok(())
     }
+    /// Verifies that the staged bundle updates renamed copies (`supports
+    /// instance-home`). A build from before that never records a renamed
+    /// copy's launch, so the installer would take it for one that did not
+    /// start and swap it out while it runs.
+    fn verify_instance_updates(
+        &self,
+        _bundle: &Path,
+        _build: &crate::state::BuildId,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct System;
+
+/// The executable process `pid` runs on macOS, by the path it started from,
+/// also after an update moved that file.
+#[cfg(not(target_os = "windows"))]
+pub fn executable_by_ps(pid: u32) -> Option<PathBuf> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "run to completion: ps, which starts nothing, names a process's executable on macOS"
+    )]
+    let output = Command::new("/bin/ps")
+        // Without a UTF-8 locale, which an app opened from Finder lacks, ps
+        // garbles the accents in a renamed app's path.
+        .env("LC_ALL", "en_US.UTF-8")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && path.starts_with('/')).then(|| PathBuf::from(path))
+}
 
 impl Platform for System {
     fn verify_signature(&self, bundle: &Path) -> Result<()> {
@@ -229,17 +259,7 @@ impl Platform for System {
                     .iter()
                     .any(|(running, _)| *running == pid);
             }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "run to completion: ps, which starts nothing, checks whether a pid runs this app's binary"
-            )]
-            let Ok(output) = Command::new("/bin/ps")
-                .args(["-p", &pid.to_string(), "-o", "comm="])
-                .output()
-            else {
-                return false;
-            };
-            Path::new(String::from_utf8_lossy(&output.stdout).trim()) == executable(app)
+            executable_by_ps(pid).is_some_and(|running| running == executable(app))
         }
     }
 
@@ -326,6 +346,10 @@ impl Platform for System {
             build,
             crate::release::gh_can_read_repository,
         )
+    }
+
+    fn verify_instance_updates(&self, bundle: &Path, build: &crate::state::BuildId) -> Result<()> {
+        crate::install::verify_bundled_instance_updates(bundle, build)
     }
 }
 

@@ -22,6 +22,12 @@ struct BriefDetailView: View {
     /// The decisions the thread was asked to explain, and what is said under each.
     @State private var notes: [String: String] = [:]
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isTabActive) private var isTabActive
+
+    private struct BriefOpenTrigger: Equatable {
+        let ref: DocRef
+        let active: Bool
+    }
 
     init(model: AppModel, hostId: String, briefId: String, preloaded: BriefDetail? = nil) {
         self.model = model
@@ -55,7 +61,10 @@ struct BriefDetailView: View {
         .navigationTitle(detail?.title ?? listed?.doc.title ?? "Brief")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItemGroup(placement: .topBarTrailing) { tools(detail, listed) } }
-        .task(id: current) { await open() }
+        .task(id: BriefOpenTrigger(ref: current, active: isTabActive)) {
+            guard isTabActive else { return }
+            await open()
+        }
     }
 
     // MARK: - Where it is in the list
@@ -263,20 +272,45 @@ struct BriefDetailView: View {
         }
     }
 
-    /// Opening a brief marks it read, and reads it again behind what already shows.
+    /// Opening a brief marks it read when its hosting tab is visible, and reads it again behind what already shows.
     private func open() async {
-        guard preloaded == nil else { return }
-        let ref = current
+        await Self.openIfVisible(
+            isVisible: { isTabActive },
+            preloaded: preloaded,
+            current: { current },
+            index: index,
+            marks: marks,
+            store: store,
+            setError: { self.error = $0 })
+    }
+
+    static func openIfVisible(
+        isVisible: @escaping @MainActor () -> Bool,
+        preloaded: BriefDetail?,
+        current: @escaping @MainActor () -> DocRef,
+        index: DocumentIndex,
+        marks: BriefMarks,
+        store: ThreadStore,
+        setError: @escaping @MainActor (String?) -> Void
+    ) async {
+        guard preloaded == nil, isVisible() else { return }
+        let ref = current()
         if let listed = index.brief(ref) { marks.setRead(true, listed) }
         do {
             let brief = try await index.readBrief(ref, store: store)
-            guard ref == current else { return }
-            error = nil
+            guard !Task.isCancelled, isVisible(), ref == current() else { return }
+            setError(nil)
             // One that no list held yet is read as of the revision just shown.
-            if index.brief(ref) == nil, let listed = listed(brief) { marks.setRead(true, listed) }
+            if index.brief(ref) == nil {
+                let summary = BriefSummary(
+                    id: brief.id, title: brief.title ?? "Brief", summary: brief.summary, threadId: brief.threadId,
+                    threadTitle: brief.threadTitle, at: brief.at, revision: brief.revision)
+                let fallbackListed = Listed(host: ref.host, owner: ref.host, doc: summary, documentId: ref.id, at: brief.at)
+                marks.setRead(true, fallbackListed)
+            }
         } catch {
-            guard !Task.isCancelled, ref == current else { return }
-            self.error = "Could not load brief: \(error.localizedDescription)"
+            guard !Task.isCancelled, isVisible(), ref == current() else { return }
+            setError("Could not load brief: \(error.localizedDescription)")
         }
     }
 }

@@ -16,13 +16,19 @@ struct RootView: View {
     /// The window is wide and nothing was there to open beside the list yet.
     @State private var awaitsUnfold = false
     @State private var showingNeeds = false
+    @State private var sheetDraftID = UUID()
+    @State private var visitedTabs: Set<AppTab> = [.threads]
 
     var body: some View {
         Group {
             if model.connects {
                 shell
                     // While another River Pilot is still paired, a link's progress and failure show here.
-                    .safeAreaInset(edge: .top) { PairingBanner(model: model) }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if model.pairingState != .idle {
+                            PairingBanner(model: model)
+                        }
+                    }
             } else {
                 NavigationStack {
                     PairingView(model: model, page: sample?.pairing == true ? .computer : nil, fromSample: sample?.pairing == true)
@@ -72,7 +78,7 @@ struct RootView: View {
         }
         // Past the front camera or a corner the safe area does not clear.
         // A navigation stack does not pass safe-area padding on to its pages, so the root bar reads this.
-        .environment(\.topBarClearance, fold.cornerTop)
+        .environment(\.topBarClearance, fold.topClearance)
         .onGeometryChange(for: WindowMetrics.self) { proxy in
             WindowMetrics(
                 total: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
@@ -111,7 +117,21 @@ struct RootView: View {
             }
             .reportsScreen(.needs, to: model)
         }
-        .sheet(isPresented: $model.composing) { NewMessageView(model: model, warp: model.composingWarp, host: model.composingHost).reportsScreen(.newThread, to: model) }
+        .onChange(of: model.composing) { _, open in
+            if open {
+                let next = UUID()
+                sheetDraftID = next
+                model.activeSheetDraftID = next
+            } else {
+                model.activeSheetDraftID = nil
+            }
+        }
+        .sheet(isPresented: $model.composing) {
+            NavigationStack {
+                NewMessageView(model: model, draftID: sheetDraftID, warp: model.composingWarp, host: model.composingHost)
+                    .reportsScreen(.newThread, to: model)
+            }
+        }
         .sheet(isPresented: $model.showingSettings) { SettingsView(model: model).reportsScreen(.settings, to: model) }
         .sheet(isPresented: $model.showingAddComputer, onDismiss: { model.closeAddComputer() }) {
             NavigationStack {
@@ -133,21 +153,30 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
     }
 
-    /// The four tabs under the dock. In two panes each shows its root page
-    /// alone, as the list, and what it pushed shows beside it.
+    /// The four tabs under the dock, hosted in a lazy `ZStack` rather than `TabView` so
+    /// `UITabBarController` never injects a hidden top floating-tab-bar safe-area inset on
+    /// `UIDeviceFamily = [1, 2]` / Closed iPhone Duo, while keeping visited tabs' scroll state alive.
     private func tabs(twoPane: Bool) -> some View {
-        TabView(selection: $model.selectedTab) {
+        ZStack {
             ForEach(AppTab.allCases) { tab in
-                Tab(value: tab) {
+                let isSelected = model.selectedTab == tab
+                if isSelected || visitedTabs.contains(tab) {
                     NavigationStack(path: twoPane ? .constant([]) : path(tab)) {
                         root(tab)
-                            .toolbar(.hidden, for: .tabBar)
                             .navigationDestination(for: Route.self) { route in
-                                destination(route).toolbar(.hidden, for: .tabBar)
+                                destination(route)
                             }
                     }
+                    .environment(\.isTabActive, isSelected)
+                    .opacity(isSelected ? 1 : 0)
+                    .allowsHitTesting(isSelected)
+                    .accessibilityHidden(!isSelected)
+                    .zIndex(isSelected ? 1 : 0)
                 }
             }
+        }
+        .onChange(of: model.selectedTab, initial: true) { _, selected in
+            visitedTabs.insert(selected)
         }
         .overlay(alignment: .bottom) {
             // The keyboard takes the dock's place. In two panes the dock stays with the list, clear of the seam.
@@ -213,10 +242,17 @@ struct RootView: View {
     @ViewBuilder
     private func destination(_ route: Route) -> some View {
         switch route {
-        case .thread(let key): ThreadView(model: model, key: key).reportsScreen(.thread, to: model)
-        case .docs(let hostId): DocsView(model: model, hostId: hostId).reportsScreen(.docs, to: model)
-        case .plan(let hostId, let id): PlanDetailView(model: model, hostId: hostId, planId: id).reportsScreen(.plan, to: model)
-        case .brief(let hostId, let id): BriefDetailView(model: model, hostId: hostId, briefId: id).reportsScreen(.brief, to: model)
+        case .thread(let key):
+            ThreadView(model: model, key: key).reportsScreen(.thread, to: model)
+        case .newThread(let draft):
+            NewMessageView(model: model, draftID: draft.draftID, warp: draft.warp, host: draft.host)
+                .reportsScreen(.newThread, to: model)
+        case .docs(let hostId):
+            DocsView(model: model, hostId: hostId).reportsScreen(.docs, to: model)
+        case .plan(let hostId, let id):
+            PlanDetailView(model: model, hostId: hostId, planId: id).reportsScreen(.plan, to: model)
+        case .brief(let hostId, let id):
+            BriefDetailView(model: model, hostId: hostId, briefId: id).reportsScreen(.brief, to: model)
         }
     }
 }
@@ -352,7 +388,7 @@ private struct NeedsInboxButton: View {
 enum NeedsYou {
     @MainActor
     static func count(model: AppModel) -> Int {
-        Fleet.ownedThreads(hosts: model.store.hosts).filter { $0.state == .needsYou }.count
+        Fleet.waitingThreadCount(hosts: model.store.hosts)
     }
 }
 
@@ -518,55 +554,14 @@ struct HostButton: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let offline = notice.isVisible(at: context.date)
-            Button {
-                if offline { model.showingOffline = true } else { model.showingSettings = true }
-            } label: {
-                HStack(spacing: 8) {
-                    BrandMark()
-                        .foregroundStyle(Theme.Palette.page)
-                        .padding(8)
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(Theme.Palette.accent))
-                        // While a computer is being read or reached, a ring turns around the mark: the
-                        // bar says so itself, and the list keeps its place.
-                        // It turns through an outage too: a Retry there is progress the dot alone would hide.
-                        .background { if busy { SyncRing().padding(-3.5) } }
-                        .overlay(alignment: .bottomTrailing) {
-                            // The connection's state, ringed in the page's colour so it sits apart from the mark.
-                            Circle()
-                                .fill(offline ? Theme.Palette.error : isConnected ? Theme.Palette.success : Theme.Palette.subtle)
-                                .frame(width: 9, height: 9)
-                                .padding(2)
-                                .background(Circle().fill(Theme.Palette.page))
-                                .offset(x: 1, y: 1)
-                        }
-                    if !compact {
-                        // An outage shows in the dot alone; the name and chevron stay as they are.
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(displayName)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            // Says the name opens something, as an account name does in Mail.
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.Palette.muted)
-                        }
-                    }
+        Group {
+            if available {
+                button(offline: false)
+            } else {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    button(offline: notice.isVisible(at: context.date))
                 }
-                // Glass like the bar's other buttons, so the name reads over rows that scroll under it.
-                .padding(.leading, 5)
-                .padding(.trailing, compact ? 5 : 14)
-                .frame(height: Theme.Metrics.barButton)
-                .riverPilotGlass(Capsule(), interactive: true)
-                .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(busy ? (offline ? "Connecting. Connection settings" : "Syncing. Settings") : offline ? "Offline. Connection settings" : isSyncing ? "Syncing. Settings" : "Settings")
-            .accessibilityValue(displayName)
-            .accessibilityIdentifier("settings")
         }
         .onChange(of: selectedId) { _, _ in
             notice = ConnectionNotice()
@@ -574,6 +569,113 @@ struct HostButton: View {
         }
         .onChange(of: available, initial: true) { _, value in
             notice.update(available: value, at: Date())
+        }
+    }
+
+    @ViewBuilder
+    private func button(offline: Bool) -> some View {
+        let entries = model.knownComputerEntries
+        let switchesComputers = entries.count > 1 && !offline
+        let label = HStack(spacing: 8) {
+            BrandMark()
+                .foregroundStyle(Theme.Palette.page)
+                .padding(8)
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(Theme.Palette.accent))
+                // While a computer is being read or reached, a ring turns around the mark: the
+                // bar says so itself, and the list keeps its place. Always mounted at fixed bounds so
+                // toggling `busy` never changes `HostButton`'s view identity or `UIGlassEffect` bounds.
+                .background { SyncRing(active: busy).padding(-3.5) }
+                .overlay(alignment: .bottomTrailing) {
+                    // The connection's state, ringed in the page's colour so it sits apart from the mark.
+                    Circle()
+                        .fill(offline ? Theme.Palette.error : isConnected ? Theme.Palette.success : Theme.Palette.subtle)
+                        .frame(width: 9, height: 9)
+                        .padding(2)
+                        .background(Circle().fill(Theme.Palette.page))
+                        .offset(x: 1, y: 1)
+                }
+            if !compact {
+                // An outage shows in the dot alone; the name and chevron stay as they are.
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(displayName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: switchesComputers ? "chevron.up.chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.muted)
+                }
+            }
+        }
+        // Glass like the bar's other buttons, so the name reads over rows that scroll under it.
+        .padding(.leading, 5)
+        .padding(.trailing, compact ? 5 : 14)
+        .frame(height: Theme.Metrics.barButton)
+        .riverPilotGlass(Capsule(), interactive: true)
+        .contentShape(Capsule())
+
+        let a11yLabel = busy
+            ? (offline ? "Connecting. Connection settings" : "Syncing. Settings")
+            : offline ? "Offline. Connection settings"
+            : isSyncing ? "Syncing. Settings"
+            : switchesComputers ? "Switch computer or open Settings" : "Settings"
+
+        if switchesComputers {
+            Menu {
+                Section("Show threads from") {
+                    Button {
+                        Haptics.control()
+                        model.chooseOrderingHost(ThreadGrouping.allHosts)
+                    } label: {
+                        if model.isUnifiedSidebar {
+                            Label("All computers", systemImage: "checkmark")
+                        } else {
+                            Text("All computers")
+                        }
+                    }
+                    .accessibilityIdentifier("host-switch-all")
+                    ForEach(entries) { entry in
+                        let name = ThreadHostAvailability.cleanHostDisplayName(entry.name) ?? "A computer"
+                        let selected = !model.isUnifiedSidebar && model.orderingHost == entry.id
+                        Button {
+                            Haptics.control()
+                            model.chooseOrderingHost(entry.id)
+                        } label: {
+                            if selected {
+                                Label(name, systemImage: "checkmark")
+                            } else {
+                                Text(name)
+                            }
+                        }
+                        .accessibilityIdentifier("host-switch-\(entry.id)")
+                    }
+                }
+                Divider()
+                Button {
+                    model.showingSettings = true
+                } label: {
+                    Label("Settings…", systemImage: "gearshape")
+                }
+                .accessibilityIdentifier("host-open-settings")
+            } label: {
+                label
+            }
+            .menuOrder(.fixed)
+            .buttonStyle(.plain)
+            .accessibilityLabel(a11yLabel)
+            .accessibilityValue(displayName)
+            .accessibilityIdentifier("settings")
+        } else {
+            Button {
+                if offline { model.showingOffline = true } else { model.showingSettings = true }
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(a11yLabel)
+            .accessibilityValue(displayName)
+            .accessibilityIdentifier("settings")
         }
     }
 }
@@ -812,19 +914,100 @@ enum Appearance: String, CaseIterable, Identifiable {
     }
 }
 
-/// An arc turning around the bar's mark while a computer syncs. It stands still where motion is reduced.
-private struct SyncRing: View {
-    @State private var turning = false
+/// An arc turning on the Core Animation render server around the bar's mark while a computer syncs.
+/// Keeps a constant UIView geometry (`opacity` `0 <-> 1` on `CALayer`) so `HostButton` and `ThreadListView`
+/// never re-layout or flicker when syncing starts or finishes.
+private struct SyncRing: UIViewRepresentable {
+    let active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
-    var body: some View {
-        Circle()
-            .trim(from: 0, to: 0.3)
-            .stroke(Theme.Palette.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-            .background(Circle().stroke(Theme.Palette.accent.opacity(0.2), lineWidth: 2))
-            .rotationEffect(.degrees(turning ? 360 : 0))
-            .animation(reduceMotion ? nil : .linear(duration: 0.9).repeatForever(autoreverses: false), value: turning)
-            .onAppear { turning = true }
-            .accessibilityHidden(true)
+    private static let spinKey = "sync-spin"
+    private static let epoch = CACurrentMediaTime()
+
+    func makeUIView(context: Context) -> RingView {
+        let view = RingView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: RingView, context: Context) {
+        view.configure(active: active, spinning: active && !reduceMotion && scenePhase == .active)
+    }
+
+    final class RingView: UIView {
+        private let track = CAShapeLayer()
+        private let arc = CAShapeLayer()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            track.fillColor = nil
+            track.lineWidth = 2
+            arc.fillColor = nil
+            arc.lineWidth = 2
+            arc.lineCap = .round
+            arc.strokeStart = 0
+            arc.strokeEnd = 0.3
+            layer.addSublayer(track)
+            layer.addSublayer(arc)
+            layer.opacity = 0
+            registerForTraitChanges([UITraitUserInterfaceStyle.self, PaletteTrait.self, PureBlackTrait.self]) { (self: Self, _) in
+                self.updateColors()
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let insetBounds = bounds.insetBy(dx: 1, dy: 1)
+            guard insetBounds.width > 0, insetBounds.height > 0 else { return }
+            let path = UIBezierPath(ovalIn: insetBounds).cgPath
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            track.frame = bounds
+            track.path = path
+            arc.frame = bounds
+            arc.path = path
+            updateColors()
+            CATransaction.commit()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            updateColors()
+        }
+
+        private func updateColors() {
+            let accent = UIColor(Theme.Palette.accent).resolvedColor(with: traitCollection)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            track.strokeColor = accent.withAlphaComponent(0.2).cgColor
+            arc.strokeColor = accent.cgColor
+            CATransaction.commit()
+        }
+
+        func configure(active: Bool, spinning: Bool) {
+            updateColors()
+            let targetOpacity: Float = active ? 1 : 0
+            if layer.opacity != targetOpacity {
+                layer.opacity = targetOpacity
+            }
+            let isSpinning = arc.animation(forKey: SyncRing.spinKey) != nil
+            if spinning, !isSpinning {
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0.0
+                spin.toValue = Double.pi * 2
+                spin.duration = 0.9
+                spin.repeatCount = .infinity
+                spin.beginTime = SyncRing.epoch
+                spin.isRemovedOnCompletion = false
+                spin.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                arc.add(spin, forKey: SyncRing.spinKey)
+            } else if !spinning, isSpinning {
+                arc.removeAnimation(forKey: SyncRing.spinKey)
+            }
+        }
     }
 }

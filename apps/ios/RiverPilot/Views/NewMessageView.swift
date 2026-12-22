@@ -1,74 +1,191 @@
 import PhotosUI
 import RiverPilotKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Starts a thread: the computer it runs on, the warp it joins, the folder it
-/// works in, its model, its files, and its first message. The thread opens
-/// once the computer has it; for a computer that is away it waits in the
-/// outbox and starts when the computer is back.
+/// Persistent state for a `Route.newThread` draft chat window, held on `AppModel` by `draftID`
+/// so folding/unfolding Duo or switching tabs in two-pane mode preserves the typed prompt,
+/// attachments, folder/model/worktree choices, and in-flight/retry state.
+@MainActor
+@Observable
+final class NewThreadDraftState {
+    let draftID: UUID
+    let session: ComposerSession
+    var attacher = ComposerAttacher()
+    var chosenHost: String?
+    var chosenWarp: Warp?
+    var chosenFolder: String?
+    var chosenModel: ModelSettings?
+    var newWorktree = false
+    var branch = ""
+    var starting = false
+    var startingAt: Date?
+    @ObservationIgnored var startingTask: Task<Void, Never>?
+    var submittedText: String?
+    var submittedAttachments: [Attachment] = []
+    var stoppedWaiting = false
+    var failure: String?
+    var attempt: NewThreadAttempt?
+
+    init(draftID: UUID, session: ComposerSession, warp: Warp?, host: String?) {
+        self.draftID = draftID
+        self.session = session
+        self.chosenWarp = warp
+        self.chosenHost = host
+    }
+
+    /// Switches target computer, restoring any failed or stopped `submittedText` back into an
+    /// editable draft while clearing host-specific attachments and invalidating uploads.
+    func switchHost(to id: String) {
+        startingTask?.cancel()
+        startingTask = nil
+        if let pendingPrompt = submittedText {
+            if session.draft.trimmedText.isEmpty {
+                session.draft.replaceText(pendingPrompt)
+            }
+            submittedText = nil
+            submittedAttachments = []
+        }
+        chosenHost = id
+        chosenWarp = nil
+        chosenFolder = nil
+        chosenModel = nil
+        session.clearAttachmentsPreservingText()
+        attacher = ComposerAttacher()
+        starting = false
+        stoppedWaiting = false
+        attempt = nil
+        failure = nil
+    }
+}
+
+/// An immediate, non-blocking New Thread chat window opened by the global `+` button
+/// (global thread) or by a warp header's `+` button (scoped to that warp and computer).
+/// Uses the exact same chrome, `ThreadTitle`, `ThreadChips`-style top inset pills, and
+/// `DictationBar` composer as `ThreadView`, resolves the computer's real default model,
+/// never blocks navigation while starting, and promotes seamlessly in place into `ThreadView`.
 struct NewMessageView: View {
     let model: AppModel
+    let draftID: UUID
+    @Bindable private var state: NewThreadDraftState
     @Environment(\.dismiss) private var dismiss
-    /// The computer picked here or by the warp that opened the sheet; else the one the root pages show.
-    @State private var chosenHost: String?
-    @State private var chosenWarp: Warp?
-    @State private var draft = ""
-    /// The folder picked here; `nil` leaves it to the computer, which uses the warp's.
-    @State private var chosenFolder: String?
-    /// The model picked here; `nil` is the computer's default.
-    @State private var chosenModel: ModelSettings?
-    @State private var newWorktree = false
-    @State private var branch = ""
-    /// Holds the files attached here; no thread owns them yet.
-    @State private var session: ComposerSession
-    @State private var attacher = ComposerAttacher()
-    @State private var starting = false
-    @State private var failure: String?
-    /// The last attempt to start a thread. A retry of the same text, warp and
-    /// options reuses its IDs, so it finishes that thread; an edit is a new thread.
-    @State private var attempt: NewThreadAttempt?
+    @Environment(\.inSplitDetail) private var inSplitDetail
+    @Environment(\.isTabActive) private var isTabActive
+
+    @State private var voice = Dictation()
+    @State private var clipboard = ClipboardImages()
+    /// Each computer's resolved default model + effort from `store.models(host:)`.
+    @State private var defaultModels: [String: ModelSettings] = [:]
     @State private var picking: Picking?
     /// Each computer's default workspace, as it last said (`list_dir` with no path).
     @State private var defaultFolders: [String: String] = [:]
-    @FocusState private var focused: Bool
+    @FocusState private var composerFocused: Bool
 
     private enum Picking: String, Identifiable {
         case computer, folder, model
         var id: String { rawValue }
     }
 
-    init(model: AppModel, warp: Warp? = nil, host: String? = nil) {
+    init(model: AppModel, draftID: UUID = UUID(), warp: Warp? = nil, host: String? = nil) {
         self.model = model
-        _chosenWarp = State(initialValue: warp)
-        _chosenHost = State(initialValue: host)
-        _session = State(initialValue: model.store.newThreadComposer())
+        self.draftID = draftID
+        self.state = model.newThreadDraft(id: draftID, warp: warp, host: host)
     }
 
-    private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private var attachments: [Attachment] { Array(session.draft.attachments.prefix(NewThreadRequest.attachmentLimit)) }
-
-    private var options: NewThreadOptions {
-        NewThreadOptions(
-            cwd: chosenFolder, createWorktree: newWorktree, branch: newWorktree ? branch : "",
-            model: chosenModel, attachments: attachments)
+    private var session: ComposerSession { state.session }
+    private var chosenHost: String? {
+        get { state.chosenHost }
+        nonmutating set { state.chosenHost = newValue }
+    }
+    private var chosenWarp: Warp? {
+        get { state.chosenWarp }
+        nonmutating set { state.chosenWarp = newValue }
+    }
+    private var chosenFolder: String? {
+        get { state.chosenFolder }
+        nonmutating set { state.chosenFolder = newValue }
+    }
+    private var chosenModel: ModelSettings? {
+        get { state.chosenModel }
+        nonmutating set { state.chosenModel = newValue }
+    }
+    private var newWorktree: Bool {
+        get { state.newWorktree }
+        nonmutating set { state.newWorktree = newValue }
+    }
+    private var starting: Bool {
+        get { state.starting }
+        nonmutating set { state.starting = newValue }
+    }
+    private var startingAt: Date? {
+        get { state.startingAt }
+        nonmutating set { state.startingAt = newValue }
+    }
+    private var submittedText: String? {
+        get { state.submittedText }
+        nonmutating set { state.submittedText = newValue }
+    }
+    private var submittedAttachments: [Attachment] {
+        get { state.submittedAttachments }
+        nonmutating set { state.submittedAttachments = newValue }
+    }
+    private var stoppedWaiting: Bool {
+        get { state.stoppedWaiting }
+        nonmutating set { state.stoppedWaiting = newValue }
+    }
+    private var failure: String? {
+        get { state.failure }
+        nonmutating set { state.failure = newValue }
+    }
+    private var attempt: NewThreadAttempt? {
+        get { state.attempt }
+        nonmutating set { state.attempt = newValue }
     }
 
-    /// True when the composer still matches an existing failed creation attempt;
-    /// retries keep that attempt's exact `(hostId, id, request, warp)` even if
-    /// the warp was dissolved after the host already accepted the first call.
+    private var draftBinding: Binding<ComposerDraft> {
+        Binding(get: { session.draft }, set: { session.draft = $0 })
+    }
+
+    private var activePromptText: String {
+        submittedText ?? session.draft.trimmedText
+    }
+
+    private var attachments: [Attachment] {
+        submittedText != nil
+            ? submittedAttachments
+            : Array(session.draft.attachments.prefix(NewThreadRequest.attachmentLimit))
+    }
+
     private var activeWarp: Warp? {
-        NewThreadAttempt.resolvedWarp(chosenWarp, in: host?.warps ?? [], attempt: attempt, text: trimmedDraft)
+        NewThreadAttempt.resolvedWarp(chosenWarp, in: host?.warps ?? [], attempt: attempt, text: activePromptText)
     }
 
-    /// The computer a new thread starts on: pinned to an unchanged failed attempt's
-    /// original host so unified-mode failover never duplicates a thread on
-    /// another computer, otherwise the one picked, or the host the root pages show.
+    @MainActor
+    static func resolvedTargetHost(
+        attempt: NewThreadAttempt?, text: String, warp: String?, chosen: String?, model: AppModel
+    ) -> HostState? {
+        if let resolved = NewThreadAttempt.resolvedHost(
+            attempt: attempt, text: text, warp: warp, chosen: chosen, model: model)
+        {
+            if chosen == nil, attempt == nil, model.isShowingAllComputers, !resolved.startsThreads,
+               let liveHost = model.store.hosts.first(where: \.startsThreads)
+            {
+                return liveHost
+            }
+            return resolved
+        }
+        // Only fall back to another paired computer when unscoped ("All computers" with no explicit `chosen`);
+        // if the user selected a specific computer (`!model.isShowingAllComputers` or `chosen != nil`) that is
+        // offline without cached state, return `nil` rather than redirecting their prompt to another computer!
+        guard chosen == nil, attempt == nil, model.isShowingAllComputers else { return nil }
+        return model.store.hosts.first(where: \.startsThreads) ?? model.store.hosts.first
+    }
+
     private var host: HostState? {
-        NewThreadAttempt.resolvedHost(attempt: attempt, text: trimmedDraft, warp: chosenWarp?.id, chosen: chosenHost, model: model)
+        Self.resolvedTargetHost(
+            attempt: attempt, text: activePromptText, warp: chosenWarp?.id, chosen: chosenHost, model: model)
     }
 
-    /// The host's warps, in its sidebar's order.
     private var warps: [Warp] {
         guard let host else { return [] }
         return WarpArrangement(
@@ -77,356 +194,666 @@ struct NewMessageView: View {
         ).warps
     }
 
+    private var impliedFolder: String? {
+        host.flatMap { RecentFolders.warpFolder(activeWarp?.id, threads: $0.snapshot?.threads ?? []) ?? defaultFolders[$0.id] }
+    }
+
+    private var resolvedFolderLabel: String {
+        if let chosenFolder { return FolderLabel.short(chosenFolder) }
+        if let warpFolder = host.flatMap({ RecentFolders.warpFolder(activeWarp?.id, threads: $0.snapshot?.threads ?? []) }) {
+            return FolderLabel.short(warpFolder)
+        }
+        if activeWarp != nil { return "Warp folder" }
+        if let defaultPath = host.flatMap({ defaultFolders[$0.id] }) {
+            return FolderLabel.short(defaultPath)
+        }
+        return "~"
+    }
+
+    static func implicitFallbackCwd(chosenFolder: String?, warp: Warp?, defaultFolder: String?) -> String? {
+        // Never send an implicit `fallbackCwd` for a warp-scoped thread (`warp != nil`):
+        // leaving `cwd` nil lets the computer's `warpProject` resolve the warp's workspace
+        // from its full database even during cold-start `SavedSidebar` sync (`snapshot.threads` empty).
+        guard chosenFolder == nil, warp == nil else { return nil }
+        return defaultFolder ?? "~"
+    }
+
+    /// Resolves the host's real default model + effort (`store.models(host:)`, falling back immediately
+    /// to the warp's or host's most recent non-empty thread model before the RPC completes).
+    private func resolvedDefaultModel(for host: HostState?) -> ModelSettings? {
+        guard let host else { return nil }
+        if let loaded = defaultModels[host.id], !loaded.model.isEmpty {
+            return loaded
+        }
+        let threads = host.snapshot?.threads ?? []
+        if let warpID = activeWarp?.id,
+           let warpThread = threads.first(where: { $0.warp == warpID && !$0.model.isEmpty })
+        {
+            return ModelSettings(model: warpThread.model, effort: warpThread.effort ?? "", contextWindow: warpThread.chosenWindow)
+        }
+        if let recent = threads.first(where: { !$0.model.isEmpty }) {
+            return ModelSettings(model: recent.model, effort: recent.effort ?? "", contextWindow: recent.chosenWindow)
+        }
+        return nil
+    }
+
     var body: some View {
+        watched
+            .photosPicker(
+                isPresented: $state.attacher.pickingPhotos,
+                selection: $state.attacher.selectedPhotos,
+                maxSelectionCount: max(1, NewThreadRequest.attachmentLimit - attachments.count),
+                matching: .any(of: [.images, .videos])
+            )
+            .onChange(of: state.attacher.selectedPhotos) { _, picked in
+                guard !picked.isEmpty, let host else { return }
+                state.attacher.uploadPhotos(Array(picked.prefix(room)), host: host.id, store: model.store, session: session)
+            }
+            .fileImporter(isPresented: $state.attacher.pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                guard let host else { return }
+                let left = room
+                state.attacher.uploadFiles(result.map { Array($0.prefix(left)) }, host: host.id, store: model.store, session: session)
+            }
+            .onChange(of: session.draft.attachments.count) { _, count in
+                if count > NewThreadRequest.attachmentLimit {
+                    session.draft.attachments = Array(session.draft.attachments.prefix(NewThreadRequest.attachmentLimit))
+                }
+            }
+    }
+
+    private var watched: some View {
         let host = host
+        return page(host: host)
+            .environment(voice)
+            .watching(clipboard)
+            .environment(\.attachmentSource, host.map { AttachmentSource(store: model.store, host: $0.id, cwd: chosenFolder) })
+            .background(
+                LeavingPage {
+                    composerFocused = false
+                    voice.interrupt()
+                }
+            )
+            .onAppear { if isTabActive { composerFocused = true } }
+            .onChange(of: isTabActive) { _, active in
+                if !active {
+                    composerFocused = false
+                    voice.interrupt()
+                }
+            }
+            .task { await loadDefaults() }
+            .task(id: host?.id) {
+                if let hostId = host?.id { await loadModelDefault(for: hostId) }
+            }
+            .onChange(of: picking != nil || state.attacher.pickingFiles || state.attacher.pickingPhotos) { voice.interrupt() }
+            .sheet(item: $picking) { which in
+                switch which {
+                case .computer:
+                    NewThreadComputerSheet(model: model, selected: host?.id, defaultFolders: defaultFolders) { pick($0) }
+                case .folder:
+                    if let host {
+                        NewThreadFolderSheet(
+                            model: model, host: host, chosen: chosenFolder,
+                            implied: impliedFolder
+                        ) { chosenFolder = $0 }
+                    }
+                case .model:
+                    if let host {
+                        NewThreadModelSheet(
+                            store: model.store,
+                            host: host.id,
+                            chosen: chosenModel ?? resolvedDefaultModel(for: host)
+                        ) { chosenModel = $0 }
+                    }
+                }
+            }
+    }
+
+    private func page(host: HostState?) -> some View {
         let queues = host.map { !$0.startsThreads && model.store.queuesNewThreads(host: $0.id) } ?? false
         let canStart = host?.startsThreads == true || queues
-        let name = host.flatMap { ThreadHostAvailability.cleanHostDisplayName($0.name) } ?? "This computer"
-        NavigationStack {
+        let explicitTargetId = chosenHost ?? (!model.isShowingAllComputers && !ThreadGrouping.isAllHosts(model.orderingHost) ? model.orderingHost : nil)
+        let hostName = host.flatMap { ThreadHostAvailability.cleanHostDisplayName($0.name) }
+            ?? explicitTargetId.flatMap { id in ThreadHostAvailability.cleanHostDisplayName(model.pairing(for: id)?.hostName) }
+            ?? "Computer"
+        let headerTitle = activeWarp.map { "New in \($0.name)" } ?? "New thread"
+
+        return VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(spacing: 8) {
-                        HStack(spacing: 8) {
-                            computerPill(host)
-                            warpPill
+                VStack(alignment: .leading, spacing: Theme.Metrics.entryGap) {
+                    if let sent = submittedText {
+                        UserBubble(text: sent, note: starting ? nil : failure != nil ? nil : "Queued", attachments: submittedAttachments)
+                            .padding(.top, Theme.Metrics.turnGap)
+                            .transition(.opacity.combined(with: .offset(y: 10)))
+
+                        if starting {
+                            HStack(spacing: 10) {
+                                WorkLine(
+                                    summary: WorkSummary(
+                                        items: [
+                                            Item(
+                                                id: "starting",
+                                                threadId: "draft",
+                                                kind: .reasoning,
+                                                text: "",
+                                                state: .running,
+                                                at: (startingAt ?? Date()).ISO8601Format())
+                                        ],
+                                        activeTurn: true),
+                                    live: true
+                                )
+                                Button {
+                                    stopWaiting()
+                                } label: {
+                                    Text("Stop waiting")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.Palette.muted)
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 36)
+                                        .background(Theme.Palette.panel, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Theme.Palette.border, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("new-thread-cancel")
+                            }
+                            .transition(.opacity)
+                        } else if let failure {
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Text(failure)
+                                    .font(.caption)
+                                    .foregroundStyle(stoppedWaiting ? Theme.Palette.muted : Theme.Palette.error)
+                                    .multilineTextAlignment(.trailing)
+                                    .accessibilityIdentifier("new-thread-error")
+                                HStack(spacing: 14) {
+                                    Button("Retry") {
+                                        start(sent, existingAttachments: submittedAttachments)
+                                    }
+                                    .font(.footnote.weight(.semibold))
+                                    Button(stoppedWaiting ? "Start another" : "Edit") {
+                                        restoreSubmittedToDraft(clearAttempt: stoppedWaiting)
+                                    }
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.Palette.muted)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                         }
-                        folderPill(host)
+                    } else {
+                        if queues {
+                            note("\(hostName) is offline. Your message will start the thread when it reconnects.", Theme.Palette.muted)
+                                .accessibilityIdentifier("new-thread-offline-note")
+                        } else if !canStart {
+                            note("\(hostName) cannot start threads right now.", Theme.Palette.muted)
+                        }
                     }
-                    .disabled(starting)
-                    prompt(host: host, canStart: canStart, queues: queues)
-                    worktree
-                        .disabled(starting)
-                    if let failure {
-                        note(failure, Theme.Palette.error).accessibilityIdentifier("new-thread-error")
-                    } else if queues {
-                        note("\(name) is offline. The thread starts when it reconnects.", Theme.Palette.muted)
-                            .accessibilityIdentifier("new-thread-offline-note")
-                    } else if !canStart {
-                        note("\(name) cannot start threads right now.", Theme.Palette.muted)
+
+                    if !model.store.queuedThreads.isEmpty {
+                        QueuedThreadsList(model: model)
                     }
-                    QueuedThreadsList(model: model)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Theme.Metrics.reading)
+                .padding(.top, 10)
+                .padding(.bottom, 16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .fadesTowardHeadAndFoot()
+            .noSystemTopScrollEdge()
+            .scrollDismissesKeyboard(.interactively)
+            // Place top setup chips in `.safeAreaInset(edge: .top)` just like `ThreadChips` in `ThreadView`
+            // so they sit cleanly below the navigation bar and are never obscured by the top bar or fade.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    setupChips(host: host, hostName: hostName)
+                    if newWorktree {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.caption)
+                                .foregroundStyle(Theme.Palette.muted)
+                            TextField("Branch name (optional)", text: $state.branch)
+                                .font(.footnote)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .disabled(starting)
+                                .accessibilityIdentifier("new-thread-branch")
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
+                        .background(Theme.Palette.panel, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.Palette.border, lineWidth: 1))
+                    }
                 }
                 .padding(.horizontal, Theme.Metrics.reading)
-                .padding(.vertical, 12)
+                .padding(.vertical, 4)
+                .disabled(starting)
             }
-            .scrollDismissesKeyboard(.interactively)
-            .background(Theme.Palette.page)
-            .navigationTitle("New Thread")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    // A thread being started cannot be called back, so the sheet stays until the computer answers.
-                    Button("Cancel") { dismiss() }
-                        .disabled(starting)
-                        .accessibilityIdentifier("new-thread-cancel")
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if submittedText == nil {
+                    composer(host: host, canStart: canStart, queues: queues)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .padding(.bottom, 6)
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .interactiveDismissDisabled(starting)
-        .environment(\.attachmentSource, host.map { AttachmentSource(store: model.store, host: $0.id, cwd: chosenFolder) })
-        .onAppear { focused = true }
-        .task { await loadDefaultFolders() }
-        .sheet(item: $picking) { which in
-            switch which {
-            case .computer:
-                NewThreadComputerSheet(model: model, selected: host?.id, defaultFolders: defaultFolders) { pick($0) }
-            case .folder:
-                if let host {
-                    NewThreadFolderSheet(
-                        model: model, host: host, chosen: chosenFolder,
-                        implied: RecentFolders.warpFolder(activeWarp?.id, threads: host.snapshot?.threads ?? []) ?? defaultFolders[host.id]
-                    ) { chosenFolder = $0 }
-                }
-            case .model:
-                if let host {
-                    NewThreadModelSheet(store: model.store, host: host.id, chosen: chosenModel) { chosenModel = $0 }
-                }
-            }
-        }
-        .photosPicker(
-            isPresented: $attacher.pickingPhotos,
-            selection: $attacher.selectedPhotos,
-            maxSelectionCount: max(1, NewThreadRequest.attachmentLimit - attachments.count),
-            matching: .any(of: [.images, .videos])
-        )
-        .onChange(of: attacher.selectedPhotos) { _, picked in
-            guard !picked.isEmpty, let host else { return }
-            attacher.uploadPhotos(Array(picked.prefix(room)), host: host.id, store: model.store, session: session)
-        }
-        .fileImporter(isPresented: $attacher.pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            guard let host else { return }
-            let left = room
-            attacher.uploadFiles(result.map { Array($0.prefix(left)) }, host: host.id, store: model.store, session: session)
-        }
-        .onChange(of: session.draft.attachments.count) { _, count in
-            // Two pickers in a row can pass the limit between them.
-            if count > NewThreadRequest.attachmentLimit {
-                session.draft.attachments = Array(session.draft.attachments.prefix(NewThreadRequest.attachmentLimit))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.Palette.canvas)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .navigationTitle(headerTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(inSplitDetail)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Color.clear
+                    .frame(minWidth: 0, idealWidth: 1200, maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+                    .overlay(alignment: .leading) {
+                        ThreadTitle(
+                            thread: RiverPilotThread(
+                                id: "draft",
+                                title: headerTitle,
+                                status: starting ? .running : .idle),
+                            project: activeWarp?.name ?? resolvedFolderLabel,
+                            online: host?.online == true,
+                            computer: hostName)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .clipped()
+                    .transaction { $0.animation = nil }
             }
         }
     }
 
-    /// How many more files this thread takes.
     private var room: Int { max(0, NewThreadRequest.attachmentLimit - session.draft.attachments.count) }
 
-    private func note(_ text: String, _ color: Color) -> some View {
-        Text(text).font(.footnote).foregroundStyle(color).padding(.horizontal, 4).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func computerPill(_ host: HostState?) -> some View {
-        let name = host.flatMap { ThreadHostAvailability.cleanHostDisplayName($0.name) } ?? "Choose a computer"
-        return Button { picking = .computer } label: {
-            pill(name, systemImage: HostGlyph.isLaptop(name) ? "laptopcomputer" : "server.rack") {
-                Circle().fill(host?.online == true ? Theme.Palette.success : Theme.Palette.error).frame(width: 7, height: 7)
+    /// Top context pills styled identically to `ThreadChips` (`height: 28`, `Theme.Palette.panel`, `1 pt` `Theme.Palette.border`).
+    private func setupChips(host: HostState?, hostName: String) -> some View {
+        FlowLayout(spacing: 8, lineSpacing: 6) {
+            if model.store.hosts.count > 1 || host?.online != true {
+                Button {
+                    composerFocused = false
+                    picking = .computer
+                } label: {
+                    headerChip {
+                        Circle()
+                            .fill(host?.online == true ? Theme.Palette.success : Theme.Palette.error)
+                            .frame(width: 7, height: 7)
+                        Text(hostName)
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Computer")
+                .accessibilityValue(host?.online == true ? hostName : "\(hostName), offline")
+                .accessibilityIdentifier("new-thread-computer")
             }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Computer")
-        .accessibilityValue(host?.online == true ? name : "\(name), offline")
-        .accessibilityIdentifier("new-thread-computer")
-    }
 
-    /// Which warp a new thread joins; it works in that warp's folder unless another is picked.
-    private var warpPill: some View {
-        let shown = activeWarp
-        return Menu {
-            Button("No warp") { chosenWarp = nil }
-                .accessibilityIdentifier("new-thread-warp-none")
-            ForEach(warps) { warp in
-                Button(warp.name) { chosenWarp = warp }
-                    .accessibilityIdentifier("new-thread-warp-\(warp.id)")
+            if let shown = activeWarp {
+                Menu {
+                    Button("No warp") { chosenWarp = nil }
+                        .accessibilityIdentifier("new-thread-warp-none")
+                    ForEach(warps) { warp in
+                        Button(warp.name) { chosenWarp = warp }
+                            .accessibilityIdentifier("new-thread-warp-\(warp.id)")
+                    }
+                } label: {
+                    headerChip {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.Palette.warp(shown.color))
+                        Text(shown.name)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Theme.Palette.warp(shown.color))
+                            .lineLimit(1)
+                    }
+                }
+                .accessibilityLabel("Warp")
+                .accessibilityValue(shown.name)
+                .accessibilityIdentifier("new-thread-chosenWarp")
             }
-        } label: {
-            pill(shown?.name ?? "No warp", systemImage: "square.stack.3d.up", tint: shown.map { Theme.Palette.warp($0.color) }) {
-                Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(Theme.Palette.subtle)
+
+            Button {
+                composerFocused = false
+                picking = .folder
+            } label: {
+                headerChip {
+                    Image(systemName: "folder")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.muted)
+                    Text(resolvedFolderLabel)
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
-        }
-        .accessibilityLabel("Warp")
-        .accessibilityValue(shown?.name ?? "No warp")
-        .accessibilityIdentifier("new-thread-chosenWarp")
-    }
+            .buttonStyle(.plain)
+            .disabled(host == nil)
+            .accessibilityLabel("Folder")
+            .accessibilityValue(chosenFolder ?? impliedFolder ?? "Default folder")
+            .accessibilityIdentifier("new-thread-folder")
 
-    /// Where the thread works: the folder picked, else the warp's, else the computer's default.
-    private func folderPill(_ host: HostState?) -> some View {
-        let implied = host.flatMap { RecentFolders.warpFolder(activeWarp?.id, threads: $0.snapshot?.threads ?? []) ?? defaultFolders[$0.id] }
-        let title = chosenFolder.map(FolderLabel.short) ?? implied.map(FolderLabel.short) ?? "Default folder"
-        let detail = chosenFolder != nil ? nil : activeWarp != nil && implied != nil ? "Warp’s folder" : "Default"
-        return Button { picking = .folder } label: {
-            pill(title, systemImage: "folder") {
-                if let detail { Text(detail).font(.caption).foregroundStyle(Theme.Palette.muted) }
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(Theme.Palette.subtle)
+            Button {
+                Haptics.control()
+                withAnimation(.snappy(duration: 0.2)) { newWorktree.toggle() }
+            } label: {
+                headerChip(highlighted: newWorktree) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(newWorktree ? Theme.Palette.accent : Theme.Palette.muted)
+                    Text(newWorktree ? "New worktree" : "Worktree")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(newWorktree ? Theme.Palette.accent : Color.primary)
+                        .lineLimit(1)
+                }
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("New git worktree")
+            .accessibilityValue(newWorktree ? "On" : "Off")
+            .accessibilityIdentifier("new-thread-worktree")
         }
-        .buttonStyle(.plain)
-        .disabled(host == nil)
-        .accessibilityLabel("Folder")
-        .accessibilityValue(chosenFolder ?? implied.map { "\($0), \(detail ?? "")" } ?? "Default folder")
-        .accessibilityIdentifier("new-thread-folder")
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func pill(_ title: String, systemImage: String, tint: Color? = nil, @ViewBuilder trailing: () -> some View) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: systemImage).font(.caption.weight(.semibold)).foregroundStyle(tint ?? Theme.Palette.muted)
-            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(tint ?? Color.primary).lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 0)
-            trailing()
-        }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .background(Theme.Palette.card, in: Capsule())
-        .overlay(Capsule().stroke(Theme.Palette.border, lineWidth: 1))
-        .contentShape(Capsule())
+    private func headerChip(highlighted: Bool = false, @ViewBuilder _ content: () -> some View) -> some View {
+        HStack(spacing: 5, content: content)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(highlighted ? Theme.Palette.accent.opacity(0.12) : Theme.Palette.panel, in: Capsule())
+            .overlay(Capsule().strokeBorder(highlighted ? Theme.Palette.accent.opacity(0.4) : Theme.Palette.border, lineWidth: 1))
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
     }
 
-    private func prompt(host: HostState?, canStart: Bool, queues: Bool) -> some View {
-        let text = trimmedDraft
+    /// Exact same `DictationBar` + `Theme.Palette.panel` + `Theme.Radius.composer` composer as `ThreadView`.
+    @ViewBuilder
+    private func composer(host: HostState?, canStart: Bool, queues: Bool) -> some View {
         let uploading = session.isUploading
-        let ready = (!text.isEmpty || !attachments.isEmpty) && canStart && !starting && !uploading
-        return VStack(alignment: .leading, spacing: 8) {
+        let currentAttachments = Array(session.draft.attachments.prefix(NewThreadRequest.attachmentLimit))
+        let text = session.draft.trimmedText
+        let hasContent = !text.isEmpty || !currentAttachments.isEmpty
+        let sendable = hasContent && canStart && !starting && !uploading
+        let gen = session.draft.generation
+        let destination = Dictation.Destination(text: draftBinding.text(for: gen)) {
+            [submittedText] in submittedText == nil
+        }
+        let canAttach = host?.snapshot?.capabilities?.attachments == true
+        let showsModel = host != nil && (chosenModel != nil || resolvedDefaultModel(for: host) != nil || host?.snapshot?.capabilities?.modelSettings == true)
+        let shape = Theme.shape(Theme.Radius.composer)
+
+        VStack(alignment: .leading, spacing: 6) {
             ComposerAttachmentsStrip(
-                attachments: attachments, locked: uploading || starting,
-                onRemove: { target in session.draft.attachments.removeAll { $0 == target } })
-            if let status = session.uploadError ?? (uploading ? "Attaching…" : nil) {
-                Text(status)
+                attachments: currentAttachments,
+                locked: uploading || starting,
+                onRemove: { target in session.draft.attachments.removeAll { $0 == target } }
+            )
+            if let attachStatus = session.uploadError ?? (uploading ? "Attaching…" : nil) {
+                Text(attachStatus)
                     .font(.footnote)
                     .foregroundStyle(session.uploadError != nil ? Theme.Palette.error : Theme.Palette.muted)
+                    .padding(.horizontal, 6)
                     .accessibilityIdentifier("new-thread-attach-status")
             }
-            TextField("Ask River Pilot to investigate, plan, or build…", text: $draft, axis: .vertical)
-                .font(Theme.Typeface.threadRow)
-                .lineLimit(4...14)
-                .frame(maxWidth: .infinity, minHeight: 90, alignment: .topLeading)
-                .padding(.horizontal, 6)
-                .focused($focused)
-                .disabled(starting)
+            DictationBar(destination: destination, generation: gen, requestID: nil) {
+                TextField(
+                    "Message thread…",
+                    text: draftBinding.text(for: gen),
+                    axis: .vertical
+                )
+                .lineLimit(1...5)
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                .focused($composerFocused)
                 .accessibilityIdentifier("new-message-text")
-            HStack(spacing: 8) {
-                if let host, host.online, host.snapshot?.capabilities?.attachments == true {
-                    attachButton(uploading: uploading)
+                .id("new-message-\(gen)")
+                .layoutValue(key: ComposerSlotKey.self, value: .input)
+
+                if let host, canAttach {
+                    attachButton(host: host, uploading: uploading)
+                        .layoutValue(key: ComposerSlotKey.self, value: .attach)
                 }
-                if let host, chosenModel != nil || (host.online && host.snapshot?.capabilities?.modelSettings == true) {
-                    modelButton
+
+                if showsModel {
+                    modelButton(host: host)
+                        .layoutValue(key: ComposerSlotKey.self, value: .model)
                 }
-                Spacer(minLength: 0)
-                Button { start(text) } label: {
-                    // A round arrow as tall as the model and attach controls beside it; the touch area stays 44 pt.
-                    Group {
-                        if starting {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: queues ? "clock" : "arrow.up").font(.subheadline.weight(.bold))
-                        }
+            } stop: {
+                EmptyView()
+            } submit: {
+                Button {
+                    start(text, existingAttachments: currentAttachments)
+                } label: {
+                    ComposerCircle(fill: hasContent ? Theme.Palette.accent : Theme.Palette.inset) {
+                        Image(systemName: queues ? "clock" : "arrow.up")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(hasContent ? Theme.Palette.canvas : Theme.Palette.subtle)
                     }
-                    .foregroundStyle(ready ? Theme.Palette.card : Theme.Palette.subtle)
-                    .frame(width: 34, height: 34)
-                    .background(ready ? Theme.Palette.accent : Theme.Palette.inset, in: Circle())
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
                 }
-                .accessibilityLabel(starting ? "Starting…" : queues ? "Send When Online" : "Start Thread")
                 .buttonStyle(.plain)
-                .disabled(!ready)
+                .disabled(!sendable)
+                .accessibilityLabel(queues ? "Send When Online" : "Start Thread")
                 .accessibilityIdentifier("new-message-send")
             }
-            .disabled(starting)
+            .id(draftID)
+            .background(Theme.Palette.panel, in: shape)
+            .overlay(shape.stroke(Theme.Palette.border, lineWidth: 1).allowsHitTesting(false))
         }
-        .padding(.top, 14)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 3)
-        .background(Theme.Palette.card, in: Theme.shape(Theme.Radius.card))
-        .overlay(Theme.shape(Theme.Radius.card).stroke(Theme.Palette.border, lineWidth: 1))
-        .contentShape(Rectangle())
-        .onTapGesture { focused = true }
     }
 
-    private func attachButton(uploading: Bool) -> some View {
+    private func attachButton(host: HostState, uploading: Bool) -> some View {
         let full = room == 0
+        let enabled = host.online && !uploading && !full
         return Menu {
-            Button("Photo Library", systemImage: "photo.on.rectangle") { attacher.pickingPhotos = true }
-                .accessibilityIdentifier("new-thread-attach-photos")
-            Button("Choose Files…", systemImage: "doc") { attacher.pickingFiles = true }
-                .accessibilityIdentifier("new-thread-attach-files")
+            Button("Photo Library", systemImage: "photo.on.rectangle") {
+                state.attacher.pickingPhotos = true
+            }
+            .accessibilityIdentifier("new-thread-attach-photos")
+            Button("Choose Files…", systemImage: "doc") {
+                state.attacher.pickingFiles = true
+            }
+            .accessibilityIdentifier("new-thread-attach-files")
+            if clipboard.available {
+                Button("Paste", systemImage: "doc.on.clipboard") {
+                    state.attacher.uploadPasted(host: host.id, store: model.store, session: session)
+                }
+                .accessibilityIdentifier("new-thread-attach-paste")
+            }
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(full || uploading ? Theme.Palette.subtle : Color.primary)
-                .frame(width: 34, height: 34)
-                .background(Theme.Palette.inset, in: Circle())
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            ComposerCircle(fill: Theme.Palette.inset) {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(enabled ? Color.primary : Theme.Palette.subtle)
+            }
         }
-        .disabled(full || uploading)
+        .disabled(!enabled)
         .accessibilityLabel(full ? "Attach, \(NewThreadRequest.attachmentLimit) files at most" : "Attach")
         .accessibilityIdentifier("new-thread-attach")
     }
 
-    private var modelButton: some View {
-        let label = chosenModel.map {
+    /// Exact same `modelButton` typography and placement as `ThreadView`, displaying the actual resolved model + effort.
+    private func modelButton(host: HostState?) -> some View {
+        let effective = chosenModel ?? resolvedDefaultModel(for: host)
+        let label = effective.map {
             ModelSelectionPresentation.shortLabel(model: $0.model, effort: $0.effort, contextWindow: $0.contextWindow)
-        } ?? "Default model"
-        return Button { picking = .model } label: {
-            Text(label).font(.footnote.weight(.medium)).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
-            .padding(.horizontal, 11)
-            .frame(minHeight: 34)
-            .background(Theme.Palette.inset, in: Capsule())
-            .frame(minHeight: 44)
+        } ?? "Model"
+        let enabled = host?.online == true && host?.snapshot?.capabilities?.modelSettings == true
+
+        return Button {
+            composerFocused = false
+            picking = .model
+        } label: {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if enabled {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+            }
+            .foregroundStyle(Theme.Palette.subtle)
+            .padding(.horizontal, 4)
+            .frame(minHeight: 36)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled)
         .accessibilityLabel("Model")
         .accessibilityValue(label)
         .accessibilityIdentifier("new-thread-model")
     }
 
-    /// Off unless asked for: a computer on an older River Pilot refuses a thread that asks for one.
-    private var worktree: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Toggle(isOn: $newWorktree) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("New git worktree").font(Theme.Typeface.body.weight(.medium))
-                    Text("The thread works on its own branch, in its own copy of the folder.")
-                        .font(Theme.Typeface.detail)
-                        .foregroundStyle(Theme.Palette.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .tint(Theme.Palette.accent)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .accessibilityIdentifier("new-thread-worktree")
-            if newWorktree {
-                RowDivider(first: false, inset: 14)
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.branch").font(.footnote).foregroundStyle(Theme.Palette.muted)
-                    TextField("Branch name (optional)", text: $branch)
-                        .font(Theme.Typeface.body)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .accessibilityIdentifier("new-thread-branch")
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-            }
-        }
-        .riverPilotCard()
+    private func note(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(color)
+            .padding(.horizontal, 4)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Another computer has warps, folders, models and files of its own, and a thread started there is a new one.
     private func pick(_ id: String) {
         guard id != host?.id else { return }
-        chosenHost = id
-        chosenWarp = nil
-        chosenFolder = nil
-        chosenModel = nil
-        // Clearing, not emptying: a file still on its way to the computer left behind is then dropped as it lands.
-        session.draft.clear()
-        attempt = nil
-        failure = nil
+        state.switchHost(to: id)
     }
 
-    /// Asks each computer that is here for its default workspace, for the
-    /// folder pill and the computer rows; one that does not answer shows none.
-    private func loadDefaultFolders() async {
+    private func loadDefaults() async {
         for host in model.store.hosts {
-            if let saved = model.defaults.string(forKey: FolderLabel.defaultKey(host: host.id)) { defaultFolders[host.id] = saved }
+            if let saved = model.defaults.string(forKey: FolderLabel.defaultKey(host: host.id)) {
+                defaultFolders[host.id] = saved
+            }
         }
-        await withTaskGroup(of: (String, String?).self) { group in
+        await withTaskGroup(of: (String, String?, ModelSettings?).self) { group in
             for host in model.store.hosts where host.online {
                 let store = model.store
                 let id = host.id
-                group.addTask { (id, try? await store.listFolder(host: id).path) }
+                let supportsModels = host.snapshot?.capabilities?.modelSettings == true
+                group.addTask {
+                    async let folderPath = try? store.listFolder(host: id).path
+                    async let modelList = supportsModels ? (try? store.models(host: id)) : nil
+                    let (path, list) = await (folderPath, modelList)
+                    let defaultModel = list.flatMap { l -> ModelSettings? in
+                        guard !l.defaultModel.isEmpty else { return nil }
+                        return ModelSettings(
+                            model: l.defaultModel,
+                            effort: l.effort(for: l.defaultModel, desired: l.defaultEffort))
+                    }
+                    return (id, path, defaultModel)
+                }
             }
-            for await (id, path) in group {
-                guard let path else { continue }
-                defaultFolders[id] = path
-                model.defaults.set(path, forKey: FolderLabel.defaultKey(host: id))
+            for await (id, path, defaultModel) in group {
+                if let path {
+                    defaultFolders[id] = path
+                    model.defaults.set(path, forKey: FolderLabel.defaultKey(host: id))
+                }
+                if let defaultModel {
+                    defaultModels[id] = defaultModel
+                }
             }
         }
     }
 
-    private func start(_ text: String) {
-        guard let host, !starting, !text.isEmpty || !attachments.isEmpty else { return }
+    private func loadModelDefault(for hostId: String) async {
+        guard defaultModels[hostId] == nil,
+              let host = model.store.host(hostId),
+              host.online,
+              host.snapshot?.capabilities?.modelSettings == true,
+              let list = try? await model.store.models(host: hostId),
+              !list.defaultModel.isEmpty
+        else { return }
+        defaultModels[hostId] = ModelSettings(
+            model: list.defaultModel,
+            effort: list.effort(for: list.defaultModel, desired: list.defaultEffort))
+    }
+
+    private func start(_ text: String, existingAttachments: [Attachment]) {
+        guard let host, !starting, !text.isEmpty || !existingAttachments.isEmpty else { return }
         let warp = activeWarp
         if chosenWarp != nil && warp == nil { chosenWarp = nil }
-        let current = NewThreadAttempt.resolve(existing: attempt, hostId: host.id, text: text, warp: warp?.id, options: options)
+        let explicitFolder = chosenFolder
+        let opts = NewThreadOptions(
+            cwd: explicitFolder, createWorktree: newWorktree, branch: newWorktree ? state.branch : "",
+            model: chosenModel, attachments: existingAttachments)
+        let current = NewThreadAttempt.resolve(
+            existing: attempt,
+            hostId: host.id,
+            text: text,
+            warp: warp?.id,
+            options: opts,
+            fallbackCwd: Self.implicitFallbackCwd(
+                chosenFolder: explicitFolder,
+                warp: warp,
+                defaultFolder: defaultFolders[host.id]))
         attempt = current
-        starting = true
-        failure = nil
+        composerFocused = false
+        withAnimation(.spring(duration: 0.30, bounce: 0)) {
+            submittedText = text
+            submittedAttachments = existingAttachments
+            session.draft.clear()
+            starting = true
+            stoppedWaiting = false
+            startingAt = Date()
+            failure = nil
+        }
         let asked = current.asked
-        Task {
+        let routeID = draftID
+        let draftState = state
+        let appModel = model
+        state.startingTask = Task { @MainActor in
             do {
-                let outcome = try await model.store.submitThread(asked)
-                if let cwd = asked.cwd { RecentFolders.record(cwd, host: asked.host, in: model.defaults) }
-                dismiss()
-                if case .started(let key) = outcome { model.open(host: key.host, thread: key.thread) }
+                let outcome = try await appModel.store.submitThread(asked)
+                guard !Task.isCancelled else { return }
+                if let explicitFolder { RecentFolders.record(explicitFolder, host: asked.host, in: appModel.defaults) }
+                draftState.starting = false
+                switch outcome {
+                case .started(let key):
+                    appModel.promoteDraftThread(routeID, to: key)
+                case .queued:
+                    dismiss()
+                }
+            } catch is CancellationError {
+                draftState.starting = false
             } catch {
-                // The draft stays as typed; a retry sends the same IDs.
-                failure = NewThreadAttempt.failureText(error)
-                starting = false
+                guard !Task.isCancelled else { return }
+                draftState.stoppedWaiting = false
+                draftState.failure = NewThreadAttempt.failureText(error)
+                draftState.starting = false
             }
         }
+    }
+
+    private func stopWaiting() {
+        state.startingTask?.cancel()
+        state.startingTask = nil
+        // If the request was queued locally for an offline host, discard it cleanly and restore the draft.
+        if let id = attempt?.id, model.store.queuedThreads.contains(where: { $0.id == id }) {
+            model.store.discardQueuedThread(id)
+            restoreSubmittedToDraft(clearAttempt: true)
+            return
+        }
+        // Otherwise an online RPC was already transmitted: keep `attempt` intact until the idempotent
+        // creation RPC confirms completion on Retry (never promoting on bare thread-row existence,
+        // which could strand an unadvanced first message on a linked host).
+        withAnimation(.snappy(duration: 0.22)) {
+            starting = false
+            stoppedWaiting = true
+            failure = "Stopped waiting — the computer may still start this thread. Retry reuses the same request."
+        }
+    }
+
+    private func restoreSubmittedToDraft(clearAttempt: Bool = false) {
+        let previousText = submittedText ?? ""
+        let previousAttachments = submittedAttachments
+        if clearAttempt {
+            attempt = nil
+        }
+        withAnimation(.snappy(duration: 0.22)) {
+            if session.draft.isEmpty {
+                session.draft.restore(previousText, attachments: previousAttachments)
+            }
+            submittedText = nil
+            starting = false
+            stoppedWaiting = false
+            failure = nil
+        }
+        composerFocused = true
     }
 }
 
@@ -435,7 +862,7 @@ extension HostState {
     var startsThreads: Bool { online && snapshot?.capabilities?.newThreads == true }
 }
 
-/// What the New Thread sheet sets beyond the message and its warp.
+/// What the New Thread view sets beyond the message and its warp.
 nonisolated struct NewThreadOptions: Equatable {
     var cwd: String?
     var createWorktree = false
@@ -452,23 +879,22 @@ struct NewThreadAttempt: Equatable {
     let text: String
     let warp: String?
     var options = NewThreadOptions()
+    var fallbackCwd: String?
 
-    /// What this attempt sends, the same on every retry. With no option set
-    /// it is `create_thread`, which a computer on an older River Pilot serves.
     var asked: NewThreadRequest {
         NewThreadRequest(
-            host: hostId, id: id, request: request, prompt: text, warp: warp, cwd: options.cwd,
+            host: hostId, id: id, request: request, prompt: text, warp: warp,
+            cwd: options.cwd, fallbackCwd: options.cwd == nil ? fallbackCwd : nil,
             createWorktree: options.createWorktree, branch: options.branch, model: options.model?.model,
             effort: options.model?.effort, contextWindow: options.model?.contextWindow, attachments: options.attachments)
     }
 
-    /// What the sheet says under the draft when the thread was not started.
     static func failureText(_ error: any Error) -> String {
         switch error {
         case let known as NewThreadError: known.localizedDescription
         case StoreError.newThreadsUnsupported: StoreError.newThreadsUnsupported.localizedDescription
         case RelayError.hostError(_, _, let message): "The computer did not start the thread: \(message)"
-        default: "The thread was not started. Check the connection and try again."
+        default: "The computer did not respond in time. Check the connection or retry."
         }
     }
 
@@ -476,8 +902,6 @@ struct NewThreadAttempt: Equatable {
         self.text == text && self.warp == warp
     }
 
-    /// Pins retries of an unchanged failed attempt to its original computer so
-    /// unified-mode failover cannot send the same request to another host.
     @MainActor
     static func resolvedHost(
         attempt: NewThreadAttempt?, text: String, warp: String?, chosen: String? = nil, model: AppModel
@@ -488,9 +912,6 @@ struct NewThreadAttempt: Equatable {
         return chosen.flatMap(model.store.host) ?? model.selectedHost
     }
 
-    /// Keeps `chosen` unchanged while retrying a matching failed attempt (so
-    /// dissolving a warp after a lost reply never regenerates thread/request IDs);
-    /// otherwise validates `chosen` against the target host's full warp list.
     static func resolvedWarp(
         _ chosen: Warp?, in hostWarps: [Warp], attempt: NewThreadAttempt? = nil, text: String = ""
     ) -> Warp? {
@@ -499,15 +920,14 @@ struct NewThreadAttempt: Equatable {
         return chosen
     }
 
-    /// Reuses an unchanged failed attempt (preserving `id`, `request`, and `hostId`),
-    /// or creates a fresh attempt for `hostId` when text, warp or an option changed.
     static func resolve(
-        existing: NewThreadAttempt?, hostId: String, text: String, warp: String?, options: NewThreadOptions = NewThreadOptions()
+        existing: NewThreadAttempt?, hostId: String, text: String, warp: String?,
+        options: NewThreadOptions = NewThreadOptions(), fallbackCwd: String? = nil
     ) -> NewThreadAttempt {
         if let existing, existing.matches(text: text, warp: warp), existing.options == options {
             return existing
         }
-        return NewThreadAttempt(hostId: hostId, text: text, warp: warp, options: options)
+        return NewThreadAttempt(hostId: hostId, text: text, warp: warp, options: options, fallbackCwd: fallbackCwd)
     }
 }
 

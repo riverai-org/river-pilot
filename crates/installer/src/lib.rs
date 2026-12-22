@@ -35,6 +35,8 @@ mod stale;
 mod state;
 mod systemd;
 
+#[cfg(not(target_os = "windows"))]
+pub use bundle::executable_by_ps;
 pub use bundle::{
     PACKAGE_MANAGER_KEY, build as bundle_build, build_timestamp as bundle_build_timestamp,
     bundle_of, info_string, package_manager,
@@ -42,7 +44,7 @@ pub use bundle::{
 pub use cli::{main, main_with};
 pub use decide::{Decision, Facts, decide};
 pub use flavor::{DaemonMirror, InstallerFlavor, MirrorRelease, RemoteDaemonFallback};
-pub use install::{Event, cancel_go_back, retire_replaced_here};
+pub use install::{Event, cancel_go_back, recover, retire_replaced_here};
 #[cfg(unix)]
 pub use launcher::{foreign as foreign_launcher, path as launcher_path};
 pub use release::{AccessError, REPOSITORY, published_manifest, repository, verify};

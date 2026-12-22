@@ -1170,7 +1170,7 @@ describe('River Pilot desktop', () => {
       }
     });
     for (const scrollbar of scrollbars) {
-      assert.equal(scrollbar.gutter, 8, JSON.stringify(scrollbar));
+      assert.equal(scrollbar.gutter, 10, JSON.stringify(scrollbar));
       assert.notEqual(scrollbar.thumb, 'rgba(0, 0, 0, 0)');
       assert.ok(scrollbar.scrolled > 0 && scrollbar.withinWindow, JSON.stringify(scrollbar));
     }

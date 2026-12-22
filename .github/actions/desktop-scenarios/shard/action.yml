@@ -1,0 +1,84 @@
+name: One shard of the desktop scenarios
+description: >-
+  Runs one shard of the portable desktop scenarios (apps/desktop/tests/*.e2e.mjs,
+  `pnpm run test:desktop`) on a Linux runner against the desktop test app the
+  desktop-scenarios/app action uploaded in the same run. Writes each
+  scenario's verdict, failures first, to the job's summary and to
+  apps/desktop/test-results/summary.md, and keeps a failed shard's results as
+  an artifact. Requires checkout. Used by
+  .github/workflows/desktop-scenarios.yml and by a pre-export run of the same
+  scenarios on a checkout that holds this repository under a subdirectory
+  (root).
+inputs:
+  root:
+    description: The repository's directory in the workspace.
+    default: .
+  shard:
+    description: This shard's number, from 1.
+    required: true
+  shards:
+    description: How many shards the scenarios are split into.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: ${{ inputs.root }}/.nvmrc
+
+    - name: Fetch the desktop test app
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      with:
+        name: river-pilot-desktop-test-app
+        path: ${{ runner.temp }}
+
+    # Xvfb: the runner gives each scenario an X display of its own.
+    - name: Install the scenario toolchain
+      shell: bash
+      working-directory: ${{ inputs.root }}/apps/desktop
+      run: |
+        tar -xzf "$RUNNER_TEMP/river-pilot-desktop-test.tar.gz" -C "$RUNNER_TEMP"
+        echo "RIVER_PILOT_TEST_BINARY=$RUNNER_TEMP/river-pilot" >> "$GITHUB_ENV"
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libayatana-appindicator3-1 xvfb
+        npm install --global "$(node -p 'require("./package.json").packageManager')"
+        pnpm install --frozen-lockfile
+
+    - name: Desktop scenarios
+      shell: bash
+      working-directory: ${{ inputs.root }}/apps/desktop
+      env:
+        RIVER_PILOT_TEST_SCENARIOS: portable
+        # One at a time: two at once on one runner flake under software rendering.
+        RIVER_PILOT_TEST_JOBS: 1
+        RIVER_PILOT_TEST_SHARD: ${{ inputs.shard }}/${{ inputs.shards }}
+        # Test stores live on tmpfs: fsync on a runner's disk stalls for
+        # seconds at a time, and each SQLite commit waits for one.
+        TMPDIR: /dev/shm
+      # The runner's output goes with the shard's results, as the summary's source.
+      run: |
+        mkdir -p test-results
+        pnpm run test:desktop -- --no-build 2>&1 | tee test-results/scenarios.log
+
+    # Each scenario's verdict in the run's summary, failures first, those
+    # that failed before they ran included: a red run reads there which
+    # failed, then their results below.
+    - name: Summarize the shard
+      if: always()
+      shell: bash
+      working-directory: ${{ inputs.root }}/apps/desktop
+      env:
+        SHARD: ${{ inputs.shard }}/${{ inputs.shards }}
+      run: |
+        mkdir -p test-results
+        node scripts/desktop-summary.mjs test-results/scenarios.log "$SHARD" | tee test-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Keep a failed shard's results
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: desktop-scenarios-${{ inputs.shard }}-attempt-${{ github.run_attempt }}
+        path: ${{ inputs.root }}/apps/desktop/test-results
+        if-no-files-found: ignore
+        retention-days: 14
+        compression-level: 0

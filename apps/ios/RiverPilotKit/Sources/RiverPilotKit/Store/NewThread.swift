@@ -9,8 +9,11 @@ public struct NewThreadRequest: Codable, Equatable, Hashable, Sendable, Identifi
     public var request: String
     public var prompt: String
     public var warp: String?
-    /// The folder it works in; `nil` leaves the choice to the computer.
+    /// The folder explicitly chosen by the user; `nil` leaves the choice to `fallbackCwd` or the computer.
     public var cwd: String?
+    /// Implicit default working directory (`defaultFolders[host]` or `"~"`) used when no explicit `cwd`
+    /// or existing warp workspace applies; stripped automatically if a legacy host only knows `create_thread`.
+    public var fallbackCwd: String?
     public var createWorktree: Bool
     /// The new worktree's branch; sent only with `createWorktree`.
     public var branch: String?
@@ -25,6 +28,7 @@ public struct NewThreadRequest: Codable, Equatable, Hashable, Sendable, Identifi
 
     public init(
         host: String, id: String, request: String, prompt: String, warp: String? = nil, cwd: String? = nil,
+        fallbackCwd: String? = nil,
         createWorktree: Bool = false, branch: String? = nil, model: String? = nil, effort: String? = nil,
         contextWindow: Int64? = nil, attachments: [Attachment] = []
     ) {
@@ -33,7 +37,9 @@ public struct NewThreadRequest: Codable, Equatable, Hashable, Sendable, Identifi
         self.request = request
         self.prompt = prompt
         self.warp = Self.filled(warp)
-        self.cwd = Self.filled(cwd)
+        let explicitCwd = Self.filled(cwd)
+        self.cwd = explicitCwd
+        self.fallbackCwd = explicitCwd == nil ? Self.filled(fallbackCwd) : nil
         self.createWorktree = createWorktree
         self.branch = createWorktree ? Self.filled(branch) : nil
         self.model = Self.filled(model)
@@ -47,10 +53,22 @@ public struct NewThreadRequest: Codable, Equatable, Hashable, Sendable, Identifi
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Options explicitly chosen by the user (which must never be silently dropped on a legacy host).
+    public var hasExplicitOptions: Bool {
+        cwd != nil || createWorktree || model != nil || effort != nil || contextWindow != nil || !attachments.isEmpty
+    }
+
     /// Something beyond the message and its warp is set, which only
     /// `create_thread_with_options` takes.
     public var hasOptions: Bool {
-        cwd != nil || createWorktree || model != nil || effort != nil || contextWindow != nil || !attachments.isEmpty
+        hasExplicitOptions || fallbackCwd != nil
+    }
+
+    /// Copy with `fallbackCwd` cleared so legacy hosts supporting only `create_thread` receive the exact same IDs.
+    public var withoutFallbackCwd: NewThreadRequest {
+        var copy = self
+        copy.fallbackCwd = nil
+        return copy
     }
 
     /// `create_thread`, which every computer that starts threads serves,
@@ -62,7 +80,7 @@ public struct NewThreadRequest: Codable, Equatable, Hashable, Sendable, Identifi
         var args: [String: JSONValue] = ["id": .string(id), "request": .string(request), "prompt": .string(prompt)]
         if let warp { args["warp"] = .string(warp) }
         guard hasOptions else { return .object(args) }
-        if let cwd { args["cwd"] = .string(cwd) }
+        if let effectiveCwd = cwd ?? fallbackCwd { args["cwd"] = .string(effectiveCwd) }
         if createWorktree {
             args["createWorktree"] = true
             if let branch { args["branch"] = .string(branch) }
@@ -105,11 +123,14 @@ public enum NewThreadError: Error, LocalizedError, Equatable {
     case updateNeeded
     /// The phone could not keep the thread for later.
     case notSaved(String)
+    /// The computer did not answer the creation request within the timeout while connected.
+    case timedOut
 
     public var errorDescription: String? {
         switch self {
         case .updateNeeded: "Update River Pilot on that computer to choose a folder, worktree, model or attachments from the phone."
         case .notSaved(let reason): "The thread could not be kept for later: \(reason)"
+        case .timedOut: "The computer did not respond in time. Check the connection or retry."
         }
     }
 

@@ -99,6 +99,7 @@ class BuildRequiredTests(unittest.TestCase):
             ".github/workflows/river-pilot-android.yml",
             ".github/workflows/river-pilot-ios.yml",
             ".github/workflows/desktop-scenarios.yml",
+            ".github/actions/desktop-scenarios/shard/action.yml",
         ):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", self.initial)

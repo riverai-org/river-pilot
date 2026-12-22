@@ -99,13 +99,15 @@ button.overview-stat:hover {
 .overview-table {
   flex: 1;
   min-height: 0;
+  margin-bottom: 4px;
   overflow: auto;
   overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 .overview-table table {
   width: 100%;
-  /* The three columns that never hide take 232px; the rest is the title's floor. */
-  min-width: 400px;
+  /* The three columns that never hide take 268px; the rest is the title's floor. */
+  min-width: 440px;
   border-collapse: collapse;
   table-layout: fixed;
   font-size: 12px;
@@ -138,7 +140,7 @@ button.overview-stat:hover {
 }
 /*
  * The layout is fixed, so the title, the one column with no width, takes
- * what the others leave. Together they are 516px, which is more than a
+ * what the others leave. Together they are 584px, which is more than a
  * narrow card: Changes, then Model, then Host hide before the title is
  * squeezed, in the container rules below.
  */
@@ -156,26 +158,26 @@ button.overview-stat:hover {
   width: 110px;
 }
 .overview-table [data-column='changes'] {
-  width: 84px;
+  width: 116px;
   font-variant-numeric: tabular-nums;
 }
 .overview-table [data-column='used'] {
-  width: 64px;
+  width: 100px;
   padding-right: 14px;
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
-@container threads (max-width: 760px) {
+@container threads (max-width: 820px) {
   .overview-table [data-column='changes'] {
     display: none;
   }
 }
-@container threads (max-width: 620px) {
+@container threads (max-width: 650px) {
   .overview-table [data-column='model'] {
     display: none;
   }
 }
-@container threads (max-width: 480px) {
+@container threads (max-width: 500px) {
   .overview-table [data-column='host'] {
     display: none;
   }

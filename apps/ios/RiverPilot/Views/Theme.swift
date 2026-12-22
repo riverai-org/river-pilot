@@ -57,6 +57,7 @@ enum Theme {
             (0x118186, 0x6FC1C5), (0x995B79, 0xD99CB8), (0x757633, 0xB4B67A), (0x7233BB, 0xB88DFF), (0x5449D0, 0x979CFF),
             (0x9827A0, 0xDF7BE5), (0xB8217C, 0xF780BC), (0xBE1219, 0xFF7266), (0xA90042, 0xF55A7D),
         ]
+        private static let cardUI = Theme.themedUI(.card, UIColor(resource: .Theme.card))
         private static let warpColors: [Color] = warps.map { pair in
             Color(uiColor: UIColor { traits in
                 let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
@@ -64,14 +65,40 @@ enum Theme {
                     red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
             })
         }
+        private static let warpFillColors: [Color] = warps.map { pair in
+            Color(uiColor: UIColor { traits in
+                let base = cardUI.resolvedColor(with: traits)
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+                base.getRed(&r, green: &g, blue: &b, alpha: &a)
+                let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
+                let wr = CGFloat(hex >> 16 & 0xFF) / 255
+                let wg = CGFloat(hex >> 8 & 0xFF) / 255
+                let wb = CGFloat(hex & 0xFF) / 255
+                return UIColor(
+                    red: r * 0.94 + wr * 0.06,
+                    green: g * 0.94 + wg * 0.06,
+                    blue: b * 0.94 + wb * 0.06,
+                    alpha: a)
+            })
+        }
+        private static let warpEdgeColors: [Color] = warps.map { pair in
+            Color(uiColor: UIColor { traits in
+                let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
+                return UIColor(
+                    red: CGFloat(hex >> 16 & 0xFF) / 255,
+                    green: CGFloat(hex >> 8 & 0xFF) / 255,
+                    blue: CGFloat(hex & 0xFF) / 255,
+                    alpha: 0.26)
+            })
+        }
 
         /// A warp's colour, by the index the host gives it.
         static func warp(_ index: Int) -> Color { warpColors[abs(index % warpColors.count)] }
 
         /// A warp card's ground: the system's card with a trace of the warp's colour. Threads in no warp share a plain one.
-        static func warpFill(_ index: Int?) -> Color { index.map { card.mix(with: warp($0), by: 0.06) } ?? card }
+        static func warpFill(_ index: Int?) -> Color { index.map { warpFillColors[abs($0 % warpFillColors.count)] } ?? card }
         /// The outline of that card.
-        static func warpEdge(_ index: Int?) -> Color { index.map { warp($0).opacity(0.26) } ?? border }
+        static func warpEdge(_ index: Int?) -> Color { index.map { warpEdgeColors[abs($0 % warpEdgeColors.count)] } ?? border }
     }
 
     /// River Pilot's launch colours, behind the welcome and pairing pages in light
@@ -165,6 +192,15 @@ enum Theme {
         return Gradient.Stop(color: .black.opacity(1 - 0.98 * t * t * (3 - 2 * t)), location: at)
     }
 
+    /// Matching smoothstep stops for an overlay into `ground`, avoiding a full-screen offscreen `.mask` pass.
+    static func footOverlayStops(into ground: Color) -> [Gradient.Stop] {
+        (0...8).map { step in
+            let at = Double(step) / 8
+            let t = min(1, at / 0.75)
+            return Gradient.Stop(color: ground.opacity(0.98 * t * t * (3 - 2 * t)), location: at)
+        }
+    }
+
     /// How long ago, in one step: "now", "4m", "3h", "2d", then the date.
     static func age(_ date: Date, now: Date = Date()) -> String {
         let seconds = now.timeIntervalSince(date)
@@ -172,6 +208,16 @@ enum Theme {
         if seconds < 60 * 60 { return "\(Int(seconds / 60))m" }
         if seconds < 24 * 60 * 60 { return "\(Int(seconds / 3600))h" }
         if seconds < 30 * 24 * 60 * 60 { return "\(Int(seconds / 86400))d" }
+        return date.formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    /// Relative elapsed phrase for output messages: `"just now"`, `"4m ago"`, `"1h ago"`, `"3d ago"`.
+    static func relativeAge(_ date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 60 { return "just now" }
+        if seconds < 60 * 60 { return "\(Int(seconds / 60))m ago" }
+        if seconds < 24 * 60 * 60 { return "\(Int(seconds / 3600))h ago" }
+        if seconds < 30 * 24 * 60 * 60 { return "\(Int(seconds / 86400))d ago" }
         return date.formatted(.dateTime.month(.abbreviated).day())
     }
 
@@ -200,30 +246,52 @@ extension View {
     /// so the chrome floats over the page with no bar of its own: one smooth
     /// ease from whole to a trace over the last `height` points, reached a
     /// little before the edge.
-    func fadesTowardFoot(height: CGFloat = 130) -> some View {
-        mask {
-            VStack(spacing: 0) {
-                Color.black
-                LinearGradient(stops: Theme.footFade, startPoint: .top, endPoint: .bottom).frame(height: height)
+    @ViewBuilder
+    func fadesTowardFoot(height: CGFloat = 130, into ground: Color = Theme.Palette.page) -> some View {
+        if height > 0 {
+            overlay(alignment: .bottom) {
+                LinearGradient(stops: Theme.footOverlayStops(into: ground), startPoint: .top, endPoint: .bottom)
+                    .frame(height: height)
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
-            .ignoresSafeArea()
+        } else {
+            self
         }
     }
 
-    /// As `fadesTowardFoot`, and fading out behind the top bar: whole just below it, gone by the
-    /// status bar. There from the first frame, where the system's soft edge waits for a push to settle.
-    func fadesTowardHeadAndFoot(foot: CGFloat = 130) -> some View {
-        mask {
+    /// As `fadesTowardFoot`, and shielding the top bar with `ground` plus a compact `14 pt`
+    /// soft fade right at the bar's lower edge (`bar + 6 pt` total) so chat text never overlaps
+    /// header text without leaving a tall dark band below the bar.
+    func fadesTowardHeadAndFoot(foot: CGFloat = 130, into ground: Color = Theme.Palette.canvas) -> some View {
+        let stops = Theme.footOverlayStops(into: ground)
+        return overlay(alignment: .top) {
             GeometryReader { geometry in
                 let bar = geometry.safeAreaInsets.top
-                let fade = min(bar, 56)
+                let solidHeight = max(0, bar - 8)
+                let fadeHeight: CGFloat = bar > 0 ? 14 : 0
                 VStack(spacing: 0) {
-                    Color.clear.frame(height: bar - fade)
-                    LinearGradient(stops: Theme.footFade, startPoint: .bottom, endPoint: .top).frame(height: fade + 6)
-                    Color.black
-                    LinearGradient(stops: Theme.footFade, startPoint: .top, endPoint: .bottom).frame(height: foot)
+                    if solidHeight > 0 {
+                        ground.frame(height: solidHeight)
+                    }
+                    if fadeHeight > 0 {
+                        LinearGradient(stops: stops, startPoint: .bottom, endPoint: .top)
+                            .frame(height: fadeHeight)
+                    }
                 }
-                .ignoresSafeArea()
+                .ignoresSafeArea(edges: .top)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .overlay(alignment: .bottom) {
+            if foot > 0 {
+                LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+                    .frame(height: foot)
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -266,6 +334,17 @@ extension ThreadMark.Tone {
         case .subtle: Theme.threadSubtle
         }
     }
+
+    var uiColor: UIColor {
+        switch self {
+        case .text: Theme.threadInkUI
+        case .unread: Theme.themedUI(.unread, UIColor(resource: .Theme.unread))
+        case .needsYou: Theme.threadWarningUI
+        case .error: Theme.themedUI(.error, UIColor(resource: .Theme.error))
+        case .muted: Theme.threadMutedUI
+        case .subtle: Theme.threadSubtleUI
+        }
+    }
 }
 
 extension FleetState {
@@ -306,7 +385,7 @@ struct StatusMark: View {
         ZStack {
             switch mark.shape {
             case .arc:
-                WorkingArc(unit: unit, spins: spins, colour: mark.tone.color)
+                WorkingArc(unit: unit, spins: spins, tone: mark.tone)
             case .diamond:
                 Rectangle().fill().stroke(.foreground, style: StrokeStyle(lineWidth: unit, lineJoin: .round))
                     .frame(width: 7.071 * unit, height: 7.071 * unit)
@@ -345,14 +424,14 @@ struct StatusMark: View {
 private struct WorkingArc: View {
     let unit: CGFloat
     let spins: Bool
-    let colour: Color
+    let tone: ThreadMark.Tone
     @Environment(\.accessibilityReduceMotion) private var still
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         if spins && !still {
-            SpinningArc(side: 12 * unit, lineWidth: 2 * unit, colour: colour, turning: phase == .active)
-                .frame(width: 12 * unit, height: 12 * unit)
+            SpinningArc(side: 10 * unit, lineWidth: 2 * unit, uiColour: tone.uiColor, turning: phase == .active)
+                .frame(width: 10 * unit, height: 10 * unit)
         } else {
             Circle().trim(from: 0, to: 0.75)
                 .stroke(style: StrokeStyle(lineWidth: 2 * unit, lineCap: .round))
@@ -363,18 +442,17 @@ private struct WorkingArc: View {
 }
 
 /// The turning arc: one shape layer, drawn once, under a rotation that runs
-/// on the render server.
+/// on the render server without subscribing to `@Environment(\.self)`.
 private struct SpinningArc: UIViewRepresentable {
     let side: CGFloat
     let lineWidth: CGFloat
-    let colour: Color
+    let uiColour: UIColor
     let turning: Bool
-    @Environment(\.self) private var environment
 
     func makeUIView(context: Context) -> SpinningArcView { SpinningArcView() }
 
     func updateUIView(_ view: SpinningArcView, context: Context) {
-        view.update(side: side, lineWidth: lineWidth, colour: colour.resolve(in: environment).cgColor, turning: turning)
+        view.update(side: side, lineWidth: lineWidth, colour: uiColour, turning: turning)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SpinningArcView, context: Context) -> CGSize {
@@ -391,6 +469,7 @@ final class SpinningArcView: UIView {
     private static let key = "turn"
 
     private let arc = CAShapeLayer()
+    private var dynamicColour: UIColor = .label
     private var turning = false
     private var drawn: (side: CGFloat, lineWidth: CGFloat)?
 
@@ -400,12 +479,20 @@ final class SpinningArcView: UIView {
         arc.fillColor = nil
         arc.lineCap = .round
         layer.addSublayer(arc)
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, PaletteTrait.self, PureBlackTrait.self]) { (self: Self, _) in
+            self.applyStrokeColor()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(side: CGFloat, lineWidth: CGFloat, colour: CGColor, turning: Bool) {
-        arc.strokeColor = colour
+    private func applyStrokeColor() {
+        arc.strokeColor = dynamicColour.resolvedColor(with: traitCollection).cgColor
+    }
+
+    func update(side: CGFloat, lineWidth: CGFloat, colour: UIColor, turning: Bool) {
+        dynamicColour = colour
+        applyStrokeColor()
         if drawn?.side != side || drawn?.lineWidth != lineWidth {
             drawn = (side, lineWidth)
             arc.bounds = CGRect(x: 0, y: 0, width: side, height: side)
@@ -428,6 +515,7 @@ final class SpinningArcView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        applyStrokeColor()
         turn()
     }
 
@@ -444,6 +532,7 @@ final class SpinningArcView: UIView {
             spin.timingFunction = CAMediaTimingFunction(name: .linear)
             spin.isRemovedOnCompletion = false
             spin.beginTime = arc.convertTime(Self.epoch, from: nil)
+            spin.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             arc.add(spin, forKey: Self.key)
         } else if !wanted, running {
             arc.removeAnimation(forKey: Self.key)
@@ -451,23 +540,114 @@ final class SpinningArcView: UIView {
     }
 }
 
-/// A slow pulse for a mark whose computer is syncing, on a clock of its own
-/// as the working arc's; still with Reduce Motion.
+/// A slow pulse for a mark whose computer is syncing, keeping a constant view
+/// identity (never swapping `TimelineView` branches inside `List` cells); still with Reduce Motion.
 private struct SyncPulse: ViewModifier {
     let active: Bool
     @Environment(\.accessibilityReduceMotion) private var still
-    @Environment(\.scenePhase) private var phase
-
-    private static let period = 1.2
+    @State private var dimmed = false
 
     func body(content: Content) -> some View {
-        if active && !still {
-            TimelineView(.animation(minimumInterval: 1.0 / 20, paused: phase != .active)) { context in
-                let wave = cos(context.date.timeIntervalSinceReferenceDate / Self.period * 2 * .pi)
-                content.opacity(0.65 + 0.35 * wave)
+        let pulsing = active && !still
+        content
+            .opacity(pulsing && dimmed ? 0.35 : 1.0)
+            .onAppear { applyPulse(pulsing) }
+            .onChange(of: pulsing) { _, now in applyPulse(now) }
+    }
+
+    private func applyPulse(_ now: Bool) {
+        if now {
+            dimmed = false
+            withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
+                dimmed = true
             }
         } else {
-            content
+            withAnimation(.easeOut(duration: 0.15)) {
+                dimmed = false
+            }
+        }
+    }
+}
+
+/// Core Animation render-server pulsing blue lamp for active work/thinking blocks (`0%` main-thread CPU).
+struct LivePulseDot: UIViewRepresentable {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private static let key = "pulse"
+    private static let epoch = CACurrentMediaTime()
+
+    func makeUIView(context: Context) -> DotView {
+        let view = DotView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: DotView, context: Context) {
+        view.configure(active: active, animate: active && !reduceMotion && scenePhase == .active)
+    }
+
+    final class DotView: UIView {
+        private let dot = CAShapeLayer()
+        private var lastActive: Bool?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            layer.addSublayer(dot)
+            registerForTraitChanges([UITraitUserInterfaceStyle.self, PaletteTrait.self, PureBlackTrait.self]) { (self: Self, _) in
+                self.applyFillColor()
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dot.frame = bounds
+            dot.path = UIBezierPath(ovalIn: bounds).cgPath
+            CATransaction.commit()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyFillColor()
+        }
+
+        private func applyFillColor() {
+            guard let active = lastActive else { return }
+            let resolvedColor = (active ? UIColor(Theme.Palette.unread) : UIColor(Theme.Palette.subtle).withAlphaComponent(0.7))
+                .resolvedColor(with: traitCollection)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dot.fillColor = resolvedColor.cgColor
+            CATransaction.commit()
+        }
+
+        func configure(active: Bool, animate: Bool) {
+            lastActive = active
+            applyFillColor()
+
+            let running = dot.animation(forKey: LivePulseDot.key) != nil
+            if animate, !running {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1.0
+                pulse.toValue = 0.25
+                pulse.duration = 0.75
+                pulse.autoreverses = true
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                pulse.repeatCount = .infinity
+                pulse.beginTime = LivePulseDot.epoch
+                pulse.isRemovedOnCompletion = false
+                pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 60, preferred: 30)
+                dot.add(pulse, forKey: LivePulseDot.key)
+            } else if !animate, running {
+                dot.removeAnimation(forKey: LivePulseDot.key)
+                dot.opacity = 1.0
+            }
         }
     }
 }

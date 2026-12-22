@@ -1,4 +1,5 @@
-//! Keeps a request's images within what OpenAI's models take.
+//! Keeps a Responses or Chat Completions request's images within the shared
+//! dimension and byte limits (`2000 px`, `5 MB`).
 
 use std::io::Cursor;
 
@@ -8,17 +9,13 @@ use image::ImageReader;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::messages::resize_image_base64;
+use crate::messages::{IMAGE_MAX_BYTES, IMAGE_MAX_DIMENSION, resize_image_bytes};
 
-/// OpenAI counts an image in squares of this many pixels a side, and refuses
-/// the whole request when one image has more than `MAX_PATCHES` of them.
-const PATCH: u32 = 32;
-const MAX_PATCHES: u64 = 30_000;
-
-/// `body`, a Responses or Chat Completions request, with each image too large
-/// for the API scaled down as the Messages API's are. An image stays in its
-/// thread's history, so one too large would otherwise fail every later
-/// request. Every other image is sent as it is.
+/// `body`, a Responses or Chat Completions request, with each image exceeding
+/// the shared `MessagesClient`/`InteractionsClient` limits (`2000 px`, `5 MB`)
+/// scaled down and compressed. An image stays in its thread's history, so one
+/// too large would otherwise bloat or fail every later request. Every other
+/// image is sent as it is.
 pub(crate) async fn fit(mut body: Value) -> Result<Value> {
     if parts(&mut body).all(|part| url(part).is_none()) {
         return Ok(body);
@@ -61,10 +58,13 @@ fn fit_part(part: &mut Value) {
     let Some((_, data)) = url.as_str().and_then(|url| url.split_once(";base64,")) else {
         return;
     };
-    if !too_large(data) {
+    let Ok(bytes) = STANDARD.decode(data) else {
+        return;
+    };
+    if !bytes_too_large(&bytes) {
         return;
     }
-    match resize_image_base64(data) {
+    match resize_image_bytes(&bytes) {
         Ok((media_type, Some(data))) => *url = json!(format!("data:{media_type};base64,{data}")),
         Ok((_, None)) => {}
         Err(error) => {
@@ -85,12 +85,13 @@ fn fit_part(part: &mut Value) {
     }
 }
 
-/// Whether the API would refuse the image. One whose size cannot be read is
+/// Whether the image exceeds the shared dimension or byte limits (`2000 px`,
+/// `5 MB`). An image within the byte limit whose dimensions cannot be read is
 /// left for the API to judge.
-fn too_large(data: &str) -> bool {
-    let Ok(bytes) = STANDARD.decode(data) else {
-        return false;
-    };
+fn bytes_too_large(bytes: &[u8]) -> bool {
+    if bytes.len() > IMAGE_MAX_BYTES {
+        return true;
+    }
     let Some((width, height)) = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()
@@ -98,7 +99,7 @@ fn too_large(data: &str) -> bool {
     else {
         return false;
     };
-    u64::from(width.div_ceil(PATCH)) * u64::from(height.div_ceil(PATCH)) > MAX_PATCHES
+    width > IMAGE_MAX_DIMENSION || height > IMAGE_MAX_DIMENSION
 }
 
 #[cfg(test)]
@@ -195,13 +196,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_image_past_the_patch_limit_is_scaled_down_on_the_wire() {
-        // 250 by 120 patches is the limit itself; a row more is past it.
-        let (largest, past) = (data_url(8000, 3840), data_url(8000, 3841));
+    async fn images_past_dimension_or_byte_limits_are_scaled_down_on_the_wire() {
+        // 2000x2000 within 5 MB is the limit itself; 2001 wide is scaled down.
+        let (largest, past) = (data_url(2000, 2000), data_url(2001, 1000));
         for urls in sent(&[largest.clone(), past.clone()]).await {
             assert_eq!(urls.len(), 2);
             assert!(urls[0] == largest, "an image within the limit changed");
-            assert_eq!(dimensions(&urls[1]), (2000, 960));
+            assert_eq!(dimensions(&urls[1]), (2000, 1000));
             assert!(urls[1].starts_with("data:image/jpeg;base64,"));
         }
     }
@@ -239,5 +240,135 @@ mod tests {
                     .starts_with("[An image was here")
             );
         }
+    }
+
+    /// Generates an opaque PNG of `(width, height)` with pseudo-random pixels
+    /// so PNG compression cannot collapse it to a few kilobytes.
+    fn noisy_png_url(width: u32, height: u32) -> String {
+        let mut pixels = vec![0_u8; (width * height * 3) as usize];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in pixels.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let bytes = state.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        let image = image::RgbImage::from_raw(width, height, pixels).unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(bytes.into_inner())
+        )
+    }
+
+    #[tokio::test]
+    async fn image_heavy_history_stays_under_serving_cap_after_fit() {
+        const SERVING_CAP_BYTES: usize = 50 * 1024 * 1024;
+        // A 1800x1800 noisy PNG (~9.7 MB raw, ~13 MB base64) is well under
+        // OpenAI's 30,000-patch limit, so repeating 5 of them creates a >64 MiB
+        // request body unless `fit` enforces the shared 5 MB image cap.
+        let big = noisy_png_url(1800, 1800);
+        let raw_len = STANDARD
+            .decode(big.split_once(";base64,").unwrap().1)
+            .unwrap()
+            .len();
+        assert!(
+            raw_len > 5_000_000,
+            "fixture image must exceed the 5 MB limit (got {raw_len} bytes)"
+        );
+        let responses_body = json!({
+            "input": (0..5)
+                .map(|index| json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": format!("Screenshot {index}")},
+                        {"type": "input_image", "image_url": big}
+                    ]
+                }))
+                .collect::<Vec<_>>()
+        });
+        // Test the full >50 MiB history on Responses and verify Chat uses the
+        // same 5 MB byte-cap re-encoding path.
+        let before = serde_json::to_vec(&responses_body).unwrap().len();
+        assert!(
+            before > SERVING_CAP_BYTES,
+            "fixture body must exceed 50 MiB before fit (got {before} bytes)"
+        );
+        let fitted = fit(responses_body).await.unwrap();
+        let after = serde_json::to_vec(&fitted).unwrap().len();
+        assert!(
+            after < SERVING_CAP_BYTES,
+            "fitted body must stay under 50 MiB (got {after} bytes, was {before})"
+        );
+        let single_chat = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Screenshot"},
+                    {"type": "image_url", "image_url": {"url": big}}
+                ]
+            }]
+        });
+        let chat_before = serde_json::to_vec(&single_chat).unwrap().len();
+        let chat_fitted = fit(single_chat).await.unwrap();
+        let chat_after = serde_json::to_vec(&chat_fitted).unwrap().len();
+        assert!(
+            chat_after < chat_before / 2,
+            "chat image over 5 MB must be compressed (was {chat_before}, got {chat_after})"
+        );
+    }
+
+    #[tokio::test]
+    async fn transparent_oversized_png_keeps_png_alpha_and_unreadable_oversized_becomes_note() {
+        // An oversized transparent PNG must remain PNG with alpha preserved.
+        let mut rgba = image::RgbaImage::from_pixel(2001, 64, image::Rgba([10, 20, 30, 128]));
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
+        let mut png_bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let alpha_url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(png_bytes.into_inner())
+        );
+
+        // An unreadable image payload above the 5 MB cap must become a note.
+        let junk_url = format!(
+            "data:image/heic;base64,{}",
+            STANDARD.encode(vec![0x5a_u8; IMAGE_MAX_BYTES + 1])
+        );
+
+        let body = json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": alpha_url},
+                    {"type": "input_image", "image_url": junk_url}
+                ]
+            }]
+        });
+        let fitted = fit(body).await.unwrap();
+        let content = fitted["input"][0]["content"].as_array().unwrap();
+        let fitted_alpha = content[0]["image_url"].as_str().unwrap();
+        assert!(
+            fitted_alpha.starts_with("data:image/png;base64,"),
+            "transparent PNG must stay PNG: {fitted_alpha}"
+        );
+        assert_eq!(dimensions(fitted_alpha), (2000, 64));
+        assert_eq!(content[1]["type"], "input_text");
+        assert!(
+            content[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[An image was here"),
+            "oversized unreadable image must become a note: {}",
+            content[1]
+        );
     }
 }

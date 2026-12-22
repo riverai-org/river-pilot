@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { browser } from '@wdio/globals';
 
+/**
+ * Every item of a thread's transcript, oldest first, with each finished tool
+ * call's full output: the specs check that output, which the window's own
+ * (lean) pages leave out until a call is expanded.
+ */
 export async function readTranscript(invoke, threadId) {
   const pages = [];
   let before;
   do {
     const page = await invoke('transcript_page', {
       threadId,
+      lean: false,
       ...(before === undefined ? {} : { before }),
     });
     assert.equal(page.threadId, threadId);

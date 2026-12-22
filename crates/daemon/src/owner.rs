@@ -92,16 +92,7 @@ pub fn executable_of(pid: u32) -> Option<PathBuf> {
     #[cfg(not(target_os = "windows"))]
     {
         if cfg!(target_os = "macos") {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "run to completion: ps, which starts nothing, names a process's executable on macOS"
-            )]
-            let output = std::process::Command::new("/bin/ps")
-                .args(["-p", &pid.to_string(), "-o", "comm="])
-                .output()
-                .ok()?;
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            return (output.status.success() && path.starts_with('/')).then(|| PathBuf::from(path));
+            return river_pilot_installer::executable_by_ps(pid);
         }
         let path = fs_err::read_link(format!("/proc/{pid}/exe")).ok()?;
         let text = path.to_string_lossy();

@@ -28,13 +28,27 @@ struct ComposerDraftTests {
         return (store, socket)
     }
 
-    @Test func staleSessionCallbacksAfterSendCannotRestoreSentText() {
+    @Test func staleSessionCallbacksAfterSendCannotRestoreSentText() throws {
         var draft = ComposerDraft()
         let firstSession = draft.generation
 
         let acceptedInitial = draft.update("  check this mid-turn  ", from: firstSession)
         #expect(acceptedInitial)
         #expect(draft.text(for: firstSession) == "  check this mid-turn  ")
+
+        // Switching computers clears host-specific attachments and invalidates in-flight uploads
+        // while keeping the user's typed prompt and editing generation intact!
+        let session = ComposerSession()
+        session.draft.text = "Investigate Duo layout"
+        let textGenBefore = session.draft.generation
+        let completeUpload = try #require(session.beginUpload())
+        #expect(session.isUploading)
+        session.clearAttachmentsPreservingText()
+        #expect(!session.isUploading)
+        #expect(session.draft.text == "Investigate Duo layout")
+        #expect(session.draft.generation == textGenBefore)
+        completeUpload(Attachment(path: "/tmp/old-host.png", name: "old-host.png", mediaType: "image/png"))
+        #expect(session.draft.attachments.isEmpty)
 
         let prompt = draft.takeForSend()
         #expect(prompt == "check this mid-turn")

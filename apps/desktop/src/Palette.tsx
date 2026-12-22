@@ -719,6 +719,7 @@ export function Palette({
               {rows.map((row, index) => {
                 const { model, group, section, bare, source } = row;
                 const reason = unserved(model.id);
+                const isPromoted = promoted(row);
                 return (
                   <Fragment key={model.id}>
                     {group && section !== rows[index - 1]?.section && (
@@ -731,7 +732,7 @@ export function Palette({
                       aria-selected={index === cursor}
                       aria-disabled={reason ? true : undefined}
                       title={reason}
-                      className={`${index === cursor ? 'active' : ''} ${model.id === current ? 'current' : ''} ${reason ? 'unserved' : ''}`}
+                      className={`${index === cursor ? 'active' : ''} ${model.id === current ? 'current' : ''} ${reason ? 'unserved' : ''} ${isPromoted ? 'promoted' : ''}`}
                       id={`model-option-${index}`}
                       ref={index === cursor ? activeRow : undefined}
                       onClick={() => {
@@ -747,13 +748,13 @@ export function Palette({
                       {/* The thread's own model joins the note beside it with a dot; with no
                     note, a dot alone would read as one left out. */}
                       {model.id === current &&
-                        !promoted(row) &&
+                        !isPromoted &&
                         (reason || model.id === custom || source || query) && (
                           <span className="model-dot" aria-hidden="true">
                             ·
                           </span>
                         )}
-                      {promoted(row) && <span className="model-free">Free</span>}
+                      {isPromoted && <span className="model-free">Free</span>}
                       {reason ? (
                         <small className="model-unserved">{reason}</small>
                       ) : (

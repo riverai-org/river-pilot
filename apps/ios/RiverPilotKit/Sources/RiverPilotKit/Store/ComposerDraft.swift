@@ -190,6 +190,14 @@ public final class ComposerSession {
     }
 
     public func endUpload() { isUploading = false }
+
+    /// Clears host-specific attachments, resets upload state, and advances `attachmentGeneration`
+    /// to drop any in-flight upload completion while preserving `draft.text`.
+    public func clearAttachmentsPreservingText() {
+        draft.clearAttachments()
+        isUploading = false
+        uploadError = nil
+    }
 }
 
 /// The thread composer's draft text and the editing session generation that owns it.
@@ -266,6 +274,13 @@ public struct ComposerDraft: Equatable, Hashable, Sendable {
         attachments = []
         attachmentGeneration &+= 1
         generation &+= 1
+    }
+
+    /// Clears host-specific `attachments` and advances `attachmentGeneration`
+    /// without clearing `text` or advancing the text-view `generation`.
+    public mutating func clearAttachments() {
+        attachments = []
+        attachmentGeneration &+= 1
     }
 
     /// Clears the draft text only when its trimmed text still equals `submitted`,

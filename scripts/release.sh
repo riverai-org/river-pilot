@@ -437,7 +437,7 @@ retry_gh_api_binary() {
   done
 }
 
-# Reconciles a release asset after a retryable `gh release upload` failure:
+# Reconciles a release asset after a failed `gh release upload`:
 # cleans incomplete (`starter`) draft assets, and verifies + reuses a completed
 # `uploaded` asset if the upload actually committed before the error.
 # Returns:
@@ -493,7 +493,7 @@ reconcile_upload_after_retryable_error() {
   fi
 
   if [ "$matches" = true ]; then
-    echo "Upload of $name already committed on $release_tag (id=$asset_id) after retryable failure; verified and reusing" >&2
+    echo "Upload of $name already committed on $release_tag (id=$asset_id) after a failed upload; verified and reusing" >&2
     return 0
   fi
   if jq -e '.draft' "$out/release.json" > /dev/null; then
@@ -508,7 +508,7 @@ reconcile_upload_after_retryable_error() {
 
 retry_gh_upload() {
   local release_tag=$1 file=$2
-  local name attempt rc reconcile_rc status delay err_file="$out/gh-up.err.$$"
+  local name attempt rc reconcile_rc status delay already_exists err_file="$out/gh-up.err.$$"
   name=$(basename "$file")
   for attempt in 1 2 3; do
     if [ "$attempt" -gt 1 ]; then
@@ -532,11 +532,24 @@ retry_gh_upload() {
     if [ -s "$err_file" ]; then
       cat "$err_file" >&2
     fi
-    if ! gh_is_retryable_failure "$status" "$err_file" /dev/null || [ "$attempt" -eq 3 ]; then
+    # gh resends an upload that got a 5xx or lost its connection, so its resend
+    # can find the asset its own first request committed, whole or partial.
+    # Reconciling keeps it if it matches, replaces it on a draft, and never
+    # touches a published release.
+    already_exists=false
+    if [ "$status" = 422 ] && grep -qiE 'already[ _]exists' "$err_file"; then
+      already_exists=true
+    fi
+    if [ "$already_exists" = false ] \
+      && { ! gh_is_retryable_failure "$status" "$err_file" /dev/null || [ "$attempt" -eq 3 ]; }; then
       rm -f "$err_file"
       return "$rc"
     fi
     rm -f "$err_file"
+    if [ "$attempt" -eq 3 ]; then
+      reconcile_upload_after_retryable_error "$release_tag" "$file" && return 0
+      return 1
+    fi
     delay=$((attempt * GH_RETRY_BASE_SECS))
     echo "Retrying gh release upload ($release_tag/$name) after reconciling release state in ${delay}s (attempt $((attempt + 1))/3)" >&2
     sleep "$delay"

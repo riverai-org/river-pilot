@@ -60,7 +60,6 @@ export const DecisionDock = memo(function DecisionDock({
   fail(error: unknown): void;
 }) {
   const actions = useContext(Actions);
-  const references = useContext(ThreadRepositories);
   const direction = useContext(ChatTextDirection);
   const dir = chatDir(direction);
   const lone = decisions.length === 1 ? decisions[0].item.id : undefined;
@@ -86,20 +85,37 @@ export const DecisionDock = memo(function DecisionDock({
   if (!decisions.length && !folded) setFolded(true);
   const opened = decisions.find((each) => each.item.id === chosen)?.item.id;
   const list = useRef<HTMLUListElement>(null);
+  const [overflow, setOverflow] = useState({ moreBelow: false, answerBelow: false });
   useLayoutEffect(() => {
     const element = list.current;
-    if (!element) return;
+    if (!element) {
+      setOverflow((prev) =>
+        prev.moreBelow || prev.answerBelow ? { moreBelow: false, answerBelow: false } : prev,
+      );
+      return;
+    }
     const row = rowOf(element, opened);
+    const updateOverflow = () => {
+      const next = dockOverflow(element, opened);
+      setOverflow((prev) =>
+        prev.moreBelow === next.moreBelow && prev.answerBelow === next.answerBelow ? prev : next,
+      );
+    };
     const fit = () => {
       const next = element.children[ROWS_BEFORE_SCROLL];
       const rows = offsetTop(next) - offsetTop(element.children[0]);
       element.style.maxHeight = next ? `${Math.max(rows, row?.offsetHeight ?? 0)}px` : '';
+      updateOverflow();
     };
     fit();
+    element.addEventListener('scroll', updateOverflow, { passive: true });
     const observer = new ResizeObserver(fit);
     observer.observe(element);
     if (row) observer.observe(row);
-    return () => observer.disconnect();
+    return () => {
+      element.removeEventListener('scroll', updateOverflow);
+      observer.disconnect();
+    };
   }, [folded, opened, decisions.length]);
   useLayoutEffect(() => {
     const row = list.current && rowOf(list.current, revealed);
@@ -109,7 +125,13 @@ export const DecisionDock = memo(function DecisionDock({
   useLayoutEffect(() => {
     const element = list.current;
     const row = element && rowOf(element, opened);
-    if (row) element.scrollTop = offsetTop(row) - offsetTop(element.children[0]);
+    if (row) {
+      element.scrollTop = offsetTop(row) - offsetTop(element.children[0]);
+      const next = dockOverflow(element, opened);
+      setOverflow((prev) =>
+        prev.moreBelow === next.moreBelow && prev.answerBelow === next.answerBelow ? prev : next,
+      );
+    }
   }, [folded, opened]);
   if (!decisions.length) return null;
 
@@ -127,22 +149,41 @@ export const DecisionDock = memo(function DecisionDock({
   }
   return (
     <section className="decision-dock" aria-label="Open decisions">
-      <button
-        type="button"
-        className="dock-heading"
-        aria-expanded={!folded}
-        aria-controls={bodyId}
-        onClick={() => {
-          readerFolded(decisions, !folded);
-          setFolded(!folded);
-        }}
-      >
-        <span className="dock-count">{decisions.length}</span>
-        <span>{single ? 'decision' : 'decisions'}</span>
-        <Chevron up={folded} />
-      </button>
+      <div className="dock-header" data-has-hint={(!folded && overflow.moreBelow) || undefined}>
+        <button
+          type="button"
+          className="dock-heading"
+          aria-expanded={!folded}
+          aria-controls={bodyId}
+          onClick={() => {
+            readerFolded(decisions, !folded);
+            setFolded(!folded);
+          }}
+        >
+          <span className="dock-count">{decisions.length}</span>
+          <span>{single ? 'decision' : 'decisions'}</span>
+          <Chevron up={folded} />
+        </button>
+        {!folded && overflow.moreBelow && (
+          <button
+            type="button"
+            className="dock-scroll-hint"
+            onClick={() => {
+              if (list.current) scrollDockDown(list.current, opened);
+            }}
+          >
+            <ScrollDownArrow />
+            <span>{overflow.answerBelow ? 'Scroll down to answer' : 'More decisions below'}</span>
+          </button>
+        )}
+      </div>
       {!folded && (
-        <ul className="dock-body" id={bodyId} ref={list}>
+        <ul
+          className="dock-body"
+          id={bodyId}
+          ref={list}
+          data-more-below={overflow.moreBelow || undefined}
+        >
           {decisions.map((decision) => {
             const { item, need, warp } = decision;
             const id = item.id;
@@ -215,14 +256,12 @@ export const DecisionDock = memo(function DecisionDock({
                 {expanded && (
                   <div className="dock-detail">
                     {need?.context && (
-                      <div className="dock-context markdown" dir={dir} onCopy={copyRichSelection}>
-                        <Markdown
-                          text={need.context}
-                          cwd={cwd}
-                          {...references}
-                          openDocument={openDocument}
-                        />
-                      </div>
+                      <DockContext
+                        text={need.context}
+                        dir={dir}
+                        cwd={cwd}
+                        openDocument={openDocument}
+                      />
                     )}
                     <div className="dock-form" data-single={questions.length === 1 || undefined}>
                       <Recommendation value={need ? recommendedOptions(need) : undefined}>
@@ -246,6 +285,97 @@ export const DecisionDock = memo(function DecisionDock({
   );
 });
 
+function dockOverflow(element: HTMLUListElement, opened: string | undefined) {
+  const moreBelow = element.scrollHeight - element.clientHeight - element.scrollTop > 2;
+  let answerBelow = false;
+  if (moreBelow && opened) {
+    const form = rowOf(element, opened)?.querySelector<HTMLElement>('.dock-form');
+    if (form) {
+      const listRect = element.getBoundingClientRect();
+      const formRect = form.getBoundingClientRect();
+      answerBelow =
+        listRect.height > 0 && formRect.height > 0
+          ? formRect.bottom > listRect.bottom + 2
+          : element.children.length === 1;
+    }
+  }
+  return { moreBelow, answerBelow };
+}
+
+function scrollDockDown(element: HTMLUListElement, opened: string | undefined) {
+  const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight);
+  const { answerBelow } = dockOverflow(element, opened);
+  let target: number;
+  if (answerBelow && opened) {
+    const form = rowOf(element, opened)?.querySelector<HTMLElement>('.dock-form');
+    const listRect = element.getBoundingClientRect();
+    const formRect = form?.getBoundingClientRect();
+    if (formRect && listRect.height > 0 && formRect.height > 0) {
+      const formTop = element.scrollTop + (formRect.top - listRect.top);
+      const revealBottom = element.scrollTop + (formRect.bottom - listRect.bottom) + 24;
+      target =
+        formRect.height > listRect.height && formRect.top > listRect.top + 2
+          ? Math.min(maxScroll, Math.max(0, formTop))
+          : Math.min(maxScroll, Math.max(0, revealBottom));
+    } else {
+      target = maxScroll;
+    }
+  } else {
+    target = Math.min(maxScroll, element.scrollTop + Math.max(120, element.clientHeight - 40));
+  }
+  if (typeof element.scrollTo === 'function') element.scrollTo({ top: target, behavior: 'smooth' });
+  else element.scrollTop = target;
+}
+
+function DockContext({
+  text,
+  dir,
+  cwd,
+  openDocument,
+}: {
+  text: string;
+  dir: 'ltr' | 'rtl' | 'auto' | undefined;
+  cwd?: string;
+  openDocument?(path: string): void;
+}) {
+  const references = useContext(ThreadRepositories);
+  const box = useRef<HTMLDivElement>(null);
+  const [state, setState] = useState({ scrollable: false, more: false });
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element) return;
+    const update = () => {
+      const scrollable = element.scrollHeight - element.clientHeight > 2;
+      const more = element.scrollHeight - element.clientHeight - element.scrollTop > 2;
+      setState((prev) =>
+        prev.scrollable === scrollable && prev.more === more ? prev : { scrollable, more },
+      );
+    };
+    update();
+    element.addEventListener('scroll', update, { passive: true });
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => {
+      element.removeEventListener('scroll', update);
+      observer.disconnect();
+    };
+  }, [text]);
+  return (
+    <div
+      ref={box}
+      className="dock-context markdown"
+      dir={dir}
+      tabIndex={state.scrollable ? 0 : undefined}
+      role={state.scrollable ? 'region' : undefined}
+      aria-label={state.scrollable ? 'Decision context' : undefined}
+      data-more-below={state.more || undefined}
+      onCopy={copyRichSelection}
+    >
+      <Markdown text={text} cwd={cwd} {...references} openDocument={openDocument} />
+    </div>
+  );
+}
+
 function rowOf(list: Element, decision: string | undefined): HTMLElement | null {
   if (!decision) return null;
   for (const row of list.children)
@@ -265,6 +395,21 @@ function Chevron({ up }: { up: boolean }) {
         fill="none"
         stroke="currentColor"
         strokeWidth="1.4"
+      />
+    </svg>
+  );
+}
+
+function ScrollDownArrow() {
+  return (
+    <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+      <path
+        d="M6 2.2v7.3m-3-2.8L6 9.7l3-3"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
       />
     </svg>
   );

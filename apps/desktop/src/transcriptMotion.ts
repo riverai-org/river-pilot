@@ -307,11 +307,11 @@ export function transcriptMotion(
         update();
       else scrolled();
     },
-    reflow(holdPosition = false) {
+    reflow(holdPosition: boolean | 'preserve' = false) {
       cancel();
-      if (holdPosition) following = false;
-      preserveAnchor = holdPosition;
-      holding = holdPosition;
+      if (holdPosition === true) following = false;
+      preserveAnchor = holdPosition === 'preserve' ? holding : holdPosition;
+      if (holdPosition !== 'preserve') holding = holdPosition;
       reset = true;
       clearTimeout(reflowTimer);
       reflowTimer = window.setTimeout(update, 0);

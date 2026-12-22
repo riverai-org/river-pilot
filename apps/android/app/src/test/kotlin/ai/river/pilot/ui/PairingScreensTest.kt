@@ -819,7 +819,7 @@ class PairingScreensTest {
             settled { model.pairing == welcomed }
             dial.answer = CompletableDeferred()
 
-            compose.onNodeWithText("Add a computer").performClick()
+            compose.onNodeWithTag("add-computer").assertTextContains("Add computer").performClick()
             compose.onNodeWithTag("pairing-next").performClick()
 
             // A background Event.Updated (address change on the current pairing) does not wipe an
@@ -840,8 +840,10 @@ class PairingScreensTest {
             dial.digits.trySend("519201")
             settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "519201" }
             dial.answer.complete(Admission(quiet(), secondWelcomed))
-            settled { model.pairing == secondWelcomed }
+            settled { model.pairingFor(secondWelcomed.hostId) == secondWelcomed }
             compose.waitForIdle()
+            assertEquals(welcomed.hostId, model.orderingHost)
+            compose.runOnIdle { model.chooseOrderingHost(welcomed.hostId) }
             compose.onNodeWithTag("add-computer").assertExists().performClick()
             compose.onNodeWithTag("pairing-next").performClick()
             assertEquals(
@@ -867,7 +869,17 @@ class PairingScreensTest {
             dial.answer.complete(Admission(quiet(), secondWelcomed))
             settled { model.pairingCompletions == completionsBefore + 1 }
             compose.waitForIdle()
-            assertEquals(secondWelcomed, model.pairing)
+            assertEquals(secondWelcomed, model.pairingFor(secondWelcomed.hostId))
+            assertEquals(welcomed.hostId, model.orderingHost)
+            assertEquals(
+                welcomed.hostId,
+                resolveRootHostId(model.orderingHost, model.store.hosts.value, model.pairings),
+            )
+            assertEquals(
+                welcomed.hostId,
+                app.getSharedPreferences("river-pilot", android.content.Context.MODE_PRIVATE)
+                    .getString("sidebarOrderingHost", null),
+            )
             compose.onNodeWithTag("add-computer").assertExists().performClick()
             compose.onNodeWithTag("pairing-next").performClick()
             assertEquals(

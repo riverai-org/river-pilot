@@ -202,6 +202,12 @@ it('gives the title the only unsized column, and a table wide enough that it can
     const floor = parseFloat(getComputedStyle(container.querySelector('table')!).minWidth);
     const kept = width('indicator') + width('state') + width('used');
     expect(floor - kept).toBeGreaterThan(Math.max(...sized));
+    // Last used and Changes have room for their labels and counts without clipping by default.
+    expect(width('used')).toBeGreaterThanOrEqual(96);
+    expect(width('changes')).toBeGreaterThanOrEqual(108);
+    expect(getComputedStyle(container.querySelector('.overview-table')!).scrollbarGutter).toBe(
+      'stable',
+    );
   } finally {
     sheet.remove();
   }

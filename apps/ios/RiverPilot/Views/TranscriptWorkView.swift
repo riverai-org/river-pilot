@@ -1,71 +1,7 @@
 import RiverPilotKit
 import SwiftUI
 
-/// Every step of a run of work on a sheet of its own: where a run too long
-/// to read in place is read whole.
-struct TranscriptWorkView: View {
-    let model: AppModel
-    let key: ThreadKey
-    let workID: String
-    let itemIDs: [String]
-    @Environment(\.dismiss) private var dismiss
-    @State private var visibleItemID: String?
-
-    var body: some View {
-        let transcript = model.store.transcript(key)
-        let entry = transcript.entries.first { $0.id == transcript.scrollAnchor?.entryID } ?? transcript.entries.first { entry in
-            if entry.id == "work-\(workID)" { return true }
-            if case .work(_, let current, _) = entry, let first = itemIDs.first { return current.contains(first) }
-            return false
-        }
-        let ids: Set<String> = {
-            guard let entry else { return Set(itemIDs) }
-            switch entry {
-            case .work(_, let current, _): return Set(current)
-            case .item(let item): return [item.id]
-            }
-        }()
-        let items = transcript.items.filter { ids.contains($0.id) }
-        let host = model.store.host(key.host)
-        let titles = host?.snapshot?.titles ?? [:]
-        let cwd = host?.snapshot?.threads.first { $0.id == key.thread }?.cwd
-
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(items) { item in
-                    WorkItemRow(
-                        item: item, hostId: key.host, store: model.store,
-                        fromTitle: item.from.flatMap { titles[$0] },
-                        cwd: cwd,
-                        onOpenThread: {
-                            dismiss()
-                            model.open(host: key.host, thread: $0)
-                        })
-                        .id(item.id)
-                }
-            }
-            .scrollTargetLayout()
-            .padding(16)
-        }
-        .scrollPosition(id: $visibleItemID, anchor: .top)
-        .onAppear { visibleItemID = transcript.scrollAnchor?.itemID ?? items.first?.id }
-        .onChange(of: visibleItemID) { _, itemID in
-            if let itemID, let entry {
-                model.store.setTranscriptAnchor(key, entryID: entry.id, itemID: itemID)
-            }
-        }
-        .onChange(of: transcript.scrollAnchor) { _, anchor in
-            if let anchor { visibleItemID = anchor.itemID }
-        }
-        .environment(\.referenceContext, ReferenceContext(model: model, key: key, cwd: cwd, leave: { dismiss() }))
-        .background(Theme.Palette.card)
-        .navigationTitle(WorkSummary(items: items).title)
-        .navigationBarTitleDisplayMode(.inline)
-        .accessibilityIdentifier("work-details")
-    }
-}
-
-/// One item of a run of work, as the sheet lists it.
+/// One item of a run of work, as a standalone card (used in preview/render tests).
 struct WorkItemRow: View {
     let item: Item
     let hostId: String
@@ -105,6 +41,13 @@ struct WorkItemRow: View {
 /// Which runs of work, and which steps inside them, are open in each thread.
 /// Kept while the app runs: a thread left and opened again shows its work as
 /// it was left.
+struct ExpandedRevealRequest: Equatable {
+    let epoch: Int
+    let key: ThreadKey
+    let id: String
+    let globalFrame: CGRect
+}
+
 @MainActor
 @Observable
 final class WorkExpansion {
@@ -112,47 +55,97 @@ final class WorkExpansion {
 
     /// The runs opened, and the steps whose own state was changed from how they start.
     private var changed: [ThreadKey: Set<String>] = [:]
+    /// Incremented whenever the user toggles a work block or step so `ThreadView` keeps its header
+    /// stationary on screen instead of auto-scrolling to the bottom.
+    private(set) var userToggleEpoch = 0
+    private var awaitingRevealKey: ThreadKey?
+    private var awaitingRevealID: String?
+    private(set) var revealRequest: ExpandedRevealRequest?
 
     func isOpen(_ key: ThreadKey, _ id: String, default open: Bool = false) -> Bool {
         (changed[key]?.contains(id) ?? false) != open
     }
 
-    func toggle(_ key: ThreadKey, _ id: String) {
+    func isAwaitingReveal(_ key: ThreadKey, _ id: String) -> Bool {
+        awaitingRevealKey == key && awaitingRevealID == id
+    }
+
+    func toggle(_ key: ThreadKey, _ id: String, default startsOpen: Bool = false) {
         if changed[key]?.remove(id) == nil { changed[key, default: []].insert(id) }
+        userToggleEpoch += 1
+        if isOpen(key, id, default: startsOpen) {
+            awaitingRevealKey = key
+            awaitingRevealID = id
+        } else if awaitingRevealKey == key, awaitingRevealID == id {
+            awaitingRevealKey = nil
+            awaitingRevealID = nil
+        }
+    }
+
+    func reportExpandedFrame(key: ThreadKey, id: String, globalFrame: CGRect) {
+        guard awaitingRevealKey == key, awaitingRevealID == id,
+              globalFrame.height > 56
+        else { return }
+        awaitingRevealKey = nil
+        awaitingRevealID = nil
+        revealRequest = ExpandedRevealRequest(
+            epoch: userToggleEpoch, key: key, id: id, globalFrame: globalFrame)
     }
 }
 
 /// A run of work in the conversation: one line, which a tap opens in place
-/// into its steps and a second tap closes. Closed, it costs one line. Under
-/// it, a card for each plan or brief the run wrote.
+/// into its steps and a second tap closes. Closed, it costs one line and compares
+/// in O(1) via precomputed `summary` + `itemsRevision` without copying `[Item]` arrays.
 struct WorkEntryRow: View, Equatable {
     let model: AppModel
     let key: ThreadKey
     let id: String
-    let items: [Item]
+    let summary: WorkSummary
+    let artifacts: [WorkArtifact]
+    let itemsRevision: Int
+    let itemCount: Int
+    let loadItems: () -> [Item]
     let live: Bool
     /// The run's items are still summaries: there is nothing to open yet.
     let disabled: Bool
+    var isOpen = false
     let cwd: String?
-    /// Opens the sheet that lists every step.
-    let onShowAll: () -> Void
 
     nonisolated static func == (lhs: WorkEntryRow, rhs: WorkEntryRow) -> Bool {
-        lhs.key == rhs.key && lhs.id == rhs.id && lhs.live == rhs.live && lhs.disabled == rhs.disabled && lhs.cwd == rhs.cwd
-            && lhs.items == rhs.items
+        guard lhs.key == rhs.key, lhs.id == rhs.id, lhs.live == rhs.live,
+              lhs.disabled == rhs.disabled, lhs.isOpen == rhs.isOpen, lhs.cwd == rhs.cwd,
+              lhs.itemCount == rhs.itemCount
+        else { return false }
+        if lhs.itemsRevision == rhs.itemsRevision { return true }
+        // While collapsed, stdout/reasoning deltas do not change the single-line WorkLine
+        // unless the summary counts/verb/object or artifacts changed.
+        if !lhs.isOpen {
+            let a = lhs.summary
+            let b = rhs.summary
+            return lhs.artifacts == rhs.artifacts
+                && a.started == b.started
+                && a.filesRead == b.filesRead
+                && a.filesEdited == b.filesEdited
+                && a.commands == b.commands
+                && a.searches == b.searches
+                && a.otherTools == b.otherTools
+                && a.running == b.running
+                && a.current?.verb == b.current?.verb
+                && a.current?.object == b.current?.object
+        }
+        return false
     }
 
     var body: some View {
         let open = !disabled && WorkExpansion.shared.isOpen(key, "work-\(id)")
-        let summary = WorkSummary(items: items)
-        let artifacts = live ? [] : WorkArtifact.found(in: items)
+        let shape = Theme.shape(Theme.Radius.control)
         VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 0) {
                 Button {
                     Haptics.fold(collapsing: open)
                     toggle()
                 } label: {
-                    WorkLine(summary: summary, live: live)
+                    WorkLine(summary: summary, live: live, expanded: open, standalone: false)
                 }
                 .buttonStyle(.plain)
                 .disabled(disabled)
@@ -160,12 +153,31 @@ struct WorkEntryRow: View, Equatable {
                 .accessibilityValue(open ? "Expanded" : "Collapsed")
                 .accessibilityHint(open ? "Close the work" : "Show the work here")
                 if open {
-                    InlineWorkBlock(model: model, key: key, items: items, cwd: cwd, onShowAll: onShowAll)
+                    let resolvedItems = loadItems()
+                    Rectangle()
+                        .fill(Theme.Palette.border.opacity(0.45))
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 12)
+                    InlineWorkBlock(model: model, key: key, items: resolvedItems, cwd: cwd)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                        .padding(.bottom, 10)
                         .transition(.opacity)
                 }
             }
-            .overlay {
-                if open { StickyCollapse(events: items.count, action: toggle) }
+            .background(Theme.Palette.panel, in: shape)
+            .overlay(shape.stroke(Theme.Palette.border.opacity(0.65), lineWidth: 0.5))
+            .clipShape(shape)
+            .overlay(alignment: .top) {
+                if open { StickyCollapse(events: itemCount, action: toggle) }
+            }
+            .background {
+                if open, WorkExpansion.shared.isAwaitingReveal(key, "work-\(id)") {
+                    Color.clear
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+                            WorkExpansion.shared.reportExpandedFrame(key: key, id: "work-\(id)", globalFrame: rect)
+                        }
+                }
             }
             ForEach(artifacts) { artifact in
                 ArtifactCard(artifact: artifact, model: model, key: key)
@@ -174,54 +186,162 @@ struct WorkEntryRow: View, Equatable {
     }
 
     private func toggle() {
-        withAnimation(.snappy(duration: 0.2)) { WorkExpansion.shared.toggle(key, "work-\(id)") }
+        withAnimation(.snappy(duration: 0.24, extraBounce: 0)) { WorkExpansion.shared.toggle(key, "work-\(id)") }
     }
 }
 
-/// "Collapse work (N events)", held at the top of the screen while an open
-/// run taller than the screen is scrolled through. Only this view is drawn
-/// again as the run scrolls.
-private struct StickyCollapse: View {
+/// Zero-SwiftUI-state sticky `"Collapse work"` pill driven directly by UIKit `UIScrollView.contentOffset` KVO
+/// and `CGAffineTransform` (`0` `@MainActor` SwiftUI body re-evaluations or `UIGlassEffect` passes while scrolling).
+private struct StickyCollapse: UIViewRepresentable {
     let events: Int
     let action: () -> Void
-    /// Where the control sits within the run; nil while the run's own line shows, or the run fits the screen.
-    @State private var pin: CGFloat?
 
-    var body: some View {
-        // Read here, on the main actor: the geometry closure below is not on it.
-        let barBottom = Self.barBottom
-        Color.clear
-            .allowsHitTesting(false)
-            .onGeometryChange(for: CGFloat?.self) { proxy in
-                let frame = proxy.frame(in: .scrollView)
-                guard let viewport = proxy.bounds(of: .scrollView)?.height, frame.height > viewport, frame.minY < -36, frame.maxY > 140 else {
-                    return nil
-                }
-                // The scroll view may run under the title bar: the control stays below both.
-                let top = max(-frame.minY, barBottom - proxy.frame(in: .global).minY)
-                return min(top + 8, frame.height - 52).rounded()
-            } action: { pin = $0 }
-            .overlay(alignment: .top) {
-                if let pin {
-                    Button(action: action) {
-                        Label("Collapse work (\(events) \(events == 1 ? "event" : "events"))", systemImage: "chevron.up")
-                            .font(.footnote.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .frame(height: 36)
-                            .riverPilotGlass(Capsule(), interactive: true)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .offset(y: pin)
-                    .accessibilityIdentifier("collapse-work")
-                }
-            }
+    func makeUIView(context: Context) -> StickyPinHostView {
+        let view = StickyPinHostView()
+        view.configure(events: events, action: action)
+        return view
     }
 
-    /// The bottom of the title bar, in the window.
-    private static var barBottom: CGFloat {
-        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-        return ((windows.first(where: \.isKeyWindow) ?? windows.first)?.safeAreaInsets.top ?? 0) + 44
+    func updateUIView(_ uiView: StickyPinHostView, context: Context) {
+        uiView.configure(events: events, action: action)
+    }
+
+    final class StickyPinHostView: UIView {
+        private let button = UIButton(type: .system)
+        private var actionClosure: (() -> Void)?
+        private weak var scrollView: UIScrollView?
+        private var offsetObs: NSKeyValueObservation?
+        private var currentEvents = -1
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            button.isHidden = true
+            button.accessibilityIdentifier = "collapse-work"
+            button.layer.cornerCurve = .continuous
+            button.layer.cornerRadius = 18
+            button.layer.borderWidth = 0.5
+            button.addTarget(self, action: #selector(handleTap), for: .touchUpInside)
+            addSubview(button)
+            registerForTraitChanges([UITraitUserInterfaceStyle.self, PaletteTrait.self, PureBlackTrait.self]) { (self: Self, _) in
+                self.updateAppearance()
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        @objc private func handleTap() {
+            actionClosure?()
+        }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            guard !button.isHidden else { return false }
+            let converted = convert(point, to: button)
+            return button.bounds.contains(converted)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attachScrollViewIfNeeded()
+            updateAppearance()
+            reposition()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            attachScrollViewIfNeeded()
+            let fit = button.sizeThatFits(CGSize(width: max(120, bounds.width - 24), height: 36))
+            let btnWidth = min(max(120, bounds.width - 24), fit.width + 28)
+            button.bounds = CGRect(x: 0, y: 0, width: btnWidth, height: 36)
+            button.center = CGPoint(x: bounds.midX, y: 18)
+            reposition()
+        }
+
+        func configure(events: Int, action: @escaping () -> Void) {
+            actionClosure = action
+            if events != currentEvents {
+                currentEvents = events
+                let title = "Collapse work (\(events) \(events == 1 ? "event" : "events"))"
+                var config = UIButton.Configuration.plain()
+                config.title = title
+                config.image = UIImage(
+                    systemName: "chevron.up",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+                config.imagePadding = 6
+                config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                    var out = incoming
+                    out.font = UIFont.preferredFont(forTextStyle: .footnote).withWeight(.semibold)
+                    return out
+                }
+                button.configuration = config
+                updateAppearance()
+                setNeedsLayout()
+            }
+            attachScrollViewIfNeeded()
+        }
+
+        private func updateAppearance() {
+            let panel = UIColor(Theme.Palette.panel).resolvedColor(with: traitCollection)
+            let border = UIColor(Theme.Palette.border).resolvedColor(with: traitCollection)
+            let label = UIColor.label.resolvedColor(with: traitCollection)
+            button.backgroundColor = panel
+            button.layer.borderColor = border.cgColor
+            button.tintColor = label
+        }
+
+        private func attachScrollViewIfNeeded() {
+            var cur: UIView? = superview
+            while let v = cur {
+                if let sv = v as? UIScrollView, sv.alwaysBounceVertical || sv.contentSize.height > sv.bounds.height {
+                    if scrollView !== sv {
+                        scrollView = sv
+                        offsetObs = sv.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                            MainActor.assumeIsolated {
+                                self?.reposition()
+                            }
+                        }
+                    }
+                    return
+                }
+                cur = v.superview
+            }
+        }
+
+        private func reposition() {
+            guard let sv = scrollView, let win = window, bounds.height > 1 else {
+                if !button.isHidden { button.isHidden = true }
+                return
+            }
+            let viewport = sv.bounds.height
+            guard bounds.height > viewport else {
+                if !button.isHidden { button.isHidden = true }
+                return
+            }
+            // Compute both the scroll view's unobstructed visible top and this block's frame
+            // in the same `window` coordinate space (`0` contentOffset double-subtraction).
+            let svFrameInWin = sv.superview?.convert(sv.frame, to: win) ?? sv.convert(sv.bounds, to: win)
+            let visibleTopInWin = max(svFrameInWin.minY + sv.adjustedContentInset.top, win.safeAreaInsets.top + 44)
+            let rectInWin = convert(bounds, to: win)
+            let scrolledAboveTop = visibleTopInWin - rectInWin.minY
+            let remainingBelowTop = rectInWin.maxY - visibleTopInWin
+            guard scrolledAboveTop > 36, remainingBelowTop > 140 else {
+                if !button.isHidden { button.isHidden = true }
+                return
+            }
+            let pin = min(scrolledAboveTop + 8, bounds.height - 52).rounded()
+            if button.isHidden { button.isHidden = false }
+            button.transform = CGAffineTransform(translationX: 0, y: pin)
+        }
+    }
+}
+
+private extension UIFont {
+    func withWeight(_ weight: UIFont.Weight) -> UIFont {
+        let desc = fontDescriptor.addingAttributes([
+            .traits: [UIFontDescriptor.TraitKey.weight: weight]
+        ])
+        return UIFont(descriptor: desc, size: pointSize)
     }
 }
 
@@ -232,22 +352,27 @@ private struct InlineWorkBlock: View {
     let key: ThreadKey
     let items: [Item]
     let cwd: String?
-    let onShowAll: () -> Void
 
-    /// The most steps drawn in place.
+    /// The most steps drawn in place until expanded inline.
     static let limit = 30
+    @State private var showAllInline = false
 
     var body: some View {
         let steps = WorkStep.steps(items)
-        let shown = steps.suffix(Self.limit)
-        let titles = model.store.host(key.host)?.snapshot?.titles ?? [:]
+        let shown = showAllInline ? steps[...] : steps.suffix(Self.limit)
+        let snapshot = model.store.host(key.host)?.snapshot
         VStack(alignment: .leading, spacing: 10) {
             if steps.count > shown.count {
-                Button(action: onShowAll) {
-                    Label("Show all \(steps.count) steps", systemImage: "rectangle.expand.vertical")
+                Button {
+                    Haptics.fold(collapsing: false)
+                    withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                        showAllInline = true
+                    }
+                } label: {
+                    Label("Show all \(steps.count) steps", systemImage: "chevron.up")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(Theme.Palette.muted)
-                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -255,7 +380,8 @@ private struct InlineWorkBlock: View {
             }
             ForEach(shown) { step in
                 switch step {
-                case .reasoning(let item): ReasoningStep(item: item, thread: key)
+                case .reasoning(let item):
+                    ReasoningStep(item: item, thread: key, startsOpen: steps.count == 1)
                 case .exploration(let id, let items): ExplorationStep(id: id, items: items, thread: key)
                 case .edit(let item): DiffStep(item: item, thread: key)
                 case .shell(let item): ShellCard(item: item, cwd: cwd, store: model.store, hostId: key.host, thread: key)
@@ -266,29 +392,17 @@ private struct InlineWorkBlock: View {
                         Text("Tool call").font(.subheadline).foregroundStyle(Theme.Palette.muted)
                     }
                 case .message(let item):
+                    let fromTitle = item.from.flatMap { snapshot?.title(for: $0) }
                     if item.from != nil, item.kind != .assistant {
-                        PeerMessageCard(item: item, fromTitle: item.from.flatMap { titles[$0] }) { model.open(host: key.host, thread: $0) }
+                        PeerMessageCard(item: item, fromTitle: fromTitle) { model.open(host: key.host, thread: $0) }
                     } else {
                         MessageView(
-                            item: item, hostId: key.host, store: model.store, fromTitle: item.from.flatMap { titles[$0] },
+                            item: item, hostId: key.host, store: model.store, fromTitle: fromTitle,
                             onOpenThread: { model.open(host: key.host, thread: $0) })
                     }
                 }
             }
-            if steps.count <= shown.count {
-                Button(action: onShowAll) {
-                    Text("Open on its own page")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(Theme.Palette.muted)
-                        .frame(minHeight: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("work-show-all")
-            }
         }
-        .padding(.leading, 10)
-        .overlay(alignment: .leading) { Rectangle().fill(Theme.Palette.border).frame(width: 1.5) }
         // A container of its own, so its name does not replace its buttons' names.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("work-steps")
@@ -343,33 +457,79 @@ private struct StepState: DynamicProperty {
     }
 
     func toggle() {
-        if let thread { WorkExpansion.shared.toggle(thread, id) } else { flipped.toggle() }
+        let wasOpen = open
+        Haptics.fold(collapsing: wasOpen)
+        withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+            if let thread {
+                WorkExpansion.shared.toggle(thread, id, default: starts)
+            } else {
+                flipped.toggle()
+            }
+        }
     }
 }
 
-/// What the agent thought, folded to a line.
+/// Standalone work-block wrapper for any `.reasoning` item reached outside a `.work` run,
+/// ensuring thinking never renders bare in the chat canvas.
+struct StandaloneReasoningBlock: View {
+    let item: Item
+
+    var body: some View {
+        let shape = Theme.shape(Theme.Radius.control)
+        ReasoningStep(item: item, thread: nil, startsOpen: false)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Theme.Palette.panel, in: shape)
+            .overlay(shape.stroke(Theme.Palette.border.opacity(0.65), lineWidth: 0.5))
+            .clipShape(shape)
+    }
+}
+
+/// What the agent thought, folded to a line and opening into a recessed work card.
 private struct ReasoningStep: View {
     let item: Item
     private var state: StepState
+    @State private var showFull = false
 
-    init(item: Item, thread: ThreadKey?) {
+    init(item: Item, thread: ThreadKey?, startsOpen: Bool = false) {
         self.item = item
-        state = StepState(thread: thread, id: item.id, starts: false)
+        state = StepState(thread: thread, id: item.id, starts: startsOpen)
     }
 
     var body: some View {
         let running = item.state == .running
-        VStack(alignment: .leading, spacing: 8) {
+        let cut = ToolSummary.cut(item.text)
+        VStack(alignment: .leading, spacing: 6) {
             StepHeader(symbol: "brain", open: state.open, identifier: "reasoning-\(item.id)", action: state.toggle) {
                 Text("\(Text(running ? "Thinking" : "Thought"))\(Text(Self.gist(item.text).map { "  \($0)" } ?? "").foregroundStyle(Theme.Palette.muted))")
             }
-            if state.open {
-                MarkdownView(text: ToolSummary.cut(item.text).map { $0 + "\n\n…" } ?? item.text)
-                    .font(.footnote)
-                    .foregroundStyle(Theme.Palette.muted)
-                    .padding(.leading, 30)
+            if state.open, !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let shown = (showFull || cut == nil) ? item.text : (cut! + "\n\n…")
+                VStack(alignment: .leading, spacing: 8) {
+                    MarkdownView(text: shown)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.Palette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if cut != nil {
+                        Button(showFull ? "Show less" : "Show all") {
+                            Haptics.fold(collapsing: showFull)
+                            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                                showFull.toggle()
+                            }
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.Palette.subtle)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("reasoning-show-all-\(item.id)")
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .insetOutputCard()
+                .transition(.opacity)
             }
         }
+        .clipped()
     }
 
     /// The thought's first words, without Markdown's marks.
@@ -405,8 +565,10 @@ private struct ExplorationStep: View {
                     }
                 }
                 .padding(.leading, 20)
+                .transition(.opacity)
             }
         }
+        .clipped()
     }
 }
 
@@ -418,30 +580,22 @@ private struct DiffStep: View {
     let item: Item
     let thread: ThreadKey?
 
-    private struct Made: Sendable {
-        let diff: FileDiff
-        let lines: [CodeLine]
-    }
-
     /// The most lines of one diff drawn in place.
     private static let limit = 40
-    @State private var made: [Made]?
+    @State private var made: [PrebuiltDiff]?
 
     var body: some View {
+        let resolved = CodeHighlight.cachedPrebuiltDiffs(item, limit: Self.limit) ?? made
         VStack(alignment: .leading, spacing: 8) {
-            if let made, !made.isEmpty {
-                ForEach(made, id: \.diff.id) { DiffCard(diff: $0.diff, lines: $0.lines, thread: thread) }
+            if let resolved, !resolved.isEmpty {
+                ForEach(resolved, id: \.diff.id) { DiffCard(diff: $0.diff, lines: $0.lines, thread: thread) }
             } else if let tool = item.tool {
                 ToolRow(summary: ToolSummary(tool, state: item.state))
             }
         }
         .task(id: item) {
-            let diffs = await CodeHighlight.diffs(item)
-            let palette = SyntaxPalette.current
-            let limit = Self.limit
-            made = await Task.detached(priority: .userInitiated) {
-                diffs.map { Made(diff: $0, lines: CodeLine.diff($0, palette: palette, limit: limit)) }
-            }.value
+            guard CodeHighlight.cachedPrebuiltDiffs(item, limit: Self.limit) == nil else { return }
+            made = await CodeHighlight.prebuiltDiffs(item, limit: Self.limit)
         }
     }
 }
@@ -510,7 +664,7 @@ private struct DiffCard: View {
                 }
             }
         }
-        .outputCard()
+        .insetOutputCard()
         .fullScreenCover(isPresented: $whole) {
             CodeScreen(
                 title: diff.name, subtitle: "\(diff.path)  \(diff.counts)", content: .diff(diff),
@@ -582,7 +736,7 @@ struct ShellCard: View {
                     details(run)
                 }
             }
-            .outputCard()
+            .insetOutputCard()
             .fullScreenCover(isPresented: $whole) {
                 CodeScreen(
                     title: run.title, subtitle: run.command, content: .code(item.tool.map(ShellRun.output) ?? "", language: nil, first: 1, marked: nil))
@@ -599,7 +753,6 @@ struct ShellCard: View {
             Text("\(Text("$ ").foregroundStyle(Theme.Palette.subtle))\(run.command)")
                 .font(Theme.Typeface.codeSmall)
                 .lineLimit(8)
-                .textSelection(.enabled)
             if let cwd = run.cwd {
                 Label(cwd, systemImage: "folder")
                     .font(Theme.Typeface.codeTiny)
@@ -612,7 +765,6 @@ struct ShellCard: View {
                 Text(run.tail)
                     .font(Theme.Typeface.codeTiny)
                     .foregroundStyle(run.failed ? Theme.Palette.error : Theme.Palette.muted)
-                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
                     .background(Theme.Palette.surface, in: Theme.shape(8))
@@ -659,15 +811,19 @@ struct ShellCard: View {
 
 // MARK: - Tools
 
-/// A tool call as one line, what it did; a tap shows its arguments and output.
+/// A tool call as one line, what it did; a tap smoothly opens its structured fields and result
+/// inside one quiet, connected property sheet rather than separate bright boxes.
 struct ToolRow: View {
     let summary: ToolSummary
     @State var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             Button {
-                expanded.toggle()
+                Haptics.fold(collapsing: expanded)
+                withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                    expanded.toggle()
+                }
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: Self.symbol(ToolKind(summary.tool.name)))
@@ -691,14 +847,11 @@ struct ToolRow: View {
             .accessibilityLabel(summary.title)
             .accessibilityIdentifier("tool-row")
             if expanded {
-                ForEach(summary.fields, id: \.name) { field in
-                    ToolText(label: field.name, text: field.value)
-                }
-                if let output = summary.output {
-                    ToolText(label: "output", text: output)
-                }
+                StructuredToolCard(summary: summary)
+                    .transition(.opacity)
             }
         }
+        .clipped()
     }
 
     static func symbol(_ kind: ToolKind) -> String {
@@ -716,31 +869,381 @@ struct ToolRow: View {
     }
 }
 
-private struct ToolText: View {
-    let label: String
-    let text: String
-    @State private var whole = false
+/// Connected, muted inspector for structured/object-based tool calls (`warp`, `ask_question`,
+/// `create_plan`, `record_milestone`, `commit`, MCP calls, etc.):
+/// renders scalar properties as aligned key–value rows joined by subtle hairlines, prose fields
+/// as clean connected sections, and JSON results as parsed properties rather than separate bright boxes.
+struct StructuredToolCard: View {
+    let summary: ToolSummary
+    @State private var fullScreenSheet: SheetPayload?
+
+    private struct SheetPayload: Identifiable {
+        let id = UUID()
+        let title: String
+        let text: String
+        let language: String?
+    }
+
+    struct RowEntry: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let value: String
+        let monospaced: Bool
+        let truncateMiddle: Bool
+    }
+
+    struct BlockEntry: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let value: String
+        let rawText: String
+        let monospaced: Bool
+    }
 
     var body: some View {
-        let cut = ToolSummary.cut(text)
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            Text(cut ?? text)
-                .font(Theme.Typeface.codeSmall)
-                .textSelection(.enabled)
-            if cut != nil {
-                Button("Show all") { whole = true }
-                    .font(.caption)
-                    .accessibilityIdentifier("tool-show-all")
+        let parsed = Self.inspect(summary.tool)
+        if !parsed.argRows.isEmpty || !parsed.argBlocks.isEmpty || !parsed.resultRows.isEmpty || parsed.resultBlock != nil {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(parsed.argRows.enumerated()), id: \.element.id) { idx, row in
+                    if idx > 0 { hairline }
+                    kvRow(row)
+                }
+                ForEach(Array(parsed.argBlocks.enumerated()), id: \.element.id) { idx, block in
+                    if !parsed.argRows.isEmpty || idx > 0 { hairline }
+                    proseSection(block, isOutput: false)
+                }
+                if !parsed.resultRows.isEmpty || parsed.resultBlock != nil {
+                    if !parsed.argRows.isEmpty || !parsed.argBlocks.isEmpty { hairline }
+                    if !parsed.resultRows.isEmpty {
+                        HStack {
+                            Text("Result")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.Palette.subtle)
+                            Spacer(minLength: 8)
+                            if let raw = summary.output?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                                Button("Raw") {
+                                    fullScreenSheet = SheetPayload(title: "Result", text: raw, language: "json")
+                                }
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Theme.Palette.subtle)
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("tool-result-raw")
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.top, 7)
+                        .padding(.bottom, 3)
+                        ForEach(Array(parsed.resultRows.enumerated()), id: \.element.id) { idx, row in
+                            if idx > 0 { hairline.padding(.leading, 11) }
+                            kvRow(row)
+                        }
+                    }
+                    if let resBlock = parsed.resultBlock {
+                        if !parsed.resultRows.isEmpty { hairline }
+                        proseSection(resBlock, isOutput: true)
+                    }
+                }
+            }
+            .insetOutputCard()
+            .fullScreenCover(item: $fullScreenSheet) { payload in
+                CodeScreen(title: payload.title, content: .code(payload.text, language: payload.language, first: 1, marked: nil))
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(Theme.Palette.surface)
-        .clipShape(Theme.shape(Theme.Radius.block))
-        .fullScreenCover(isPresented: $whole) {
-            CodeScreen(title: label, content: .code(text, language: text.first == "{" || text.first == "[" ? "json" : nil, first: 1, marked: nil))
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(Theme.Palette.border.opacity(0.38))
+            .frame(height: 0.5)
+    }
+
+    private func kvRow(_ row: RowEntry) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(row.label)
+                .font(.caption)
+                .foregroundStyle(Theme.Palette.subtle)
+                .frame(width: 86, alignment: .leading)
+                .lineLimit(1)
+            Text(row.value)
+                .font(row.monospaced ? Theme.Typeface.codeTiny : .caption)
+                .foregroundStyle(Theme.Palette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6.5)
+    }
+
+    static func needsShowAll(value: String, rawText: String, isOutput: Bool) -> Bool {
+        if ToolSummary.cut(value) != nil { return true }
+        if rawText.count > value.count + 40 { return true }
+        let limit = isOutput ? 12 : 8
+        var newlines = 0
+        for ch in value where ch == "\n" {
+            newlines += 1
+            if newlines >= limit { return true }
+        }
+        return false
+    }
+
+    private func proseSection(_ block: BlockEntry, isOutput: Bool) -> some View {
+        let cut = ToolSummary.cut(block.value)
+        let shownText = cut ?? block.value
+        let lineLimit = isOutput ? 12 : 8
+        let showsFullButton = Self.needsShowAll(value: block.value, rawText: block.rawText, isOutput: isOutput)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(block.label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.Palette.subtle)
+                Spacer(minLength: 8)
+                if showsFullButton {
+                    Button("Show all") {
+                        let lang = (block.rawText.first == "{" || block.rawText.first == "[") ? "json" : nil
+                        fullScreenSheet = SheetPayload(title: block.label, text: block.rawText, language: lang)
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Theme.Palette.muted)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(isOutput ? "tool-show-all" : "tool-field-\(block.id)")
+                }
+            }
+            Text(shownText)
+                .font(block.monospaced ? Theme.Typeface.codeTiny : .footnote)
+                .foregroundStyle(Theme.Palette.muted)
+                .lineLimit(showsFullButton ? lineLimit : nil)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+    }
+
+    struct InspectedTool: Equatable {
+        var argRows: [RowEntry] = []
+        var argBlocks: [BlockEntry] = []
+        var resultRows: [RowEntry] = []
+        var resultBlock: BlockEntry?
+    }
+
+    private static let priorityOrder: [String: Int] = [
+        "op": 0, "action": 1, "kind": 2, "title": 3, "name": 4, "relationship": 5,
+        "role": 6, "model": 7, "effort": 8, "host": 9, "warp": 10, "thread": 11,
+        "id": 12, "cwd": 13, "path": 14, "query": 15, "url": 16, "offset": 17, "limit": 18,
+    ]
+
+    private static let proseKeys: Set<String> = [
+        "prompt", "text", "message", "overview", "plan", "instructions", "context", "summary", "reminder",
+    ]
+
+    private static func humanLabel(_ raw: String) -> String {
+        switch raw {
+        case "op": return "Action"
+        case "cwd": return "Folder"
+        case "url": return "URL"
+        case "id": return "ID"
+        case "threadId": return "Thread"
+        case "requestId": return "Request"
+        case "contextWindow", "context_window": return "Context"
+        case "timeoutMinutes", "timeout_minutes": return "Timeout"
+        case "maxResults", "max_results": return "Max results"
+        case "replace_all": return "Replace all"
+        default:
+            var words = ""
+            for ch in raw {
+                if ch == "_" || ch == "-" {
+                    words.append(" ")
+                } else if ch.isUppercase, !words.isEmpty, words.last != " " {
+                    words.append(" ")
+                    words.append(contentsOf: ch.lowercased())
+                } else {
+                    words.append(ch)
+                }
+            }
+            guard let first = words.first else { return raw }
+            return String(first).uppercased() + words.dropFirst()
+        }
+    }
+
+    private static func isCodeLike(key: String, value: String) -> (mono: Bool, middle: Bool) {
+        if key == "cwd" || key == "path" || key == "file" || value.hasPrefix("/") {
+            return (true, true)
+        }
+        if key == "id" || key == "thread" || key == "host" || key == "warp" || key == "delivery" || key == "oid"
+            || (value.count == 36 && value.filter({ $0 == "-" }).count == 4)
+        {
+            return (true, true)
+        }
+        return (false, false)
+    }
+
+    private static func isEmptyJSON(_ value: JSONValue?) -> Bool {
+        switch value {
+        case nil, .null?: return true
+        case .string(let s)?: return s.isEmpty
+        case .array(let a)?: return a.isEmpty
+        case .object(let o)?: return o.isEmpty
+        default: return false
+        }
+    }
+
+    private static func formatNestedArray(_ items: [JSONValue]) -> String? {
+        var lines: [String] = []
+        for item in items {
+            switch item {
+            case .string(let s) where !s.isEmpty:
+                lines.append("• \(s)")
+            case .object(let obj):
+                let nonEmptyKeys = Set(obj.keys.filter { !isEmptyJSON(obj[$0]) })
+                if let q = obj["question"]?.stringValue, !q.isEmpty,
+                   nonEmptyKeys.isSubset(of: ["question", "options", "multiple", "id"])
+                {
+                    let rawOpts = obj["options"]?.arrayValue ?? []
+                    let opts = rawOpts.compactMap(\.stringValue)
+                    guard opts.count == rawOpts.count else { return nil }
+                    lines.append(opts.isEmpty ? q : "\(q)\n  Options: \(opts.joined(separator: " · "))")
+                } else if let content = obj["content"]?.stringValue, !content.isEmpty,
+                          nonEmptyKeys.isSubset(of: ["content", "status", "id"])
+                {
+                    let status = obj["status"]?.stringValue ?? ""
+                    lines.append(status.isEmpty ? "• \(content)" : "• [\(status)] \(content)")
+                } else {
+                    var parts: [String] = []
+                    for k in obj.keys.sorted() {
+                        guard !isEmptyJSON(obj[k]) else { continue }
+                        // Never silently discard a nested non-scalar field (e.g. `"error": {"code": 1}`):
+                        // return `nil` so `inspect` falls back to complete pretty-printed JSON!
+                        guard let v = scalarText(obj[k]) else { return nil }
+                        parts.append("\(humanLabel(k)): \(v)")
+                    }
+                    if !parts.isEmpty { lines.append("• " + parts.joined(separator: ", ")) }
+                }
+            default:
+                return nil
+            }
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private static func scalarText(_ value: JSONValue?) -> String? {
+        switch value {
+        case nil, .null?: return nil
+        case .string(let s)?: return s.isEmpty ? nil : s
+        case .bool(let b)?: return b ? "yes" : "no"
+        case .number(let n)?:
+            return Int(exactly: n).map(String.init) ?? String(n)
+        case .array(let arr)?:
+            if arr.isEmpty { return nil }
+            let strs = arr.compactMap { scalarText($0) }
+            if strs.count == arr.count, strs.joined(separator: ", ").count <= 80 {
+                return strs.joined(separator: ", ")
+            }
+            return nil
+        case .object?:
+            return nil
+        }
+    }
+
+    static func inspect(_ tool: ToolCall) -> InspectedTool {
+        var out = InspectedTool()
+        let args = ToolSummary.arguments(tool.arguments)
+        let sortedKeys = args.keys.sorted { a, b in
+            let pa = proseKeys.contains(a) ? 1000 : (priorityOrder[a] ?? 100)
+            let pb = proseKeys.contains(b) ? 1000 : (priorityOrder[b] ?? 100)
+            if pa != pb { return pa < pb }
+            return a < b
+        }
+
+        for key in sortedKeys {
+            guard let val = args[key] else { continue }
+            let label = humanLabel(key)
+            if let scalar = scalarText(val) {
+                if !proseKeys.contains(key), !scalar.contains("\n"), scalar.count <= 96 {
+                    let style = isCodeLike(key: key, value: scalar)
+                    out.argRows.append(RowEntry(
+                        id: "arg-\(key)", label: label, value: scalar,
+                        monospaced: style.mono, truncateMiddle: style.middle))
+                } else {
+                    out.argBlocks.append(BlockEntry(
+                        id: "arg-\(key)", label: label, value: scalar, rawText: scalar, monospaced: false))
+                }
+            } else if case .array(let arr) = val, !arr.isEmpty {
+                let raw = prettyJSON(val)
+                if let readable = formatNestedArray(arr) {
+                    out.argBlocks.append(BlockEntry(
+                        id: "arg-\(key)", label: label, value: readable, rawText: raw, monospaced: false))
+                } else {
+                    out.argBlocks.append(BlockEntry(
+                        id: "arg-\(key)", label: label, value: raw, rawText: raw, monospaced: true))
+                }
+            } else if case .object(let obj) = val, !obj.isEmpty {
+                let pairs = obj.keys.sorted().compactMap { subKey -> String? in
+                    guard let sv = scalarText(obj[subKey]) else { return nil }
+                    return "\(humanLabel(subKey)): \(sv)"
+                }
+                let raw = prettyJSON(val)
+                if !pairs.isEmpty, pairs.count == obj.count, pairs.joined(separator: " · ").count <= 96 {
+                    out.argRows.append(RowEntry(
+                        id: "arg-\(key)", label: label, value: pairs.joined(separator: " · "),
+                        monospaced: false, truncateMiddle: false))
+                } else {
+                    out.argBlocks.append(BlockEntry(
+                        id: "arg-\(key)", label: label, value: raw, rawText: raw, monospaced: true))
+                }
+            }
+        }
+
+        // Parse output cleanly: if it is a compact JSON object (e.g. warp spawn/send/finish, commit, milestone),
+        // extract non-null scalar rows rather than dumping raw curly-brace JSON with `null` fields.
+        if let rawOutput = tool.output?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOutput.isEmpty {
+            if rawOutput.first == "{",
+               let data = rawOutput.data(using: .utf8),
+               let parsed = try? JSONCoding.decoder.decode(JSONValue.self, from: data),
+               case .object(let obj) = parsed
+            {
+                let keys = obj.keys.sorted { a, b in
+                    let pa = priorityOrder[a] ?? 100
+                    let pb = priorityOrder[b] ?? 100
+                    return pa != pb ? pa < pb : a < b
+                }
+                var rows: [RowEntry] = []
+                var hadComplex = false
+                for k in keys {
+                    guard let v = obj[k] else { continue }
+                    switch v {
+                    case .null, .string(""), .array([]), .object([:]):
+                        continue
+                    default:
+                        if let s = scalarText(v), !s.contains("\n"), s.count <= 110 {
+                            let style = isCodeLike(key: k, value: s)
+                            rows.append(RowEntry(
+                                id: "res-\(k)", label: humanLabel(k), value: s,
+                                monospaced: style.mono, truncateMiddle: style.middle))
+                        } else if case .array(let arr) = v, let readable = formatNestedArray(arr), arr.count <= 4 {
+                            rows.append(RowEntry(
+                                id: "res-\(k)", label: humanLabel(k), value: readable,
+                                monospaced: false, truncateMiddle: false))
+                        } else {
+                            hadComplex = true
+                        }
+                    }
+                }
+                if !rows.isEmpty, rows.count <= 10, !hadComplex {
+                    out.resultRows = rows
+                } else {
+                    let pretty = prettyJSON(parsed)
+                    out.resultBlock = BlockEntry(id: "output", label: "Result", value: pretty, rawText: pretty, monospaced: true)
+                }
+            } else {
+                out.resultBlock = BlockEntry(id: "output", label: "Output", value: rawOutput, rawText: rawOutput, monospaced: true)
+            }
+        }
+        return out
+    }
+
+    private static func prettyJSON(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 }
 
@@ -749,14 +1252,28 @@ private struct ToolText: View {
 /// A message another thread sent this one: who it is from as a badge, the
 /// message folded to its first lines until it is opened, and the way to
 /// that thread.
-struct PeerMessageCard: View {
+struct PeerMessageCard: View, Equatable {
     let item: Item
     let fromTitle: String?
     let onOpenThread: (String) -> Void
+    private let collapsedPreview: String
     @State private var flipped = false
 
     /// A message this short is shown whole from the start.
     private static let short = 280
+
+    init(item: Item, fromTitle: String?, onOpenThread: @escaping (String) -> Void) {
+        self.item = item
+        self.fromTitle = fromTitle
+        self.onOpenThread = onOpenThread
+        self.collapsedPreview = item.text.count <= Self.short
+            ? ""
+            : item.text.prefix(240).split(whereSeparator: \.isNewline).joined(separator: " ")
+    }
+
+    nonisolated static func == (lhs: PeerMessageCard, rhs: PeerMessageCard) -> Bool {
+        lhs.item == rhs.item && lhs.fromTitle == rhs.fromTitle
+    }
 
     var body: some View {
         let open = (item.text.count <= Self.short) != flipped
@@ -788,7 +1305,7 @@ struct PeerMessageCard: View {
                 MarkdownView(text: item.text)
                 MessageAttachmentsView(attachments: item.attachments ?? [], text: item.text, received: true)
             } else {
-                Text(item.text.prefix(240).split(whereSeparator: \.isNewline).joined(separator: " "))
+                Text(collapsedPreview)
                     .lineLimit(2)
                     .foregroundStyle(Theme.Palette.muted)
             }
@@ -876,17 +1393,30 @@ struct ArtifactCard: View {
     }
 }
 
-/// What a finished turn took, under its last message: how long, and how many tool calls.
+/// What a finished turn took, and how long ago an output message arrived (`"just now"`, `"1h ago"`).
 struct TurnFooter: View {
-    let totals: TurnTotals
+    let totals: TurnTotals?
+    var arrivedAt: Date?
+    var now: Date = Date()
 
     var body: some View {
-        if let label = totals.label {
-            Label(label, systemImage: "clock")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(Theme.Palette.subtle)
-                .accessibilityLabel("This turn took \(label)")
-                .accessibilityIdentifier("turn-totals")
+        let turnLabel = totals?.label
+        let ageLabel = arrivedAt.map { Theme.relativeAge($0, now: now) }
+        let combined = [turnLabel, ageLabel].compactMap { $0 }.joined(separator: " · ")
+        if !combined.isEmpty {
+            Group {
+                if turnLabel != nil {
+                    Label(combined, systemImage: "clock")
+                        .accessibilityIdentifier("turn-totals")
+                } else {
+                    Text(combined)
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(Theme.Palette.subtle)
+            .accessibilityLabel(
+                [turnLabel.map { "This turn took \($0)" }, ageLabel.map { "Arrived \($0)" }]
+                    .compactMap { $0 }.joined(separator: ", "))
         }
     }
 }

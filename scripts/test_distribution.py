@@ -3195,6 +3195,50 @@ class DistributionTests(unittest.TestCase):
         ]
         assert len(up_calls) == 1, up_calls
 
+    def test_upload_resend_finding_its_own_asset_keeps_a_match_and_replaces_a_partial_draft_asset(
+        self,
+    ):
+        # gh resends an upload after a 5xx or a dropped connection, so the resend
+        # can get 422 "already exists" for the asset its first request committed.
+        already_exists = (
+            "HTTP 422: Validation Failed (https://uploads.github.com/repos/riverai-org/river-pilot/releases/1/assets)\n"
+            "ReleaseAsset.name already exists"
+        )
+        res = self.publish_main(
+            MOCK_GH_RELEASE_FAILURES=json.dumps(
+                [
+                    {
+                        "subcmd": "upload",
+                        "match": "/River-Pilot.app.tar.gz",
+                        "message": already_exists,
+                        "commit_before_fail": True,
+                    },
+                    {
+                        "subcmd": "upload",
+                        "match": "/latest.json",
+                        "message": already_exists,
+                        "commit_before_fail": True,
+                        "partial_commit": True,
+                    },
+                ]
+            )
+        )
+        assert "Upload of River-Pilot.app.tar.gz already committed" in res.stderr, res.stderr
+        assert "Removing mismatched draft asset latest.json" in res.stderr, res.stderr
+        state = self.state()
+        tag = f"river-pilot/main-{BUILD_ID}"
+        assert state["releases"][tag]["draft"] is False
+        uploads = [
+            Path(c[-1])
+            for c in state["calls"]
+            if c[:4] == ["gh", "release", "upload", tag]
+        ]
+        assert [p.name for p in uploads].count("River-Pilot.app.tar.gz") == 1, uploads
+        latest_uploads = [p for p in uploads if p.name == "latest.json"]
+        assert len(latest_uploads) == 2, uploads
+        [asset] = [a for a in state["releases"][tag]["assets"] if a["name"] == "latest.json"]
+        assert asset["digest"] == "sha256:" + hashlib.sha256(latest_uploads[-1].read_bytes()).hexdigest()
+
     def test_upload_reconcile_aborts_on_refresh_failure_and_isolates_binary_verify_and_delete_404(
         self,
     ):

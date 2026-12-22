@@ -473,7 +473,11 @@ async fn http_payload_too_large_is_a_context_limit_without_retry() {
         ),
         "{error:#}"
     );
-    assert!(error.to_string().contains(&body), "{error:#}");
+    assert_eq!(
+        error.to_string(),
+        river_pilot_harness::responses::REQUEST_TOO_LARGE_MESSAGE,
+        "{error:#}"
+    );
     assert_eq!(fake.seen.lock().len(), 1);
 }
 

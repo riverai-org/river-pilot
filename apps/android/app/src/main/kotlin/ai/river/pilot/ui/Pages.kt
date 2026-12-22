@@ -22,6 +22,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import ai.river.pilot.kit.ConnectionFailure
@@ -437,19 +438,25 @@ internal fun NeedCardContent(
     }
 }
 
+private val settingsPageSaver = Saver<SettingsPage, SettingsPage>(save = { it }, restore = { it.destination })
+
 @Composable
 fun SettingsScreen(model: AppModel, onDone: () -> Unit) {
-    var page by rememberSaveable { mutableStateOf(model.settingsEntry ?: SettingsPage.Overview) }
+    var page by rememberSaveable(stateSaver = settingsPageSaver) {
+        mutableStateOf(model.settingsEntry ?: SettingsPage.Overview)
+    }
     val overviewScroll = rememberScrollState()
     val detailScroll = key(page.scrollKey) { rememberScrollState() }
     var showLicenses by rememberSaveable { mutableStateOf(false) }
+    var computerId by rememberSaveable { mutableStateOf<String?>(null) }
     val screen = when {
         showLicenses -> Screen.Licenses
         model.showAddComputer -> Screen.Pairing
+        computerId != null -> null
         else -> page.usageScreen
     }
     screen?.let { ReportScreen(model, it) }
-    SettingsNavigation(page, childOpen = showLicenses || model.showAddComputer) {
+    SettingsNavigation(page, childOpen = showLicenses || model.showAddComputer || computerId != null) {
         if (showLicenses) {
             BackHandler { showLicenses = false }
             ThirdPartyLicensesScreen(onBack = { showLicenses = false })
@@ -460,14 +467,19 @@ fun SettingsScreen(model: AppModel, onDone: () -> Unit) {
             AddComputerScreen(model, onBack = model::closeAddComputer)
             return@SettingsNavigation
         }
+        computerId?.let { id ->
+            ComputerSettings(model, id) { computerId = null }
+            return@SettingsNavigation
+        }
         val parent = if (page == model.settingsEntry) null else page.parent
-        SettingsScaffold(page, onBack = { if (parent == null) onDone() else page = parent }) { modifier ->
+        SettingsScaffold(stringResource(page.title), onBack = { if (parent == null) onDone() else page = parent }) { modifier ->
             SettingsForm(
                 model,
                 modifier,
                 if (page == SettingsPage.Overview) overviewScroll else detailScroll,
                 page = page,
                 onOpen = { page = it },
+                onComputer = { computerId = it },
                 onAddComputer = model::openAddComputer,
                 onLicenses = { showLicenses = true },
             )

@@ -13,8 +13,8 @@ use crate::{
     order::{self, Order},
     release, stale,
     state::{
-        self, Behind, Build, BuildId, Channel, GoBack, HealthLock, Locked, Paths, Pending, Staged,
-        State, Target, Transaction, now, read_health, write_atomic,
+        self, Behind, Build, BuildId, Channel, GoBack, Health, HealthLock, Locked, Paths, Pending,
+        Staged, State, Target, Transaction, lock_start, note_start, now, read_health, write_atomic,
     },
 };
 
@@ -256,7 +256,7 @@ pub fn settle(
         target: bundle::installed(&app),
         health,
         running,
-        migrating: platform.migrating(paths).is_some(),
+        migrating: migrating(paths, platform),
         now: now(),
     };
     let decision = decide(&transaction, &facts);
@@ -292,6 +292,57 @@ pub fn settle(
     locked.save(state)?;
     cleanup_stale_staging(paths, state, None);
     Ok(Some(decision))
+}
+
+/// Whether a daemon is copying the main app's older store right now: never
+/// one a renamed copy waits for, whose store is its own.
+fn migrating(paths: &Paths, platform: &dyn Platform) -> bool {
+    !paths.is_instance() && platform.migrating(paths).is_some()
+}
+
+/// Settles an update of a renamed copy whose installer is gone (it was
+/// stopped, or the Mac restarted meanwhile), as the copy starts as build
+/// `own`: a build that loaded stays, and one that crashed at its last launch
+/// is rolled back. A copy has no hourly heal to do this. Returns whether
+/// `own` was rolled back and another build is in its place: this process
+/// then runs over that build's files, and must give way to it.
+pub fn recover(paths: &Paths, own: &BuildId) -> Result<bool> {
+    recover_on(paths, &bundle::System, own)
+}
+
+pub(crate) fn recover_on(paths: &Paths, platform: &dyn Platform, own: &BuildId) -> Result<bool> {
+    if !paths.state().is_file() {
+        return Ok(false);
+    }
+    // Two starts take turns, so neither runs on with a build the other is
+    // rolling back. An installer never takes this lock.
+    let _turn = lock_start(paths)?;
+    // Held: an installer supervises the update, and settles it itself.
+    if let Some(locked) = Locked::acquire(paths, Duration::ZERO)? {
+        let mut state = locked.load()?;
+        if let Some(transaction) = state.transaction.clone() {
+            match launch_of(paths, &transaction)? {
+                Some(health) if health.healthy || !platform.alive(health.pid, &state.app()) => {
+                    settle(&locked, &mut state, paths, platform)?;
+                }
+                // Its first start. Noted now, so that if it ends before it
+                // records its launch, the next start still knows.
+                None if transaction.to.id == *own => note_start(paths, own, std::process::id())?,
+                _ => {}
+            }
+        }
+    }
+    let state = crate::state::read(paths)?;
+    let installed = bundle::installed(&state.app());
+    Ok(state.rejected.contains(own) && installed.is_some_and(|installed| installed != *own))
+}
+
+/// The last launch on record of the build `transaction` swapped in, since it
+/// did.
+fn launch_of(paths: &Paths, transaction: &Transaction) -> Result<Option<Health>> {
+    Ok(read_health(paths)?.filter(|health| {
+        health.build == transaction.to.id && health.launched_at >= transaction.swapped_at
+    }))
 }
 
 /// Swaps the previous build back over a failed one and refuses to install
@@ -527,7 +578,7 @@ fn superseding_candidate(
     });
     Ok(!launched
         && platform.running(&state.app())?.is_empty()
-        && platform.migrating(paths).is_none()
+        && !migrating(paths, platform)
         && bundle::installed(&state.app()).as_ref() == Some(&transaction.to.id)
         && paths
             .find_staged(&state.app(), &transaction.from.id)
@@ -759,7 +810,7 @@ fn check_and_stage(
             .is_none_or(|ts| bundle::build_timestamp(&cached_staging) == Some(ts))
         && platform.verify_signature(&cached_staging).is_ok()
     {
-        if let Err(error) = platform.verify_updater_transport(&cached_staging, &published.id) {
+        if let Err(error) = verify_updater(paths, platform, &cached_staging, &published.id) {
             let locked = Locked::require(paths, LOCK_WAIT)?;
             let mut state = locked.load()?;
             if state.transaction.is_none() {
@@ -883,7 +934,7 @@ fn check_and_stage(
         fetched.build.id
     );
     platform.verify_signature(&staging)?;
-    if let Err(error) = platform.verify_updater_transport(&staging, &fetched.build.id) {
+    if let Err(error) = verify_updater(paths, platform, &staging, &fetched.build.id) {
         let _ = fs_err::remove_dir_all(&staging);
         if matches!(mode, Mode::Back(_))
             || state
@@ -1178,7 +1229,7 @@ pub fn activate(
     );
     ensure_eligible(state, &staged)?;
     platform.verify_signature(&staging)?;
-    platform.verify_updater_transport(&staging, &staged.build.id)?;
+    verify_updater(paths, platform, &staging, &staged.build.id)?;
     // A go-back is done once its build is in place; a rollback restores
     // the newer build.
     if state
@@ -1267,7 +1318,7 @@ pub fn apply(
     // Before the window quits for it.
     ensure_eligible(&state, &staged)?;
     platform.verify_signature(&staging)?;
-    platform.verify_updater_transport(&staging, &staged.build.id)?;
+    verify_updater(paths, platform, &staging, &staged.build.id)?;
     ready();
     let app = state.app();
     wait_for_exit(platform, pid, &app);
@@ -1521,6 +1572,9 @@ fn adopt_from(
     disable: bool,
 ) -> Result<()> {
     ensure_not_package_managed(app)?;
+    if paths.is_instance() {
+        return adopt_instance(paths, platform, app, channel, version);
+    }
     // Waited for as long as any other installer step: adoption runs in the
     // background, and this app's state must not start before the user's
     // choices in the replaced one have carried over (`hand_over`).
@@ -1563,14 +1617,7 @@ fn adopt_from(
         // updates keep it there, under that name.
         state.app = Some(app.to_owned());
     }
-    if state.channel.is_none() {
-        state.channel = channel;
-    }
-    if let Ok(build) = Build::from_version(version)
-        && bundle::installed(app).as_ref() == Some(&build.id)
-    {
-        state.installed = Some(build);
-    }
+    record_running(&mut state, app, channel, version);
     // A pin set by hand stays a pin; otherwise the setting disables it, and
     // may enable it again. The agent's installer, which `disable` by hand
     // runs, becomes this one first (`mark_setting`).
@@ -1606,6 +1653,38 @@ fn adopt_from(
         return Ok(());
     }
     platform.ensure_daemon_agent(paths, &app)
+}
+
+/// `adopt` for a renamed copy (`Paths::instance`): records it and settles
+/// its update. The launch agents, the shared state and what a replaced app
+/// left are the main app's, and stay as they are.
+fn adopt_instance(
+    paths: &Paths,
+    platform: &dyn Platform,
+    app: &Path,
+    channel: Option<Channel>,
+    version: &str,
+) -> Result<()> {
+    let locked = Locked::require(paths, LOCK_WAIT)?;
+    let mut state = locked.load()?;
+    settle(&locked, &mut state, paths, platform)?;
+    record_running(&mut state, app, channel, version);
+    locked.save(&state)?;
+    cleanup_stale_staging(paths, &state, None);
+    Ok(())
+}
+
+/// Records the channel, where the state names none, and the build of
+/// `version` running from `app`, when it is the one there.
+fn record_running(state: &mut State, app: &Path, channel: Option<Channel>, version: &str) {
+    if state.channel.is_none() {
+        state.channel = channel;
+    }
+    if let Ok(build) = Build::from_version(version)
+        && bundle::installed(app).as_ref() == Some(&build.id)
+    {
+        state.installed = Some(build);
+    }
 }
 
 /// Takes the install path over from the app this one replaced there, when
@@ -2067,14 +2146,56 @@ pub fn adopt_shared_state(paths: &Paths, platform: &dyn Platform) -> Result<Path
 }
 
 /// Points the daemon agent at `app` and restarts the daemon into it; its
-/// threads resume on their own.
+/// threads resume on their own. A renamed copy has no agent: its window
+/// stopped its daemon as it quit, and starts the new build's.
 fn restart_daemon(paths: &Paths, platform: &dyn Platform, app: &Path) {
+    if paths.is_instance() {
+        return;
+    }
     if let Err(error) = ensure_ours(app).and_then(|()| platform.start_daemon_agent(paths, app)) {
         error!(
             error = format!("{error:#}"),
             "restarting the River Pilot daemon into the updated build"
         );
     }
+}
+
+/// Refuses a staged build that could not update itself from here on: over
+/// this machine's transport and, for a renamed copy, as one.
+fn verify_updater(
+    paths: &Paths,
+    platform: &dyn Platform,
+    staged: &Path,
+    build: &BuildId,
+) -> Result<()> {
+    if paths.is_instance() {
+        platform.verify_instance_updates(staged, build)?;
+    }
+    platform.verify_updater_transport(staged, build)
+}
+
+/// Whether `staged`'s bundled installer says it supports `feature`.
+fn bundled_installer_supports(staged: &Path, feature: &str) -> bool {
+    let helper = bundle::installer(staged);
+    if !helper.is_file() {
+        return false;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "run to completion: probes the verified staged bundle's installer for a feature"
+    )]
+    let mut command = std::process::Command::new(&helper);
+    command.args(["supports", feature]);
+    crate::process::output(command, Duration::from_secs(15)).is_ok()
+}
+
+/// Verifies that `staged` updates renamed copies (`supports instance-home`).
+pub(crate) fn verify_bundled_instance_updates(staged: &Path, build: &BuildId) -> Result<()> {
+    ensure!(
+        bundled_installer_supports(staged, "instance-home"),
+        "River Pilot {build} cannot update a renamed copy, so this copy keeps its current build"
+    );
+    Ok(())
 }
 
 /// Verifies that `staged`'s bundled `river-pilot-installer` supports direct
@@ -2085,19 +2206,7 @@ pub(crate) fn verify_bundled_updater_transport(
     build: &BuildId,
     gh_authenticated: impl FnOnce() -> bool,
 ) -> Result<()> {
-    let helper = bundle::installer(staged);
-    if helper.is_file() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "run to completion: probes the verified staged bundle's installer for direct HTTPS support"
-        )]
-        let mut command = std::process::Command::new(&helper);
-        command.args(["supports", "direct-https"]);
-        if crate::process::output(command, Duration::from_secs(15)).is_ok() {
-            return Ok(());
-        }
-    }
-    if gh_authenticated() {
+    if bundled_installer_supports(staged, "direct-https") || gh_authenticated() {
         return Ok(());
     }
     bail!(
@@ -2107,7 +2216,11 @@ pub(crate) fn verify_bundled_updater_transport(
 
 /// Copies this installer to the agent's path once it has proven it can read
 /// the channel, so the agent only ever runs an installer known to work here.
+/// A renamed copy has no agent to run one.
 pub fn promote(paths: &Paths, source: &Path) -> Result<()> {
+    if paths.is_instance() {
+        return Ok(());
+    }
     let destination = paths.installer();
     if bundle::bundle_of(source).is_err() || source == destination {
         return Ok(());
@@ -2239,7 +2352,7 @@ pub(crate) fn install_from(
                     == Some(bundle::bundle_id()),
                 "The staged River Pilot update has the wrong bundle identifier"
             );
-            platform.verify_updater_transport(&staging, &id)?;
+            verify_updater(paths, platform, &staging, &id)?;
             Ok(())
         })();
         if let Err(error) = verified {
@@ -2301,7 +2414,7 @@ pub(crate) fn install_from(
         .find_staged(&app, &staged.build.id)
         .unwrap_or_else(|| paths.staging(&app));
     platform.verify_signature(&staging)?;
-    platform.verify_updater_transport(&staging, &staged.build.id)?;
+    verify_updater(paths, platform, &staging, &staged.build.id)?;
     promote(paths, &bundle::installer(&staging))?;
     platform.ensure_installer_agent(paths)?;
     platform.ensure_daemon_agent(paths, &app)?;
@@ -3058,6 +3171,16 @@ mod tests {
             panic!("direct-https bundle must not probe gh")
         })
         .unwrap();
+
+        // It does not say it updates renamed copies, so a copy refuses it.
+        let error = verify_bundled_instance_updates(&https_bundle, &back_id).unwrap_err();
+        assert!(format!("{error:#}").contains("renamed copy"), "{error:#}");
+        fs_err::write(
+            &https_installer,
+            "#!/bin/sh\n[ \"$1\" = supports ] && [ \"$2\" = instance-home ]\n",
+        )
+        .unwrap();
+        verify_bundled_instance_updates(&https_bundle, &back_id).unwrap();
     }
 
     /// The setting never undoes a pin set by hand, even one set after it

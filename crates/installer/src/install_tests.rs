@@ -416,6 +416,41 @@ fn a_reused_pid_running_something_else_is_never_killed() {
     );
 }
 
+/// A copy whose name has accents is seen running, or its update would be
+/// taken for one that crashed. An app opened from Finder has no locale.
+#[test]
+fn a_running_app_with_accents_in_its_name_is_alive() {
+    const CHILD: &str = "RIVER_PILOT_TEST_NO_LOCALE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("install_tests::a_running_app_with_accents_in_its_name_is_alive")
+            .env_clear()
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+        assert!(ran, "{output:?}");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("River Pilot Café 日本.app");
+    let executable = bundle::executable(&app);
+    fs_err::create_dir_all(executable.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/bin/sleep", &executable).unwrap();
+    let mut running = std::process::Command::new(&executable)
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let alive = bundle::System.alive(running.id(), &app);
+    let found = bundle::System.running(&app);
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(alive);
+    assert_eq!(found.unwrap(), [running.id()]);
+}
+
 #[test]
 fn a_restart_of_a_different_build_than_reviewed_changes_nothing() {
     let (_root, paths, app) = setup();

@@ -217,8 +217,58 @@ public struct TranscriptState: Hashable, Sendable {
 
     public var items: [Item] = [] {
         didSet {
+            if applySingleInPlaceItemUpdate(from: oldValue, to: items) {
+                return
+            }
             (entries, entrySeqs) = TranscriptEntry.grouped(items)
             reframe()
+        }
+    }
+
+    /// Fast O(1) / O(shown) path when a single already-grouped item updates in place
+    /// (streaming assistant text or tool stdout/reasoning deltas), avoiding full-transcript regrouping.
+    private mutating func applySingleInPlaceItemUpdate(from oldItems: [Item], to newItems: [Item]) -> Bool {
+        guard oldItems.count == newItems.count, !newItems.isEmpty, !entries.isEmpty else { return false }
+        // Check from the tail first (99.9% of live streaming updates hit the last 1-3 items).
+        var changedIndex: Int?
+        for idx in newItems.indices.reversed() {
+            if oldItems[idx] != newItems[idx] {
+                if changedIndex != nil { return false }
+                changedIndex = idx
+            }
+        }
+        guard let idx = changedIndex else {
+            revise()
+            return true
+        }
+        let prev = oldItems[idx]
+        let next = newItems[idx]
+        guard prev.id == next.id,
+              prev.seq == next.seq,
+              prev.isUpdate == next.isUpdate,
+              prev.showsAnswers == next.showsAnswers,
+              !next.showsAnswers,
+              prev.answerTo == next.answerTo,
+              (prev.kind == .user || prev.kind == .peer) == (next.kind == .user || next.kind == .peer)
+        else { return false }
+
+        if next.isUpdate {
+            guard let entryIdx = entries.lastIndex(where: {
+                if case .item(let existing) = $0 { return existing.id == next.id }
+                return false
+            }) else { return false }
+            shown = []
+            entries[entryIdx] = .item(next)
+            reframe()
+            return true
+        } else {
+            let prevActive = prev.state == .running || prev.state == .pending
+            let nextActive = next.state == .running || next.state == .pending
+            guard prevActive == nextActive else { return false }
+            // `.work(id:itemIDs:running:)` holds IDs only, so `entries` and `shown` are unchanged;
+            // bump `revision` once so open work details / streaming summaries observe the new `items`.
+            revise()
+            return true
         }
     }
     public private(set) var entries: [TranscriptEntry] = [] { didSet { revise() } }
@@ -238,8 +288,11 @@ public struct TranscriptState: Hashable, Sendable {
     /// The loaded pages are the copy another computer keeps of the thread,
     /// read while its own computer is away. They may be behind.
     public var hubCopy = false { didSet { revise() } }
-    public var scrollAnchor: TranscriptAnchor? { didSet { reframe() } }
+    public var scrollAnchor: TranscriptAnchor? { didSet { reframe(fromAnchorOnly: true) } }
     public private(set) var revision = 0
+    /// Monotonic counter incremented only when rendered transcript entries, window bounds,
+    /// items, or loading/error state change (not when `scrollAnchor` updates without moving `shown`).
+    public private(set) var renderRevision = 0
 
     public init() {}
 
@@ -277,7 +330,7 @@ public struct TranscriptState: Hashable, Sendable {
         return .min
     }
 
-    private mutating func reframe() {
+    private mutating func reframe(fromAnchorOnly: Bool = false) {
         if floor == nil, entries.count > Self.window { floor = entrySeqs[entries.count - Self.window] }
         var start = entries.count
         if let floor {
@@ -288,16 +341,22 @@ public struct TranscriptState: Hashable, Sendable {
         if let anchor = scrollAnchor, let index = entries[..<start].lastIndex(where: { $0.id == anchor.entryID }) {
             start = index
         }
+        if fromAnchorOnly, shown.startIndex == start, shown.count == entries.count - start {
+            revise(render: false)
+            return
+        }
         shown = entries[start...]
     }
 
     private static let revisions = OSAllocatedUnfairLock(initialState: 0)
 
-    private mutating func revise() {
-        revision = Self.revisions.withLock { last in
+    private mutating func revise(render: Bool = true) {
+        let next = Self.revisions.withLock { last in
             last += 1
             return last
         }
+        revision = next
+        if render { renderRevision = next }
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool { lhs.revision == rhs.revision }
@@ -315,21 +374,93 @@ public struct ThreadKey: Codable, Hashable, Sendable {
     }
 }
 
+/// Per-thread `@Observable` slice isolating an open `ThreadView` from `store.hosts`
+/// and `store.transcripts` churn caused by concurrent background workers on the same host.
+@MainActor
+@Observable
+public final class ObservedThreadSlice {
+    public let key: ThreadKey
+    public fileprivate(set) var hostThreadRevision = 0
+    public fileprivate(set) var transcript = TranscriptState()
+    public fileprivate(set) var pending: [PendingSend] = []
+    public fileprivate(set) var isTranscriptLoading = false
+    @ObservationIgnored fileprivate var lastFingerprint: ObservedHostThreadFingerprint?
+
+    fileprivate init(key: ThreadKey) { self.key = key }
+}
+
+private struct WeakObservedThreadSlice {
+    weak var slice: ObservedThreadSlice?
+}
+
+fileprivate struct ObservedHostThreadFingerprint: Equatable {
+    let hasHost: Bool
+    let hostName: String?
+    let online: Bool
+    let syncing: Bool
+    let error: String?
+    let syncGeneration: Int
+    let hubCopy: Bool
+    let syncReady: Bool
+    let silentAt: Date?
+    let connectionState: ConnectionState
+    let stopped: Bool
+    let capabilities: Capabilities?
+    let warpName: String?
+    let ownsThread: Bool
+    let thread: RiverPilotThread?
+    let queued: [QueuedMessage]
+    let pendingRequests: [Item]
+    let deliveringId: String?
+}
+
+private struct HostAvailabilityFingerprint: Equatable {
+    let id: String
+    let online: Bool
+    let syncing: Bool
+    let hasError: Bool
+    let syncGeneration: Int
+    let hubCopy: Bool
+    let hasSnapshot: Bool
+    let dashboardCapable: Bool?
+}
+
 /// Everything the UI renders: connection, hosts and their snapshots,
 /// transcripts, and sends in flight. Drives `RelayClient`.
 @MainActor
 @Observable
 public final class ThreadStore {
-    public private(set) var connection: ConnectionState = .connecting
-    public private(set) var hostConnections: [String: ConnectionState] = [:]
-    public private(set) var hosts: [HostState] = []
+    public private(set) var connection: ConnectionState = .connecting {
+        didSet {
+            hostAvailabilityRevision &+= 1
+            refreshAllObservedSlicesHostState()
+        }
+    }
+    public private(set) var hostConnections: [String: ConnectionState] = [:] {
+        didSet {
+            hostAvailabilityRevision &+= 1
+            refreshAllObservedSlicesHostState()
+        }
+    }
+    public private(set) var hosts: [HostState] = [] {
+        didSet {
+            rebuildNonReactiveHosts()
+            refreshAllObservedSlicesHostState()
+        }
+    }
     /// Live route information only. The phone being offline says nothing
     /// about whether a computer is responding to its peers.
-    public private(set) var silentAt: [String: Date] = [:]
+    public private(set) var silentAt: [String: Date] = [:] {
+        didSet { refreshAllObservedSlicesHostState() }
+    }
     /// Hosts whose initial or refreshed snapshot call is currently in flight.
     public var syncingHosts: Set<String> { Set(hosts.lazy.filter(\.syncing).map(\.id)) }
-    public private(set) var transcripts: [ThreadKey: TranscriptState] = [:]
-    public private(set) var pending: [ThreadKey: [PendingSend]] = [:]
+    public private(set) var transcripts: [ThreadKey: TranscriptState] = [:] {
+        didSet { refreshObservedSlicesTranscripts() }
+    }
+    public private(set) var pending: [ThreadKey: [PendingSend]] = [:] {
+        didSet { refreshObservedSlicesPending() }
+    }
     /// What the phone is doing with each thread's queued messages (`QueueControl`).
     public internal(set) var queueControls: [ThreadKey: QueueControl] = [:]
     /// The last thing asked of each queued message, by `QueuedAction`'s thread and request: the next waits for it.
@@ -359,12 +490,29 @@ public final class ThreadStore {
     /// The PR list and Needs you must consult the same refresh results.
     public let dashboard = DashboardStore()
     public private(set) var dashboardRevision = 0
+    /// Bumped only when sidebar-visible metadata changes (not on non-control `item` events,
+    /// and rate-limited during high-frequency `tools` bursts).
+    public private(set) var sidebarRevision = 0
+    /// Bumped only when thread existence (`threads` IDs, `retiredTitles`, `deletedThreads`, or host snapshots) changes.
+    public private(set) var threadMembershipRevision = 0
+    /// Bumped only when host availability/sync/connection/capability state changes (never on `tools` / `status` / `item` churn).
+    public private(set) var hostAvailabilityRevision = 0
+    /// Bumped when `notification` agent notices arrive.
+    public private(set) var noticesRevision = 0
+    @ObservationIgnored private var nonReactiveHostsStorage: [HostState] = []
+    @ObservationIgnored private var nonReactiveHostsById: [String: HostState] = [:]
+    @ObservationIgnored private var lastHostAvailability: [HostAvailabilityFingerprint] = []
+    @ObservationIgnored private var hostLiveThreadIDsCache: [String: (revision: Int, ids: Set<String>)] = [:]
+    @ObservationIgnored private var observedSlices: [ThreadKey: WeakObservedThreadSlice] = [:]
+    @ObservationIgnored private var lastToolsSidebarBumpTime: ContinuousClock.Instant?
+    @ObservationIgnored private var pendingToolsSidebarTask: Task<Void, Never>?
     /// Raised each time a computer says what it needs of the user changed
     /// (`river-pilot-needs-changed`, `phone_feed.rs`): one request can take
     /// another's place with no snapshot and the same counts.
     public private(set) var needsRevision = 0
     /// Monotonic counter incremented when a host snapshot or `thread` event updates a thread row,
     /// preventing a late `set_model` reply from overwriting a newer owner event.
+    @ObservationIgnored var cachedPlacementEdits: (fingerprint: Int, map: [ThreadKey: [PlacementEdit]])?
     private var threadEventEpochs: [ThreadKey: Int] = [:]
     /// Invoked on `@MainActor` whenever a host finishes loading a snapshot.
     public var onHostSynced: ((String) -> Void)?
@@ -372,7 +520,12 @@ public final class ThreadStore {
     /// drop it unless the user turned them on (`UsageAnalytics`). An event
     /// carries no thread, text or computer.
     public var onUsage: ((UsageEvent) -> Void)?
-    private var stopped = false
+    private var stopped = false {
+        didSet {
+            hostAvailabilityRevision &+= 1
+            refreshAllObservedSlicesHostState()
+        }
+    }
 
     private let relay: any RelayTransport
     let now: @Sendable () -> Date
@@ -385,7 +538,9 @@ public final class ThreadStore {
     private let outbox: Outbox?
     /// The send each thread has in flight; a thread's sends go one at a
     /// time, in order, as the host queues them in the order they arrive.
-    private var delivering: [ThreadKey: String] = [:]
+    private var delivering: [ThreadKey: String] = [:] {
+        didSet { refreshAllObservedSlicesHostState() }
+    }
     /// Command ids not yet in the outbox file; none is sent before it is.
     private var unsaved: Set<String> = []
     /// The sync generation in which a send's command last got an error frame.
@@ -393,6 +548,7 @@ public final class ThreadStore {
     /// Repeats of each send the host answered as still running, for its backoff.
     private var inProgress: [String: Int] = [:]
     let commandRetry: Duration
+    let createThreadTimeout: Duration
     private var linkConstrained = false
     /// Every cache opened, held weakly: one `turnCaches` dropped stays open
     /// while a task still holds it.
@@ -411,12 +567,19 @@ public final class ThreadStore {
     /// cache and nothing has written since. The cache's next answer
     /// replaces exactly these.
     private var cachedItems: [ThreadKey: Set<String>] = [:]
-    private var syncs: [String: Sync] = [:]
+    private var syncs: [String: Sync] = [:] {
+        didSet {
+            hostAvailabilityRevision &+= 1
+            refreshAllObservedSlicesHostState()
+        }
+    }
     /// The computers listed as away, whose lister was asked for its copy:
     /// ready once that copy shows. One the lister refused stays, not ready,
     /// so it is not asked again until the computer is listed anew.
     private var hubCopies: [String: HubCopy] = [:]
-    private(set) var loads: [ThreadKey: TranscriptLoad] = [:]
+    private(set) var loads: [ThreadKey: TranscriptLoad] = [:] {
+        didSet { refreshObservedSlicesLoading() }
+    }
     private var activeTranscripts: Set<ThreadKey> = []
     private var cachedOrder: [ThreadKey] = []
     private var cachedBytes: [ThreadKey: Int] = [:]
@@ -469,9 +632,11 @@ public final class ThreadStore {
     public init(
         relay: any RelayTransport, cacheDirectory: URL? = nil, legacyCacheDirectory: URL? = nil,
         outbox: Outbox? = nil, handover: OutboxHandover? = nil,
-        commandRetry: Duration = .seconds(5), now: @escaping @Sendable () -> Date = { Date() }
+        commandRetry: Duration = .seconds(5), createThreadTimeout: Duration = .seconds(18),
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.commandRetry = commandRetry
+        self.createThreadTimeout = createThreadTimeout
         self.relay = relay
         self.cacheDirectory = cacheDirectory
         if let legacy = legacyCacheDirectory,
@@ -508,8 +673,172 @@ public final class ThreadStore {
             pending[ThreadKey(host: entry.host, thread: entry.send.item.threadId), default: []].append(entry.send)
         }
         hosts = cacheDirectory.map(SavedSidebar.hosts(in:)) ?? []
+        rebuildNonReactiveHosts()
+        if !hosts.isEmpty { threadMembershipRevision += 1 }
         if let handover, !handover.entries.isEmpty { confirm(handover) }
         if let handover, !handover.threads.isEmpty { confirmQueuedThreads() }
+    }
+
+    // MARK: - Per-Thread Observation & Membership Cache
+
+    /// Non-reactive snapshot of `hosts` for callers that establish their own narrow observation
+    /// (`ObservedThreadSlice` or `threadMembershipRevision`).
+    public var nonReactiveHosts: [HostState] { nonReactiveHostsStorage }
+
+    /// Non-reactive O(1) lookup of a host by ID without subscribing the caller to `store.hosts`.
+    public func nonReactiveHost(_ id: String) -> HostState? { nonReactiveHostsById[id] }
+
+    /// Returns a reusable `@Observable` slice scoped strictly to `key`.
+    public func observedSlice(for key: ThreadKey) -> ObservedThreadSlice {
+        if let existing = observedSlices[key]?.slice {
+            return existing
+        }
+        observedSlices = observedSlices.filter { $0.value.slice != nil }
+        let slice = ObservedThreadSlice(key: key)
+        slice.lastFingerprint = computeFingerprint(for: key)
+        slice.transcript = transcripts[key] ?? TranscriptState()
+        slice.pending = pending[key] ?? []
+        slice.isTranscriptLoading = loads[key] != nil
+        observedSlices[key] = WeakObservedThreadSlice(slice: slice)
+        return slice
+    }
+
+    /// O(1) check whether `hostId`'s synced snapshot contains `threadId` (either active/backlog or retired),
+    /// without merging or copying `retiredTitles`. Returns `true` when the host has not synced a snapshot yet.
+    func hostContainsAnyThread(hostId: String, threadId: String) -> Bool {
+        guard let host = nonReactiveHostsById[hostId], host.syncGeneration > 0, let snapshot = host.snapshot else {
+            return true
+        }
+        if snapshot.retiredTitles?[threadId] != nil { return true }
+        let rev = threadMembershipRevision
+        if let cached = hostLiveThreadIDsCache[hostId], cached.revision == rev {
+            return cached.ids.contains(threadId)
+        }
+        let ids = Set(snapshot.threads.lazy.map(\.id))
+        hostLiveThreadIDsCache[hostId] = (rev, ids)
+        return ids.contains(threadId)
+    }
+
+    private func rebuildNonReactiveHosts() {
+        nonReactiveHostsStorage = hosts
+        var byId: [String: HostState] = [:]
+        byId.reserveCapacity(hosts.count)
+        var nextAvail: [HostAvailabilityFingerprint] = []
+        nextAvail.reserveCapacity(hosts.count)
+        for h in hosts {
+            byId[h.id] = h
+            nextAvail.append(HostAvailabilityFingerprint(
+                id: h.id,
+                online: h.online,
+                syncing: h.syncing,
+                hasError: h.error != nil,
+                syncGeneration: h.syncGeneration,
+                hubCopy: h.hubCopy,
+                hasSnapshot: h.snapshot != nil,
+                dashboardCapable: h.snapshot?.capabilities?.dashboard))
+        }
+        nonReactiveHostsById = byId
+        if nextAvail != lastHostAvailability {
+            lastHostAvailability = nextAvail
+            hostAvailabilityRevision &+= 1
+        }
+    }
+
+    private func computeFingerprint(for key: ThreadKey) -> ObservedHostThreadFingerprint {
+        let h = nonReactiveHostsById[key.host]
+        let snap = h?.snapshot
+        let row = h?.thread(key.thread)
+        let warpName: String? = {
+            guard let warp = row?.warp, let warps = h?.warps else { return nil }
+            return warps.first(where: { $0.id == warp })?.name
+        }()
+        let threadQueued = snap?.queued.filter { $0.threadId == key.thread } ?? []
+        let threadPending = snap?.items.filter { $0.threadId == key.thread && $0.isPendingRequest } ?? []
+        return ObservedHostThreadFingerprint(
+            hasHost: h != nil,
+            hostName: h?.name,
+            online: h?.online ?? false,
+            syncing: h?.syncing ?? false,
+            error: h?.error,
+            syncGeneration: h?.syncGeneration ?? 0,
+            hubCopy: h?.hubCopy ?? false,
+            syncReady: syncs[key.host]?.ready == true,
+            silentAt: silentAt[key.host],
+            connectionState: hostConnections[key.host] ?? connection,
+            stopped: stopped,
+            capabilities: snap?.capabilities,
+            warpName: warpName,
+            ownsThread: h?.owns(key.thread) ?? false,
+            thread: row,
+            queued: threadQueued,
+            pendingRequests: threadPending,
+            deliveringId: delivering[key]
+        )
+    }
+
+    private func refreshAllObservedSlicesHostState() {
+        guard !observedSlices.isEmpty else { return }
+        for (key, box) in observedSlices {
+            guard let slice = box.slice else { continue }
+            let next = computeFingerprint(for: key)
+            if next != slice.lastFingerprint {
+                slice.lastFingerprint = next
+                slice.hostThreadRevision &+= 1
+            }
+        }
+    }
+
+    private func refreshObservedSlicesTranscripts() {
+        guard !observedSlices.isEmpty else { return }
+        for (key, box) in observedSlices {
+            guard let slice = box.slice else { continue }
+            let next = transcripts[key] ?? TranscriptState()
+            if slice.transcript.revision != next.revision {
+                slice.transcript = next
+            }
+        }
+    }
+
+    private func refreshObservedSlicesPending() {
+        guard !observedSlices.isEmpty else { return }
+        for (key, box) in observedSlices {
+            guard let slice = box.slice else { continue }
+            let next = pending[key] ?? []
+            if slice.pending != next {
+                slice.pending = next
+            }
+        }
+    }
+
+    private func refreshObservedSlicesLoading() {
+        guard !observedSlices.isEmpty else { return }
+        for (key, box) in observedSlices {
+            guard let slice = box.slice else { continue }
+            let next = loads[key] != nil
+            if slice.isTranscriptLoading != next {
+                slice.isTranscriptLoading = next
+            }
+        }
+    }
+
+    private func bumpSidebarForTools() {
+        let nowInstant = ContinuousClock.now
+        if let last = lastToolsSidebarBumpTime, nowInstant - last < .milliseconds(200) {
+            guard pendingToolsSidebarTask == nil else { return }
+            let remaining = .milliseconds(200) - (nowInstant - last)
+            pendingToolsSidebarTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: remaining)
+                guard !Task.isCancelled, let self else { return }
+                self.pendingToolsSidebarTask = nil
+                self.lastToolsSidebarBumpTime = ContinuousClock.now
+                self.sidebarRevision += 1
+            }
+            return
+        }
+        pendingToolsSidebarTask?.cancel()
+        pendingToolsSidebarTask = nil
+        lastToolsSidebarBumpTime = nowInstant
+        sidebarRevision += 1
     }
 
     /// Makes the sends `handover` brought this store's own to save: the old
@@ -544,7 +873,10 @@ public final class ThreadStore {
         hostConnectionPump = Task { [weak self] in
             for await map in connections {
                 guard let self else { return }
-                self.hostConnections = map
+                if self.hostConnections != map {
+                    self.hostConnections = map
+                    self.sidebarRevision += 1
+                }
             }
         }
         pump = Task { [weak self] in
@@ -568,6 +900,8 @@ public final class ThreadStore {
 
     public func stop() {
         stopped = true
+        pendingToolsSidebarTask?.cancel()
+        pendingToolsSidebarTask = nil
         silentAt.removeAll()
         pump?.cancel()
         pump = nil
@@ -631,6 +965,8 @@ public final class ThreadStore {
         for key in Array(modelChanges.keys) where ids.contains(key.host) { modelChanges.removeValue(forKey: key) }
         for key in Array(threadEventEpochs.keys) where ids.contains(key.host) { threadEventEpochs.removeValue(forKey: key) }
         hosts.removeAll { ids.contains($0.id) }
+        sidebarRevision += 1
+        threadMembershipRevision += 1
         composers = composers.filter { !ids.contains($0.key.host) }
         dropQueuedThreads(hosts: ids)
         for key in Array(loads.keys) where ids.contains(key.host) { cancelTranscriptLoad(key) }
@@ -760,7 +1096,10 @@ public final class ThreadStore {
                 hubCopies.removeAll()
                 for key in Array(loads.keys) { cancelTranscriptLoad(key) }
             }
-            connection = state
+            if connection != state {
+                connection = state
+                sidebarRevision += 1
+            }
             drainPlacementUndos()
         case .hosts(let incoming):
             // A computer listed as away does not answer: it stays offline here,
@@ -807,6 +1146,8 @@ public final class ThreadStore {
             for info in online where syncs[info.id] == nil {
                 sync(info.id)
             }
+            sidebarRevision += 1
+            threadMembershipRevision += 1
             drainPlacementUndos()
         case .event(let host, let event, let payload):
             receive(host: host, event: event, payload: payload)
@@ -860,10 +1201,66 @@ public final class ThreadStore {
         }
         if event == "river-pilot-warps" {
             guard let warps = try? payload.decode([Warp].self) else { return }
-            if sync.ready { update(host: id) { $0.warps = warps } } else { sync.warps = warps }
+            if sync.ready { update(host: id, bumpsSidebar: true) { $0.warps = warps } } else { sync.warps = warps }
             return
         }
-        guard event == "river-pilot-event", var runtime = try? payload.decode(RuntimeEvent.self) else { return }
+        guard event == "river-pilot-event" else { return }
+        if sync.ready,
+           let rawKind = payload["kind"]?.stringValue,
+           payload["outstandingRequests"] == nil,
+           payload["sidebar"] == nil,
+           payload["queued"] == nil,
+           payload["thread"] == nil,
+           payload["discarded"] == nil
+        {
+            // Fast O(1) drop for telemetry/model-internal events that neither `SnapshotReducer`
+            // nor `TranscriptReducer` consumes (~39% of live daemon event volume).
+            if (rawKind == "modelItem" || rawKind == "usage" || rawKind == "context"
+                || rawKind == "call" || rawKind == "placeholderItem"),
+               payload["status"] == nil,
+               (payload["threadId"]?.stringValue.map { loads[ThreadKey(host: id, thread: $0)] == nil } ?? true)
+            {
+                return
+            }
+            // Fast O(1) pre-decode path for unopened background worker threads: avoids decoding
+            // multi-kilobyte `Item` / tool output payloads or running `Snapshot.==` across thousands of threads.
+            if rawKind == "item",
+               let threadId = payload["threadId"]?.stringValue,
+               !deletedThreads.contains(threadId)
+            {
+                let key = ThreadKey(host: id, thread: threadId)
+                if transcripts[key] == nil,
+                   loads[key] == nil,
+                   cachedItems[key] == nil,
+                   bufferedTranscriptEvents[key] == nil,
+                   pending[key]?.isEmpty != false
+                {
+                    let itemObj = payload["item"]
+                    let itemKind = itemObj?["kind"]?.stringValue
+                    let itemState = itemObj?["state"]?.stringValue
+                    if itemKind == "reasoning" || itemKind == "assistant" || itemKind == "peer" || itemKind == "user" {
+                        return
+                    }
+                    if itemKind == "tool",
+                       itemState != "pending",
+                       itemState != "running",
+                       let itemId = itemObj?["id"]?.stringValue
+                    {
+                        if let hIdx = hosts.firstIndex(where: { $0.id == id }),
+                           var snap = hosts[hIdx].snapshot
+                        {
+                            let beforeCount = snap.items.count
+                            snap.items.removeAll { $0.threadId == threadId && $0.id == itemId }
+                            if snap.items.count != beforeCount {
+                                hosts[hIdx].snapshot = snap
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+        }
+        guard var runtime = try? payload.decode(RuntimeEvent.self) else { return }
         if runtime.kind == "notification" { runtime.item?.notification = true }
         var deleted = runtime.kind == "threadDeleted" && runtime.deleted == true ? [runtime.threadId] : []
         deleted += (runtime.sidebar ?? []).filter { $0.deleted == true }.map(\.id)
@@ -886,10 +1283,31 @@ public final class ThreadStore {
         let setupCleared = runtime.thread.map { $0.setup == nil && host(id)?.thread($0.id)?.setup != nil } ?? false
         let key = ThreadKey(host: id, thread: runtime.threadId)
         if runtime.thread != nil { threadEventEpochs[key, default: 0] += 1 }
+        let hasMetadataItem = runtime.item?.isMetadata == true || runtime.items?.contains(where: \.isMetadata) == true
+        let isToolsOnly = runtime.kind == "tools"
+            && runtime.thread == nil
+            && runtime.sidebar == nil
+            && runtime.status == nil
+            && !hasMetadataItem
+        let affectsSidebar = runtime.queued == nil
+            && !isToolsOnly
+            && !(runtime.kind == "item" && !hasMetadataItem)
+            && !(runtime.kind == "notification" && !hasMetadataItem)
+        let affectsMembership = runtime.kind == "thread" || runtime.kind == "threadDeleted" || runtime.sidebar != nil
+        let affectsNotices = runtime.kind == "notification"
         var refresh = false
-        update(host: id) { host in
+        var didChangeHost = false
+        update(host: id, bumpsSidebar: affectsSidebar, bumpsNotices: affectsNotices) { host in
             guard let snapshot = host.snapshot else { return }
-            host.snapshot = Self.applying(runtime, to: snapshot, ordered: host.hasSidebarOrder, sync: sync, refresh: &refresh)
+            let next = Self.applying(runtime, to: snapshot, ordered: host.hasSidebarOrder, sync: sync, refresh: &refresh)
+            if next != snapshot {
+                host.snapshot = next
+                didChangeHost = true
+            }
+        }
+        if didChangeHost {
+            if isToolsOnly { bumpSidebarForTools() }
+            if affectsMembership { threadMembershipRevision += 1 }
         }
         if refresh { refreshPositions(id, sync: sync) }
         if setupCleared { reloadTranscript(key) }
@@ -933,6 +1351,10 @@ public final class ThreadStore {
                 applyTranscript(host: key.host, event: deletion)
             }
         }
+        if !changed.isEmpty {
+            sidebarRevision += 1
+            threadMembershipRevision += 1
+        }
         guard let cacheDirectory else { return }
         for host in hosts where changed.contains(host.id) {
             SavedSidebar.save(host, in: cacheDirectory, at: host.online ? now() : host.lastSeen)
@@ -949,9 +1371,15 @@ public final class ThreadStore {
         load(key, state: current, before: nil, generation: host.syncGeneration)
     }
 
-    private func update(host id: String, _ change: (inout HostState) -> Void) {
+    private func update(host id: String, bumpsSidebar: Bool = true, bumpsNotices: Bool = false, _ change: (inout HostState) -> Void) {
         guard let index = hosts.firstIndex(where: { $0.id == id }) else { return }
-        change(&hosts[index])
+        var copy = hosts[index]
+        change(&copy)
+        if copy != hosts[index] {
+            hosts[index] = copy
+            if bumpsSidebar { sidebarRevision += 1 }
+            if bumpsNotices { noticesRevision += 1 }
+        }
     }
 
     /// Whether `id`'s transcripts can be read now: from the computer once its
@@ -974,8 +1402,10 @@ public final class ThreadStore {
         Task {
             do {
                 let result = try await relay.call(host: id, "snapshot", args: ["retired": false])
+                var snapshot = try await Task.detached(priority: .userInitiated) {
+                    try result.decode(Snapshot.self)
+                }.value
                 guard hubCopies[id] === entry, suppressedHosts[id] == nil else { return }
-                var snapshot = try result.decode(Snapshot.self)
                 for thread in deletedThreads {
                     snapshot = SnapshotReducer.apply(snapshot, metadataEvent: RuntimeEvent(kind: "threadDeleted", threadId: thread, deleted: true))
                 }
@@ -996,6 +1426,7 @@ public final class ThreadStore {
                     host.hubCopy = true
                     host.syncGeneration += 1
                 }
+                threadMembershipRevision += 1
                 for thread in snapshot.threads {
                     threadEventEpochs[ThreadKey(host: id, thread: thread.id), default: 0] += 1
                 }
@@ -1052,8 +1483,10 @@ public final class ThreadStore {
             defer { drainPlacementUndos() }
             do {
                 let result = try await relay.call(host: id, "snapshot", args: ["retired": false])
+                let decoded = try await Task.detached(priority: .userInitiated) {
+                    try result.decode(Snapshot.self)
+                }.value
                 guard syncs[id] === entry else { return }
-                let decoded = try result.decode(Snapshot.self)
                 let ordered = host(id)?.hasSidebarOrder == true
                 var refresh = false
                 var snapshot = entry.buffered.reduce(decoded) {
@@ -1064,16 +1497,24 @@ public final class ThreadStore {
                 }
                 entry.ready = true
                 entry.buffered = []
-                update(host: id) { host in
+                let nextWarps = entry.warps ?? snapshot.warps ?? []
+                let prevHost = host(id)
+                let sidebarChanged = prevHost?.snapshot != snapshot
+                    || prevHost?.warps != nextWarps
+                    || prevHost?.error != nil
+                    || prevHost?.hubCopy == true
+                    || prevHost?.syncing == true
+                update(host: id, bumpsSidebar: sidebarChanged) { host in
                     host.syncing = false
                     host.replaceSnapshot(snapshot)
                     host.questionBatches = snapshot.capabilities?.questionBatches == true
                     host.questionDismiss = snapshot.capabilities?.questionDismiss == true
-                    host.warps = entry.warps ?? snapshot.warps ?? []
+                    host.warps = nextWarps
                     host.error = nil
                     host.hubCopy = false
                     host.syncGeneration += 1
                 }
+                threadMembershipRevision += 1
                 for thread in snapshot.threads {
                     threadEventEpochs[ThreadKey(host: id, thread: thread.id), default: 0] += 1
                 }
@@ -1134,8 +1575,10 @@ public final class ThreadStore {
 
     public func dashboard(host id: String, open: [String] = []) async throws -> MobileDashboard {
         guard host(id)?.snapshot?.capabilities?.dashboard == true else { throw DashboardError.unsupported }
-        return try await relay.call(host: id, "dashboard", args: ["open": .array(open.map(JSONValue.string))])
-            .decode(MobileDashboard.self)
+        let raw = try await relay.call(host: id, "dashboard", args: ["open": .array(open.map(JSONValue.string))])
+        return try await Task.detached(priority: .userInitiated) {
+            try raw.decode(MobileDashboard.self)
+        }.value
     }
 
     /// Whether `host` currently allows changing `threadId`'s model settings:
@@ -1412,6 +1855,11 @@ public final class ThreadStore {
         host(id)?.syncing == true
     }
 
+    /// Non-reactive O(1) check whether a snapshot request is actively in flight for `id`.
+    public func isSyncingNonReactive(host id: String) -> Bool {
+        nonReactiveHostsById[id]?.syncing == true
+    }
+
     /// Events the host's sync cache is behind the announced head, or 0.
     public func syncLag(host id: String) -> Int {
         cacheLag[id] ?? 0
@@ -1624,6 +2072,28 @@ public final class ThreadStore {
     /// computer that starts threads serves; a folder, a worktree, a model or
     /// attachments go as `create_thread_with_options`, and a computer that
     /// does not know that call is answered with `NewThreadError.updateNeeded`.
+    private func invokeCreateThread(_ new: NewThreadRequest) async throws {
+        let relay = self.relay
+        let targetHost = new.host
+        let callName = new.call
+        let callArgs = new.args
+        let timeout = self.createThreadTimeout
+        _ = try await withThrowingTaskGroup(of: JSONValue.self) { group in
+            group.addTask {
+                try await relay.call(host: targetHost, callName, args: callArgs)
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw NewThreadError.timedOut
+            }
+            guard let first = try await group.next() else {
+                throw NewThreadError.timedOut
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
     public func startThread(_ new: NewThreadRequest) async throws -> ThreadKey {
         guard syncs[new.host]?.ready == true else {
             throw StoreError.hostNotReady
@@ -1632,9 +2102,13 @@ public final class ThreadStore {
             throw StoreError.newThreadsUnsupported
         }
         do {
-            _ = try await relay.call(host: new.host, new.call, args: new.args)
+            try await invokeCreateThread(new)
         } catch RelayError.hostError(_, _, let message) where new.hasOptions && NewThreadError.isUnknownCall(message) {
-            throw NewThreadError.updateNeeded
+            if !new.hasExplicitOptions, new.fallbackCwd != nil {
+                try await invokeCreateThread(new.withoutFallbackCwd)
+            } else {
+                throw NewThreadError.updateNeeded
+            }
         }
         return ThreadKey(host: new.host, thread: new.id)
     }
@@ -1754,6 +2228,18 @@ public final class ThreadStore {
             do {
                 _ = try await startThread(next.request)
                 finishQueuedThread(next.id, error: nil)
+            } catch NewThreadError.timedOut {
+                if syncs[host]?.ready == true, self.host(host)?.syncGeneration == generation {
+                    // Retry once with the exact same IDs while connected (idempotent on the host,
+                    // including completing partially created linked-host threads whose initial message
+                    // had not yet advanced); if it times out again, surface `NewThreadError.timedOut`
+                    // so the request stays retryable and the rest of the queue progresses!
+                    if queuedRefusedIn.updateValue(generation ?? 0, forKey: next.id) == generation {
+                        finishQueuedThread(next.id, error: NewThreadError.timedOut.localizedDescription)
+                    }
+                } else {
+                    again = syncs[host]?.ready == true && self.host(host)?.syncGeneration != generation
+                }
             } catch let error as NewThreadError {
                 finishQueuedThread(next.id, error: error.localizedDescription)
             } catch StoreError.newThreadsUnsupported {
@@ -2134,6 +2620,11 @@ public final class ThreadStore {
         return host.hasCurrentSnapshot && syncs[id]?.ready == true
     }
 
+    public func hasCurrentSnapshotNonReactive(_ id: String) -> Bool {
+        guard !stopped, (hostConnections[id] ?? connection) == .open, let host = nonReactiveHostsById[id] else { return false }
+        return host.hasCurrentSnapshot && syncs[id]?.ready == true
+    }
+
     /// Retains the visible transcript and refreshes stale data without clearing it.
     public func ensureTranscript(_ key: ThreadKey) {
         guard !deletedThreads.contains(key.thread) else { return }
@@ -2148,6 +2639,24 @@ public final class ThreadStore {
         var current = transcripts[key] ?? TranscriptState()
         if current.loaded, current.generation == host.syncGeneration, current.error == nil { return }
         // What the computer itself gave stays while it is away: another's copy of it holds no more.
+        if current.loaded, !host.online { return }
+        if !current.loaded {
+            let metadata = host.snapshot?.items.filter { $0.threadId == key.thread && $0.isMetadata } ?? []
+            current.items = TranscriptReducer.merge(current.items, metadata)
+        }
+        load(key, state: current, before: nil, generation: host.syncGeneration)
+    }
+
+    /// Pre-warms a thread's cached turns and fresh transcript on finger-down so `ThreadView`
+    /// renders immediately on finger-up without waiting for SQLite or network round-trips.
+    public func prewarmTranscript(_ key: ThreadKey) {
+        guard !deletedThreads.contains(key.thread) else { return }
+        showCachedTurns(key)
+        guard loads[key] == nil, let host = host(key.host), readsTranscripts(key.host),
+              host.thread(key.thread) != nil
+        else { return }
+        var current = transcripts[key] ?? TranscriptState()
+        if current.loaded, current.generation == host.syncGeneration, current.error == nil { return }
         if current.loaded, !host.online { return }
         if !current.loaded {
             let metadata = host.snapshot?.items.filter { $0.threadId == key.thread && $0.isMetadata } ?? []
@@ -2242,6 +2751,8 @@ public final class ThreadStore {
             hosts[index].snapshot = nil
             hosts[index].savedOrder = nil
         }
+        sidebarRevision += 1
+        threadMembershipRevision += 1
         let live = openedCaches.compactMap { entry in entry.cache.cache.map { (host: entry.host, cache: $0) } }
         let open = Set(live.flatMap { entry in ["", "-wal", "-shm"].map { "\(entry.host).sqlite\($0)" } })
         for file in try FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)
@@ -2283,7 +2794,9 @@ public final class ThreadStore {
     private func updateCacheLag(host id: String, cache: TurnCache) async {
         let lag = Int(await cache.currentLag())
         guard turnCaches[id] === cache else { return }
-        cacheLag[id] = lag
+        if cacheLag[id] != lag {
+            cacheLag[id] = lag
+        }
     }
 
     /// Puts `items`, what the cache holds for a thread now, in place of
@@ -2334,6 +2847,8 @@ public final class ThreadStore {
     /// the newest entries.
     public func setTranscriptAnchor(_ key: ThreadKey, entryID: String?, itemID: String? = nil) {
         guard let previous = transcripts[key] else { return }
+        if entryID == nil, itemID == nil, previous.scrollAnchor == nil, !previous.hidesEarlier { return }
+        if let entryID, itemID == nil, previous.scrollAnchor?.entryID == entryID { return }
         var current = previous
         if let entryID {
             guard let anchor = TranscriptAnchor.capture(entryID: entryID, itemID: itemID, items: current.items, entries: current.entries) else { return }
@@ -2387,8 +2902,12 @@ public final class ThreadStore {
                     try Task.checkCancellation()
                     var args: JSONValue = ["threadId": .string(key.thread)]
                     if let cursor { args = ["threadId": .string(key.thread), "before": .number(Double(cursor))] }
-                    cursor = try stageTranscriptPage(
-                        try await relay.call(host: key.host, "transcript_page", args: args),
+                    let rawPage = try await relay.call(host: key.host, "transcript_page", args: args)
+                    let decodedPage = try await Task.detached(priority: .userInitiated) {
+                        try rawPage.decode(TranscriptPage.self)
+                    }.value
+                    cursor = try stageDecodedTranscriptPage(
+                        decodedPage,
                         key: key, load: load, before: cursor, generation: generation)
                     cacheReleasedTranscript(key)
                     guard loads[key] === load else { return }
@@ -2444,9 +2963,8 @@ public final class ThreadStore {
         }
     }
 
-    private func stageTranscriptPage(_ result: JSONValue, key: ThreadKey, load: TranscriptLoad, before: Int?, generation: Int) throws -> Int? {
+    private func stageDecodedTranscriptPage(_ page: TranscriptPage, key: ThreadKey, load: TranscriptLoad, before: Int?, generation: Int) throws -> Int? {
         guard loads[key] === load, host(key.host)?.syncGeneration == generation else { throw CancellationError() }
-        let page = try result.decode(TranscriptPage.self)
         guard page.threadId == key.thread else { throw StoreError.wrongThread(page.threadId, key.thread) }
         if let before, let next = page.before, next >= before { throw StoreError.invalidTranscriptCursor(next, before) }
         if page.stale != nil { load.stale = true }
@@ -2473,7 +2991,7 @@ public final class ThreadStore {
         defer { cacheReleasedTranscript(key) }
         if loads[key] != nil { bufferedTranscriptEvents[key, default: []].append(event) }
         let items = TranscriptReducer.apply(state.items, event: event)
-        guard items != state.items else { return }
+        guard !Self.itemsEqualFromTail(items, state.items) else { return }
         if cachedItems[key] != nil {
             let before = Dictionary(state.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             cachedItems[key]?.subtract(items.filter { before[$0.id] != $0 }.map(\.id))
@@ -2481,6 +2999,16 @@ public final class ThreadStore {
         state.items = items
         state.scrollAnchor = state.scrollAnchor?.restored(items: state.items, entries: state.entries)
         transcripts[key] = state
+    }
+
+    /// Compares two `[Item]` arrays from the tail backward so streaming deltas at the end of a
+    /// 100–500-item transcript detect inequality in O(1) without comparing hundreds of KB of older items.
+    private static func itemsEqualFromTail(_ lhs: [Item], _ rhs: [Item]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for idx in lhs.indices.reversed() where lhs[idx] != rhs[idx] {
+            return false
+        }
+        return true
     }
 
     /// Keeps recently viewed transcripts in memory, never on disk.

@@ -78,15 +78,32 @@ struct RowDivider: View {
     }
 }
 
-/// A row under a finger: a quiet pill inside its card.
+/// A row under a finger: a quiet pill inside its card, firing `onPressBegan` on frame 1 of touch-down.
 struct PressedRowStyle: ButtonStyle {
+    var onPressBegan: (() -> Void)?
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background {
-                if configuration.isPressed { Theme.shape(12).fill(Theme.Palette.pressed).padding(4) }
+                if configuration.isPressed {
+                    Theme.shape(10)
+                        .fill(Theme.Palette.accent.opacity(0.11))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                }
             }
             .contentShape(Rectangle())
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { onPressBegan?() }
+            }
     }
+}
+
+struct RowPrecomputed: Equatable {
+    let connectionLabel: String?
+    let silentAt: Date?
+    let ageText: String?
+    let isMoving: Bool
 }
 
 /// A thread as one line: its mark and title, then its pull request, its
@@ -110,30 +127,39 @@ struct ThreadRowButton: View {
     var busyNote: String?
     /// Keeps the row lit for a moment after its conversation closes.
     var highlight: ReturnHighlight?
-    @ScaledMetric(relativeTo: .callout) private var height: CGFloat = 41
+    /// O(1) pre-indexed row metrics from `ThreadListView`, avoiding per-cell `store.hosts` scans.
+    var precomputed: RowPrecomputed?
+    @ScaledMetric(relativeTo: .callout) private var height: CGFloat = 37
     /// Where a thread's title starts in its card, past its mark.
     static let titleInset: CGFloat = 38
     @Environment(\.dynamicTypeSize) private var textSize
 
     var body: some View {
         let badge = pullRequests.isEmpty ? nil : ThreadPRBadge.hosted(pullRequests, model: model)
-        AtDeadline(date: model.store.silentAt[row.hostId]) { silent in
+        let silentDate = precomputed != nil ? precomputed?.silentAt : model.store.silentAt[row.hostId]
+        AtDeadline(date: silentDate) { silent in
             AtDeadline(date: badge?.freshUntil) { stale in button(silent: silent, badge: badge, stale: stale) }
         }
     }
 
     private func button(silent: Bool, badge: ThreadPRBadge?, stale: Bool) -> some View {
         let store = model.store
-        let owner = store.host(row.hostId)
+        let ownerSnapshot = precomputed != nil ? store.nonReactiveHost(row.hostId)?.snapshot : store.host(row.hostId)?.snapshot
         let thread = row.thread
-        let connection = ThreadIndicators.connectionLabel(store: store, host: row.hostId)
-        let status = ThreadIndicators(thread: thread, row: row, snapshot: owner?.snapshot, silent: silent, connection: connection)
-        let note = store.moving.contains(row.key) ? "Moving…" : busyNote ?? moveError
+        let connection = precomputed != nil
+            ? precomputed?.connectionLabel
+            : ThreadIndicators.connectionLabel(store: store, host: row.hostId)
+        let status = ThreadIndicators(thread: thread, row: row, snapshot: ownerSnapshot, silent: silent, connection: connection)
+        let moving = precomputed?.isMoving ?? store.moving.contains(row.key)
+        let note = moving ? "Moving…" : busyNote ?? moveError
         let age = placement == .active && thread.status == .idle && thread.delegation != "finished" && thread.indicator?.sleepUntil == nil
-            ? thread.lastUsed.map { Theme.age($0) } : nil
+            ? (precomputed != nil ? precomputed?.ageText : thread.lastUsed.map { Theme.age($0) })
+            : nil
+        let target = ThreadKey(host: row.hostId, thread: row.thread.id)
         return Button {
             Haptics.rowTap()
-            model.push(.thread(ThreadKey(host: row.hostId, thread: row.thread.id)))
+            highlight?.opened(target)
+            model.paths[model.selectedTab] = [.thread(target)]
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
@@ -164,7 +190,9 @@ struct ThreadRowButton: View {
             .frame(minHeight: height)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressedRowStyle())
+        .buttonStyle(PressedRowStyle {
+            model.store.prewarmTranscript(target)
+        })
         .background { if let highlight { ReturnHighlightPill(highlight: highlight, key: row.key) } }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([
@@ -209,13 +237,15 @@ final class ReturnHighlight {
     private(set) var key: ThreadKey?
     @ObservationIgnored private var fade: Task<Void, Never>?
 
-    /// How long the row stays lit once the list is back, and how long it takes to fade.
-    static let hold = Duration.milliseconds(300)
-    static let fadeOut = 0.55
+    /// How long the row stays clearly lit once the list is back, and how long it takes to fade.
+    static let hold = Duration.milliseconds(950)
+    static let fadeOut = 0.65
 
     func opened(_ key: ThreadKey) {
         fade?.cancel()
-        self.key = key
+        if self.key != key {
+            self.key = key
+        }
     }
 
     func returned() {
@@ -229,14 +259,21 @@ final class ReturnHighlight {
     }
 }
 
-/// The lit row's ground: the pill a pressed row shows.
+/// Visible active/return highlight: a clean tinted rounded pill shown immediately on tap,
+/// kept while open in two panes or under an interactive swipe-back, and faded out gently on return.
 private struct ReturnHighlightPill: View {
     let highlight: ReturnHighlight
     let key: ThreadKey
 
     var body: some View {
         if highlight.key == key {
-            Theme.shape(12).fill(Theme.Palette.pressed).padding(4)
+            let pill = Theme.shape(10)
+            pill.fill(Theme.Palette.accent.opacity(0.11))
+                .overlay {
+                    pill.strokeBorder(Theme.Palette.accent.opacity(0.2), lineWidth: 0.5)
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
                 .transition(.opacity)
                 .allowsHitTesting(false)
         }
@@ -256,8 +293,12 @@ struct ReturnHighlightWatcher: View {
 
     var body: some View {
         Color.clear
-            .onChange(of: opened) { _, opened in
-                if let opened { highlight.opened(opened) } else { highlight.returned() }
+            .onChange(of: opened, initial: true) { old, next in
+                if let next {
+                    highlight.opened(next)
+                } else if old != nil {
+                    highlight.returned()
+                }
             }
             .accessibilityHidden(true)
     }
@@ -268,8 +309,8 @@ struct ReturnHighlightWatcher: View {
 struct ThreadRowMenu: View {
     let model: AppModel
     let row: ThreadRow
-    /// The moves the thread may make now, each already checked against its computer.
-    let edits: [PlacementEdit]
+    /// Optional override; when `nil`, resolves lazily from `store.placementEdits` only when the menu opens.
+    var edits: [PlacementEdit]? = nil
     var retired = false
     let peek: () -> Void
     let rename: (RiverPilotThread) -> Void
@@ -281,6 +322,7 @@ struct ThreadRowMenu: View {
         let store = model.store
         let owner = store.host(row.hostId)
         let thread = owner?.thread(row.thread.id) ?? row.thread
+        let resolvedEdits = edits ?? (retired ? [] : store.placementEdits[row.key] ?? [])
         Section {
             Button("Peek latest", systemImage: "eye", action: peek)
                 .accessibilityIdentifier("row-peek")
@@ -321,8 +363,8 @@ struct ThreadRowMenu: View {
                 Button("Move to Active", systemImage: "tray.and.arrow.up", action: restore)
                     .accessibilityIdentifier("row-restore")
             }
-            if row.thread.parent == nil, edits.first?.from == row.thread.placement {
-                ForEach(edits, id: \.to) { edit in
+            if row.thread.parent == nil, resolvedEdits.first?.from == row.thread.placement {
+                ForEach(resolvedEdits, id: \.to) { edit in
                     Button(edit.confirmation == nil ? edit.label : "\(edit.label)…", role: edit.to == .retired ? .destructive : nil) { place(edit) }
                         .accessibilityIdentifier("row-move-\(edit.to.rawValue)")
                 }

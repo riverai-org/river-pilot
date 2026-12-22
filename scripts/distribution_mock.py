@@ -390,6 +390,8 @@ class MockCommand:
             self.state["next_asset"] += 1
             asset_id = self.state["next_asset"]
             data = path.read_bytes()
+            if injected is not None and injected.get("partial_commit"):
+                data = data[: len(data) // 2]
             (self.root / f"asset-{asset_id}").write_bytes(data)
             entry = {
                 "id": asset_id,

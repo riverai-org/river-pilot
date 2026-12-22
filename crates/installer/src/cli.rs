@@ -52,6 +52,10 @@ Usage: river-pilot-installer <command>
                       Publish or reconcile signed static CDN channel pointers
                       from GitHub Releases (no-op when CDN bucket env is unset)
 
+  --instance-home PROFILE --app PATH
+                      With adopt, stage, apply, or status on macOS: keep to
+                      the renamed copy at PATH, whose profile is PROFILE,
+                      leaving the main app and its agents alone
   --daemon            With install, heal, disable, enable, or follow: manage the
                       Linux river-pilot-daemon as a systemd --user service
                       instead of the macOS app, from the channel's
@@ -107,10 +111,17 @@ fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     // What this installer can do, for a caller that must not ask an older
-    // one: `follow`, `direct-https`.
+    // one: `follow`, `direct-https`, `instance-home`.
     if command == "supports" {
         return match flags {
-            [feature] if matches!(feature.as_str(), "follow" | "direct-https") => Ok(()),
+            [feature]
+                if matches!(
+                    feature.as_str(),
+                    "follow" | "direct-https" | "instance-home"
+                ) =>
+            {
+                Ok(())
+            }
             _ => bail!("this installer does not support {flags:?}"),
         };
     }
@@ -134,9 +145,21 @@ fn run(args: &[String]) -> Result<()> {
     };
     let flags = Flags::parse(flags)?;
     let target = flags.target;
-    let paths = match target {
-        Target::App => Paths::from_env()?,
-        Target::Daemon => Paths::daemon_from_env()?,
+    let paths = match (target, flags.path("--instance-home")) {
+        (Target::App, Some(profile)) => {
+            ensure!(
+                cfg!(target_os = "macos")
+                    && matches!(command.as_str(), "adopt" | "stage" | "apply" | "status"),
+                "--instance-home applies to adopt, stage, apply, and status on macOS\n\n{USAGE}"
+            );
+            let app = flags
+                .path("--app")
+                .context("--instance-home needs the copy's --app")?;
+            Paths::instance_from_env(profile, app)?
+        }
+        (Target::Daemon, Some(_)) => bail!("--instance-home does not apply to --daemon"),
+        (Target::App, None) => Paths::from_env()?,
+        (Target::Daemon, None) => Paths::daemon_from_env()?,
     };
     if target == Target::Daemon && cfg!(not(target_os = "linux")) {
         bail!(
@@ -658,6 +681,34 @@ mod tests {
         );
     }
 
+    /// A copy has no agents and no other place to install to, and its path is
+    /// always said, never guessed.
+    #[test]
+    fn a_renamed_copy_is_never_healed_scheduled_or_installed() {
+        for command in [
+            &["heal"][..],
+            &["install"],
+            &["disable"],
+            &["enable"],
+            &["follow", "on"],
+            &["status", "--daemon"],
+        ] {
+            let flags = ["--instance-home", "/profile", "--app", "/copy.app"];
+            let args = command.iter().chain(&flags).map(|arg| (*arg).to_owned());
+            let error = run(&args.collect::<Vec<_>>()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("--instance-home"),
+                "{error:#}"
+            );
+        }
+        let without_app = ["status", "--instance-home", "/profile"].map(str::to_owned);
+        let error = run(&without_app).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("--instance-home"),
+            "{error:#}"
+        );
+    }
+
     /// `supports` answers for what this installer can do and refuses the
     /// rest, touching nothing, so a caller can tell it from an older one.
     #[test]
@@ -666,6 +717,7 @@ mod tests {
             |args: &[&str]| run(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
         assert!(ask(&["supports", "follow"]).is_ok());
         assert!(ask(&["supports", "direct-https"]).is_ok());
+        assert!(ask(&["supports", "instance-home"]).is_ok());
         assert!(ask(&["supports", "something-else"]).is_err());
         assert!(ask(&["supports"]).is_err());
     }

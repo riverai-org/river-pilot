@@ -1096,11 +1096,7 @@ async fn wait_for_migration() {
 
 async fn touch_launch() {
     let result = tokio::task::spawn_blocking(|| -> Result<()> {
-        if river_pilot_core::agent::hands_off()
-            || std::env::var_os("RIVER_PILOT_HOME").is_some()
-            || std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV).is_some()
-            || river_pilot_core::instance::is_renamed()
-        {
+        if river_pilot_core::agent::hands_off() || crate::update::isolated_profile() {
             return Ok(());
         }
         let executable = std::env::current_exe()?;
@@ -1111,7 +1107,7 @@ async fn touch_launch() {
             return Ok(());
         };
         river_pilot_installer::touch_launch(
-            &river_pilot_installer::Paths::from_env()?,
+            &crate::update::installer_paths()?,
             &build,
             std::process::id(),
         )

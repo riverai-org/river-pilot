@@ -2370,6 +2370,83 @@ struct ThreadStoreTests {
         }
         #expect(steerCalls.isEmpty, "a send during resync must not go bare; it queues via command")
     }
+
+    @Test func observedSliceIsolatesCaptainThreadFromConcurrentSiblingWorkerChurn() async throws {
+        let (store, _, _) = try await connectedStore()
+        defer { store.stop() }
+        try #require(await eventually { store.host(Fixtures.mac)?.snapshot != nil })
+
+        let captainKey = ThreadKey(host: Fixtures.mac, thread: Fixtures.ship)
+        let workerKey = ThreadKey(host: Fixtures.mac, thread: Fixtures.review)
+        store.ensureTranscript(captainKey)
+        try #require(await eventually { store.transcript(captainKey).loaded })
+
+        let slice = store.observedSlice(for: captainKey)
+        let initialHostRev = slice.hostThreadRevision
+        let initialTranscriptRev = slice.transcript.revision
+
+        // Sibling worker emits running tool, telemetry, streaming text, and completed tool output:
+        // captain slice must not wake on any of them, while snapshot running-tool cleanup still applies.
+        let runningWorkerTool = Item(
+            id: "worker-tool-1", seq: 500, threadId: workerKey.thread, kind: .tool, text: "", state: .running,
+            tool: ToolCall(name: "bash", arguments: ["command": "cargo test"], output: nil))
+        store.apply(.event(
+            host: Fixtures.mac, event: "river-pilot-event",
+            payload: try JSONValue(encoding: RuntimeEvent(kind: "item", threadId: workerKey.thread, item: runningWorkerTool))))
+        #expect(store.host(Fixtures.mac)?.snapshot?.items.contains { $0.id == "worker-tool-1" } == true)
+
+        store.apply(.event(
+            host: Fixtures.mac, event: "river-pilot-event",
+            payload: ["kind": "tools", "threadId": .string(workerKey.thread), "running": ["worker-tool-1"], "waiting": false]))
+        store.apply(.event(
+            host: Fixtures.mac, event: "river-pilot-event",
+            payload: ["kind": "modelItem", "threadId": .string(workerKey.thread)]))
+        store.apply(.event(
+            host: Fixtures.mac, event: "river-pilot-event",
+            payload: ["kind": "item", "threadId": .string(workerKey.thread), "item": [
+                "id": "worker-reply", "seq": 501, "threadId": .string(workerKey.thread),
+                "kind": "assistant", "state": "running", "text": .string(String(repeating: "delta ", count: 200)),
+            ]]))
+        store.apply(.event(
+            host: Fixtures.mac, event: "river-pilot-event",
+            payload: ["kind": "item", "threadId": .string(workerKey.thread), "item": [
+                "id": "worker-tool-1", "seq": 500, "threadId": .string(workerKey.thread),
+                "kind": "tool", "state": "complete", "text": "",
+                "tool": ["name": "bash", "arguments": [:], "output": .string(String(repeating: "log\n", count: 4_000))],
+            ]]))
+
+        #expect(store.host(Fixtures.mac)?.snapshot?.items.contains { $0.id == "worker-tool-1" } == false)
+        #expect(slice.hostThreadRevision == initialHostRev)
+        #expect(slice.transcript.revision == initialTranscriptRev)
+
+        // An event on the captain thread itself that changes its status immediately updates `slice`.
+        let nextStatus: ThreadStatus = store.host(Fixtures.mac)?.thread(captainKey.thread)?.status == .running ? .idle : .running
+        store.apply(.event(
+            host: Fixtures.mac, event: "river-pilot-event",
+            payload: try JSONValue(encoding: RuntimeEvent(kind: "status", threadId: captainKey.thread, status: nextStatus))))
+        #expect(slice.hostThreadRevision != initialHostRev)
+    }
+
+    @Test func scrollAnchorUpdatesKeepRenderRevisionStableUnlessShownWindowMoves() async throws {
+        var state = TranscriptState()
+        state.items = (1...140).map { (n: Int) in
+            Item(id: "m-\(n)", seq: n, threadId: "t1", kind: .assistant, text: "Message \(n)", state: .complete)
+        }
+        #expect(state.shown.count == TranscriptState.window)
+        let beforeRev = state.revision
+        let beforeRenderRev = state.renderRevision
+
+        // Anchoring to an entry already inside `shown` (`m-80`) records `scrollAnchor` without bumping `renderRevision`.
+        state.scrollAnchor = TranscriptAnchor.capture(entryID: "m-80", items: state.items, entries: state.entries)
+        #expect(state.scrollAnchor?.entryID == "m-80")
+        #expect(state.revision > beforeRev)
+        #expect(state.renderRevision == beforeRenderRev)
+
+        // Anchoring above `shown` (`m-10`) widens `shown` and bumps `renderRevision`.
+        state.scrollAnchor = TranscriptAnchor.capture(entryID: "m-10", items: state.items, entries: state.entries)
+        #expect(state.shown.first?.id == "m-10")
+        #expect(state.renderRevision > beforeRenderRev)
+    }
 }
 
 final class Held: @unchecked Sendable {

@@ -1,14 +1,14 @@
 /* A theme swatch in Settings starts from these too, whatever theme the window wears. */
 :root,
 .theme-swatch {
-  --scrollbar-size: 8px;
+  --scrollbar-size: 10px;
   /* The one reading column: the transcript, its panels, the composer and documents share it. */
   --column-inset: 40px;
   --column-width: 880px;
   /* The most a view's content spreads where it has the window's width. */
   --page-width: 1040px;
   --scrollbar-inset: 2px;
-  --scrollbar-inset-hover: 1.5px;
+  --scrollbar-inset-hover: 1px;
   --canvas: #fafaf9;
   --sidebar: #f0f0ee;
   --panel: #f5f5f3;
@@ -97,8 +97,8 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 4px;
+  background: color-mix(in srgb, var(--subtle) 45%, var(--border));
+  border-radius: calc(var(--scrollbar-size) / 2);
   border: var(--scrollbar-inset) solid transparent;
   background-clip: padding-box;
 }
@@ -1004,7 +1004,7 @@ nav {
   flex: 1;
   min-width: 0;
   min-height: 64px;
-  padding-right: 8px;
+  padding-right: var(--scrollbar-size);
 }
 .transcript-updating {
   position: absolute;
@@ -1102,8 +1102,8 @@ nav {
 .chat-scrollbar-thumb {
   width: var(--scrollbar-size);
   border: var(--scrollbar-inset) solid transparent;
-  border-radius: 4px;
-  background: var(--border);
+  border-radius: calc(var(--scrollbar-size) / 2);
+  background: color-mix(in srgb, var(--subtle) 45%, var(--border));
   background-clip: padding-box;
 }
 .chat-scrollbar:hover > .chat-scrollbar-thumb {
@@ -5586,6 +5586,13 @@ select option {
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
+/* Backlog and Retired in the sidebar: rounded rows with even vertical padding and no hairline glued to the hover rect. */
+.sidebar .section-toggle {
+  border-top: 0;
+  border-radius: 6px;
+  margin-top: 6px;
+  padding: 8px 12px;
+}
 .retired-group-heading {
   margin: 0;
   padding: 12px 12px 4px 28px;
@@ -7684,6 +7691,9 @@ body,
   border-radius: 6px;
   cursor: pointer;
 }
+.palette li > strong {
+  min-width: 0;
+}
 .palette li.active {
   background: var(--selected);
 }
@@ -7699,13 +7709,19 @@ body,
   display: grid;
   grid-template-columns: minmax(0, 1fr) min(400px, 53%);
 }
-.model-palette li:has(.model-free) strong {
+.model-palette .palette-list {
+  min-width: 0;
+}
+/* Class in markup, not `:has(.model-free)`, which WebKit re-checks on hover. */
+.model-palette li.promoted strong {
   text-wrap: balance;
   overflow-wrap: anywhere;
 }
 .model-palette .palette-body ul[role='listbox'] {
   height: min(420px, 55vh);
   max-height: none;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
 /* The side is as tall as the list; what does not fit, as the offer's details opened, scrolls
    inside it. */

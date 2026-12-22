@@ -359,12 +359,15 @@ private fun ColumnScope.PairedShell(model: AppModel) {
             model.closeAddComputer()
             model.showSettings = false
         }
-        PilotSheet(done, dismissOnBack = false, containerColor = RiverPilotPalette.page) {
+        PilotSheet(
+            done, dismissOnBack = false, edgeToEdge = model.showAddComputer,
+            containerColor = if (model.showAddComputer) LaunchTheme.ground.first() else RiverPilotPalette.page,
+        ) {
             SettingsScreen(model, onDone = done)
         }
     } else if (model.showAddComputer) {
         ReportScreen(model, Screen.Pairing)
-        PilotSheet(model::closeAddComputer, dismissOnBack = false) {
+        PilotSheet(model::closeAddComputer, dismissOnBack = false, edgeToEdge = true, containerColor = LaunchTheme.ground.first()) {
             BackHandler(onBack = model::closeAddComputer)
             AddComputerScreen(model, onBack = model::closeAddComputer)
         }

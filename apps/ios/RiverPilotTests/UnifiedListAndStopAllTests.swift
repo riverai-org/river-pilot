@@ -34,6 +34,14 @@ nonisolated private final class ActionLog: @unchecked Sendable {
     var all: [(host: String, action: String)] { lock.withLock { entries } }
 }
 
+nonisolated private final class SnapshotBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: JSONValue
+    init(_ initial: JSONValue) { self.current = initial }
+    func get() -> JSONValue { lock.withLock { current } }
+    func set(_ next: JSONValue) { lock.withLock { current = next } }
+}
+
 @MainActor
 private func waitFor(_ timeout: Duration = .seconds(5), _ condition: () -> Bool) async -> Bool {
     let deadline = ContinuousClock.now + timeout
@@ -50,6 +58,10 @@ private func hostsFrame(_ pairs: [(id: String, name: String)]) -> String {
         "hosts": .array(pairs.map { ["id": .string($0.id), "name": .string($0.name), "protocol": 1, "version": "1.0"] }),
     ]
     return String(decoding: try! JSONCoding.encoder.encode(frame), as: UTF8.self)
+}
+
+private func jsonFrame(_ frame: JSONValue) -> String {
+    String(decoding: try! JSONCoding.encoder.encode(frame), as: UTF8.self)
 }
 
 @MainActor
@@ -767,6 +779,8 @@ struct UnifiedListAndStopAllTests {
         #expect(ThreadListStopAllScope.resolve(model: model) == .disabled)
         // Known entries still include offline Build VM placeholder alongside Studio Mac.
         #expect(model.knownComputerEntries.contains { $0.id == vmId && !$0.online })
+        // Explicitly selected offline Build VM (with no cached HostState) must NOT redirect New Thread to online Studio Mac.
+        #expect(NewMessageView.resolvedTargetHost(attempt: nil, text: "Check VM", warp: nil, chosen: nil, model: model) == nil)
     }
 
     @Test func newThreadRetryPinsToOriginalHostAcrossLostReplyAndUnifiedFailover() async throws {
@@ -930,6 +944,62 @@ struct UnifiedListAndStopAllTests {
         #expect(key == ThreadKey(host: macId, thread: attempt.id))
         #expect(createCalls.all.map(\.host) == [macId, macId])
         #expect(createCalls.all.map(\.action) == [attempt.id, attempt.id])
+
+        // Async defaultFolders arriving between first submission ("~") and Retry ("/Users/me")
+        // must keep the original attempt's IDs and fallbackCwd unchanged until the user edits options/prompt.
+        let initialWithTilde = NewThreadAttempt.resolve(
+            existing: nil, hostId: macId, text: "Run checks", warp: nil,
+            options: NewThreadOptions(), fallbackCwd: "~")
+        let retriedAfterDefaults = NewThreadAttempt.resolve(
+            existing: initialWithTilde, hostId: macId, text: "Run checks", warp: nil,
+            options: NewThreadOptions(), fallbackCwd: "/Users/me")
+        #expect(retriedAfterDefaults == initialWithTilde)
+        #expect(retriedAfterDefaults.asked.args["cwd"]?.stringValue == "~")
+
+        // NewThreadDraftState survives folding/unfolding remounts by `draftID` on `AppModel`,
+        // and switching computers after a failed send restores `submittedText` to an editable draft
+        // while clearing host-specific attachments.
+        model.compose(in: macWarp, on: macId)
+        guard case .newThread(let route)? = model.paths[.threads]?.first else {
+            Issue.record("expected .newThread route")
+            return
+        }
+        let draftState1 = model.newThreadDraft(id: route.draftID, warp: macWarp, host: macId)
+        draftState1.chosenFolder = "/Users/me/repo"
+        draftState1.submittedText = "Fix flaky check"
+        draftState1.submittedAttachments = [Attachment(path: "/tmp/a.png", name: "a.png", mediaType: "image/png")]
+        draftState1.session.draft.attachments = draftState1.submittedAttachments
+        draftState1.failure = "The computer did not respond in time."
+
+        let draftState2 = model.newThreadDraft(id: route.draftID)
+        #expect(draftState2 === draftState1)
+        #expect(draftState2.chosenFolder == "/Users/me/repo")
+
+        draftState2.switchHost(to: vmId)
+        #expect(draftState2.chosenHost == vmId)
+        #expect(draftState2.chosenWarp == nil)
+        #expect(draftState2.chosenFolder == nil)
+        #expect(draftState2.submittedText == nil)
+        #expect(draftState2.failure == nil)
+        #expect(draftState2.session.draft.text == "Fix flaky check")
+        #expect(draftState2.session.draft.attachments.isEmpty)
+
+        // Starting a warp-scoped thread during cold-start `SavedSidebar` sync (when `snapshot.threads`
+        // is still empty) omits `fallbackCwd` so the host's `warpProject` resolves the warp's workspace,
+        // while unwarped threads pass the default folder (`~`).
+        let coldWarpFallback = NewMessageView.implicitFallbackCwd(
+            chosenFolder: nil, warp: macWarp, defaultFolder: "/Users/me")
+        #expect(coldWarpFallback == nil)
+        let coldWarpAttempt = NewThreadAttempt.resolve(
+            existing: nil, hostId: macId, text: "In warp", warp: macWarp.id,
+            options: NewThreadOptions(), fallbackCwd: coldWarpFallback)
+        #expect(coldWarpAttempt.asked.call == "create_thread")
+        #expect(coldWarpAttempt.asked.args["cwd"] == nil)
+        #expect(coldWarpAttempt.asked.args["warp"]?.stringValue == macWarp.id)
+
+        let unwarpedFallback = NewMessageView.implicitFallbackCwd(
+            chosenFolder: nil, warp: nil, defaultFolder: nil)
+        #expect(unwarpedFallback == "~")
     }
 
     @Test func syncBannerAndEmptyStateStayOfflineDuringBackgroundRetriesInsteadOfSpinning() async throws {
@@ -1095,5 +1165,203 @@ struct UnifiedListAndStopAllTests {
             ThreadListEmptyState.resolve(
                 hosts: [offlineProxiedVm], store: model.store, pairingStatuses: model.pairingStatuses,
                 fallbackHostId: macId, hasPairings: true) == .connecting)
+    }
+
+    @Test func notifierFlushPreservesFinalBackgroundDrainAndBriefStaysUnreadWhileHidden() async throws {
+        final class RecordingPoster: NotificationPosting {
+            var posted: [LocalNote] = []
+            var badges: [Int] = []
+            func allowed() async -> Bool {
+                try? await Task.sleep(for: .milliseconds(15))
+                return true
+            }
+            func post(_ note: LocalNote) async { posted.append(note) }
+            func setBadge(_ count: Int) async { badges.append(count) }
+        }
+
+        let endpoints = UnifiedEndpoints()
+        let cache = try tempDir("notifier-drain-lifecycle")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let suite = "ai.river.pilot.unified.notifier-drain.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let core = PhoneCore(
+            parseLink: { try .v1(PairingLink(parsing: $0)) },
+            newTransportSecret: { endpoints.nextSecret() },
+            makeClient: { _, _, _ in endpoints.makeClient() })
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(key: SoftwareDeviceKey()),
+            pairings: InMemoryDirectPairingStore([
+                DirectPairing(iroh: uDaemonMac, wss: nil, hostId: macId, hostName: "Studio Mac", device: "dev-mac"),
+            ]),
+            transportKeys: InMemoryTransportKeyStore(),
+            removals: InMemoryPendingRemovalStore(),
+            core: core,
+            device: uDeviceInfo,
+            defaults: defaults,
+            cacheDirectory: cache)
+
+        let poster = RecordingPoster()
+        let notifier = Notifier(model: model, poster: poster, appActive: { false })
+        model.start()
+        #expect(await waitFor { endpoints.count >= 1 })
+
+        var macDials = try #require(endpoints.client(0)).dials.makeAsyncIterator()
+        let macDial = try #require(await macDials.next())
+        let macSession = FakeSession()
+        let snapBox = SnapshotBox([
+            "threads": [
+                [
+                    "id": "t-live",
+                    "title": "Canary rollout",
+                    "cwd": "/repo",
+                    "model": "gpt-6",
+                    "status": "running",
+                    "unread": false,
+                    "placement": "active",
+                    "position": 0,
+                ],
+                [
+                    "id": "t-bg",
+                    "title": "Nightly soak",
+                    "cwd": "/repo",
+                    "model": "gpt-6",
+                    "status": "running",
+                    "unread": false,
+                    "placement": "active",
+                    "position": 1,
+                ],
+            ],
+            "items": [],
+            "queued": [],
+            "alerts": [:],
+            "capabilities": ["documents": true, "newThreads": true],
+        ])
+        macSession.responder = { frame in
+            guard frame["type"]?.stringValue == "call", let id = frame["id"], let host = frame["host"] else { return nil }
+            switch frame["call"]?.stringValue {
+            case "snapshot":
+                return ["type": "result", "host": host, "id": id, "result": snapBox.get()]
+            case "read_brief":
+                return [
+                    "type": "result", "host": host, "id": id,
+                    "result": ["id": "b-live", "title": "Weekly brief", "text": "Summary", "at": "2026-12-19T12:00:00Z", "revision": 2],
+                ]
+            default:
+                return ["type": "result", "host": host, "id": id, "result": [:]]
+            }
+        }
+
+        macDial.give(.welcomed(session: macSession, welcome: IrohWelcome(device: "dev-mac", hostId: macId, hostName: "Studio Mac", relays: [], lookup: .none, addrs: uDaemonMac.addrs, wss: nil)))
+        macSession.deliver(.frame(hostsFrame([(id: macId, name: "Studio Mac")])))
+        #expect(await waitFor { model.store.isSynced(host: self.macId) })
+
+        // Seed baseline on live connected snapshot (`0` initial notifications).
+        await notifier.flush()
+        #expect(poster.posted.isEmpty)
+
+        // Verify hidden-tab `BriefDetailView.openIfVisible` over a live `read_brief` RPC leaves unread intact,
+        // and marks read only once visible!
+        let briefSummary = BriefSummary(id: "b-live", title: "Weekly brief", at: "2026-12-19T12:00:00Z", revision: 2)
+        let listedBrief = Listed(host: macId, owner: macId, doc: briefSummary, documentId: "b-live", at: briefSummary.at)
+        #expect(model.briefMarks.isUnread(listedBrief))
+        await BriefDetailView.openIfVisible(
+            isVisible: { false },
+            preloaded: nil,
+            current: { DocRef(host: self.macId, id: "b-live") },
+            index: model.documents,
+            marks: model.briefMarks,
+            store: model.store,
+            setError: { _ in })
+        #expect(model.briefMarks.isUnread(listedBrief))
+        await BriefDetailView.openIfVisible(
+            isVisible: { true },
+            preloaded: nil,
+            current: { DocRef(host: self.macId, id: "b-live") },
+            index: model.documents,
+            marks: model.briefMarks,
+            store: model.store,
+            setError: { _ in })
+        #expect(!model.briefMarks.isUnread(listedBrief))
+
+        // Deliver a question event immediately followed by an empty `hosts` frame (matching `MultiRelay.pause()`
+        // draining events and marking the host offline before `beforeBackgroundSuspend -> notifier.flush()`):
+        macSession.deliver(.frame(jsonFrame([
+            "type": "event",
+            "host": .string(macId),
+            "event": "river-pilot-event",
+            "payload": [
+                "kind": "item",
+                "threadId": "t-live",
+                "item": [
+                    "id": "q-drain",
+                    "threadId": "t-live",
+                    "kind": "question",
+                    "text": "Proceed with deploy?",
+                    "state": "pending",
+                ],
+            ],
+        ])))
+        macSession.deliver(.frame(hostsFrame([])))
+        #expect(await waitFor { model.store.host(self.macId)?.online == false })
+
+        // Concurrent `flush()` calls serialize cleanly and post the drained question exactly once!
+        async let f1: Void = notifier.flush()
+        async let f2: Void = notifier.flush()
+        _ = await (f1, f2)
+        #expect(poster.posted.map(\.id) == ["needsYou/\(macId)/t-live"])
+
+        // Reconnect >15 minutes later (`syncGeneration == 2`) with a new pending question stamped 20 minutes ago:
+        // must still be announced on background resync without re-notifying `t-live`!
+        snapBox.set([
+            "threads": [
+                [
+                    "id": "t-live",
+                    "title": "Canary rollout",
+                    "cwd": "/repo",
+                    "model": "gpt-6",
+                    "status": "waiting",
+                    "unread": true,
+                    "placement": "active",
+                    "position": 0,
+                ],
+                [
+                    "id": "t-bg",
+                    "title": "Nightly soak",
+                    "cwd": "/repo",
+                    "model": "gpt-6",
+                    "status": "waiting",
+                    "unread": true,
+                    "lastUsedAt": "2020-01-01T00:00:00Z",
+                    "placement": "active",
+                    "position": 1,
+                ],
+            ],
+            "items": [
+                [
+                    "id": "q-drain",
+                    "threadId": "t-live",
+                    "kind": "question",
+                    "text": "Proceed with deploy?",
+                    "state": "pending",
+                ],
+                [
+                    "id": "q-bg",
+                    "threadId": "t-bg",
+                    "kind": "question",
+                    "text": "Promote soak checkpoint?",
+                    "state": "pending",
+                    "at": "2020-01-01T00:00:00Z",
+                ],
+            ],
+            "queued": [],
+            "alerts": [:],
+            "capabilities": ["documents": true, "newThreads": true],
+        ])
+        macSession.deliver(.frame(hostsFrame([(id: macId, name: "Studio Mac")])))
+        #expect(await waitFor { model.store.host(self.macId)?.syncGeneration == 2 })
+        await notifier.flush()
+        #expect(poster.posted.map(\.id) == ["needsYou/\(macId)/t-live", "needsYou/\(macId)/t-bg"])
     }
 }

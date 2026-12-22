@@ -524,7 +524,7 @@ fn handle_second_instance(app: &tauri::AppHandle, argv: Vec<String>, cwd: String
     });
 }
 
-async fn shutdown_isolated_daemon(app: &tauri::AppHandle) {
+pub(crate) async fn shutdown_isolated_daemon(app: &tauri::AppHandle) {
     if !crate::hub::owns_isolated_daemon() {
         return;
     }
@@ -680,6 +680,8 @@ where
         Launch::Window { project, link } => (project, link),
         Launch::Help | Launch::Refused(_) => unreachable!("answered above"),
     };
+    #[cfg(target_os = "macos")]
+    crate::update::recover_own_copy(&context.package_info().version.to_string());
     // A link Linux launched River Pilot with waits for the window, as one that
     // arrives while it loads.
     if let Some(link) = link {

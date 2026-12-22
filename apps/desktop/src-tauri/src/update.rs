@@ -123,8 +123,8 @@ pub struct Status {
     /// omitted for the default installation.
     #[serde(skip_serializing_if = "Option::is_none")]
     instance_name: Option<String>,
-    /// True when running from a renamed app bundle/binary where self-updates
-    /// are disabled so the main installation cannot be overwritten.
+    /// True when running from a renamed app bundle/binary that does not update
+    /// itself (`own_copy`), so the main installation cannot be overwritten.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     renamed_instance: bool,
     /// System package manager owning this installation (for example `"deb"` or
@@ -160,10 +160,121 @@ pub fn installed_build(app: &AppHandle) -> Result<String> {
     Ok(signed(app).map_or_else(|| "Development".to_owned(), |build| build.id.to_string()))
 }
 
-fn isolated_profile() -> bool {
-    std::env::var_os("RIVER_PILOT_HOME").is_some()
-        || std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV).is_some()
-        || river_pilot_core::instance::is_renamed()
+/// Whether this process runs on a profile of its own whose app the
+/// installer does not update: never the main app's, nor a renamed copy's
+/// that updates itself (`own_copy`).
+pub(crate) fn isolated_profile() -> bool {
+    own_copy().is_none()
+        && (std::env::var_os("RIVER_PILOT_HOME").is_some()
+            || std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV).is_some()
+            || river_pilot_core::instance::is_renamed())
+}
+
+/// A renamed copy that updates itself: its profile and its app bundle.
+#[derive(Debug, PartialEq)]
+struct OwnCopy {
+    profile: PathBuf,
+    app: PathBuf,
+}
+
+/// This process's renamed copy, when it updates itself: on a Mac, on the
+/// profile its name gives it.
+fn own_copy() -> Option<OwnCopy> {
+    // After an update macOS opens the copy without this process's variables,
+    // so on the profile its name alone gives it, never on one of these.
+    let elsewhere = std::env::var_os("RIVER_PILOT_HOME").is_some()
+        || std::env::var_os("XDG_DATA_HOME").is_some_and(|folder| !folder.is_empty());
+    if !cfg!(target_os = "macos") || elsewhere {
+        return None;
+    }
+    // Unset when a folder or hub override took the copy off its profile.
+    let profile = std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV)
+        .filter(|profile| !profile.is_empty())?;
+    let name = river_pilot_core::instance::current_name()?;
+    let app = copy_named(&std::env::current_exe().ok()?, &name)?;
+    Some(OwnCopy {
+        profile: profile.into(),
+        app,
+    })
+}
+
+/// The app bundle `executable` runs from, when that bundle itself carries
+/// the copy's `name`. A copy that is a link has another app's bundle, which
+/// is not the copy's to update.
+fn copy_named(executable: &Path, name: &str) -> Option<PathBuf> {
+    let app = river_pilot_installer::bundle_of(executable).ok()?;
+    let real = fs_err::symlink_metadata(&app).is_ok_and(|app| app.is_dir());
+    (real && app.file_stem()? == name).then_some(app)
+}
+
+/// The installer paths of the app this process runs from: a renamed copy's
+/// own, or the main app's.
+pub(crate) fn installer_paths() -> Result<Paths> {
+    match own_copy() {
+        Some(copy) => Paths::instance_from_env(&copy.profile, &copy.app),
+        None => {
+            ensure!(
+                !isolated_profile(),
+                "This River Pilot has no installer state of its own"
+            );
+            Paths::from_env()
+        }
+    }
+}
+
+/// The flags that keep the installer to this renamed copy; none for the
+/// main app.
+fn copy_flags() -> Vec<std::ffi::OsString> {
+    own_copy().map_or_else(Vec::new, |copy| {
+        vec![
+            "--instance-home".into(),
+            copy.profile.into(),
+            "--app".into(),
+            copy.app.into(),
+        ]
+    })
+}
+
+/// As a renamed copy starts, as `version`: settles an update left without
+/// its installer (`river_pilot_installer::recover`). When that put the
+/// previous build back, macOS opens it and this process ends.
+#[cfg(target_os = "macos")]
+pub(crate) fn recover_own_copy(version: &str) {
+    if river_pilot_core::agent::hands_off() {
+        return;
+    }
+    let (Some(copy), Ok(own)) = (own_copy(), Build::from_version(version)) else {
+        return;
+    };
+    match installer_paths().and_then(|paths| river_pilot_installer::recover(&paths, &own.id)) {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(error) => {
+            error!(
+                error = format!("{error:#}"),
+                "looking for an update this copy did not finish"
+            );
+            return;
+        }
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "run to completion: open asks macOS to launch the restored build; it starts no process itself"
+    )]
+    let mut open = std::process::Command::new("/usr/bin/open");
+    // A new instance: this process still counts as the one running.
+    open.arg("-n").arg(&copy.app);
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments.peek().is_some() {
+        open.arg("--args").args(arguments);
+    }
+    let opened = open.status();
+    let succeeded = opened.as_ref().is_ok_and(std::process::ExitStatus::success);
+    if !succeeded {
+        error!(?opened, "opening the restored River Pilot build");
+    }
+    // Also when that failed: the files here are the restored build's now.
+    std::process::exit(i32::from(!succeeded))
 }
 
 /// System package manager owning the running bundle (`RiverPilotPackageManager`
@@ -384,7 +495,7 @@ pub fn record_launch() -> LaunchRecord {
             let Ok(build) = river_pilot_installer::bundle_build(&bundle) else {
                 return Ok(());
             };
-            river_pilot_installer::record_launch(&Paths::from_env()?, &build, std::process::id())
+            river_pilot_installer::record_launch(&installer_paths()?, &build, std::process::id())
         })();
         if let Err(error) = result {
             error!(
@@ -455,10 +566,14 @@ impl LaunchRecord {
 /// Takes this launch back before the app quits on purpose (`LaunchRecord::forget`).
 #[cfg(target_os = "macos")]
 pub async fn forget_launch(app: &AppHandle) {
+    // As in `record_launch`: there is nothing to take back.
+    if isolated_profile() {
+        return;
+    }
     let (Some(launch), Some(build)) = (app.try_state::<LaunchRecord>(), signed(app)) else {
         return;
     };
-    let forgotten = async { launch.forget(Paths::from_env()?, build.id.clone()).await };
+    let forgotten = async { launch.forget(installer_paths()?, build.id.clone()).await };
     if let Err(error) = forgotten.await {
         warn!(
             error = format!("{error:#}"),
@@ -506,7 +621,7 @@ fn mark_loaded(app: &AppHandle) {
             let bundle = river_pilot_installer::bundle_of(&std::env::current_exe()?)?;
             let marked = app
                 .state::<LaunchRecord>()
-                .mark_healthy(Paths::from_env()?, bundle.clone(), build.id.clone())
+                .mark_healthy(installer_paths()?, bundle.clone(), build.id.clone())
                 .await?;
             anyhow::Ok(marked.then_some(bundle))
         }
@@ -534,13 +649,18 @@ fn mark_loaded(app: &AppHandle) {
             // once: unless the daemon's config is known to have automatic
             // updates on, adoption disables updates first, and the daemon
             // enables them again once it holds the setting
-            // (`river_pilot_core::update_setting`).
-            let disable = disable_before_adopting(settled_setting().await);
+            // (`river_pilot_core::update_setting`). A renamed copy has no
+            // agent to load.
+            let copy = copy_flags();
+            let disable = copy.is_empty() && disable_before_adopting(settled_setting().await);
             let mut command = installer().await?;
             command
-                .args(["adopt", "--app"])
-                .arg(&bundle)
+                .arg("adopt")
+                .args(&copy)
                 .args(["--version", &build.version()]);
+            if copy.is_empty() {
+                command.arg("--app").arg(&bundle);
+            }
             if disable {
                 command.args(["--updates", "off"]);
             }
@@ -585,8 +705,9 @@ fn mark_loaded(app: &AppHandle) {
 /// River Pilot app beside this one: `install.sh` and the installer leave it as it
 /// is, so it does not open this one.
 fn report_foreign_launcher(app: &AppHandle) {
+    // The command is the main app's, never a renamed copy's.
     #[cfg(unix)]
-    {
+    if own_copy().is_none() {
         let Some(home) = std::env::var_os("HOME") else {
             return;
         };
@@ -642,7 +763,7 @@ fn installer_state(app: &AppHandle) -> Result<river_pilot_installer::State> {
     {
         return Ok(river_pilot_installer::State::default());
     }
-    river_pilot_installer::read_state(&Paths::from_env()?)
+    river_pilot_installer::read_state(&installer_paths()?)
 }
 
 pub fn select_channel(app: &AppHandle, channel: Channel) -> Result<Status> {
@@ -662,7 +783,7 @@ pub fn select_channel(app: &AppHandle, channel: Channel) -> Result<Status> {
             json!({"updateChannel": channel}),
         )?;
         if signed(app).is_some() && !isolated_profile() {
-            river_pilot_installer::set_channel(&Paths::from_env()?, channel)?;
+            river_pilot_installer::set_channel(&installer_paths()?, channel)?;
         }
         *updates.progress.lock() = Progress::default();
     }
@@ -679,7 +800,7 @@ pub fn status(app: &AppHandle) -> Result<Status> {
         if client_only || current.is_none() || isolated_profile() || package_manager.is_some() {
             None
         } else {
-            Paths::from_env()
+            installer_paths()
                 .ok()
                 .and_then(|paths| staged_at(&paths, &state))
         };
@@ -724,7 +845,7 @@ pub fn status(app: &AppHandle) -> Result<Status> {
         development: current.is_none(),
         client_only,
         instance_name: instance.as_ref().map(|i| i.display_name.clone()),
-        renamed_instance: instance.is_some(),
+        renamed_instance: instance.is_some() && own_copy().is_none(),
         package_manager,
         installed_channel: current.map_or("dev", |build| build.channel.name()),
         channel,
@@ -783,7 +904,7 @@ pub fn cancel_go_back(app: &AppHandle) -> Result<Status> {
             updates.progress.lock().phase != Phase::Installing,
             "River Pilot is restarting to finish the update"
         );
-        river_pilot_installer::cancel_go_back(&Paths::from_env()?)?;
+        river_pilot_installer::cancel_go_back(&installer_paths()?)?;
     }
     publish(app)
 }
@@ -1077,7 +1198,9 @@ async fn stage(
         rate_limited: false,
     };
     let mut command = installer().await.map_err(wrap)?;
-    command.args(["stage", "--channel", channel.name()]);
+    command
+        .args(["stage", "--channel", channel.name()])
+        .args(copy_flags());
     if let Some(back) = back {
         command.args(["--back", back.as_str()]);
     }
@@ -1320,6 +1443,9 @@ pub async fn install(
     );
     // The installer holds its own drain from here (`apply`).
     drop(drain);
+    // A renamed copy's daemon ends with its window; the new build starts its
+    // own.
+    crate::app::shutdown_isolated_daemon(app).await;
     crate::app::exit_cleanly(app, 0).await;
     Ok(InstallOutcome::Restarting)
 }
@@ -1331,7 +1457,7 @@ pub async fn install(
 /// it finishes; `interrupt` skips its running-turn count while keeping the
 /// drain held.
 async fn apply(build: &str, drain: Option<&Path>, interrupt: bool) -> Result<()> {
-    let paths = Paths::from_env()?;
+    let paths = installer_paths()?;
     #[cfg(windows)]
     river_pilot_installer::ipc::UserOnlySecurity::for_private_path()?
         .create_dir_all(&paths.root)?;
@@ -1349,6 +1475,7 @@ async fn apply(build: &str, drain: Option<&Path>, interrupt: bool) -> Result<()>
         "--build",
         build,
     ]);
+    command.args(copy_flags());
     if let Some(socket) = drain {
         command.arg("--drain").arg(socket);
     }
@@ -1401,8 +1528,8 @@ fn ensure_local_installation() -> Result<()> {
         "Client-only windows do not manage the local River Pilot installation"
     );
     ensure!(
-        !river_pilot_core::instance::is_renamed(),
-        "Updates are disabled on renamed side-by-side instances so they cannot overwrite the main installation"
+        !river_pilot_core::instance::is_renamed() || own_copy().is_some(),
+        "Updates are disabled on this renamed side-by-side instance so it cannot overwrite the main installation"
     );
     if let Some(pm) = package_manager() {
         bail!("Updates are managed by the system package manager ({pm})");
@@ -1654,6 +1781,85 @@ mod tests {
         }
         assert_eq!(fs_err::read_dir(root.path())?.count(), 0);
         Ok(())
+    }
+
+    /// Only a bundle that carries the copy's own name is the copy's to
+    /// update: never the app a link of that name leads to.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_renamed_copy_updates_only_its_own_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = |app: &str| root.path().join(app).join("Contents/MacOS/river-pilot");
+        let copy = executable("River Pilot Test.app");
+        fs_err::create_dir_all(copy.parent().unwrap()).unwrap();
+        let link = root.path().join("River Pilot Link.app");
+        std::os::unix::fs::symlink(root.path().join("River Pilot Test.app"), &link).unwrap();
+        assert_eq!(
+            super::copy_named(&copy, "River Pilot Test"),
+            Some(root.path().join("River Pilot Test.app"))
+        );
+        assert_eq!(super::copy_named(&copy, "River Pilot Link"), None);
+        let linked = executable("River Pilot Link.app");
+        assert_eq!(super::copy_named(&linked, "River Pilot Link"), None);
+        assert_eq!(
+            super::copy_named(&root.path().join("river-pilot"), "river-pilot"),
+            None
+        );
+    }
+
+    /// Run from its own bundle, a renamed copy updates itself on the profile
+    /// its name gives it, and on no other.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_renamed_copy_updates_itself_only_on_its_own_profile() {
+        const UPDATES: &str = "RIVER_PILOT_TEST_COPY_UPDATES";
+        const PROFILE: &str = river_pilot_core::instance::INSTANCE_HOME_ENV;
+        if let Ok(updates) = std::env::var(UPDATES) {
+            let updates = updates == "yes";
+            assert_eq!(super::own_copy().is_some(), updates);
+            assert_eq!(super::isolated_profile(), !updates);
+            assert_eq!(super::installer_paths().is_ok(), updates);
+            assert_eq!(super::copy_flags().is_empty(), !updates);
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("River Pilot Test.app");
+        let executable = app.join("Contents/MacOS/river-pilot");
+        fs_err::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs_err::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let link = root.path().join("River Pilot Link.app");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        for (name, profile, other, updates) in [
+            ("River Pilot Test", PROFILE, "UNUSED", "yes"),
+            ("River Pilot Test", PROFILE, "RIVER_PILOT_HOME", "no"),
+            ("River Pilot Test", PROFILE, "XDG_DATA_HOME", "no"),
+            // As the app leaves it when another override moved the profile.
+            ("River Pilot Test", "UNUSED", "UNUSED", "no"),
+            ("River Pilot Link", PROFILE, "UNUSED", "no"),
+        ] {
+            let from = root.path().join(format!("{name}.app"));
+            let output = std::process::Command::new(from.join("Contents/MacOS/river-pilot"))
+                .args(["--exact", "--nocapture"])
+                .arg("update::tests::a_renamed_copy_updates_itself_only_on_its_own_profile")
+                .env_clear()
+                .env("HOME", root.path())
+                .env(
+                    river_pilot_core::instance::INSTANCE_ID_ENV,
+                    river_pilot_core::instance::derive_id(name),
+                )
+                .env(river_pilot_core::instance::INSTANCE_NAME_ENV, name)
+                .env(profile, root.path().join("profile"))
+                .env(other, root.path().join("other"))
+                .env(UPDATES, updates)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{name} {profile} {other}: {output:?}"
+            );
+            let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+            assert!(ran, "{name} {profile} {other}: {output:?}");
+        }
     }
 
     #[tokio::test]

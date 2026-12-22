@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -26,7 +26,8 @@ use crate::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
         SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamEvent, StreamPhase, Usage,
-        http_client_awaiting_headers, read_error_body, retry_after, with_retries_with,
+        format_http_error, http_client_awaiting_headers, read_http_error, retry_after,
+        with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -556,16 +557,9 @@ impl InteractionsClient {
                     })
                     .await
                     .context("Listing Interactions models")?;
-                let status = response.status();
-                let text = response
-                    .text()
-                    .await
-                    .context("Reading Interactions models")?;
-                ensure!(
-                    status.is_success(),
-                    "Interactions models: HTTP {status}: {}",
-                    crate::auth::refusal_text(&text)
-                );
+                let text =
+                    crate::auth::read_listing_body(response, url.as_str(), "Interactions models")
+                        .await?;
                 let body: Value =
                     serde_json::from_str(&text).context("Decoding Interactions models")?;
                 for model in body["models"]
@@ -735,20 +729,23 @@ impl InteractionsClient {
             };
             let header_after = retry_after(response.headers());
             let quota = self.dialect.quota_exhausted(response.headers());
-            let text = read_error_body(response, self.retry.idle_timeout).await;
+            let error_body = read_http_error(response, self.retry.idle_timeout).await;
             let after = header_after.or_else(|| {
-                text.as_deref()
+                error_body
+                    .text
+                    .as_deref()
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                     .and_then(|body| retry_delay(&body["error"]))
             });
-            let message = match &text {
-                Some(text) => format!("Gemini interactions: HTTP {status}: {text}{late}"),
-                None => format!(
-                    "Gemini interactions: HTTP {status} body not received within {:?}{late}",
-                    self.retry.idle_timeout
-                ),
-            };
-            let text = text.unwrap_or_default();
+            let message = format_http_error(
+                "Gemini interactions",
+                status,
+                &self.endpoint().base_url,
+                &error_body,
+                self.retry.idle_timeout,
+                &late,
+            );
+            let text = error_body.text.unwrap_or_default();
             if let Some(error) = crate::responses::usage_refusal(&self.dialect, &text) {
                 return Err(error);
             }

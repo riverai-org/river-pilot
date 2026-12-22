@@ -463,6 +463,40 @@ impl Authorizer {
     }
 }
 
+/// Reads a model-listing response body and rejects non-2xx answers cleanly,
+/// turning HTML error pages into plain-language errors instead of raw markup.
+pub(crate) async fn read_listing_body(
+    response: reqwest::Response,
+    url: &str,
+    label: &str,
+) -> Result<String> {
+    let status = response.status();
+    let html_content_type = crate::responses::is_html_content_type(response.headers());
+    // A body cut short, by a dropped connection or a proxy's timeout, fails
+    // the listing and says so, rather than reading as an empty one.
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(error) if status.is_success() => {
+            return Err(error).with_context(|| format!("reading model list at {url}"));
+        }
+        Err(_) => String::new(),
+    };
+    if !status.is_success() {
+        if crate::responses::is_html_error(status, html_content_type, &text) {
+            tracing::warn!(
+                status = status.as_u16(),
+                host = %crate::responses::error_host(url),
+                path = label,
+                excerpt = %crate::responses::capped_error_excerpt(&text, 200),
+                "model listing endpoint returned an HTML error page"
+            );
+            bail!("{}", crate::responses::html_error_message(status, url));
+        }
+        bail!("{label}: HTTP {status}: {}", refusal_text(&text));
+    }
+    Ok(text)
+}
+
 /// The models an OpenAI-shaped listing at `url` names: `data[]` entries
 /// with `id` and, where the server gives one, `owned_by`. `build` makes the
 /// `GET` request, with any headers the wire API wants.
@@ -475,19 +509,7 @@ pub async fn list_models(
         .fetch("models", || build().timeout(Duration::from_secs(20)))
         .await
         .with_context(|| format!("listing models at {url}"))?;
-    let status = response.status();
-    // A body cut short, by a dropped connection or a proxy's timeout, fails
-    // the listing and says so, rather than reading as an empty one.
-    let text = match response.text().await {
-        Ok(text) => text,
-        Err(error) if status.is_success() => {
-            return Err(error).with_context(|| format!("reading model list at {url}"));
-        }
-        Err(_) => String::new(),
-    };
-    if !status.is_success() {
-        bail!("models: HTTP {status}: {}", refusal_text(&text));
-    }
+    let text = read_listing_body(response, url, "models").await?;
     let body: serde_json::Value = serde_json::from_str(&text).context("decoding model list")?;
     Ok(body["data"]
         .as_array()
@@ -626,5 +648,45 @@ mod tests {
             ..endpoint("http://example.com/v1")
         };
         assert!(Authorizer::new(keyed).is_ok());
+    }
+
+    #[tokio::test]
+    async fn list_models_replaces_html_403_with_plain_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"<!doctype html><meta charset="utf-8"><title>403</title>403 Forbidden"#;
+            let reply = format!(
+                "HTTP/1.1 403 Forbidden\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let endpoint = Endpoint {
+            base_url: format!("http://{addr}/v1"),
+            auth: AuthScheme::Bearer,
+            credential: Credential::Token("k".into()),
+        };
+        let url = format!("http://{addr}/v1/models");
+        let err = list_models_at(endpoint, None, &url).await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&addr.to_string())
+                && message.contains("HTTP 403 Forbidden")
+                && message.contains("blocked before it reached the service"),
+            "expected clear 403 error, got {message:?}"
+        );
+        assert!(
+            !message.contains('<') && !message.to_ascii_lowercase().contains("doctype"),
+            "raw HTML leaked into list_models error: {message:?}"
+        );
+        server.abort();
     }
 }

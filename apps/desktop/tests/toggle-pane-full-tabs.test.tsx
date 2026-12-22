@@ -469,3 +469,31 @@ it('runs from the palette while a page has the main pane, and opens the thread b
   expect(pane()).toEqual({ place: 'beside', right: 'shown' });
   expect(chatShows()).toBe(true);
 });
+
+it('keeps the title-bar right-pane button in wide takeover mode and expands an open sidebar tab in front', async () => {
+  await start({ placement: 'takeover', right: 'hidden' });
+  await click('.document-pane .chat-tab');
+  expect(pane()).toEqual({ place: 'takeover', right: 'hidden' });
+  // Title-bar sidebar button stays available in takeover mode and opens the right sidebar.
+  await click('.title-bar button[aria-label="Show right pane"]');
+  expect(pane()).toEqual({ place: 'beside', right: 'shown' });
+  expect(chatShows()).toBe(true);
+  // Clicking Expand on a sidebar with an open tab expands that tab full-width rather than hiding it.
+  await click('.document-pane #tab-plans');
+  expect(front()).toBe('tab-plans');
+  await click('.document-pane [aria-label="Show tabs above the chat"]');
+  expect(pane()).toEqual({ place: 'takeover', right: 'shown' });
+  expect(front()).toBe('tab-plans');
+  expect(chatShows()).toBe(false);
+  // The title-bar button reflects that tabs are already visible and docks them to the sidebar.
+  await click('.title-bar button[aria-label="Dock right pane as sidebar"]');
+  expect(pane()).toEqual({ place: 'beside', right: 'shown' });
+  expect(front()).toBe('tab-plans');
+  expect(chatShows()).toBe(true);
+  // Closing the last tab in the sidebar and expanding keeps the chat in front immediately.
+  await click('.document-pane #tab-plans ~ .close-tab');
+  expect(front()).toBeNull();
+  await click('.document-pane [aria-label="Show tabs above the chat"]');
+  expect(pane()).toEqual({ place: 'takeover', right: 'hidden' });
+  expect(chatShows()).toBe(true);
+});

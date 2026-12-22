@@ -51,6 +51,55 @@ extension ThreadStore {
     /// snapshot can authorize an edit. Sidebar replicas can reveal children
     /// whose owner is unavailable, but cannot certify that they are settled.
     public var placementEdits: [ThreadKey: [PlacementEdit]] {
+        var fp = Hasher()
+        fp.combine(hosts.count)
+        for host in hosts {
+            fp.combine(host.id)
+            fp.combine(host.online)
+            fp.combine(host.syncGeneration)
+            fp.combine(hasCurrentSnapshot(host.id))
+            fp.combine(host.snapshot?.capabilities)
+            fp.combine(host.snapshot?.retiredTitles?.count ?? 0)
+            for s in host.snapshot?.sidebarThreads ?? [] {
+                fp.combine(s.host)
+                fp.combine(s.id)
+                fp.combine(s.thread.placement)
+                fp.combine(s.thread.parent)
+                fp.combine(s.thread.status)
+                fp.combine(s.thread.delegation)
+                fp.combine(s.thread.delegate)
+                fp.combine(s.thread.persistent != nil)
+            }
+            for t in host.snapshot?.threads ?? [] {
+                fp.combine(t.id)
+                fp.combine(t.title)
+                fp.combine(t.placement)
+                fp.combine(t.parent)
+                fp.combine(t.status)
+                fp.combine(t.delegation)
+                fp.combine(t.delegate)
+                fp.combine(t.persistent != nil)
+                fp.combine(t.isRunning)
+            }
+            for item in host.snapshot?.items ?? [] where item.isPendingRequest {
+                fp.combine(item.id)
+                fp.combine(item.threadId)
+                fp.combine(item.kind)
+            }
+        }
+        fp.combine(moving)
+        fp.combine(placementUndo.queuedKeys)
+        for (k, sends) in pending where !sends.isEmpty {
+            fp.combine(k)
+        }
+        for (k, session) in composers where session.hasUnsentWork {
+            fp.combine(k)
+        }
+        let fingerprint = fp.finalize()
+        if let cached = cachedPlacementEdits, cached.fingerprint == fingerprint {
+            return cached.map
+        }
+
         var rows: [ThreadKey: RiverPilotThread] = [:]
         var live: [ThreadKey: Int] = [:]
         var retiredTitles: [String: [String: String]] = [:]
@@ -115,6 +164,7 @@ extension ThreadStore {
             }) else { continue }
             result[key, default: []].append(edit(.retired))
         }
+        cachedPlacementEdits = (fingerprint, result)
         return result
     }
 

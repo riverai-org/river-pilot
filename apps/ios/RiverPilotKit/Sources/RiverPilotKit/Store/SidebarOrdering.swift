@@ -76,8 +76,50 @@ public struct SidebarUpdate: Codable, Hashable, Sendable {
 
 public enum SidebarReducer {
     public static func apply(_ initial: Snapshot, event: RuntimeEvent) -> Snapshot {
-        guard let updates = event.sidebar, let current = initial.sidebarThreads else { return initial }
-        var threads = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard let updates = event.sidebar, !updates.isEmpty, var list = initial.sidebarThreads else { return initial }
+        // Fast path when every update modifies an existing entry in place without adding/removing IDs.
+        var needsFullRebuild = false
+        var changedAny = false
+        for update in updates {
+            if update.removed == true || update.deleted == true {
+                needsFullRebuild = true
+                break
+            }
+            if let incoming = update.thread, incoming.id == update.id {
+                if incoming.placement == .retired {
+                    needsFullRebuild = true
+                    break
+                }
+                if let idx = list.firstIndex(where: { $0.id == update.id }) {
+                    if list[idx] != incoming {
+                        list[idx] = incoming
+                        changedAny = true
+                    }
+                } else {
+                    needsFullRebuild = true
+                    break
+                }
+            } else if let idx = list.firstIndex(where: { $0.id == update.id }) {
+                var thread = list[idx]
+                if let status = update.status {
+                    thread.status = status
+                    if status.endsTurn { thread.compacting = false }
+                }
+                if let compacting = update.compacting { thread.compacting = compacting }
+                if thread != list[idx] {
+                    list[idx] = thread
+                    changedAny = true
+                }
+            }
+        }
+        if !needsFullRebuild {
+            guard changedAny else { return initial }
+            var state = initial
+            state.sidebarThreads = list
+            return state
+        }
+
+        var threads = Dictionary(currentPairs(initial.sidebarThreads ?? []), uniquingKeysWith: { first, _ in first })
         for update in updates {
             if update.removed == true || update.deleted == true {
                 threads[update.id] = nil
@@ -95,6 +137,10 @@ public enum SidebarReducer {
         var state = initial
         state.sidebarThreads = threads.values.sorted { $0.id < $1.id }
         return state
+    }
+
+    private static func currentPairs(_ list: [SidebarThread]) -> [(String, SidebarThread)] {
+        list.map { ($0.id, $0) }
     }
 }
 

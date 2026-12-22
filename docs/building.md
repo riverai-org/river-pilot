@@ -27,7 +27,7 @@ River Pilot](releasing.md)).
 | The desktop app on macOS | Xcode's command line tools, on Apple silicon |
 | Linux daemons from any host | [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and Zig on `PATH`, or [uv](https://docs.astral.sh/uv/), through which `scripts/build-linux-assets.sh` runs pinned versions of both |
 | Release builds' third-party notices | Python 3.9 or newer, curl, and the desktop frontend's packages (`scripts/third-party-notices.py` downloads its pinned cargo-about itself when it does not have it) |
-| iOS | Xcode 26 on a Mac (`apps/ios/README.md`) |
+| iOS | Xcode 27 on a Mac (`apps/ios/README.md`) |
 | Android | JDK 21 and the Android SDK (`apps/android/README.md`) |
 
 ## Build-time settings

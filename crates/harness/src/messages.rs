@@ -31,8 +31,8 @@ use crate::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
         SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamEvent, StreamPhase, Usage,
-        http_client_awaiting_headers, parse_frame, quota_error, read_error_body, retry_after,
-        with_retries_with,
+        format_http_error, http_client_awaiting_headers, parse_frame, quota_error, read_http_error,
+        retry_after, with_retries_with,
     },
 };
 
@@ -568,21 +568,29 @@ pub fn sniffed_media_type(bytes: &[u8]) -> Result<&'static str> {
     }
 }
 
+pub(crate) const IMAGE_MAX_DIMENSION: u32 = 2_000;
+pub(crate) const IMAGE_MAX_BYTES: usize = 5_000_000;
+
 pub(crate) fn resize_image_base64(data: &str) -> Result<(&'static str, Option<String>)> {
-    const MAX_DIMENSION: u32 = 2_000;
-    const MAX_BYTES: usize = 5_000_000;
+    let bytes = STANDARD.decode(data).context("decoding image base64")?;
+    resize_image_bytes(&bytes)
+}
+
+pub(crate) fn resize_image_bytes(bytes: &[u8]) -> Result<(&'static str, Option<String>)> {
     /// A resized image with nothing see-through is re-encoded as a JPEG at
     /// this quality, where a PNG of a photograph was several times its file's
     /// size. Confirmed by the maintainer, 2026-11-30.
     const JPEG_QUALITY: u8 = 85;
 
-    let bytes = STANDARD.decode(data).context("decoding image base64")?;
-    let media_type = sniffed_media_type(&bytes)?;
-    let reader = || ImageReader::new(Cursor::new(&bytes)).with_guessed_format();
+    let media_type = sniffed_media_type(bytes)?;
+    let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
     let (width, height) = reader()?
         .into_dimensions()
         .context("reading image dimensions")?;
-    if width <= MAX_DIMENSION && height <= MAX_DIMENSION && bytes.len() <= MAX_BYTES {
+    if width <= IMAGE_MAX_DIMENSION
+        && height <= IMAGE_MAX_DIMENSION
+        && bytes.len() <= IMAGE_MAX_BYTES
+    {
         return Ok((media_type, None));
     }
     use image::{ImageDecoder as _, metadata::Orientation};
@@ -601,8 +609,13 @@ pub(crate) fn resize_image_base64(data: &str) -> Result<(&'static str, Option<St
         !image.color().has_alpha() || image.to_rgba8().pixels().all(|pixel| pixel.0[3] == u8::MAX);
     // `resize` scales to the largest size within its bounds, so an image over
     // the byte limit alone keeps its own size.
-    let mut resized = if image.width() > MAX_DIMENSION || image.height() > MAX_DIMENSION {
-        image.resize(MAX_DIMENSION, MAX_DIMENSION, FilterType::Triangle)
+    let mut resized = if image.width() > IMAGE_MAX_DIMENSION || image.height() > IMAGE_MAX_DIMENSION
+    {
+        image.resize(
+            IMAGE_MAX_DIMENSION,
+            IMAGE_MAX_DIMENSION,
+            FilterType::Triangle,
+        )
     } else {
         image
     };
@@ -619,7 +632,7 @@ pub(crate) fn resize_image_base64(data: &str) -> Result<(&'static str, Option<St
                 .context("encoding resized image as PNG")?;
             "image/png"
         };
-        if encoded.get_ref().len() <= MAX_BYTES {
+        if encoded.get_ref().len() <= IMAGE_MAX_BYTES {
             return Ok((media_type, Some(STANDARD.encode(encoded.into_inner()))));
         }
         resized = resized.resize(
@@ -1008,15 +1021,16 @@ impl MessagesClient {
         };
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
-        let text = read_error_body(response, self.retry.idle_timeout).await;
-        let message = match &text {
-            Some(text) => format!("messages: HTTP {status}: {}{late}", text.trim()),
-            None => format!(
-                "messages: HTTP {status} body not received within {:?}{late}",
-                self.retry.idle_timeout
-            ),
-        };
-        let text = text.unwrap_or_default();
+        let error_body = read_http_error(response, self.retry.idle_timeout).await;
+        let message = format_http_error(
+            "messages",
+            status,
+            &self.endpoint().base_url,
+            &error_body,
+            self.retry.idle_timeout,
+            &late,
+        );
+        let text = error_body.text.unwrap_or_default();
         if let Some(error) = crate::responses::usage_refusal(&self.dialect, &text) {
             return Err(error);
         }

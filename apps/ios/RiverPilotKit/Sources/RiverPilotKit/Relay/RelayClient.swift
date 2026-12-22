@@ -118,7 +118,7 @@ public enum RelayError: Error, LocalizedError, Equatable {
     }
 }
 
-public enum ConnectionState: Sendable, Equatable {
+public enum ConnectionState: Sendable, Hashable {
     case connecting
     case open
     case offline(String)

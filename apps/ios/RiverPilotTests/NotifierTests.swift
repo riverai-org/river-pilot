@@ -302,4 +302,52 @@ struct NotifierTests {
         #expect(categories[NotificationCategory.approval]?.actions.first?.options.contains(.authenticationRequired) == true, "allowing needs the phone unlocked")
         #expect(categories[NotificationCategory.approvalDenyOnly]?.actions.map(\.title) == ["Deny"])
     }
+
+    @Test func savedSidebarAndHubCopyNeverSeedNotifierBaselineBeforeLiveSync() {
+        let savedOffline = HostState(
+            id: "mac", name: "Studio Mac", online: false, lastSeen: Date(),
+            snapshot: Snapshot(sidebarThreads: [SidebarThread(thread: RiverPilotThread(id: "old-q", title: "Old"), host: "mac")]),
+            syncGeneration: 0)
+        let hubReplica = HostState(
+            id: "vm", name: "VM", online: false, lastSeen: Date(),
+            snapshot: Snapshot(threads: [RiverPilotThread(id: "vm-q", title: "VM Old")]),
+            syncGeneration: 1, hubCopy: true)
+        #expect(Notifier.liveAuthoritativeHosts([savedOffline, hubReplica]).isEmpty)
+
+        var seen: [String: [String: Notifier.Seen]] = [:]
+        // Once the real host connects (`syncGeneration == 1`, `online == true`, `hubCopy == false`)
+        // with old pending questions/alerts, it is treated as the host's first live baseline -> 0 alerts!
+        let liveMac = HostState(
+            id: "mac", name: "Studio Mac", online: true, lastSeen: Date(),
+            snapshot: Snapshot(
+                threads: [RiverPilotThread(id: "old-q", title: "Old", unread: true)],
+                items: [Item(id: "q1", threadId: "old-q", kind: .question, text: "Old question?", state: .pending)],
+                alerts: ["old-q": 1]),
+            syncGeneration: 1)
+        let authoritative = Notifier.liveAuthoritativeHosts([liveMac, hubReplica])
+        #expect(authoritative.map(\.id) == ["mac"])
+        let alerts = Notifier.alerts(for: Fleet.ownedThreads(hosts: authoritative), seen: &seen, onScreen: nil)
+        #expect(alerts.isEmpty, "first live snapshot after SavedSidebar must never spam old questions/alerts")
+        #expect(seen["mac"]?["old-q"] == Notifier.Seen(needsYou: true, unread: true))
+
+        // After `MultiRelay.pause()` drains final events and marks the host offline (`online == false`, `syncGeneration == 1`),
+        // `liveAuthoritativeHosts` still includes it so `beforeBackgroundSuspend -> notifier.flush()` posts drained questions!
+        let postPauseDrainedMac = HostState(
+            id: "mac", name: "Studio Mac", online: false, lastSeen: Date(),
+            snapshot: Snapshot(
+                threads: [
+                    RiverPilotThread(id: "old-q", title: "Old", unread: true),
+                    RiverPilotThread(id: "new-q", title: "Deploy", unread: true),
+                ],
+                items: [
+                    Item(id: "q1", threadId: "old-q", kind: .question, text: "Old question?", state: .pending),
+                    Item(id: "q2", threadId: "new-q", kind: .question, text: "Approve canary?", state: .pending),
+                ],
+                alerts: ["old-q": 1]),
+            syncGeneration: 1)
+        let postDrainHosts = Notifier.liveAuthoritativeHosts([postPauseDrainedMac, savedOffline, hubReplica])
+        #expect(postDrainHosts.map(\.id) == ["mac"])
+        let drainAlerts = Notifier.alerts(for: Fleet.ownedThreads(hosts: postDrainHosts), seen: &seen, onScreen: nil)
+        #expect(drainAlerts.map(\.key) == [ThreadKey(host: "mac", thread: "new-q")])
+    }
 }

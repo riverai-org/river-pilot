@@ -329,19 +329,19 @@ it('turns the workspace pane into a sheet under 1,100 px and keeps the conversat
   expect(shape()).toMatchObject({ sheet: undefined, right: 'hidden' });
 });
 
-it("with no choice, puts the pane's tabs in the chat's place at every width, with no pane button", async () => {
+it("with no choice, puts the pane's tabs in the chat's place and keeps the sidebar button when wide", async () => {
   storage.delete('river-pilot-pane-start');
   storage.set('river-pilot-left', '400');
   storage.set('river-pilot-right', '500');
   await start();
   const placement = () => container.querySelector<HTMLElement>('.app')!.dataset.pane;
   expect(placement()).toBe('takeover');
-  // In the chat's place the pane is no column and no sheet, and has nothing to show or hide.
-  // A thread whose place in history names no document comes up with its chat in front.
+  // A thread whose place in history names no document comes up with its chat in front, while
+  // keeping the right-sidebar toggle in the title bar on windows wide enough for a sidebar.
   expect(shape()).toMatchObject({ layout: 'wide', sheet: undefined, right: 'hidden' });
   expect(container.querySelector('main.conversation')!.hasAttribute('inert')).toBe(false);
   expect(columns()).not.toContain('500px');
-  expect(container.querySelector('button[aria-label$="right pane"]')).toBeNull();
+  expect(button('Show right pane')).not.toBeNull();
   // A document opened there covers the chat; the strip's Chat tab brings the chat back.
   await point(container.querySelector<HTMLElement>('.open-document')!);
   expect(shape()).toMatchObject({ sheet: undefined, right: 'shown' });
@@ -350,9 +350,11 @@ it("with no choice, puts the pane's tabs in the chat's place at every width, wit
   expect(placement()).toBe('takeover');
   await point(container.querySelector<HTMLElement>('.open-document')!);
   expect(shape()).toMatchObject({ sheet: undefined, right: 'shown' });
+  expect(button('Dock right pane as sidebar')).not.toBeNull();
   await resizeTo(900);
   expect(placement()).toBe('takeover');
   expect(shape()).toMatchObject({ layout: 'medium', sheet: undefined, right: 'shown' });
+  expect(container.querySelector('button[aria-label*="right pane"]')).toBeNull();
   expect(columns()).toBe(`minmax(200px,400px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
 });
 
@@ -411,12 +413,13 @@ it('persists tabs vs sidebar from both the tab strip and settings across restart
   expect(shape()).toMatchObject({ right: 'hidden' });
   await point(button('Show right pane'));
 
-  // Toggle back to tabs from the tab strip: persists across restart and updates Settings.
+  // Toggle back to tabs from the tab strip: persists across restart and updates Settings,
+  // while keeping the title bar's sidebar button available to reopen the sidebar.
   await point(place());
   expect(placement()).toBe('takeover');
   expect(localStorage.getItem('river-pilot-pane-start')).toBe('takeover');
   expect(pickerChecked()).toEqual([true, false]);
-  expect(container.querySelector('button[aria-label$="right pane"]')).toBeNull();
+  expect(button('Show right pane')).not.toBeNull();
 
   await restart();
   expect(placement()).toBe('takeover');
@@ -431,7 +434,7 @@ it('persists tabs vs sidebar from both the tab strip and settings across restart
   await act(async () => pickerTiles()[0].click());
   expect(localStorage.getItem('river-pilot-pane-start')).toBe('takeover');
   expect(placement()).toBe('takeover');
-  expect(container.querySelector('button[aria-label$="right pane"]')).toBeNull();
+  expect(button('Show right pane')).not.toBeNull();
 });
 
 it('closes a sheet on Escape, on its close control, and on a click on the conversation', async () => {

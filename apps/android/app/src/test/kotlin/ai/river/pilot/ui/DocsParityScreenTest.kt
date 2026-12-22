@@ -4,6 +4,7 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.AppRoute
 import ai.river.pilot.AppTab
 import ai.river.pilot.PairingPreferences
+import ai.river.pilot.kit.AccountLimitWindow
 import ai.river.pilot.kit.BriefDetail
 import ai.river.pilot.kit.BriefSummary
 import ai.river.pilot.kit.Capabilities
@@ -17,6 +18,7 @@ import ai.river.pilot.kit.MobileDashboard
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlanDetail
 import ai.river.pilot.kit.PlanSummary
+import ai.river.pilot.kit.ProviderLimits
 import ai.river.pilot.kit.QueuedMessage
 import ai.river.pilot.kit.RelayTransport
 import ai.river.pilot.kit.RelayUpdate
@@ -37,6 +39,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -83,6 +86,7 @@ class DocsParityScreenTest {
         var failList = false
         var failRead = false
         var plainTitle = "Report b"
+        var deskRemaining = 72
         val calls = CopyOnWriteArrayList<Pair<String, String>>()
 
         override suspend fun start() {
@@ -123,9 +127,18 @@ class DocsParityScreenTest {
                             listOf(QueuedMessage("q", "queued", "later", "queued")),
                             emptyMap(),
                             capabilities =
-                                Capabilities(documents = true, buildPlan = true, dashboard = true),
+                                Capabilities(
+                                    documents = true,
+                                    buildPlan = true,
+                                    dashboard = true,
+                                    accountLimits = true,
+                                ),
                         )
                         .toJson()
+                }
+                "account_limits" -> {
+                    val window = AccountLimitWindow("5h", if (host == "a") deskRemaining else 35)
+                    mapOf("providers" to listOf(ProviderLimits("Hosted", listOf(window)))).toJson()
                 }
                 "dashboard" -> {
                     val number = if (host == "a") 1 else 2
@@ -244,7 +257,39 @@ class DocsParityScreenTest {
     }
 
     @Test
-    fun oneComputerSelectionScopesEveryTabAndSettings() {
+    fun refreshAndAccountChangeReplaceOnlyTheOpenComputersUsage() {
+        start(selected = "b")
+        waitFor("plan-pb")
+        compose.onNodeWithTag("settings").performClick()
+        compose.onNodeWithTag("settings-computer-a").performClick()
+        fun awaitReading(percent: Int) {
+            compose.waitUntil(10_000) {
+                ShadowLooper.idleMainLooper()
+                compose.onAllNodes(hasText("$percent% left")).fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+        awaitReading(72)
+        val laptopSnapshots = relay.calls.count { it == "b" to "snapshot" }
+        relay.deskRemaining = 63
+        compose.onNodeWithTag("settings-computer-refresh").performClick()
+        awaitReading(63)
+        compose.onNodeWithText("72% left").assertDoesNotExist()
+        relay.deskRemaining = 98
+        relay.updates.trySend(
+            RelayUpdate.Event("a", "river-pilot-limits-changed", JsonObject(emptyMap()))
+        )
+        awaitReading(98)
+        compose.onNodeWithText("63% left").assertDoesNotExist()
+        assertEquals(laptopSnapshots, relay.calls.count { it == "b" to "snapshot" })
+        assertEquals(
+            List(3) { "a" },
+            relay.calls.filter { it.second == "account_limits" }.map { it.first },
+        )
+        assertEquals("b", model.orderingHost)
+    }
+
+    @Test
+    fun oneComputerSelectionScopesEveryTabButNotUsageInSettings() {
         start(selected = "a")
         waitFor("plan-pa")
         val picker = compose.onNodeWithTag("sidebar-host")
@@ -275,9 +320,25 @@ class DocsParityScreenTest {
         waitFor("plan-pb")
         compose.onNodeWithTag("plan-pa").assertDoesNotExist()
         compose.onNodeWithTag("settings").performClick()
-        compose.onNodeWithTag("settings-computers").assertTextContains("Laptop").performClick()
+        compose.onNodeWithTag("settings-computer-b").assertIsDisplayed()
+        assertTrue(relay.calls.none { it.second == "account_limits" })
         compose.onNodeWithTag("settings-computer-a").performClick()
-        repeat(2) { compose.onNodeWithTag("settings-back").performClick() }
+        compose.waitUntil(10_000) {
+            ShadowLooper.idleMainLooper()
+            compose.onAllNodes(hasText("72% left")).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(
+            listOf("a" to "account_limits"),
+            relay.calls.filter { it.second == "account_limits" },
+        )
+        assertEquals("b", model.orderingHost)
+        compose.onNodeWithTag("settings-back").performClick()
+        compose.onNodeWithTag("settings-back").performClick()
+        picker.assertTextContains("Laptop")
+        compose.onNodeWithTag("plan-pb").assertIsDisplayed()
+        compose.onNodeWithTag("plan-pa").assertDoesNotExist()
+        picker.performClick()
+        compose.onNodeWithTag("sidebar-host-a").performClick()
         waitFor("plan-pa")
         visit(AppTab.PullRequests, "Desk")
         waitFor("pr-change-a")

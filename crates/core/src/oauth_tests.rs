@@ -51,6 +51,16 @@ pub(crate) struct Mock {
     hold_revoke: Option<Arc<tokio::sync::Semaphore>>,
     /// Observed `(endpoint, User-Agent)` headers across discovery, token, and revoke calls.
     user_agents: Vec<(&'static str, Option<String>)>,
+    /// Override metadata responses with `(status, content_type, body)`.
+    metadata_error: Option<(StatusCode, &'static str, &'static str)>,
+    /// Number of discovery metadata GET requests observed.
+    metadata_requests: usize,
+    /// Override refresh token responses with `(status, content_type, body)`.
+    refresh_error: Option<(StatusCode, &'static str, &'static str)>,
+    /// Override authorization_code token responses with `(status, content_type, body)`.
+    auth_code_error: Option<(StatusCode, &'static str, &'static str)>,
+    /// Override token_exchange responses with raw `(status, content_type, body)`.
+    exchange_raw_error: Option<(StatusCode, &'static str, &'static str)>,
 }
 
 fn record_user_agent(mock: &mut Mock, endpoint: &'static str, headers: &HeaderMap) {
@@ -63,9 +73,10 @@ fn record_user_agent(mock: &mut Mock, endpoint: &'static str, headers: &HeaderMa
 
 pub(crate) type Shared = Arc<Mutex<Mock>>;
 
-async fn metadata(State(shared): State<Shared>, headers: HeaderMap) -> Json<Value> {
+async fn metadata(State(shared): State<Shared>, headers: HeaderMap) -> Response {
     let hold = {
         let mut mock = shared.lock();
+        mock.metadata_requests += 1;
         record_user_agent(&mut mock, "metadata", &headers);
         mock.hold_metadata.clone()
     };
@@ -73,6 +84,14 @@ async fn metadata(State(shared): State<Shared>, headers: HeaderMap) -> Json<Valu
         hold.notified().await;
     }
     let mock = shared.lock();
+    if let Some((status, content_type, body)) = mock.metadata_error {
+        return (
+            status,
+            [(axum::http::header::CONTENT_TYPE, content_type)],
+            body,
+        )
+            .into_response();
+    }
     let base = mock.issuer.trim_end_matches("/tenant").to_owned();
     Json(json!({
         "issuer": mock.issuer,
@@ -88,6 +107,7 @@ async fn metadata(State(shared): State<Shared>, headers: HeaderMap) -> Json<Valu
             json!(["authorization_code", "refresh_token"])
         },
     }))
+    .into_response()
 }
 
 fn tokens(mock: &mut Mock) -> Value {
@@ -147,6 +167,17 @@ fn answer_token(
         .flatten();
     let response = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
+            if let Some((status, content_type, body)) = mock.auth_code_error {
+                return (
+                    (
+                        status,
+                        [(axum::http::header::CONTENT_TYPE, content_type)],
+                        body,
+                    )
+                        .into_response(),
+                    None,
+                );
+            }
             let Some((challenge, redirect)) =
                 form.get("code").and_then(|code| mock.codes.remove(code))
             else {
@@ -161,6 +192,17 @@ fn answer_token(
             Json(tokens(&mut mock)).into_response()
         }
         Some("refresh_token") => {
+            if let Some((status, content_type, body)) = mock.refresh_error {
+                return (
+                    (
+                        status,
+                        [(axum::http::header::CONTENT_TYPE, content_type)],
+                        body,
+                    )
+                        .into_response(),
+                    None,
+                );
+            }
             if mock.unavailable > 0 {
                 mock.unavailable -= 1;
                 return (StatusCode::SERVICE_UNAVAILABLE.into_response(), None);
@@ -173,6 +215,17 @@ fn answer_token(
             Json(tokens(&mut mock)).into_response()
         }
         Some(TOKEN_EXCHANGE) => {
+            if let Some((status, content_type, body)) = mock.exchange_raw_error {
+                return (
+                    (
+                        status,
+                        [(axum::http::header::CONTENT_TYPE, content_type)],
+                        body,
+                    )
+                        .into_response(),
+                    None,
+                );
+            }
             if let Some((status, error)) = mock.exchange_error {
                 return (
                     (
@@ -1570,6 +1623,7 @@ async fn a_server_that_offers_token_exchange_makes_another_computers_session() {
         ((400, "unsupported_grant_type"), "unsupported"),
         ((400, "invalid_grant"), "refused"),
         ((401, "invalid_client"), "refused"),
+        ((403, "access_denied"), "refused"),
         ((503, "temporarily_unavailable"), "transient"),
     ] {
         server.mock.lock().exchange_error = Some(answer);
@@ -2354,4 +2408,341 @@ async fn cancel_after_decline_removal_preserves_the_sign_out_after_restart() {
     let reopened = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
     assert!(reopened.is_declined());
     assert!(!reopened.status().signed_in);
+}
+
+fn fast_client(server: &Server, session: &Session, attempts: u32) -> HttpClient {
+    let endpoint = Endpoint {
+        base_url: format!("{}/v1", server.base),
+        auth: AuthScheme::Bearer,
+        credential: Credential::Session("test".into()),
+    };
+    let policy = RetryPolicy {
+        attempts,
+        base_delay: Duration::from_millis(5),
+        ..RetryPolicy::default()
+    };
+    HttpClient::new(endpoint, policy)
+        .unwrap()
+        .with_session(Some(Arc::new(session.clone())))
+}
+
+fn simple_request() -> river_pilot_harness::responses::Request {
+    river_pilot_harness::responses::Request {
+        model: "m".into(),
+        instructions: "sys".into(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: vec![],
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        force_tools_none: false,
+        web_search: None,
+    }
+}
+
+#[tokio::test]
+async fn oauth_metadata_403_fails_fast_without_retrying_and_recovers_later() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    // Expire the access token and drop cached metadata so the next model turn
+    // must fetch OAuth discovery metadata.
+    session
+        .0
+        .inner
+        .lock()
+        .credentials
+        .as_mut()
+        .unwrap()
+        .expires_at = Some(0);
+    *session.0.metadata.lock().await = None;
+    let before = server.mock.lock().metadata_requests;
+    server.mock.lock().metadata_error = Some((
+        StatusCode::FORBIDDEN,
+        "text/html; charset=utf-8",
+        r#"<!doctype html><meta charset="utf-8"><title>403</title>403 Forbidden"#,
+    ));
+
+    let client = fast_client(&server, &session, 4);
+    let (sink, _events) = tokio::sync::mpsc::channel(32);
+    let error = client
+        .stream(&simple_request(), sink)
+        .await
+        .expect_err("metadata 403 must fail")
+        .downcast::<river_pilot_harness::responses::RequestError>()
+        .unwrap();
+
+    assert_eq!(
+        server.mock.lock().metadata_requests - before,
+        1,
+        "metadata 403 must make one request per attempt with no retry loop"
+    );
+    let river_pilot_harness::responses::RequestError::Terminal(message) = error else {
+        panic!("expected Terminal on metadata 403, got {error:?}");
+    };
+    let host = server.base.trim_start_matches("http://");
+    assert!(
+        message.contains(host)
+            && message.contains("HTTP 403 Forbidden")
+            && message.contains("blocked before it reached Test Service")
+            && message.contains("Check your network, VPN, or proxy, then try again."),
+        "expected clear 403 explanation naming host and next step: {message:?}"
+    );
+    assert!(
+        !message.contains('<') && !message.contains("not taking sign-ins right now"),
+        "must not leak raw HTML or misleading copy: {message:?}"
+    );
+    assert!(
+        session.status().ready,
+        "metadata 403 must keep the saved session intact"
+    );
+
+    // Once the network block clears, a later attempt succeeds without restart.
+    server.mock.lock().metadata_error = None;
+    let (sink, _events) = tokio::sync::mpsc::channel(32);
+    client
+        .stream(&simple_request(), sink)
+        .await
+        .expect("later attempt after block clears must succeed");
+}
+
+#[tokio::test]
+async fn oauth_token_refresh_403_makes_one_request_without_retrying_and_recovers_later() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    // Metadata stays cached; expire only the access token so refresh POSTs `/token`.
+    session
+        .0
+        .inner
+        .lock()
+        .credentials
+        .as_mut()
+        .unwrap()
+        .expires_at = Some(0);
+    let host = server.base.trim_start_matches("http://");
+
+    let cases = [
+        (
+            "html 403",
+            "text/html; charset=utf-8",
+            r#"<!doctype html><meta charset="utf-8"><title>403</title>403 Forbidden"#,
+            "blocked before it reached Test Service",
+        ),
+        (
+            "non-html 403",
+            "application/json",
+            r#"{"error":"access_denied","error_description":"subject_token=LEAKED-MARKER"}"#,
+            "Test Service denied access at",
+        ),
+    ];
+
+    let client = fast_client(&server, &session, 4);
+    for (label, content_type, body, expected_phrase) in cases {
+        let before = requests_of(&server, "refresh_token").len();
+        server.mock.lock().refresh_error = Some((StatusCode::FORBIDDEN, content_type, body));
+        let (sink, _events) = tokio::sync::mpsc::channel(32);
+        let error = client
+            .stream(&simple_request(), sink)
+            .await
+            .expect_err("token refresh 403 must fail")
+            .downcast::<river_pilot_harness::responses::RequestError>()
+            .unwrap();
+
+        assert_eq!(
+            requests_of(&server, "refresh_token").len() - before,
+            1,
+            "{label}: token refresh 403 must send exactly one POST (no double POST, no retry loop)"
+        );
+        let river_pilot_harness::responses::RequestError::Terminal(message) = error else {
+            panic!("{label}: expected Terminal on token 403, got {error:?}");
+        };
+        assert!(
+            message.contains(host)
+                && message.contains("HTTP 403 Forbidden")
+                && message.contains(expected_phrase)
+                && message.contains("Check your network, VPN, or proxy, then try again."),
+            "{label}: expected clear 403 message, got {message:?}"
+        );
+        assert!(
+            !message.contains('<')
+                && !message.contains("LEAKED")
+                && !message.contains("could not issue a token right now"),
+            "{label}: leaked raw body or stale copy: {message:?}"
+        );
+        assert!(
+            session.status().ready,
+            "{label}: token 403 must keep the saved session intact"
+        );
+    }
+
+    // Once the block clears, the next attempt refreshes and succeeds without restart.
+    server.mock.lock().refresh_error = None;
+    let (sink, _events) = tokio::sync::mpsc::channel(32);
+    client
+        .stream(&simple_request(), sink)
+        .await
+        .expect("later attempt after token 403 clears must succeed");
+}
+
+#[tokio::test]
+async fn oauth_503_on_metadata_and_refresh_still_retries() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    let client = fast_client(&server, &session, 2);
+
+    // 1. Metadata 503 still retries across harness attempts.
+    session
+        .0
+        .inner
+        .lock()
+        .credentials
+        .as_mut()
+        .unwrap()
+        .expires_at = Some(0);
+    *session.0.metadata.lock().await = None;
+    let meta_before = server.mock.lock().metadata_requests;
+    server.mock.lock().metadata_error = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "text/html",
+        "<html><body>503</body></html>",
+    ));
+    let (sink, _events) = tokio::sync::mpsc::channel(32);
+    let error = client
+        .stream(&simple_request(), sink)
+        .await
+        .expect_err("metadata 503 fails after retries")
+        .downcast::<river_pilot_harness::responses::RequestError>()
+        .unwrap();
+    assert!(
+        matches!(
+            error,
+            river_pilot_harness::responses::RequestError::Exhausted { attempts: 2, .. }
+        ),
+        "metadata 503 must still retry: {error:?}"
+    );
+    assert_eq!(server.mock.lock().metadata_requests - meta_before, 2);
+
+    // 2. Refresh 503 still retries.
+    server.mock.lock().metadata_error = None;
+    server.mock.lock().refresh_error = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "text/plain",
+        "temporarily unavailable",
+    ));
+    let refresh_before = requests_of(&server, "refresh_token").len();
+    let (sink, _events) = tokio::sync::mpsc::channel(32);
+    let error = client
+        .stream(&simple_request(), sink)
+        .await
+        .expect_err("refresh 503 fails after retries")
+        .downcast::<river_pilot_harness::responses::RequestError>()
+        .unwrap();
+    assert!(
+        matches!(
+            error,
+            river_pilot_harness::responses::RequestError::Exhausted { attempts: 2, .. }
+        ),
+        "refresh 503 must still retry: {error:?}"
+    );
+    assert!(
+        requests_of(&server, "refresh_token").len() - refresh_before >= 2,
+        "refresh 503 must still retry"
+    );
+}
+
+#[tokio::test]
+async fn oauth_start_and_exchange_403_return_plain_errors_and_clean_state() {
+    let server = server().await;
+    let host = server.base.trim_start_matches("http://");
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+
+    // 1. Metadata 403 during interactive `start()` fails cleanly and clears `pending`.
+    server.mock.lock().metadata_error = Some((
+        StatusCode::FORBIDDEN,
+        "text/html; charset=utf-8",
+        r#"<!doctype html><title>403</title>403 Forbidden"#,
+    ));
+    let err = session
+        .start(Mode::Loopback)
+        .await
+        .expect_err("start must fail on metadata 403");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains(host)
+            && message.contains("HTTP 403 Forbidden")
+            && message.contains("blocked before it reached Test Service")
+            && !message.contains('<'),
+        "unexpected start() metadata 403 error: {message:?}"
+    );
+    assert!(
+        !session.status().pending,
+        "Reserved drop must clear pending on metadata 403"
+    );
+
+    // 2. Authorization-code `/token` 403 records plain error without leaking body.
+    server.mock.lock().metadata_error = None;
+    server.mock.lock().auth_code_error = Some((
+        StatusCode::FORBIDDEN,
+        "text/html; charset=utf-8",
+        r#"<!doctype html><title>403</title>403 Forbidden subject_token=LEAKED-MARKER"#,
+    ));
+    let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+    assert_eq!(approve(&server, &url, Some(&server.issuer)).await, 200);
+    settled(&session).await;
+    let status = session.status();
+    assert!(!status.signed_in && !status.pending);
+    let saved_error = status.error.expect("sign-in error recorded");
+    assert!(
+        saved_error.contains(host)
+            && saved_error.contains("HTTP 403 Forbidden")
+            && saved_error.contains("blocked before it reached Test Service")
+            && !saved_error.contains('<')
+            && !saved_error.contains("LEAKED"),
+        "unexpected auth_code 403 status error: {saved_error:?}"
+    );
+
+    // 3. Complete sign-in cleanly, then verify `exchange()` returns Refused with
+    // plain copy on both HTML 403 `/token` and metadata 403.
+    server.mock.lock().auth_code_error = None;
+    server.mock.lock().exchanges = true;
+    *session.0.metadata.lock().await = None;
+    let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+    assert_eq!(approve(&server, &url, Some(&server.issuer)).await, 200);
+    settled(&session).await;
+    assert!(session.status().ready);
+
+    server.mock.lock().exchange_raw_error = Some((
+        StatusCode::FORBIDDEN,
+        "text/html; charset=utf-8",
+        r#"<!doctype html><title>403</title>403 Forbidden subject_token=LEAKED-MARKER"#,
+    ));
+    let Err(ExchangeError::Refused(message)) = session.exchange("vm-1").await else {
+        panic!("expected ExchangeError::Refused on HTML 403 token exchange");
+    };
+    assert!(
+        message.contains(host)
+            && message.contains("HTTP 403 Forbidden")
+            && message.contains("blocked before it reached Test Service")
+            && !message.contains('<')
+            && !message.contains("LEAKED"),
+        "unexpected exchange HTML 403 error: {message:?}"
+    );
+
+    server.mock.lock().exchange_raw_error = None;
+    *session.0.metadata.lock().await = None;
+    server.mock.lock().metadata_error = Some((
+        StatusCode::FORBIDDEN,
+        "text/html; charset=utf-8",
+        r#"<!doctype html><title>403</title>403 Forbidden"#,
+    ));
+    let Err(ExchangeError::Refused(message)) = session.exchange("vm-1").await else {
+        panic!("expected ExchangeError::Refused on metadata 403 in exchange()");
+    };
+    assert!(
+        message.contains(host) && message.contains("HTTP 403 Forbidden") && !message.contains('<'),
+        "unexpected exchange metadata 403 error: {message:?}"
+    );
 }

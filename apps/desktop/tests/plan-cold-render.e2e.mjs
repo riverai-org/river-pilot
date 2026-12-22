@@ -137,7 +137,7 @@ describe('Cold plan rendering', () => {
       };
     });
     assert.ok(scrollbar.overflow > 0, JSON.stringify(scrollbar));
-    assert.equal(scrollbar.gutter, 8, JSON.stringify(scrollbar));
+    assert.equal(scrollbar.gutter, 10, JSON.stringify(scrollbar));
     assert.notEqual(scrollbar.thumb, 'rgba(0, 0, 0, 0)', 'the plan scrollbar shows without hover');
     const scroll = await browser.execute(() => {
       const preview = document.querySelector('.workspace-panel:not([hidden]) .plan-preview');

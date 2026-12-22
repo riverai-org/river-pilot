@@ -167,26 +167,23 @@ final class RiverPilotUITests: XCTestCase {
     }
 
     @MainActor
-    func testWorkOpensOnAnotherScreenAndReturningUsesTheCachedTranscript() throws {
+    func testWorkExpandsInPlaceWithoutReloadingTheCachedTranscript() throws {
         openShip()
         _ = try waitForCall("transcript_page")
         let work = app.buttons["work-r1"].firstMatch
         XCTAssertTrue(work.waitForExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any)["assistant-a1"].firstMatch.exists, "the reply shows in the conversation")
-        XCTAssertFalse(app.descendants(matching: .any)["work-detail-r1"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["reasoning-r1"].firstMatch.exists)
         work.tap()
-        let showAll = app.buttons["work-show-all"].firstMatch
-        XCTAssertTrue(showAll.waitForExistence(timeout: 5), "the work opens in place, with a way to see all of it")
-        showAll.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["work-details"].firstMatch.waitForExistence(timeout: 5))
-        let reasoning = app.staticTexts.matching(identifier: "work-detail-r1")
-            .matching(NSPredicate(format: "label CONTAINS %@", "Reading relay.ts first.")).firstMatch
-        XCTAssertTrue(reasoning.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.descendants(matching: .any)["work-detail-a1"].firstMatch.exists, "the reply is not work")
-        let composer = app.textFields["composer"].firstMatch
-        XCTAssertTrue(!composer.exists || !composer.isHittable, "work details are not expanded inside the conversation")
-        app.buttons["Done"].firstMatch.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["work-detail-r1"].firstMatch.waitForNonExistence(timeout: 5))
+        let reasoningStep = app.buttons["reasoning-r1"].firstMatch
+        XCTAssertTrue(reasoningStep.waitForExistence(timeout: 5), "the work expands directly in place")
+        XCTAssertFalse(app.buttons["work-show-all"].firstMatch.exists, "work stays inline without a separate work-details page")
+        reasoningStep.tap()
+        let thoughtText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Reading relay.ts first.")).firstMatch
+        XCTAssertTrue(thoughtText.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["composer"].firstMatch.exists)
+        work.tap()
+        XCTAssertTrue(reasoningStep.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any)["assistant-a1"].firstMatch.exists)
         XCTAssertTrue(app.textFields["composer"].firstMatch.isHittable)
         let pages = try calls().filter { $0["call"] as? String == "transcript_page" }
@@ -761,20 +758,18 @@ final class RiverPilotUITests: XCTestCase {
     }
 
     @MainActor
-    func testDictationDoesNotContinueUnderWorkSheet() throws {
+    func testExpandingWorkInlinePreservesActiveDictation() throws {
         openShip()
         let mic = app.buttons["mic"].firstMatch
         XCTAssertTrue(mic.waitForExistence(timeout: 5))
         mic.tap()
-        XCTAssertTrue(app.staticTexts["dictation-preview"].firstMatch.waitForExistence(timeout: 5))
+        let preview = app.staticTexts["dictation-preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
         app.buttons["work-r1"].firstMatch.tap()
-        let allWork = app.buttons["work-show-all"].firstMatch
-        XCTAssertTrue(allWork.waitForExistence(timeout: 5))
-        allWork.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["work-details"].firstMatch.waitForExistence(timeout: 5))
-        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["reasoning-r1"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(preview.exists)
+        app.buttons["finish-dictation"].firstMatch.tap()
         XCTAssertTrue(mic.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["send"].firstMatch.isEnabled)
     }
 
     @MainActor

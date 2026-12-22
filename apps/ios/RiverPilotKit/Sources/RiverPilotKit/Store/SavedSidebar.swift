@@ -183,25 +183,37 @@ public struct SavedSidebar: Codable, Sendable {
     /// Distinguish rows made from owner-only snapshots from a desktop's own sidebar.
     static func save(_ host: HostState, in folder: URL, at: Date) {
         guard UUID(uuidString: host.id) != nil, let snapshot = host.snapshot else { return }
-        let rows: [SidebarThread]
-        let order: Order
-        if let sidebar = snapshot.sidebarThreads {
-            rows = sidebar
-            order = host.savedOrder.map { .proxy($0, hubCopy: host.hubCopy) } ?? .desktop
-        } else {
-            rows = snapshot.threads.filter { $0.placement != .retired }.map { SidebarThread(thread: $0, host: host.id) }
-            guard !rows.isEmpty || host.hasSidebarOrder else {
-                delete(hostId: host.id, in: folder)
-                return
-            }
-            order = .proxy(host.savedOrder ?? [], hubCopy: host.hubCopy)
-        }
+        let hostId = host.id
+        let hostName = host.name
+        let warps = host.warps
+        let savedOrder = host.savedOrder
+        let hubCopy = host.hubCopy
+        let hasSidebarOrder = host.hasSidebarOrder
         let file = folder.appendingPathComponent(host.id + suffix)
-        let saved = SavedSidebar(
-            name: host.name, seen: at,
-            snapshot: Snapshot(warps: host.warps, capabilities: snapshot.capabilities, sidebarThreads: rows),
-            order: order)
+        // Build `rows` and serialize off `@MainActor` so large thread snapshots never hitch the UI.
         writer.async {
+            let rows: [SidebarThread]
+            let order: Order
+            if let sidebar = snapshot.sidebarThreads {
+                rows = sidebar
+                order = savedOrder.map { .proxy($0, hubCopy: hubCopy) } ?? .desktop
+            } else {
+                rows = snapshot.threads.filter { $0.placement != .retired }.map { SidebarThread(thread: $0, host: hostId) }
+                guard !rows.isEmpty || hasSidebarOrder else {
+                    do {
+                        try FileManager.default.removeItem(at: file)
+                    } catch CocoaError.fileNoSuchFile {
+                    } catch {
+                        TurnCache.log.error("removing \(file.path, privacy: .public): \(String(describing: error), privacy: .public)")
+                    }
+                    return
+                }
+                order = .proxy(savedOrder ?? [], hubCopy: hubCopy)
+            }
+            let saved = SavedSidebar(
+                name: hostName, seen: at,
+                snapshot: Snapshot(warps: warps, capabilities: snapshot.capabilities, sidebarThreads: rows),
+                order: order)
             do {
                 try JSONCoding.encoder.encode(saved).write(
                     to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])

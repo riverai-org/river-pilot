@@ -12,12 +12,13 @@ public struct WorkSummary: Hashable, Sendable {
     public private(set) var commands = 0
     public private(set) var searches = 0
     public private(set) var otherTools = 0
+    public private(set) var hasReasoning = false
     /// Something in the run has not finished.
     public private(set) var running = false
     /// The newest call still running, as its one line.
     public private(set) var current: ToolSummary?
 
-    public init(items: [Item]) {
+    public init(items: [Item], activeTurn: Bool = false) {
         var read: Set<String> = []
         var edited: Set<String> = []
         // Items come in order: the first one's start and the last one's end
@@ -25,9 +26,11 @@ public struct WorkSummary: Hashable, Sendable {
         // more to label than a short one.
         started = ISODate.parse(items.first(where: { $0.at != nil })?.at)
         ended = items.last(where: { $0.doneAt != nil || $0.at != nil }).flatMap { ISODate.parse($0.doneAt) ?? ISODate.parse($0.at) }
+        if activeTurn { running = true }
         for item in items {
             let active = item.state == .running || item.state == .pending
             running = running || active
+            if item.kind == .reasoning { hasReasoning = true }
             guard item.kind == .tool else { continue }
             guard let tool = item.tool else {
                 otherTools += 1
@@ -83,6 +86,8 @@ public struct WorkSummary: Hashable, Sendable {
         let lead: String
         if running {
             lead = started.map { "\(Self.length(now.timeIntervalSince($0))) so far" } ?? "Working"
+        } else if parts.isEmpty, hasReasoning {
+            lead = duration.map { "Thought \(Self.length($0))" } ?? "Thought"
         } else {
             lead = duration.map { "Worked \(Self.length($0))" } ?? "Worked"
         }

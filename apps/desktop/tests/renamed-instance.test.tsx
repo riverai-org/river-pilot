@@ -90,6 +90,15 @@ describe('renamed side-by-side instance UI', () => {
     expect(html).not.toContain('Check for updates automatically');
   });
 
+  it('offers a renamed copy that updates itself its update, under its name', () => {
+    const updating: UpdateStatus = { ...renamedStatus, renamedInstance: undefined };
+    const html = renderToStaticMarkup(<UpdateDialog updates={makeUpdates(updating)} />);
+    expect(html).toContain('River Pilot Test 261202-abcdef01');
+    expect(html).toContain('>Restart<');
+    expect(html).not.toContain('Updates are disabled');
+    expect(stagedKey(updating)).toBe('release 261202-abcdef01');
+  });
+
   it('leaves the default UpdateDialog unchanged when not renamed', () => {
     const defaultStatus: UpdateStatus = {
       currentBuildId: '261202-deadbeef',

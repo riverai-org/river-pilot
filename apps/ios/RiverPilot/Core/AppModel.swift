@@ -2,6 +2,7 @@ import Foundation
 import Network
 import Observation
 import RiverPilotKit
+import SwiftUI
 import UIKit
 
 /// The one object the views share: the store, the route, the River Pilot computers
@@ -35,8 +36,16 @@ final class AppModel {
     private(set) var foldIdleThreads: Bool
     var selectedTab = AppTab.threads
     /// Each tab's stack of pushed pages; a tab with none shows its root and the tab bar.
-    var paths: [AppTab: [Route]] = [:]
-    var composing = false
+    var paths: [AppTab: [Route]] = [:] {
+        didSet { pruneAbandonedNewThreadDrafts() }
+    }
+    var composing = false {
+        didSet { if !composing { pruneAbandonedNewThreadDrafts() } }
+    }
+    /// Persistent per-`draftID` state for `NewMessageView` so folding/unfolding Duo or switching
+    /// tabs in two-pane mode preserves typed text, attachments, options, and retry/submission state.
+    @ObservationIgnored private var newThreadDrafts: [UUID: NewThreadDraftState] = [:]
+    @ObservationIgnored var activeSheetDraftID: UUID?
     /// The warp and computer New Thread opens on: the one whose header started it.
     private(set) var composingWarp: Warp?
     private(set) var composingHost: String?
@@ -1265,12 +1274,71 @@ final class AppModel {
         pairingTarget = nil
     }
 
-    /// Pushes a page on the current tab's stack.
-    /// Opens New Thread, on `warp` and its computer when a warp's own button asked for it.
+    func newThreadDraft(id: UUID, warp: Warp? = nil, host: String? = nil) -> NewThreadDraftState {
+        if let existing = newThreadDrafts[id] {
+            return existing
+        }
+        let created = NewThreadDraftState(
+            draftID: id,
+            session: store.newThreadComposer(),
+            warp: warp,
+            host: host)
+        newThreadDrafts[id] = created
+        return created
+    }
+
+    private func pruneAbandonedNewThreadDrafts() {
+        guard !newThreadDrafts.isEmpty else { return }
+        var liveIDs = Set<UUID>()
+        for stack in paths.values {
+            for route in stack {
+                if case .newThread(let draft) = route {
+                    liveIDs.insert(draft.draftID)
+                }
+            }
+        }
+        if composing, let sheetID = activeSheetDraftID {
+            liveIDs.insert(sheetID)
+        }
+        for (id, draftState) in newThreadDrafts where !liveIDs.contains(id) && !draftState.starting {
+            draftState.startingTask?.cancel()
+            newThreadDrafts.removeValue(forKey: id)
+        }
+    }
+
+    /// Opens an immediate New Thread chat window (`Route.newThread`), pre-scoped to `warp` and its
+    /// computer when tapped from a warp's `+` button, or globally when tapped from the dock `+`.
     func compose(in warp: Warp? = nil, on host: String? = nil) {
         composingWarp = warp
         composingHost = host
-        composing = true
+        let id = UUID()
+        _ = newThreadDraft(id: id, warp: warp, host: host)
+        let draft = DraftThreadRoute(draftID: id, warp: warp, host: host)
+        paths[selectedTab] = [.newThread(draft)]
+    }
+
+    /// Seamlessly promotes an open `Route.newThread` window in place into its live `Route.thread(key)`
+    /// once the computer confirms creation, without hijacking navigation if the user already left.
+    func promoteDraftThread(_ draftID: UUID, to key: ThreadKey) {
+        newThreadDrafts.removeValue(forKey: draftID)
+        var promoted = false
+        for tab in Array(paths.keys) {
+            guard var stack = paths[tab] else { continue }
+            for idx in stack.indices {
+                if case .newThread(let draft) = stack[idx], draft.draftID == draftID {
+                    stack[idx] = .thread(key)
+                    promoted = true
+                }
+            }
+            if promoted {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    paths[tab] = stack
+                }
+                return
+            }
+        }
     }
 
     func push(_ route: Route) {
@@ -2242,6 +2310,7 @@ final class AppModel {
             paths[tab] = (paths[tab] ?? []).filter { route in
                 switch route {
                 case .thread(let key): key.host != hostId
+                case .newThread(let draft): draft.host != hostId
                 case .docs(let host): host != hostId
                 case .plan(let host, _): host != hostId
                 case .brief(let host, _): host != hostId

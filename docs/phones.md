@@ -247,12 +247,13 @@ and Settings) marks it "reported by the phone".
 
 ## Usage on Android
 
-In **Settings → Computers**, select a directly paired computer and tap
-**Usage**. Each signed-in provider that supports usage shows the percentage
-left for each window and its reset time in your time zone, when reported.
-ChatGPT can also report plan credits. **Refresh** checks both providers.
-The phone never polls or saves the reading. Switching computers, disconnecting
-or changing accounts clears it.
+At the top of **Settings**, tap a directly paired computer. **Usage** appears
+below its connection details without changing the computer filter in the header.
+Each supported provider shows the percentage left for each window and its reset
+time in your time zone, when reported. ChatGPT can also report plan credits.
+After a window resets, tap **Refresh** to check that computer again.
+The phone never polls or saves the reading. Leaving the details screen,
+disconnecting or changing accounts clears it.
 
 Only a personal computer that advertises `accountLimits` serves `account_limits`.
 A hub never proxies it. The `providers` array can include the built-in first-run

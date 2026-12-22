@@ -78,12 +78,19 @@ one's budget. Drop the other lanes and write the budgets into their files.
 Activate nothing until the user adopts the orders: until then they are a
 proposal, and no thread loads a file from them.
 
-- **Local (the default).** Write nothing yet. Ask one Needs-you decision
-  (`ask_question`): "Adopt these standing orders?", with the full text of
-  every commission in `context`, options **Adopt**, **Change something**
-  and **Not now**. On **Adopt**, write the policy directory, and each copied
-  sibling skill to `~/.agents/skills/<name>` (ask before replacing one that
-  exists). On a change, revise and ask again.
+- **Local (the default).** Write no files to `~/.agents/skills/` yet. First
+  publish the full text of every proposed commission as a brief
+  (`create_brief`, e.g. "Proposed Chief of Staff standing orders"). Then ask
+  one Needs-you decision (`ask_question`): "Adopt these standing orders?",
+  options **Adopt**, **Change something** and **Not now**. Start `context`
+  with a short plain summary (where the policy directory will live, what runs
+  without asking vs asks first, and any extra lanes/budgets) and a link to
+  that brief (`[Standing orders](brief:<id>)`), followed by `---` and the
+  full proposed commission text below it so clients that do not open `brief:`
+  links from decision cards still show the complete proposal. On **Adopt**,
+  write the policy directory, and each copied sibling skill to
+  `~/.agents/skills/<name>` (ask before replacing one that exists). On a
+  change, revise the brief (`update_brief`) and ask again.
 - **Policy repository.** Write the files in a worktree of that repository
   (`switch_workspace` to its checkout, then `create_worktree`), commit,
   push, and open one PR whose description says merging it adopts these

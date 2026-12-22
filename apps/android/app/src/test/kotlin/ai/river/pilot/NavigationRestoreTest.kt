@@ -44,6 +44,13 @@ class NavigationRestoreTest {
             model.showSettings = false
             model.restoreNavigation(state)
             assertEquals(SettingsPage.Drafts, model.settingsEntry)
+            for ((name, destination) in
+                mapOf("Computers" to SettingsPage.Overview, "Threads" to SettingsPage.Appearance)) {
+                state.putString("settingsEntry", name)
+                model.restoreNavigation(state)
+                assertEquals(destination, model.settingsEntry)
+                assertEquals(destination.name, model.saveNavigation().getString("settingsEntry"))
+            }
             state.remove("settingsEntry")
             model.restoreNavigation(state)
             assertEquals(SettingsPage.Overview, model.settingsEntry)

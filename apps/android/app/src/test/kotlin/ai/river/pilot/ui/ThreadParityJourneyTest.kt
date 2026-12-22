@@ -78,7 +78,7 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         connect()
         waitFor("needs-inbox-open")
         compose.runOnIdle { model.showSettings = true }
-        compose.onNodeWithTag("settings-threads").performScrollTo().performClick()
+        compose.onNodeWithTag("settings-appearance").performScrollTo().performClick()
         val setting = compose.onNodeWithTag("settings-show-request-pill")
         setting.performScrollTo().assertIsOn().performClick()
         setting.assertIsOff()

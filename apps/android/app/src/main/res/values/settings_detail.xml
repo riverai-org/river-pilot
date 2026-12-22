@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="settings_computers">Computers</string>
-    <string name="settings_scope">Choose a computer for Threads, Documents, Pull Requests and Search.</string>
+    <string name="settings_paired_computers">Paired computers &amp; VMs</string>
+    <string name="settings_forget">Forget computer…</string>
+    <string name="settings_forget_detail">You’ll need to pair this phone again to reconnect.</string>
+    <string name="settings_connect_directly">Connect directly</string>
+    <string name="settings_connect_detail">Pair this phone directly with %1$s so you can reach it even when your other computer is off.</string>
+    <string name="settings_not_synced">Not synced yet</string>
     <string name="settings_show_needs">Show Needs you</string>
     <string name="settings_needs_detail">Show a count above the tabs. Tap it to see requests from all computers.</string>
     <string name="settings_fold_quiet">Fold quiet threads</string>
@@ -27,7 +32,7 @@
     <string name="settings_build">Build</string>
     <string name="settings_version">Version</string>
     <string name="settings_appearance">Appearance</string>
-    <string name="settings_add_computer">Add a computer</string>
+    <string name="settings_add_computer">Add computer</string>
     <string name="settings_last_sync">Last synced %1$s</string>
     <string name="settings_notifications_off">Off</string>
     <string name="settings_notifications_on">On</string>

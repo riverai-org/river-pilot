@@ -55,4 +55,32 @@ struct WorkRenderTests {
             }
         }
     }
+
+    @Test func multilineToolContentBelowCharacterLimitStillOffersShowAll() {
+        let twentyLines = (1...20).map { "line \($0)" }.joined(separator: "\n")
+        #expect(twentyLines.count < ToolSummary.preview)
+        #expect(StructuredToolCard.needsShowAll(value: twentyLines, rawText: twentyLines, isOutput: true))
+        #expect(StructuredToolCard.needsShowAll(value: twentyLines, rawText: twentyLines, isOutput: false))
+        let fourLines = "a\nb\nc\nd"
+        #expect(!StructuredToolCard.needsShowAll(value: fourLines, rawText: fourLines, isOutput: true))
+        #expect(!StructuredToolCard.needsShowAll(value: fourLines, rawText: fourLines, isOutput: false))
+    }
+
+    @Test func structuredToolInspectorNeverDropsNestedResultFieldsAndRendersLongReasoning() throws {
+        let nestedResult = #"{"files":[{"path":"a","error":{"code":1}}]}"#
+        let call = try #require(try Self.tool("sync", "sync_files", ["mode": "check"], output: nestedResult).tool)
+        let inspected = StructuredToolCard.inspect(call)
+        #expect(inspected.resultRows.isEmpty, "nested object fields inside array items must fall back to complete JSON rather than dropping error")
+        #expect(inspected.resultBlock?.value.contains(#""code" : 1"#) == true)
+
+        let longThought = String(repeating: "Reasoning step detail across lines. ", count: 60)
+        #expect(longThought.count > ToolSummary.preview)
+        let store = AppModel(
+            keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(), transportKeys: InMemoryTransportKeyStore(),
+            removals: InMemoryPendingRemovalStore()).store
+        let reasoningItem = Item(id: "r-long", threadId: "t1", kind: .reasoning, text: longThought, state: .complete, at: "2026-12-19T12:00:00Z")
+        try RenderPreview.write("long-reasoning-preview") {
+            WorkItemRow(item: reasoningItem, hostId: "h", store: store, fromTitle: nil, onOpenThread: { _ in })
+        }
+    }
 }

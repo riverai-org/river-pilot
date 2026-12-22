@@ -836,12 +836,13 @@ class AppModel(
     }
 
     /** Requests a key-bound `v=2` link from the proxying hub and feeds it into the existing pairing flow. */
-    fun connectDirectly(targetHostId: String, automatic: Boolean = false) {
+    fun connectDirectly(targetHostId: String, automatic: Boolean = false, fromSettings: Boolean = false) {
         if (isDirectlyPaired(targetHostId)) { directPairErrors.remove(targetHostId); return }
         if (backgrounded || pairingState is PairingState.Pairing) return
         if (directPairingHost != null) {
             if (automatic || !directPairIsAutomatic) return
             if (directPairingHost == targetHostId) {
+                pairingFromSettings = fromSettings
                 directPairIsAutomatic = false
                 directPairErrors.remove(targetHostId)
                 return
@@ -856,6 +857,7 @@ class AppModel(
         if (!automatic) directPairErrors.remove(targetHostId)
         autoDirectPairAttempted.add(targetHostId)
         directPairingHost = targetHostId
+        pairingFromSettings = fromSettings
         directPairIsAutomatic = automatic
         directPairHubId = hubId
         directPairJob = scope.launch {
@@ -967,7 +969,7 @@ class AppModel(
     /** Pairs with the River Pilot a link the user scanned or pasted names. */
     fun pair(text: String) {
         try {
-            pair(parseLink(text))
+            pair(parseLink(text), fromSettings = showAddComputer && pairingTarget == null)
         } catch (problem: PairingLinkProblem) {
             notice = null
             pairingState = PairingState.Failed(problem.message.orEmpty())
@@ -978,8 +980,9 @@ class AppModel(
      * Pairs with an additional (or re-paired) River Pilot computer without interrupting any
      * computers already connected.
      */
-    internal fun pair(link: PairingLink, directTargetHostId: String? = null) {
+    internal fun pair(link: PairingLink, directTargetHostId: String? = null, fromSettings: Boolean = false) {
         if (directTargetHostId == null) {
+            pairingFromSettings = fromSettings
             pauseJob?.cancel()
             pauseJob = null
             if (directPairIsAutomatic) directPairingHost?.let { autoDirectPairAttempted.remove(it) }
@@ -1013,6 +1016,9 @@ class AppModel(
 
     /** Counts pairing attempts, so one the user replaced or cancelled never starts late. */
     private var pairingAttempt = 0L
+
+    // Capture the origin when pairing starts: Settings may close before the welcome arrives.
+    private var pairingFromSettings = false
 
     /** Iroh endpoint currently being dialed by an in-flight pairing attempt (must not be torn down). */
     @Volatile private var pendingPairingEndpoint: String? = null
@@ -1120,7 +1126,7 @@ class AppModel(
             if (!wasAuto) clearAutoDirectPairOptOut(event.pairing.hostId)
             upsertPairing(
                 event.pairing,
-                switchOrdering = isCurrentAttempt && !isDirectPair,
+                switchOrdering = isCurrentAttempt && (!pairingFromSettings || pairings.isEmpty()),
                 isDirectPair = isDirectPair,
             )
             if (isCurrentAttempt) {
@@ -1265,6 +1271,7 @@ class AppModel(
                 if (before != welcomed) stopUsing(before, next)
             }
         }
+        if (!switchOrdering) return
         if (isDirectPair) {
             val isExplicitFilter =
                 !isUnifiedSidebar &&
@@ -1273,7 +1280,7 @@ class AppModel(
             if (replaced == null && previousSize == 1 && !isExplicitFilter && orderingHost != ThreadGrouping.ALL_HOSTS) {
                 chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
             }
-        } else if (switchOrdering) {
+        } else {
             val keepExplicitFilter = !isUnifiedSidebar && (previousSize > 1 || orderingHost == welcomed.hostId) && next.any { it.hostId == orderingHost }
             if (replaced == null && next.size > 1) {
                 if (!keepExplicitFilter) chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
@@ -1527,7 +1534,8 @@ class AppModel(
         }
         selectedTab = AppTab.entries.firstOrNull { it.name == state.getString("tab") } ?: AppTab.Threads
         settingsEntry = if (state.getBoolean("settings")) {
-            SettingsPage.entries.firstOrNull { it.name == state.getString("settingsEntry") } ?: SettingsPage.Overview
+            SettingsPage.entries.firstOrNull { it.name == state.getString("settingsEntry") }?.destination
+                ?: SettingsPage.Overview
         } else null
         showAddComputer = state.getBoolean("addComputer")
         pairingTarget =

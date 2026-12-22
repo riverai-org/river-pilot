@@ -63,4 +63,27 @@ struct BriefAndPlanListTests {
         #expect(plain.richHTML == nil)
         #expect(try BriefDetail.decode(["id": "b", "html": "  "]).richHTML == nil)
     }
+
+    @Test func hiddenTabBriefDoesNotMarkUnreadBriefReadUntilVisible() async throws {
+        let suite = "brief-hidden-tab-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(),
+            transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore(),
+            defaults: defaults)
+        let summary = brief("b1", at: "2026-12-19T12:00:00Z", revision: 1)
+        let listed = Listed(host: "mac", owner: "mac", doc: summary, documentId: "b1", at: summary.at)
+        #expect(model.briefMarks.isUnread(listed))
+
+        await BriefDetailView.openIfVisible(
+            isVisible: { false },
+            preloaded: nil,
+            current: { DocRef(host: "mac", id: "b1") },
+            index: model.documents,
+            marks: model.briefMarks,
+            store: model.store,
+            setError: { _ in })
+        #expect(model.briefMarks.isUnread(listed), "inactive mounted tab must not clear unread state")
+    }
 }

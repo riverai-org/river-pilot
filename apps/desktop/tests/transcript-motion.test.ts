@@ -630,4 +630,32 @@ describe('transcript motion', () => {
     expect(animated.viewport.scrollTop).toBe(628);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('preserves collapsed-work floor padding on reflow("preserve") without inventing padding when not holding', () => {
+    // 1. Reader collapsed a work block (`reflow(true)`): `holding` keeps the floor padded at scrollTop=500.
+    //    An unchanged background page refresh (`reflow('preserve')`) must keep scrollTop=500 and following=false.
+    const held = setup(500);
+    held.motion.reflow(true);
+    held.state.natural = 760;
+    held.content.children[0].height = 760;
+    held.motion.update();
+    expect(held.viewport.scrollTop).toBe(500);
+    expect(held.motion.following()).toBe(false);
+
+    held.motion.reflow('preserve');
+    held.motion.scrolled();
+    held.motion.update();
+    expect(held.viewport.scrollTop).toBe(500);
+    expect(held.motion.following()).toBe(false);
+
+    // 2. Reader was scrolled up WITHOUT collapsed-work padding (`holding === false`).
+    //    A shrinking page refresh (`reflow('preserve')`) must NOT enable `holding` or pad blank floor space.
+    const unheld = setup(500);
+    expect(unheld.motion.following()).toBe(false);
+    unheld.motion.reflow('preserve');
+    unheld.state.natural = 760;
+    unheld.content.children[0].height = 760;
+    unheld.motion.update();
+    expect(unheld.floor.style.minHeight).toBe('760px');
+  });
 });

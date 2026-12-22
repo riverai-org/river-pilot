@@ -1027,6 +1027,18 @@ fn service_errors_are_classified_by_their_own_shape() {
         matches!(spent, Some(RequestError::Terminal(_))),
         "{spent:?}"
     );
+    // 413 / request_too_large is a context/size limit so the coordinator can
+    // compact or fall back, carrying plain user-facing wording without raw JSON.
+    let too_large = service_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &body("request_too_large", false),
+        "responses: HTTP 413 Payload Too Large: {}".into(),
+        None,
+    );
+    assert!(
+        matches!(&too_large, Some(RequestError::ContextLimit(msg)) if !msg.contains('{')),
+        "{too_large:?}"
+    );
     let upstream = service_error(
         StatusCode::BAD_GATEWAY,
         &body("upstream_auth_failed", false),

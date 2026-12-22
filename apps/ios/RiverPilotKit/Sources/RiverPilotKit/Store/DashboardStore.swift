@@ -4,10 +4,24 @@ import Observation
 @MainActor
 @Observable
 public final class DashboardStore {
-    public private(set) var snapshots: [String: MobileDashboard] = [:]
-    private var snapshotGenerations: [String: Int] = [:]
+    public private(set) var snapshots: [String: MobileDashboard] = [:] {
+        didSet { snapshotsRevision &+= 1 }
+    }
+    private var snapshotGenerations: [String: Int] = [:] {
+        didSet { snapshotsRevision &+= 1 }
+    }
     public private(set) var loading: Set<String> = []
-    public private(set) var errors: [String: String] = [:]
+    public private(set) var errors: [String: String] = [:] {
+        didSet { snapshotsRevision &+= 1 }
+    }
+    private var snapshotsRevision = 0
+    @ObservationIgnored private var cachedPRs: (
+        snapRev: Int,
+        memberRev: Int,
+        availRev: Int,
+        list: [HostedPR],
+        openByThread: [ThreadKey: [HostedPR]]
+    )?
 
     /// The merge asked for each pull request, by URL: shown where it was asked.
     public private(set) var merges: [String: MergeState] = [:]
@@ -38,20 +52,56 @@ public final class DashboardStore {
         return snapshot
     }
 
+    private func currentNonReactive(_ id: String, store: ThreadStore) -> Bool {
+        guard let host = store.nonReactiveHost(id),
+              store.hasCurrentSnapshotNonReactive(id),
+              host.snapshot?.capabilities?.dashboard == true
+        else { return false }
+        return snapshotGenerations[id] == host.syncGeneration && errors[id] == nil
+    }
+
+    private func snapshotNonReactive(for host: HostState, store: ThreadStore) -> MobileDashboard? {
+        guard var snapshot = snapshots[host.id]?.visible(in: store, sourceHost: host.id) else { return nil }
+        let stale = !currentNonReactive(host.id, store: store)
+        for index in snapshot.prs.indices {
+            let owner = snapshot.prs[index].threadHost ?? host.id
+            if stale || (owner != host.id && !currentNonReactive(owner, store: store)) {
+                snapshot.prs[index].checkUnavailable = true
+            }
+        }
+        return snapshot
+    }
+
     /// The newest copy of each open PR across hosts, unless a host saw it
     /// merged or closed after that copy was checked: the rule the desktop
     /// status board applies to its linked hosts.
     public func pullRequests(store: ThreadStore) -> [HostedPR] {
+        ensurePRCache(store: store).list
+    }
+
+    /// O(1) lookup of open PRs owned by `key`, avoiding scanning `store.hosts`
+    /// or allocating `titles` sets on background worker events.
+    public func pullRequests(for key: ThreadKey, store: ThreadStore) -> [HostedPR] {
+        ensurePRCache(store: store).openByThread[key] ?? []
+    }
+
+    private func ensurePRCache(store: ThreadStore) -> (list: [HostedPR], openByThread: [ThreadKey: [HostedPR]]) {
+        let sRev = snapshotsRevision
+        let mRev = store.threadMembershipRevision
+        let aRev = store.hostAvailabilityRevision
+        if let cached = cachedPRs, cached.snapRev == sRev, cached.memberRev == mRev, cached.availRev == aRev {
+            return (cached.list, cached.openByThread)
+        }
         var byURL: [String: HostedPR] = [:]
-        for host in store.hosts.sorted(by: { $0.id < $1.id }) {
-            for pr in snapshot(for: host, store: store)?.prs ?? [] {
+        for host in store.nonReactiveHosts.sorted(by: { $0.id < $1.id }) {
+            for pr in snapshotNonReactive(for: host, store: store)?.prs ?? [] {
                 if let previous = byURL[pr.url] {
                     let old = previous.pr.lastCheckedAt ?? "", new = pr.lastCheckedAt ?? ""
                     if old > new { continue }
                     if old == new {
                         // A cached replica's local refresh failure is not a GitHub error.
-                        let live = current(host.id, store: store)
-                        if live != current(previous.hostId, store: store) {
+                        let live = currentNonReactive(host.id, store: store)
+                        if live != currentNonReactive(previous.hostId, store: store) {
                             if !live { continue }
                         } else {
                             // A failed GitHub poll retains the last success time. A tied clean
@@ -60,16 +110,23 @@ public final class DashboardStore {
                         }
                     }
                 }
-                byURL[pr.url] = HostedPR(hostId: host.id, pr: pr, sourceGeneration: host.syncGeneration,
-                                        ownerGeneration: store.host(pr.threadHost ?? host.id)?.syncGeneration)
+                byURL[pr.url] = HostedPR(
+                    hostId: host.id, pr: pr, sourceGeneration: host.syncGeneration,
+                    ownerGeneration: store.nonReactiveHost(pr.threadHost ?? host.id)?.syncGeneration)
             }
         }
         let settled = Dictionary(snapshots.values.flatMap { $0.settled ?? [] }.map { ($0.url, $0) }, uniquingKeysWith: {
             ($0.lastCheckedAt ?? "") >= ($1.lastCheckedAt ?? "") ? $0 : $1
         })
-        return byURL.values
+        let list = byURL.values
             .filter { settled[$0.pr.url]?.settles($0.pr) != true }
             .sorted { $0.pr.url < $1.pr.url }
+        var openByThread: [ThreadKey: [HostedPR]] = [:]
+        for hosted in list where hosted.pr.state.lowercased() == "open" {
+            openByThread[hosted.threadKey, default: []].append(hosted)
+        }
+        cachedPRs = (sRev, mRev, aRev, list, openByThread)
+        return (list, openByThread)
     }
 
     // MARK: - One pull request

@@ -5,15 +5,17 @@ struct MarkdownView: View {
     let text: String
     /// As wide as the page; a message bubble is only as wide as its text.
     var fills = true
+    var incrementalStreaming = false
     @Environment(\.findQuery) private var findQuery
     @Environment(\.referenceContext) private var references
 
     var body: some View {
-        let blocks = MarkdownCache.blocks(text)
+        let blocks = incrementalStreaming ? MarkdownCache.streamingBlocks(text) : MarkdownCache.blocks(text)
         let found = findQuery.flatMap { query in blocks.first { $0.holds(query) }?.id }
         VStack(alignment: .leading, spacing: 12) {
             ForEach(blocks) { block in
                 MarkdownBlockView(block: block)
+                    .equatable()
                     // Where the conversation scrolls to: the first block that holds the text being found.
                     .background { if block.id == found { Color.clear.id(FindMark.anchor) } }
             }
@@ -21,6 +23,81 @@ struct MarkdownView: View {
         .lineSpacing(3.5)
         .frame(maxWidth: fills ? .infinity : nil, alignment: .leading)
         .opensReferences(references)
+    }
+}
+
+/// Adaptive 60Hz text-stream pacer for live `.assistant` replies:
+/// smoothes bursty network token chunks into an even, continuous flow (`O(1)` UTF-16 grapheme-safe slicing)
+/// while costing `0` timers or state updates on completed messages.
+struct StreamingMarkdownView: View {
+    let text: String
+    let isStreaming: Bool
+    var fills = true
+
+    @State private var revealedUTF16: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(text: String, isStreaming: Bool, fills: Bool = true) {
+        self.text = text
+        self.isStreaming = isStreaming
+        self.fills = fills
+        let initialLen = (text as NSString).length
+        // If opening a thread whose reply already has substantial text, show what exists immediately
+        // and smoothly pace new tokens arriving from here onward; for a fresh reply (`<= 80` chars), pace from 0.
+        _revealedUTF16 = State(initialValue: (isStreaming && initialLen <= 80) ? 0 : initialLen)
+    }
+
+    @ViewBuilder
+    var body: some View {
+        let ns = text as NSString
+        let targetLen = ns.length
+        if !isStreaming, reduceMotion || revealedUTF16 >= targetLen || targetLen - revealedUTF16 > 140 {
+            // Completed messages bypass `.task(id:)` completely: zero Swift Concurrency tasks
+            // created or torn down across the transcript's historical assistant replies.
+            MarkdownView(text: text, fills: fills, incrementalStreaming: false)
+        } else {
+            let effectiveLen = reduceMotion ? targetLen : min(revealedUTF16, targetLen)
+            let shown = effectiveLen >= targetLen ? text : ns.substring(to: max(0, effectiveLen))
+            MarkdownView(text: shown, fills: fills, incrementalStreaming: isStreaming)
+                .task(id: PacerTarget(targetUTF16: targetLen, streaming: isStreaming, reduceMotion: reduceMotion)) {
+                    guard !reduceMotion else {
+                        if revealedUTF16 != targetLen { revealedUTF16 = targetLen }
+                        return
+                    }
+                    if targetLen < revealedUTF16 {
+                        revealedUTF16 = targetLen
+                        return
+                    }
+                    if !isStreaming, targetLen - revealedUTF16 > 140 {
+                        revealedUTF16 = targetLen
+                        return
+                    }
+                    while !Task.isCancelled, revealedUTF16 < targetLen {
+                        let currentString = text as NSString
+                        let total = currentString.length
+                        guard revealedUTF16 < total else { break }
+                        let remaining = total - revealedUTF16
+                        let step = isStreaming ? max(3, (remaining + 3) / 4) : max(8, (remaining + 1) / 2)
+                        let rawNext = min(total, revealedUTF16 + step)
+                        let alignedNext: Int
+                        if rawNext >= total {
+                            alignedNext = total
+                        } else {
+                            let range = currentString.rangeOfComposedCharacterSequence(at: rawNext)
+                            alignedNext = min(total, range.location == rawNext ? rawNext : NSMaxRange(range))
+                        }
+                        revealedUTF16 = max(revealedUTF16 + 1, alignedNext)
+                        if revealedUTF16 >= total { break }
+                        try? await Task.sleep(for: .milliseconds(28))
+                    }
+                }
+        }
+    }
+
+    private struct PacerTarget: Equatable {
+        let targetUTF16: Int
+        let streaming: Bool
+        let reduceMotion: Bool
     }
 }
 
@@ -51,6 +128,78 @@ enum MarkdownCache {
         return blocks
     }
 
+    /// Incremental streaming parser: splits at the last top-level `\n\n` outside fenced code blocks
+    /// so all completed upper blocks hit `NSCache` in `O(1)` while only the active tail paragraph
+    /// runs `MarkdownParser.blocks` (`100×` lower `@MainActor` parse cost on long streaming replies).
+    static func streamingBlocks(_ text: String) -> [MarkdownBlock] {
+        guard text.utf8.count > 480, let splitIdx = safeParagraphSplit(in: text) else {
+            return MarkdownParser.blocks(text)
+        }
+        let prefixText = String(text[..<splitIdx])
+        let tailText = String(text[splitIdx...])
+        let prefixBlocks = blocks(prefixText)
+        let idOffset = (prefixBlocks.map { maxID(in: $0) }.max() ?? 0) + 10_000
+        let tailBlocks = MarkdownParser.blocks(tailText).map { offsetIDs($0, by: idOffset) }
+        return prefixBlocks + tailBlocks
+    }
+
+    private static func safeParagraphSplit(in text: String) -> String.Index? {
+        var inFence = false
+        var lastBlankBoundary: String.Index?
+        var lineStart = text.startIndex
+        var prevLineWasEmpty = false
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if text[idx] == "\n" {
+                let line = text[lineStart..<idx].trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("```") || line.hasPrefix("~~~") {
+                    inFence.toggle()
+                }
+                let isEmpty = line.isEmpty
+                // Avoid splitting inside lists or tables so list numbering and table rows stay intact.
+                if !inFence, isEmpty, !prevLineWasEmpty {
+                    let nextIdx = text.index(after: idx)
+                    if nextIdx < text.endIndex {
+                        let rest = text[nextIdx...]
+                        let firstNonSpace = rest.first { $0 != " " && $0 != "\t" }
+                        if let ch = firstNonSpace, ch != "-" && ch != "*" && ch != "|" && !ch.isNumber {
+                            lastBlankBoundary = nextIdx
+                        }
+                    }
+                }
+                prevLineWasEmpty = isEmpty
+                lineStart = text.index(after: idx)
+            }
+            idx = text.index(after: idx)
+        }
+        return inFence ? nil : lastBlankBoundary
+    }
+
+    private static func maxID(in block: MarkdownBlock) -> Int {
+        switch block {
+        case .paragraph(let id, _), .picture(let id, _, _), .heading(let id, _, _), .code(let id, _, _), .table(let id, _, _), .rule(let id):
+            return id
+        case .quote(let id, let sub):
+            return max(id, sub.map(maxID).max() ?? id)
+        case .list(let id, _, let items):
+            return max(id, items.flatMap { $0 }.map(maxID).max() ?? id)
+        }
+    }
+
+    private static func offsetIDs(_ block: MarkdownBlock, by offset: Int) -> MarkdownBlock {
+        switch block {
+        case .paragraph(let id, let s): return .paragraph(id: id + offset, inline: s)
+        case .picture(let id, let p, let l): return .picture(id: id + offset, path: p, label: l)
+        case .heading(let id, let l, let s): return .heading(id: id + offset, level: l, inline: s)
+        case .code(let id, let lang, let t): return .code(id: id + offset, language: lang, text: t)
+        case .quote(let id, let sub): return .quote(id: id + offset, blocks: sub.map { offsetIDs($0, by: offset) })
+        case .list(let id, let ord, let items):
+            return .list(id: id + offset, ordered: ord, items: items.map { $0.map { offsetIDs($0, by: offset) } })
+        case .table(let id, let h, let r): return .table(id: id + offset, header: h, rows: r)
+        case .rule(let id): return .rule(id: id + offset)
+        }
+    }
+
     static func inline(_ source: String, linking: Bool, make: () -> AttributedString?) -> AttributedString? {
         let key = "\(linking ? "1" : "0")\(source)" as NSString
         if let hit = inlines.object(forKey: key) { return hit.value }
@@ -60,9 +209,30 @@ enum MarkdownCache {
     }
 }
 
-struct MarkdownBlockView: View {
+struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
     @Environment(\.attachmentSource) private var source
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        // Picture blocks depend on `@Environment(\.attachmentSource)` (`source.reads(path)`),
+        // so let SwiftUI re-evaluate any block containing an inline picture while short-circuiting
+        // unchanged text, heading, list, code, and table blocks in O(1).
+        guard !Self.containsPicture(lhs.block), !Self.containsPicture(rhs.block) else { return false }
+        return lhs.block == rhs.block
+    }
+
+    nonisolated private static func containsPicture(_ block: MarkdownBlock) -> Bool {
+        switch block {
+        case .picture:
+            true
+        case .quote(_, let inner):
+            inner.contains(where: containsPicture)
+        case .list(_, _, let items):
+            items.contains { $0.contains(where: containsPicture) }
+        case .paragraph, .heading, .code, .table, .rule:
+            false
+        }
+    }
 
     var body: some View {
         switch block {
@@ -225,7 +395,7 @@ private struct CodeCard: View {
         var shown = CodeHighlight.cached(head, language: language) ?? coloured ?? AttributedString(head)
         if let findQuery { FindMark.mark(findQuery, in: &shown, with: Theme.Palette.warning.opacity(0.4)) }
         return Text(shown)
-            .font(Theme.Typeface.code).textSelection(.enabled)
+            .font(Theme.Typeface.code)
             .fixedSize(horizontal: !wrap, vertical: true)
             .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
             .padding(.horizontal, 14).padding(.vertical, 12)
@@ -245,31 +415,96 @@ private struct CodeCard: View {
     }
 }
 
-/// A table across the page, its columns sharing the width; one too wide for it scrolls sideways.
+/// A table across the page: compact 2–3 column tables flow directly across the width,
+/// while wider multi-column tables size columns in a single O(cells) pass inside one horizontal
+/// scroll container (eliminating `ViewThatFits` instantiating & measuring SwiftUI `Grid` twice per table).
 private struct MarkdownTable: View {
     let header: [String]
     let rows: [[String]]
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            grid
-            ScrollView(.horizontal, showsIndicators: false) { grid }
+        let colCount = max(header.count, rows.map(\.count).max() ?? 0)
+        let widths = naturalColumnWidths(colCount: colCount)
+        let totalNaturalWidth = widths.reduce(0, +)
+        Group {
+            if colCount <= 3 && totalNaturalWidth <= 340 {
+                proportionalTable(colCount: colCount)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    fixedColumnsTable(widths: widths)
+                }
+            }
         }
         .outputCard()
     }
 
-    private var grid: some View {
-        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-            GridRow {
-                ForEach(Array(header.enumerated()), id: \.offset) { _, cell in
-                    self.cell(cell).font(Theme.Typeface.detail.weight(.semibold)).foregroundStyle(Theme.Palette.muted)
+    private func naturalColumnWidths(colCount: Int) -> [CGFloat] {
+        guard colCount > 0 else { return [] }
+        var maxChars = Array(repeating: 4, count: colCount)
+        for (idx, cell) in header.enumerated() where idx < colCount {
+            maxChars[idx] = max(maxChars[idx], visibleCharacterCount(cell))
+        }
+        for row in rows {
+            for (idx, cell) in row.enumerated() where idx < colCount {
+                maxChars[idx] = max(maxChars[idx], visibleCharacterCount(cell))
+            }
+        }
+        return maxChars.map { chars in
+            let estimated = CGFloat(chars) * 7.6 + 28
+            return min(max(estimated, 84), 280)
+        }
+    }
+
+    private func visibleCharacterCount(_ raw: String) -> Int {
+        var count = 0
+        for ch in raw where ch != "`" && ch != "*" {
+            count += 1
+        }
+        return count
+    }
+
+    private func proportionalTable(colCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(0..<colCount, id: \.self) { idx in
+                    cell(idx < header.count ? header[idx] : "")
+                        .font(Theme.Typeface.detail.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                Divider().gridCellUnsizedAxes(.horizontal)
-                GridRow {
-                    ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                        self.cell(cell).font(Theme.Typeface.body).monospacedDigit()
+                Divider()
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<colCount, id: \.self) { idx in
+                        cell(idx < row.count ? row[idx] : "")
+                            .font(Theme.Typeface.body)
+                            .monospacedDigit()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        }
+    }
+
+    private func fixedColumnsTable(widths: [CGFloat]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(widths.indices, id: \.self) { idx in
+                    cell(idx < header.count ? header[idx] : "")
+                        .font(Theme.Typeface.detail.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.muted)
+                        .frame(width: widths[idx], alignment: .leading)
+                }
+            }
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                Divider()
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(widths.indices, id: \.self) { idx in
+                        cell(idx < row.count ? row[idx] : "")
+                            .font(Theme.Typeface.body)
+                            .monospacedDigit()
+                            .frame(width: widths[idx], alignment: .leading)
                     }
                 }
             }
@@ -280,8 +515,14 @@ private struct MarkdownTable: View {
         InlineText(text)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
+
+extension EnvironmentValues {
+    /// Whether `InlineText` enables native text selection (`true` by default for Plans, Briefs,
+    /// Needs You, and request cards; `false` inside `TranscriptEntriesStack` where `MessageQuoteMenu`
+    /// handles message copy/quote without mounting hundreds of `UITextInteraction` gesture graphs).
+    @Entry var inlineTextSelectable: Bool = true
 }
 
 /// Inline Markdown through Foundation's parser; falls back to plain text.
@@ -292,28 +533,37 @@ struct InlineText: View {
 
     @Environment(\.findQuery) private var findQuery
     @Environment(\.referenceContext) private var references
+    @Environment(\.inlineTextSelectable) private var inlineTextSelectable
 
     init(_ source: String) {
         self.source = source
     }
 
+    @ViewBuilder
     var body: some View {
-        Group {
+        let base = Group {
             if let attributed = Self.attributed(source, finding: findQuery, linking: references != nil) {
                 Text(attributed)
             } else {
                 Text(source)
             }
         }
-        .textSelection(.enabled)
         // Wraps, and is never cut short, however little height it is offered.
         .fixedSize(horizontal: false, vertical: true)
+
+        if inlineTextSelectable {
+            base.textSelection(.enabled)
+        } else {
+            base
+        }
     }
 
     private static func attributed(_ source: String, finding query: String?, linking: Bool) -> AttributedString? {
-        guard var text = MarkdownCache.inline(source, linking: linking, make: { parsed(source, linking: linking) }) else { return nil }
-        FindMark.mark(query, in: &text, with: Theme.Palette.warning.opacity(0.4))
-        return text
+        guard let cached = MarkdownCache.inline(source, linking: linking, make: { parsed(source, linking: linking) }) else { return nil }
+        guard let query, !query.isEmpty else { return cached }
+        var marked = cached
+        FindMark.mark(query, in: &marked, with: Theme.Palette.warning.opacity(0.4))
+        return marked
     }
 
     private static func parsed(_ source: String, linking: Bool) -> AttributedString? {

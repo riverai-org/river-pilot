@@ -360,3 +360,119 @@ it('tags every recommended option on a multiple=true decision and falls back to 
     'Recommended: File note A, File note B',
   );
 });
+
+it('keeps the scroll cue scoped to the open decision form, scrolls to it without overshooting, and makes overflowing context keyboard-focusable', async () => {
+  const listeners: (() => void)[] = [];
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(cb: () => void) {
+        listeners.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const longDecision: DockDecision = {
+    ...decision('adopt'),
+    need: {
+      id: 'decision:chief:Adopt these standing orders?',
+      kind: 'decision',
+      declaredKind: 'decision',
+      dismissed: false,
+      version: 'adopt',
+      title: 'Adopt these standing orders?',
+      url: 'thread:chief',
+      threadId: 'chief',
+      threadTitle: 'Chief',
+      since: '2026-12-22T06:00:00Z',
+      context: 'Long standing orders context',
+    },
+  };
+  await show([longDecision, decision('later-1'), decision('later-2')], 'adopt');
+  const body = container.querySelector<HTMLUListElement>('.dock-body')!;
+  const form = row('adopt').querySelector<HTMLElement>('.dock-form')!;
+  const context = container.querySelector<HTMLDivElement>('.dock-context')!;
+  let bodyScrollTop = 0;
+  Object.defineProperties(body, {
+    clientHeight: { value: 240, configurable: true },
+    scrollHeight: { value: 740, configurable: true },
+    scrollTop: {
+      get: () => bodyScrollTop,
+      set: (v: number) => {
+        bodyScrollTop = v;
+      },
+      configurable: true,
+    },
+  });
+  body.getBoundingClientRect = () =>
+    ({ top: 100, bottom: 340, height: 240, left: 0, right: 400, width: 400 }) as DOMRect;
+  // Form starts at y=280 (relative to list top=100, minus bodyScrollTop) and is 150px tall.
+  form.getBoundingClientRect = () =>
+    ({
+      top: 280 - bodyScrollTop,
+      bottom: 430 - bodyScrollTop,
+      height: 150,
+      left: 0,
+      right: 400,
+      width: 400,
+    }) as DOMRect;
+
+  let contextScrollTop = 0;
+  Object.defineProperties(context, {
+    clientHeight: { value: 180, configurable: true },
+    scrollHeight: { value: 420, configurable: true },
+    scrollTop: {
+      get: () => contextScrollTop,
+      set: (v: number) => {
+        contextScrollTop = v;
+      },
+      configurable: true,
+    },
+  });
+  await act(async () => {
+    for (const cb of listeners) cb();
+  });
+  // Overflowing context is a keyboard-focusable named region and retains focusability at the bottom.
+  expect(context.getAttribute('tabindex')).toBe('0');
+  expect(context.getAttribute('role')).toBe('region');
+  expect(context.getAttribute('aria-label')).toBe('Decision context');
+  expect(context.hasAttribute('data-more-below')).toBe(true);
+
+  expect(body.hasAttribute('data-more-below')).toBe(true);
+  const hint = container.querySelector<HTMLButtonElement>('.dock-scroll-hint')!;
+  expect(hint).not.toBeNull();
+  expect(hint.textContent).toBe('Scroll down to answer');
+  // The scroll cue sits in the dock header above the list, never overlaying answer controls.
+  expect(hint.closest('.dock-header')).not.toBeNull();
+  expect(body.contains(hint)).toBe(false);
+
+  // Clicking scrolls just enough to reveal the open form's bottom above the 24px fade mask
+  // (430 - 340 + 24 = 114), rather than overshooting to maxScroll (500) past the open decision.
+  await act(async () => {
+    hint.click();
+  });
+  expect(bodyScrollTop).toBe(114);
+
+  // Once scrolled so the open form fits in view, later decisions still below switch the cue label.
+  await act(async () => {
+    body.dispatchEvent(new Event('scroll'));
+  });
+  expect(container.querySelector('.dock-scroll-hint')?.textContent).toBe('More decisions below');
+
+  // Scrolling the context to the bottom clears its fade mask while keeping tabIndex=0.
+  await act(async () => {
+    contextScrollTop = 240;
+    context.dispatchEvent(new Event('scroll'));
+  });
+  expect(context.hasAttribute('data-more-below')).toBe(false);
+  expect(context.getAttribute('tabindex')).toBe('0');
+
+  // Reaching the bottom of the dock clears both the fade attribute and the cue button.
+  await act(async () => {
+    bodyScrollTop = 500;
+    body.dispatchEvent(new Event('scroll'));
+  });
+  expect(body.hasAttribute('data-more-below')).toBe(false);
+  expect(container.querySelector('.dock-scroll-hint')).toBeNull();
+});

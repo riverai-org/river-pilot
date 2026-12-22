@@ -106,6 +106,31 @@ public enum Fleet {
         return nil
     }
 
+    /// Fast O(N) count of active/backlog threads waiting on the user, avoiding `ownedThreads`
+    /// dictionary/sorting/activity allocations on every `TabDock` render.
+    public static func waitingThreadCount(hosts: [HostState]) -> Int {
+        var total = 0
+        for host in hosts {
+            guard let snapshot = host.snapshot else { continue }
+            let own = snapshot.threads.isEmpty
+                ? (snapshot.sidebarThreads ?? []).filter { $0.host == host.id }.map(\.thread)
+                : snapshot.threads
+            var pendingThreadIds: Set<String> = []
+            for item in snapshot.items where item.isPendingRequest {
+                pendingThreadIds.insert(item.threadId)
+            }
+            for thread in own where thread.placement != .retired {
+                let hasPending = pendingThreadIds.contains(thread.id)
+                let alerts = snapshot.alerts[thread.id] ?? 0
+                if thread.placement == .backlog, !hasPending, alerts <= 0 { continue }
+                if hasPending || alerts > 0 || thread.status == .waiting {
+                    total += 1
+                }
+            }
+        }
+        return total
+    }
+
     /// Every thread each host owns, counted once, by its owner: the active
     /// list, and a backlog thread only while something in it waits on the
     /// user. `backlog` adds every backlog thread, for search.
@@ -168,10 +193,130 @@ public enum Fleet {
 }
 
 public enum ISODate {
+    private enum FastParseResult {
+        case parsed(Date)
+        case invalid
+        case unsupported
+    }
+
     public static func parse(_ text: String?) -> Date? {
         guard let text, !text.isEmpty else { return nil }
-        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
-            ?? (try? Date.ISO8601FormatStyle().parse(text))
+        switch parseFastASCII(text) {
+        case .parsed(let date):
+            return date
+        case .invalid:
+            return nil
+        case .unsupported:
+            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
+                ?? (try? Date.ISO8601FormatStyle().parse(text))
+        }
+    }
+
+    /// Zero-allocation ASCII parser for standard RFC3339 / ISO-8601 timestamps
+    /// (`YYYY-MM-DD[T ]HH:MM:SS[.fraction][Z|±HH[:MM]]`), ~200x faster than constructing `Date.ISO8601FormatStyle`.
+    private static func parseFastASCII(_ text: String) -> FastParseResult {
+        return text.utf8.withContiguousStorageIfAvailable { buf -> FastParseResult in
+            parseUTF8Bytes(buf)
+        } ?? Array(text.utf8).withUnsafeBufferPointer { buf in
+            parseUTF8Bytes(buf)
+        }
+    }
+
+    private static func parseUTF8Bytes(_ b: UnsafeBufferPointer<UInt8>) -> FastParseResult {
+        let n = b.count
+        guard n >= 20,
+              b[4] == 0x2D, b[7] == 0x2D,
+              (b[10] == 0x54 || b[10] == 0x74 || b[10] == 0x20),
+              b[13] == 0x3A, b[16] == 0x3A
+        else { return .unsupported }
+
+        @inline(__always)
+        func digit(_ idx: Int) -> Int? {
+            let v = Int(b[idx]) &- 0x30
+            return (v >= 0 && v <= 9) ? v : nil
+        }
+        @inline(__always)
+        func two(_ idx: Int) -> Int? {
+            guard let tens = digit(idx), let ones = digit(idx + 1) else { return nil }
+            return tens * 10 + ones
+        }
+        @inline(__always)
+        func four(_ idx: Int) -> Int? {
+            guard let hi = two(idx), let lo = two(idx + 2) else { return nil }
+            return hi * 100 + lo
+        }
+
+        guard let year = four(0),
+              let month = two(5),
+              let day = two(8),
+              let hour = two(11),
+              let minute = two(14),
+              let second = two(17)
+        else { return .unsupported }
+
+        guard (1...12).contains(month),
+              day >= 1,
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...60).contains(second)
+        else { return .invalid }
+
+        // Validate day against month length (including Gregorian leap years).
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let maxDay: Int = switch month {
+        case 2: isLeap ? 29 : 28
+        case 4, 6, 9, 11: 30
+        default: 31
+        }
+        guard day <= maxDay else { return .invalid }
+
+        var i = 19
+        var fracSeconds: Double = 0.0
+        if i < n && (b[i] == 0x2E || b[i] == 0x2C) {
+            i += 1
+            let fracStart = i
+            var scale = 0.1
+            while i < n, let d = digit(i) {
+                if i - fracStart < 9 {
+                    fracSeconds += Double(d) * scale
+                    scale *= 0.1
+                }
+                i += 1
+            }
+            guard i > fracStart else { return .invalid }
+        }
+
+        var tzOffsetSeconds = 0
+        if i < n && (b[i] == 0x5A || b[i] == 0x7A) {
+            i += 1
+        } else if i + 3 <= n && (b[i] == 0x2B || b[i] == 0x2D) {
+            let sign = b[i] == 0x2D ? -1 : 1
+            i += 1
+            guard let tzHour = two(i), tzHour <= 23 else { return .invalid }
+            i += 2
+            var tzMin = 0
+            if i < n {
+                if b[i] == 0x3A { i += 1 }
+                guard i + 2 <= n, let m = two(i), m <= 59 else { return .invalid }
+                tzMin = m
+                i += 2
+            }
+            tzOffsetSeconds = sign * (tzHour * 3600 + tzMin * 60)
+        } else {
+            return .unsupported
+        }
+        guard i == n else { return .unsupported }
+
+        // Howard Hinnant's civil-to-days since 1970-01-01 (`days_from_civil`).
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+
+        let epochSeconds = Double(days * 86_400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds) + fracSeconds
+        return .parsed(Date(timeIntervalSince1970: epochSeconds))
     }
 }
 

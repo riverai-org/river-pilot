@@ -74,7 +74,10 @@ final class NeedsCenter {
             let host = source.id
             return Task {
                 do {
-                    let rows = try await store.call(host: host, "needs").decode(NeedsReply.self).needs
+                    let raw = try await store.call(host: host, "needs")
+                    let rows = try await Task.detached(priority: .userInitiated) {
+                        try raw.decode(NeedsReply.self).needs
+                    }.value
                     guard refresh == refreshes, store.host(host)?.syncGeneration == source.syncGeneration else { return }
                     needs[host] = rows
                     replyGenerations[host] = source.syncGeneration
@@ -152,11 +155,24 @@ final class NeedsCenter {
     }
 }
 
+private struct NeedsTrackerLeaf: View {
+    let store: ThreadStore
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: NeedsCenter.sources(store)) {
+                await NeedsCenter.of(store).refresh(store: store)
+            }
+    }
+}
+
 extension View {
-    /// Keeps `store`'s open requests current while this view shows, so a
-    /// badge beside the inbox's button counts the pull requests and actions
-    /// too. Without it the count is the open questions and approvals.
+    /// Keeps `store`'s open requests current inside an isolated leaf view so the
+    /// parent shell (`RootView`) never subscribes to `store.hosts`.
     func tracksNeeds(_ store: ThreadStore) -> some View {
-        task(id: NeedsCenter.sources(store)) { await NeedsCenter.of(store).refresh(store: store) }
+        background { NeedsTrackerLeaf(store: store) }
     }
 }

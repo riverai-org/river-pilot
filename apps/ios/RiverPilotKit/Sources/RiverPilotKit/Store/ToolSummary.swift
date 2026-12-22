@@ -59,7 +59,7 @@ public struct ToolSummary: Hashable, Sendable {
         return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 
-    static func arguments(_ value: JSONValue) -> [String: JSONValue] {
+    public static func arguments(_ value: JSONValue) -> [String: JSONValue] {
         if case .string(let text) = value {
             guard let data = text.data(using: .utf8), let parsed = try? JSONCoding.decoder.decode(JSONValue.self, from: data) else {
                 return ["raw": value]

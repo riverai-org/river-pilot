@@ -25,11 +25,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyDescendant
@@ -164,62 +170,91 @@ class MultiComputerSettingsTest {
             ),
         )
 
+    private val studio =
+        SettingsComputer("studio", "Studio Mac", ConnectionState.Open, true, 0L, 7, true)
+
+    @Composable
+    private fun ComputerPages(
+        hosts: List<SettingsComputer>,
+        load: suspend (String) -> List<ProviderLimits>?,
+    ) {
+        var selected by remember { mutableStateOf<String?>(null) }
+        var revision by remember { mutableIntStateOf(0) }
+        val computer = hosts.firstOrNull { it.id == selected }
+        val scroll = rememberScrollState()
+        SettingsNavigation(SettingsPage.Overview, computer != null) {
+            if (computer != null) {
+                val id = computer.id
+                ComputerDetails(
+                    computer.copy(
+                        supportsLimits = true,
+                        loadLimits = remember(id, revision) { suspend { load(id) } },
+                    ),
+                    onBack = { selected = null },
+                    onRefresh = { revision++ },
+                    onConnect = {},
+                    onForget = {},
+                )
+            } else
+                SettingsScaffold("Settings", {}) { modifier ->
+                    Column(modifier.verticalScroll(scroll).padding(16.dp)) {
+                        ComputersContent(
+                            hosts,
+                            onComputer = { selected = it },
+                            onAddComputer = {},
+                            onReconnect = {},
+                        )
+                    }
+                }
+        }
+    }
+
     @Test
     @Config(qualifiers = "en-rUS-w402dp-h874dp-xhdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun usageOpensBothProvidersInAnotherWindowWithoutMovingSettings() {
+    fun detailShowsBothProvidersInlineAndBackRestoresSettings() {
         val dark = mutableStateOf(false)
-        val computer =
-            SettingsComputer("studio", "Studio Mac", ConnectionState.Open, true, 0L, 7, true)
         var calls = 0
         compose.setContent {
             RiverPilotTheme(dark = dark.value) {
                 PilotSheet(onDismiss = {}) {
-                    SettingsScaffold(SettingsPage.Overview, {}) { modifier ->
-                        Column(modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
-                            ComputersContent(
-                                hosts = listOf(computer),
-                                now = 0L,
-                                selected = computer.id,
-                                connectingId = null,
-                                busy = false,
-                                onSelect = {},
-                                onAddComputer = {},
-                                onConnect = {},
-                                onForget = {},
-                                onReconnect = {},
-                                openDetails = {},
-                                limits = { _, host ->
-                                    AccountLimitsRow(host.name, true) {
-                                        calls++
-                                        sampleLimits
-                                    }
-                                },
-                            )
-                        }
+                    ComputerPages(listOf(studio)) {
+                        calls++
+                        sampleLimits
                     }
                 }
             }
         }
         val add = compose.onNodeWithTag("add-computer")
         val original = add.getBoundsInRoot()
+        val reconnect = compose.onNodeWithTag("settings-reconnect").getBoundsInRoot()
+        assertEquals(original.top, reconnect.top)
+        assertEquals(
+            (original.right - original.left).value,
+            (reconnect.right - reconnect.left).value,
+            1f,
+        )
+        assertTrue(original.right <= reconnect.left && original.bottom - original.top >= 48.dp)
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val directory = File("build/reports/settings").apply { mkdirs() }
         for (mode in listOf("light", "dark")) {
             compose.runOnIdle { dark.value = mode == "dark" }
             compose.onNodeWithContentDescription("Refresh").assertDoesNotExist()
-            compose.onNodeWithText("Usage").performClick()
+            compose.onNodeWithText("Usage").assertDoesNotExist()
+            compose.onNodeWithText(studio.name).performClick()
             compose
                 .onNode(
                     isRoot() and
                         !hasAnyDescendant(hasText("Settings")) and
+                        hasAnyDescendant(hasText("Connection")) and
+                        hasAnyDescendant(hasText("7 threads")) and
                         hasAnyDescendant(hasText("Usage")) and
                         hasAnyDescendant(hasText("Studio Mac")) and
                         hasAnyDescendant(hasText(sampleLimits.first().provider)) and
                         hasAnyDescendant(hasText(sampleLimits.last().provider))
                 )
                 .assertExists()
-            assertEquals(original, add.getBoundsInRoot())
+            add.assertDoesNotExist()
             val amounts =
                 listOf("72% left", "38% left", "86% left", "54% left", "42.50").map {
                     compose
@@ -233,8 +268,9 @@ class MultiComputerSettingsTest {
                 image.compress(Bitmap.CompressFormat.PNG, 100, it)
             }
             image.recycle()
-            compose.onNodeWithText("Close").performClick()
+            compose.onNodeWithTag("settings-back").performClick()
             compose.onNodeWithText("42.50").assertDoesNotExist()
+            assertEquals(original, add.getBoundsInRoot())
         }
         compose.runOnIdle { assertEquals(2, calls) }
     }
@@ -249,20 +285,27 @@ class MultiComputerSettingsTest {
                 LocalDensity provides Density(LocalDensity.current.density, fontScale = 2f)
             ) {
                 RiverPilotTheme {
-                    AccountLimitsRow("Studio Mac", true) {
+                    ComputerPages(listOf(studio)) {
                         requests++
                         sampleLimits
                     }
                 }
             }
         }
-        val limits = compose.onNodeWithText(app.getString(R.string.settings_account_limits))
+        val add = compose.onNodeWithTag("add-computer").getBoundsInRoot()
+        val reconnect = compose.onNodeWithTag("settings-reconnect").getBoundsInRoot()
+        assertTrue(
+            add.bottom <= reconnect.top &&
+                add.bottom - add.top >= 48.dp &&
+                reconnect.bottom - reconnect.top >= 48.dp
+        )
+        val limits = compose.onNodeWithText(studio.name)
         val entry = limits.assertIsDisplayed().assertHasClickAction().getBoundsInRoot()
         assertTrue(entry.bottom - entry.top >= 48.dp)
         limits.performClick()
         val refresh =
             compose.onNodeWithContentDescription(app.getString(R.string.settings_limits_refresh))
-        val close = compose.onNodeWithText("Close")
+        val close = compose.onNodeWithTag("settings-back")
         val bounds =
             listOf(close, refresh).map { action ->
                 val rect = action.assertIsDisplayed().assertHasClickAction().getBoundsInRoot()
@@ -290,7 +333,7 @@ class MultiComputerSettingsTest {
         val online = mutableStateOf(true)
         val refresh = CompletableDeferred<List<ProviderLimits>?>()
         compose.setContent {
-            AccountLimitsRow("Studio Mac", online.value) {
+            ComputerPages(listOf(studio.copy(online = online.value))) {
                 when (++requests) {
                     1 ->
                         listOf(
@@ -317,7 +360,7 @@ class MultiComputerSettingsTest {
             }
         }
         compose.runOnIdle { assertEquals(0, requests) }
-        compose.onNodeWithText("Usage").performClick()
+        compose.onNodeWithText(studio.name).performClick()
         compose.onNodeWithText("Pool 1 · 7d").assertIsDisplayed()
         compose.onNodeWithText("ChatGPT").assertIsDisplayed()
         compose.onNodeWithText("42.50").assertIsDisplayed()
@@ -333,6 +376,7 @@ class MultiComputerSettingsTest {
         refreshAction.performClick()
         refreshAction.assertDoesNotExist()
         compose.onNodeWithContentDescription("Loading usage").assertIsDisplayed()
+        compose.onNodeWithTag("settings-computer-refresh").assertIsNotEnabled()
         compose.onNodeWithText("72% left").assertDoesNotExist()
         compose.onNodeWithText("42.50").assertDoesNotExist()
         compose.runOnIdle { refresh.complete(null) }
@@ -342,11 +386,46 @@ class MultiComputerSettingsTest {
         compose.runOnIdle { online.value = false }
         compose.onNodeWithText("No usage limits reported").assertDoesNotExist()
         compose.onNodeWithText("Account limits unavailable").assertIsDisplayed()
-        compose.runOnIdle { assertEquals(3, requests) }
+        compose.runOnIdle {
+            assertEquals(3, requests)
+            online.value = true
+        }
+        compose.onNodeWithText("No usage limits reported").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(4, requests) }
     }
 
     @Test
-    fun usageFollowsOnlyTheSelectedPairedComputer() {
+    fun heldUsageReadTimesOutAndRefreshCanRetry() {
+        val held = CompletableDeferred<List<ProviderLimits>?>()
+        var attempts = 0
+        var cancelled = 0
+        compose.setContent {
+            ComputerPages(listOf(studio)) {
+                if (++attempts == 2) sampleLimits
+                else
+                    try {
+                        held.await()
+                    } finally {
+                        cancelled++
+                    }
+            }
+        }
+        compose.onNodeWithText(studio.name).performClick()
+        val refresh = compose.onNodeWithTag("settings-computer-refresh")
+        refresh.assertIsNotEnabled()
+        compose.mainClock.advanceTimeBy(16_000)
+        compose.onNodeWithText("Usage unavailable").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(1, cancelled) }
+        refresh.performClick()
+        compose.onNodeWithText("72% left").assertIsDisplayed()
+        refresh.performClick()
+        refresh.assertIsNotEnabled()
+        compose.onNodeWithTag("settings-back").performClick()
+        compose.runOnIdle { assertEquals(2, cancelled) }
+    }
+
+    @Test
+    fun usageBelongsToEachPairedComputerEvenWhenRowsMove() {
         val computers =
             listOf("Alpha", "Beta", "Linked").map { name ->
                 SettingsComputer(
@@ -359,42 +438,32 @@ class MultiComputerSettingsTest {
                     paired = name != "Linked",
                 )
             }
-        val selected = mutableStateOf("Alpha")
+        val hosts = mutableStateOf(computers)
         val calls = mutableListOf<String>()
         compose.setContent {
-            ComputersContent(
-                hosts = computers,
-                now = 0L,
-                selected = selected.value,
-                connectingId = null,
-                busy = false,
-                onSelect = { selected.value = it },
-                onAddComputer = {},
-                onConnect = {},
-                onForget = {},
-                onReconnect = null,
-                limits = { _, host ->
-                    AccountLimitsRow(host.name, true) {
-                        calls += host.id
-                        listOf(
-                            ProviderLimits(
-                                "Hosted",
-                                listOf(AccountLimitWindow("5h", if (host.id == "Alpha") 75 else 12)),
-                            )
-                        )
-                    }
-                },
-            )
+            ComputerPages(hosts.value) { id ->
+                calls += id
+                listOf(
+                    ProviderLimits(
+                        "Hosted",
+                        listOf(AccountLimitWindow("5h", if (id == "Alpha") 75 else 12)),
+                    )
+                )
+            }
         }
-        compose.onNodeWithText("Usage").performClick()
-        compose.onNodeWithText("75% left").assertIsDisplayed()
-        compose.runOnIdle { selected.value = "Beta" }
-        compose.onNodeWithText("75% left").assertDoesNotExist()
-        compose.onNodeWithText("Usage").performClick()
-        compose.onNodeWithText("12% left").assertIsDisplayed()
-        compose.onNodeWithText("Close").performClick()
         compose.onNodeWithText("Linked").performClick()
         compose.onNodeWithText("Usage").assertDoesNotExist()
+        compose.onNodeWithTag("settings-back").performClick()
+        compose.runOnIdle { assertTrue(calls.isEmpty()) }
+        compose.onNodeWithText("Alpha").performClick()
+        compose.onNodeWithText("75% left").assertIsDisplayed()
+        compose.runOnIdle { hosts.value = computers.reversed() }
+        compose.onNodeWithText("75% left").assertIsDisplayed()
+        compose.onNodeWithTag("settings-back").performClick()
+        compose.onNodeWithText("Beta").performClick()
+        compose.onNodeWithText("12% left").assertIsDisplayed()
+        compose.runOnIdle { hosts.value = computers.filterNot { it.id == "Beta" } }
+        compose.onNodeWithText("12% left").assertDoesNotExist()
         compose.runOnIdle { assertEquals(listOf("Alpha", "Beta"), calls) }
     }
 
@@ -491,7 +560,6 @@ class MultiComputerSettingsTest {
         compose.onNodeWithText(app.getString(R.string.offline_retry)).assertDoesNotExist()
         val row = compose.onNodeWithText(pairingA.hostName)
         row.assertTextContains(app.getString(R.string.connection_offline))
-        compose.onNodeWithTag("settings-computers").performClick()
         offline.set(false)
         compose.onNodeWithTag("settings-reconnect").assertIsDisplayed().performClick()
         settled { model.store.host(pairingA.hostId)?.hasCurrentSnapshot == true }
@@ -581,12 +649,14 @@ class MultiComputerSettingsTest {
 
         // Forget computer A from Settings: B stays connected and A is pruned from hosts.
         compose.onNodeWithTag("forget-computer-host-a").assertDoesNotExist()
-        compose.onNodeWithTag("settings-computers").performClick()
+        compose.onNodeWithTag("settings-computer-host-a").performClick()
         compose.onNodeWithTag("forget-computer-host-a").performClick()
         compose.onNodeWithText("Forget Ada's Mac?").assertExists()
         compose.onNodeWithTag("forget-computer-confirm").performClick()
         settled { model.pairings == listOf(pairingB) }
         settled { model.store.hosts.value.map { it.id } == listOf("host-b") }
+        compose.onNodeWithTag("settings-computer-host-b").assertIsDisplayed()
+        compose.onNodeWithTag("settings-computer-host-a").assertDoesNotExist()
         // The model prunes the host immediately; the relay closes its socket on its dispatcher.
         settled { connA.closed }
         assertTrue(connA.closed)

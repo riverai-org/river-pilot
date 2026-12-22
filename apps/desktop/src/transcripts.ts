@@ -58,6 +58,8 @@ export interface TranscriptState {
   latestReplyId?: string | null;
   stale?: TranscriptStale;
   forkPreview?: boolean;
+  /** Read again from nothing, and no page has landed since: saved turns may hold dropped history. */
+  resetPending?: boolean;
   error?: string;
 }
 
@@ -72,8 +74,9 @@ export function mergeItems(current: Item[], incoming: Item[]): Item[] {
 const finished = (item: Item) => item.state === 'complete' || item.state === 'resolved';
 
 const isActiveOffPage = (item: Item) =>
-  (isControlItem(item) && item.state !== 'resolved') ||
-  (item.kind === 'tool' && (item.state === 'pending' || item.state === 'running'));
+  !item.originThreadId &&
+  ((isControlItem(item) && item.state !== 'resolved') ||
+    (item.kind === 'tool' && (item.state === 'pending' || item.state === 'running')));
 
 /**
  * `state` with its cursor moved above the newest of `removed`, rows dropped
@@ -410,22 +413,30 @@ export interface TranscriptStaleNotice {
  * changed lose it at once; any other keeps every page the reader has loaded.
  */
 export function rereadStale(
-  transcripts: Pick<TranscriptCache, 'reread'>,
+  transcripts: Pick<TranscriptCache, 'reread'> & Partial<Pick<TranscriptCache, 'get'>>,
   threads: readonly Pick<Thread, 'id' | 'forkedFrom'>[],
   { threads: stale = [], inherited }: TranscriptStaleNotice,
+  everForked?: ReadonlySet<string>,
 ) {
+  if (!stale.length) return;
   // COMPAT: a daemon from before `inherited` does not say which, so every thread
   // not known to be no fork counts; delete once no supported daemon lacks it.
   const changed = (id: string) => {
     if (inherited) return inherited.includes(id);
-    const row = threads.find((thread) => thread.id === id);
-    return !row || !!row.forkedFrom;
+    if (everForked?.has(id)) return true;
+    let found = false;
+    for (const thread of threads) {
+      if (thread.id !== id) continue;
+      found = true;
+      if (thread.forkedFrom) return true;
+    }
+    if (!found) return true;
+    return Boolean(transcripts.get?.(id)?.forkPreview);
   };
-  transcripts.reread(
-    stale.filter((id) => !changed(id)),
-    true,
-  );
-  transcripts.reread(stale.filter(changed), true, true);
+  const normal = stale.filter((id) => !changed(id));
+  const forks = stale.filter(changed);
+  if (normal.length) transcripts.reread(normal, true);
+  if (forks.length) transcripts.reread(forks, true, true);
 }
 
 export interface TranscriptCacheBudget {
@@ -560,17 +571,26 @@ export function createTranscriptCache(
    * stay until that page lands, so an open thread never empties.
    */
   const renew = (threadId: string, entry: Entry) => {
-    entries.delete(threadId);
     const items = entry.state.items.filter((item) => !item.originThreadId);
     const kept = entry.state.loaded && items.length > 0;
     const shown = listeners.has(threadId);
+    if (shown && kept && items.length !== entry.state.items.length) {
+      beforeCommits.get(threadId)?.forEach((hook) => hook());
+    }
+    entries.delete(threadId);
     if (kept)
       entries.set(threadId, {
-        state: { ...entry.state, items, loading: false },
+        state: { ...entry.state, items, loading: false, error: undefined, resetPending: true },
         updates: [],
         used: entry.used,
         stale: 'rebuild',
         needsRefresh: !shown,
+      });
+    else
+      entries.set(threadId, {
+        state: { ...empty, resetPending: true },
+        updates: [],
+        used: entry.used,
       });
     if (shown) void load(threadId, [], false, undefined, kept && 'rebuild');
     else notify(threadId);
@@ -584,6 +604,7 @@ export function createTranscriptCache(
     ids.add(id);
   };
   const listeners = new Map<string, Set<() => void>>();
+  const beforeCommits = new Map<string, Set<() => void>>();
   const observers = new Set<(threadId: string) => void>();
   const notify = (threadId: string) => {
     listeners.get(threadId)?.forEach((listener) => listener());
@@ -699,7 +720,11 @@ export function createTranscriptCache(
           items = next;
         }
         beforeCommit?.();
-        if (mode) target.stale = undefined;
+        beforeCommits.get(threadId)?.forEach((hook) => hook());
+        if (!earlier) {
+          target.stale = undefined;
+          if (!target.again) target.resetReadThrough = false;
+        }
         target.state = {
           items,
           before: nextBefore,
@@ -811,21 +836,37 @@ export function createTranscriptCache(
       const { loaded, error, stale, before, items } = entry.state;
       return loaded && !error && !stale && before === null && items.length === 0;
     },
-    subscribe(threadId: string, listener: () => void) {
+    subscribe(threadId: string, listener: () => void, onBeforeCommit?: () => void) {
       const subscriptions = listeners.get(threadId) ?? new Set();
       subscriptions.add(listener);
       listeners.set(threadId, subscriptions);
+      let hooks: Set<() => void> | undefined;
+      if (onBeforeCommit) {
+        hooks = beforeCommits.get(threadId) ?? new Set();
+        hooks.add(onBeforeCommit);
+        beforeCommits.set(threadId, hooks);
+      }
       const entry = entries.get(threadId);
       if (entry) {
         touch(entry);
         if (entry.needsRefresh) {
           entry.needsRefresh = false;
           if (entry.request) entry.again = 'rebuild';
-          else if (entry.state.loaded) void load(threadId, [], false, undefined, 'rebuild');
-          else if (entry.state.error) void load(threadId, [], false);
+          else {
+            if (entry.resetReadThrough) {
+              entry.readThrough = undefined;
+              entry.resetReadThrough = false;
+            }
+            if (entry.state.loaded) void load(threadId, [], false, undefined, 'rebuild');
+            else if (entry.state.error) void load(threadId, [], false);
+          }
         }
       }
       return () => {
+        if (onBeforeCommit && hooks) {
+          hooks.delete(onBeforeCommit);
+          if (!hooks.size && beforeCommits.get(threadId) === hooks) beforeCommits.delete(threadId);
+        }
         subscriptions.delete(listener);
         if (subscriptions.size || listeners.get(threadId) !== subscriptions) return;
         listeners.delete(threadId);
@@ -871,6 +912,10 @@ export function createTranscriptCache(
         if (entry.request) {
           entry.again = 'rebuild';
           return entry.request;
+        }
+        if (entry.resetReadThrough) {
+          entry.readThrough = undefined;
+          entry.resetReadThrough = false;
         }
         if (entry.state.loaded) return load(threadId, initial, false, undefined, 'rebuild');
       }
@@ -1017,7 +1062,11 @@ export function createTranscriptCache(
       for (const threadId of [...threadIds]) {
         const entry = entries.get(threadId);
         if (!entry) continue;
-        if (replaceAll && !entry.held) {
+        if (entry.held) {
+          entry.heldReread = true;
+          continue;
+        }
+        if (replaceAll) {
           renew(threadId, entry);
           continue;
         }
@@ -1027,8 +1076,7 @@ export function createTranscriptCache(
           entry.stale === 'rebuild' ||
           entry.state.stale?.state === 'fetching' ||
           (!!entry.state.stale && !entry.state.stale.state);
-        if (entry.held) entry.heldReread = true;
-        else if (!listeners.has(threadId)) {
+        if (!listeners.has(threadId)) {
           if (entry.request || entry.state.loaded || entry.state.error) entry.needsRefresh = true;
         } else if (entry.request) {
           entry.again = entry.again === 'rebuild' || staleGap ? 'rebuild' : 'latest';

@@ -90,6 +90,8 @@ final class FoldState {
     var extraTop: CGFloat = 0
     /// How far a top bar at the leading edge moves down to clear a rounded display corner.
     var cornerTop: CGFloat = 0
+    /// Combined top clearance for root bars past rounded corners and active camera occlusions.
+    var topClearance: CGFloat { max(cornerTop, extraTop) }
     /// The hinge, as `UIHingeInteraction` last said: its angle in radians and whether it is open.
     var hingeAngle: CGFloat?
     var hingeOpen: Bool?
@@ -151,6 +153,14 @@ final class FoldReaderView: UIView {
     /// UIKit lays the view out again when its reserved regions change.
     override func layoutSubviews() {
         super.layoutSubviews()
+        // Read the window's true safe area: SwiftUI's `.ignoresSafeArea()` on `FoldReader`
+        // zeroes `self.safeAreaInsets`, which previously made Closed mode double-count the
+        // status bar / camera cutout on top of `.safeAreaInset(edge: .top)`.
+        let windowSafe = window?.safeAreaInsets ?? safeAreaInsets
+        let top = windowSafe.top
+        let left = windowSafe.left
+        let isWideOrOpen = fold.hingeOpen == true || bounds.width >= SplitLogic.threshold
+
         var seam: CGRect?
         var extraTop: CGFloat = 0
         #if compiler(>=6.4)
@@ -158,21 +168,26 @@ final class FoldReaderView: UIView {
                 if let region = reservedRegions(kind: .division).first(where: \.isActive), region.frame.midX > 0 {
                     seam = convert(region.frame, to: nil)
                 }
-                let top = safeAreaInsets.top
-                for region in reservedRegions(kind: .occlusion) where region.isActive {
-                    let frame = region.frame
-                    // A cutout the safe area does not already clear, in the band the top bar takes.
-                    if frame.width > 0.5, frame.height > 0.5, frame.minY < top + 52, frame.maxY > top {
-                        extraTop = max(extraTop, ceil(frame.maxY + 4 - top))
+                if isWideOrOpen {
+                    for region in reservedRegions(kind: .occlusion) where region.isActive {
+                        let frame = convert(region.frame, to: nil)
+                        // Only in unfolded/wide mode can an inner-display cutout extend past a thin top safe area;
+                        // Closed mode's system window `safeAreaInsets.top` already clears the status bar & island.
+                        if frame.width > 0.5, frame.height > 0.5, frame.minY < top + 52, frame.maxY > top + 1 {
+                            extraTop = max(extraTop, ceil(frame.maxY + 4 - top))
+                        }
                     }
                 }
             }
         #endif
-        // A screen whose top and leading safe areas are both thin puts the top
-        // bar in its rounded corner (the Duo, open): hold it clear of the curve.
+        if seam == nil, fold.hingeOpen != nil, bounds.width >= SplitLogic.threshold {
+            seam = convert(CGRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height), to: nil)
+        }
+        // Only when unfolded/wide with thin top & leading safe areas does the top bar sit in
+        // the display's rounded corner; Closed mode's system top safe area already clears it.
         var cornerTop: CGFloat = 0
-        if safeAreaInsets.top < Self.cornerClearance, safeAreaInsets.left < Self.cornerClearance {
-            cornerTop = Self.cornerClearance - safeAreaInsets.top
+        if isWideOrOpen, top < Self.cornerClearance, left < Self.cornerClearance {
+            cornerTop = Self.cornerClearance - top
         }
         if fold.cornerTop != cornerTop { fold.cornerTop = cornerTop }
         if fold.seam != seam { fold.seam = seam }

@@ -25,8 +25,10 @@ struct ThreadListView: View {
     @State private var restoring: Set<ThreadKey> = []
     @State private var highlight = ReturnHighlight()
     @State private var peeking: PeekTarget?
-    /// How wide a row is drawn when its menu lifts it: the list's width inside its margins.
-    @State private var liftedWidth: CGFloat = 340
+    /// Non-observable box holding the list's inner width for lifted context-menu previews, so dragging
+    /// the iPhone Duo split divider never invalidates or regroups `ThreadListView`.
+    @State private var liftedWidth = LiftedWidthBox()
+    @State private var projectionCache = ThreadListProjectionCache()
     /// The row whose menu is open. Only then is the card drawn under it by the row above: left
     /// there, that slice would cover the row once the system puts its cell back on top.
     @State private var liftedRow: ThreadKey?
@@ -69,7 +71,7 @@ struct ThreadListView: View {
         VStack(spacing: 0) {
             header(shown)
             threadList(shown)
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { liftedWidth = max(240, $0 - 2 * Theme.Metrics.list) }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { liftedWidth.width = max(240, $0 - 2 * Theme.Metrics.list) }
                 .frame(minHeight: 52) // Keep the root controls clear even with a long batch.
                 .contentMargins(.bottom, moves.isEmpty ? Theme.Metrics.dockClearance : 8, for: .scrollContent)
             if !moves.isEmpty {
@@ -84,10 +86,10 @@ struct ThreadListView: View {
         .onChange(of: moves.count) { if moves.count < 2 { reviewingMoves = false } }
         .rootChrome(model: model, title: placement == .backlog ? "Backlog" : placement == .retired ? "Retired" : "Threads", scrolled: false,
                     fadeHeight: moves.isEmpty ? 130 : 0, margin: Theme.Metrics.list) {
-            if placement == .active, let chief = model.chief,
-               let thread = Fleet.ownedThreads(hosts: model.store.hosts).first(where: { $0.key == chief }) {
-                ChiefButton(unread: thread.thread.unread) {
+            if placement == .active, let chief = shown.chiefKey {
+                ChiefButton(unread: shown.chiefUnread) {
                     Haptics.rowTap()
+                    highlight.opened(chief)
                     model.push(.thread(chief))
                 }
             }
@@ -102,18 +104,90 @@ struct ThreadListView: View {
         }
     }
 
-    /// What the list draws, grouped once a render for the header and the rows.
+    /// Non-observable box so geometry updates during split-divider drags never trigger `ThreadListView.body`.
+    private final class LiftedWidthBox {
+        var width: CGFloat = 340
+    }
+
+    private final class ThreadListProjectionCache {
+        var fingerprint: Int?
+        var contents = Contents()
+    }
+
+    /// What the list draws, grouped once and cached across non-sidebar events.
     private struct Contents {
         var sections: [WarpSection] = []
         var families: [[ThreadFamily]] = []
+        var arranged: [ArrangedFamilies] = []
+        var hostCount = 0
+        var syncingHosts: Set<String> = []
+        var precomputed: [ThreadKey: RowPrecomputed] = [:]
+        var pullRequests: [ThreadKey: [HostedPR]] = [:]
+        var recoverableDrafts: [ThreadKey] = []
+        var chiefKey: ThreadKey?
+        var chiefUnread = false
         var empty = ThreadListEmptyState.empty
         /// How many retired threads the shown computers keep, and the ones loaded once the archive is open.
         var retiredCount = 0
         var retired: RetiredArchive?
     }
 
+    /// O(1) cache key using `store.sidebarRevision` so `ThreadListView.body` neither walks
+    /// 3,500+ threads nor subscribes to `store.hosts` during background `tools` / `item` churn.
+    private func computeSidebarFingerprint(store: ThreadStore, now: Date) -> Int {
+        var h = Hasher()
+        h.combine(store.sidebarRevision)
+        h.combine(store.hostAvailabilityRevision)
+        h.combine(store.dashboardRevision)
+        h.combine(store.silentAt)
+        h.combine(model.dashboard.snapshots.count)
+        for (hostId, dash) in model.dashboard.snapshots {
+            h.combine(hostId)
+            h.combine(dash.prs)
+            h.combine(dash.settled?.count ?? 0)
+        }
+        h.combine(placement)
+        h.combine(model.isUnifiedSidebar)
+        h.combine(model.orderingHost)
+        h.combine(model.foldIdleThreads)
+        h.combine(unfolded)
+        h.combine(collapsedWarps)
+        h.combine(retiredLimit)
+        // Refresh relative age strings & 1-hour idle fold threshold every 30s without sub-second churn.
+        h.combine(Int(now.timeIntervalSince1970 / 30))
+        h.combine(store.moving)
+        h.combine(store.composers.count)
+        for (k, session) in store.composers where session.hasUnsentWork {
+            h.combine(k)
+        }
+        h.combine(model.pairings.count)
+        for p in model.pairings {
+            h.combine(p.hostId)
+            h.combine(p.hostName)
+            h.combine(model.pairingStatuses[p.hostId]?.state)
+        }
+        let voiceOver = UIAccessibility.isVoiceOverRunning
+        h.combine(voiceOver)
+        if voiceOver {
+            for host in store.hosts {
+                for t in host.snapshot?.threads ?? [] {
+                    h.combine(t.id)
+                    h.combine(t.runningTools)
+                    h.combine(t.waitingOnTools)
+                }
+            }
+        }
+        return h.finalize()
+    }
+
     private var contents: Contents {
         let store = model.store
+        let now = Date()
+        let fp = computeSidebarFingerprint(store: store, now: now)
+        if projectionCache.fingerprint == fp {
+            return projectionCache.contents
+        }
+
         let pairedNames = Dictionary(model.pairings.map { ($0.hostId, $0.hostName) }, uniquingKeysWith: { first, _ in first })
         // The Chief of Staff is pinned above the list and keeps its row in it, as on the desktop.
         let all = ThreadGrouping.byWarp(
@@ -124,18 +198,69 @@ struct ThreadListView: View {
         // The retired archive lists by when each thread was last active, not by warp.
         shown.sections = placement == .retired ? [] : all.filter { $0.placement == placement }
         shown.families = shown.sections.map { SidebarFocus.families($0.rows) }
+        let settled = now.addingTimeInterval(-SidebarFocus.foldIdle)
+        let foldsIdle = placement == .active && model.foldIdleThreads
+        shown.arranged = zip(shown.sections, shown.families).map { section, families in
+            SidebarFocus.arrange(
+                families, focus: placement == .active ? focus : .all,
+                unfolded: unfolded.contains(section.id), settledBefore: settled,
+                foldsIdle: foldsIdle)
+        }
         // Only the archive's own view counts and sorts its threads.
         if placement == .retired {
             let scope = model.isUnifiedSidebar ? ThreadGrouping.allHosts : model.orderingHost
             shown.retiredCount = ThreadGrouping.retiredCount(hosts: store.hosts, orderingHost: scope)
             if shown.retiredCount > 0 {
                 shown.retired = ThreadGrouping.retired(
-                    hosts: store.hosts, orderingHost: scope, limit: retiredLimit, pairedHostNames: pairedNames)
+                    hosts: store.hosts, orderingHost: scope, limit: retiredLimit, now: now, pairedHostNames: pairedNames)
             }
         }
+
+        let hostSet = Set(shown.sections.lazy.flatMap(\.rows).map(\.hostId))
+            .union((shown.retired?.groups ?? []).lazy.flatMap(\.rows).map(\.hostId))
+        shown.hostCount = hostSet.count
+        shown.syncingHosts = Set(hostSet.filter { store.isSyncingNonReactive(host: $0) })
+
+        var connectionLabelsByHost: [String: String?] = [:]
+        for hid in hostSet {
+            connectionLabelsByHost[hid] = ThreadIndicators.connectionLabelNonReactive(store: store, host: hid)
+        }
+        let silentMap = store.silentAt
+        let movingKeys = store.moving
+        var precomputed: [ThreadKey: RowPrecomputed] = [:]
+        func populateRow(_ row: ThreadRow) {
+            guard precomputed[row.key] == nil else { return }
+            precomputed[row.key] = RowPrecomputed(
+                connectionLabel: connectionLabelsByHost[row.hostId] ?? nil,
+                silentAt: silentMap[row.hostId],
+                ageText: row.thread.lastUsed.map { Theme.age($0, now: now) },
+                isMoving: movingKeys.contains(row.key))
+        }
+        for section in shown.sections {
+            for r in section.rows { populateRow(r) }
+        }
+        for group in shown.retired?.groups ?? [] {
+            for r in group.rows { populateRow(r) }
+        }
+        shown.precomputed = precomputed
+        shown.pullRequests = Dictionary(
+            grouping: model.dashboard.pullRequests(store: store).filter { $0.pr.state.lowercased() == "open" },
+            by: \.threadKey)
+        shown.recoverableDrafts = recoverableDrafts
+        if let chief = model.chief,
+           let chiefThread = store.nonReactiveHost(chief.host)?.thread(chief.thread),
+           chiefThread.placement != .retired
+        {
+            shown.chiefKey = chief
+            shown.chiefUnread = chiefThread.unread
+        }
+
         shown.empty = ThreadListEmptyState.resolve(
             hosts: shownHosts, store: store, pairingStatuses: model.pairingStatuses,
             fallbackHostId: fallbackHostId, hasPairings: !model.pairings.isEmpty)
+
+        projectionCache.fingerprint = fp
+        projectionCache.contents = shown
         return shown
     }
 
@@ -206,26 +331,25 @@ struct ThreadListView: View {
         let pairedNames = Dictionary(model.pairings.map { ($0.hostId, $0.hostName) }, uniquingKeysWith: { first, _ in first })
         let directHostIds = model.directHostIds
         let sections = shown.sections
-        let edits = store.placementEdits
-        let hosts = Set(sections.lazy.flatMap(\.rows).map(\.hostId))
-            .union((shown.retired?.groups ?? []).lazy.flatMap(\.rows).map(\.hostId))
-        let syncingHosts = Set(hosts.filter { store.isSyncing(host: $0) })
-        let pullRequests = Dictionary(grouping: model.dashboard.pullRequests(store: store).filter { $0.pr.state.lowercased() == "open" }, by: \.threadKey)
-        let settled = Date().addingTimeInterval(-SidebarFocus.foldIdle)
+        let showHost = shown.hostCount > 1
+        let syncingHosts = shown.syncingHosts
+        let pullRequests = shown.pullRequests
         func row(_ row: ThreadRow, depth: Int, warp: WarpSection? = nil, retired: Bool = false) -> some View {
             let restore: (() -> Void)? = retired && canRestore(row) ? { self.restore(row) } : nil
+            let precomputed = shown.precomputed[row.key]
             func button(lifted: Bool) -> ThreadRowButton {
                 ThreadRowButton(
-                    model: model, row: row, depth: depth, showHost: hosts.count > 1, moveError: moveErrors[row.key],
-                    pullRequests: pullRequests[row.key] ?? [], backlogWarp: warp,
+                    model: model, row: row, depth: depth, showHost: showHost, moveError: moveErrors[row.key],
+                    pullRequests: retired ? [] : (pullRequests[row.key] ?? []), backlogWarp: warp,
                     syncing: syncingHosts.contains(row.hostId), placement: placement,
-                    busyNote: restoring.contains(row.key) ? "Moving…" : nil, highlight: lifted ? nil : highlight
+                    busyNote: restoring.contains(row.key) ? "Moving…" : nil, highlight: lifted ? nil : highlight,
+                    precomputed: precomputed
                 )
             }
             return button(lifted: false)
             .contextMenu {
                 ThreadRowMenu(
-                    model: model, row: row, edits: retired ? [] : edits[row.key] ?? [], retired: retired,
+                    model: model, row: row, retired: retired,
                     peek: { peeking = PeekTarget(key: row.key) },
                     rename: { thread in startRenaming(.thread(row.key, title: thread.title)) },
                     place: { edit in
@@ -237,7 +361,7 @@ struct ThreadListView: View {
                 // places. The system hides the cell it lifts; the row above draws the card under it
                 // meanwhile (`WarpSlice.below`), so the warp stays whole around the lit row.
                 button(lifted: true)
-                    .frame(width: liftedWidth)
+                    .frame(width: liftedWidth.width)
                     .padding(.horizontal, -Self.liftInset)
                     .background(Theme.Palette.card)
                     .clipped()
@@ -247,13 +371,16 @@ struct ThreadListView: View {
             }
             .accessibilityActions {
                 if let restore { Button("Move to Active", action: restore) }
-                placementButtons(row, edits: retired ? [] : edits[row.key] ?? [])
+                if !retired, row.thread.parent == nil {
+                    placementButtons(row, edits: store.placementEdits[row.key] ?? [])
+                }
             }
         }
+        let bannerLine = syncLine
         return List {
-            if !sections.isEmpty, !pulling, SyncBanner.shouldShow(hasRows: true, emptyState: shown.empty) {
+            if !sections.isEmpty, !pulling, SyncBanner.shouldShow(hasRows: true, emptyState: shown.empty), bannerLine.hasVisibleContent {
                 // As much page above the line as the first card leaves under it.
-                syncLine
+                bannerLine
                     .listRowInsets(EdgeInsets(top: WarpSlice.gap, leading: Theme.Metrics.list, bottom: 0, trailing: Theme.Metrics.list))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
@@ -263,7 +390,7 @@ struct ThreadListView: View {
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
             }
-            ForEach(recoverableDrafts, id: \.self) { key in
+            ForEach(shown.recoverableDrafts, id: \.self) { key in
                 if let editor = store.composers[key], let owner = store.host(key.host) {
                     DisclosureGroup("Unsent draft · \(owner.name)") {
                         if editor.isUploading { ProgressView("Attaching…") }
@@ -287,11 +414,8 @@ struct ThreadListView: View {
                     .listRowSeparator(.hidden)
             }
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                let families = shown.families[index]
                 let collapsed = isCollapsed(section)
-                let arranged = SidebarFocus.arrange(
-                    families, focus: placement == .active ? focus : .all, unfolded: unfolded.contains(section.id), settledBefore: settled,
-                    foldsIdle: placement == .active && model.foldIdleThreads)
+                let arranged = shown.arranged[index]
                 if focus == .all || !arranged.shown.isEmpty {
                     let refolds = model.foldIdleThreads && unfolded.contains(section.id) && arranged.quiet > SidebarFocus.foldAfter
                     let named = section.warpId != nil
@@ -313,9 +437,12 @@ struct ThreadListView: View {
                                 { startRenaming(.warp(host: section.hostId, id: id, name: section.title)) }
                             }
                             WarpHeader(
-                                section: section, collapsed: collapsed, selected: model.threadOnScreen, arrange: arrange, rename: rename,
+                                section: section, collapsed: collapsed,
+                                hasRowsBelow: !members.isEmpty || folds,
+                                selected: model.threadOnScreen,
+                                arrange: arrange, rename: rename,
                                 start: warp.map { warp in { model.compose(in: warp, on: section.hostId) } },
-                                lift: WarpHeader.Lift(width: liftedWidth, scheme: colorScheme, whole: members.isEmpty && !folds) { open in
+                                lift: WarpHeader.Lift(width: { liftedWidth.width }, scheme: colorScheme, whole: members.isEmpty && !folds) { open in
                                     if open { liftedWarp = section.id } else if liftedWarp == section.id { liftedWarp = nil }
                                 }
                             ) {
@@ -326,9 +453,11 @@ struct ThreadListView: View {
                                 below: members.first?.row.key == liftedRow && liftedRow != nil ? members.count == 1 && !folds : nil)
                         }
                         ForEach(Array(members.enumerated()), id: \.element.row.id) { at, member in
+                            let isBottom = at == members.count - 1 && !folds
                             row(member.row, depth: member.depth)
+                                .padding(.bottom, named && isBottom ? 3 : 0)
                                 .warpSlice(
-                                    section.color, top: !named && at == 0, bottom: at == members.count - 1 && !folds,
+                                    section.color, top: !named && at == 0, bottom: isBottom,
                                     below: at < members.count - 1 && members[at + 1].row.key == liftedRow ? at + 1 == members.count - 1 && !folds : nil,
                                     above: named && at == 0 && liftedWarp == section.id)
                         }
@@ -398,6 +527,7 @@ struct ThreadListView: View {
         .scrollContentBackground(.hidden)
         .contentMargins(.top, 0, for: .scrollContent)
         .environment(\.defaultMinListRowHeight, 1)
+        .background { FastTouchListConfigurator().frame(width: 0, height: 0) }
         .sensoryFeedback(.selection, trigger: arranging?.id)
         .sheet(item: $arranging) { arrangement in
             ArrangeWarpsSheet(model: model, arrangement: arrangement)
@@ -648,6 +778,52 @@ struct ThreadListView: View {
     }
 }
 
+/// Disables UIKit's default 150ms `_UIScrollViewDelayedTouchesBeganGestureRecognizer` holdback on
+/// `List`'s backing `UICollectionView` while keeping `canCancelContentTouches = true` so row taps
+/// highlight and prewarm on frame 1 (`0 ms`) yet cancel cleanly into a scroll drag.
+private struct FastTouchListConfigurator: UIViewRepresentable {
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.configureListScrollViews()
+    }
+
+    final class ProbeView: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            configureListScrollViews()
+            DispatchQueue.main.async { [weak self] in
+                self?.configureListScrollViews()
+            }
+        }
+
+        func configureListScrollViews() {
+            var root: UIView? = superview
+            for _ in 0..<3 {
+                guard let next = root?.superview else { break }
+                root = next
+            }
+            guard let searchRoot = root else { return }
+            Self.applyFastTouches(in: searchRoot, depth: 0)
+        }
+
+        private static func applyFastTouches(in view: UIView, depth: Int) {
+            guard depth <= 5 else { return }
+            if let scrollView = view as? UIScrollView {
+                if scrollView.delaysContentTouches { scrollView.delaysContentTouches = false }
+                if !scrollView.canCancelContentTouches { scrollView.canCancelContentTouches = true }
+            }
+            for sub in view.subviews {
+                applyFastTouches(in: sub, depth: depth + 1)
+            }
+        }
+    }
+}
+
 /// One row's slice of a card that spans several list rows: the card's ground,
 /// its outline, and its rounded end at the first and last row. The system's
 /// grouped list has the shape but cannot outline it.
@@ -661,7 +837,7 @@ private struct WarpSlice: View {
     /// The card's name is lifted for its menu: its slice is drawn here, over where it was.
     var above = false
     /// A thread's row at its least, which is what is drawn under the next one.
-    @ScaledMetric(relativeTo: .callout) private var rowHeight: CGFloat = 41
+    @ScaledMetric(relativeTo: .callout) private var rowHeight: CGFloat = 37
 
     /// The page between two cards.
     static let gap: CGFloat = 12
@@ -738,6 +914,7 @@ private extension View {
 private struct WarpHeader: View {
     let section: WarpSection
     let collapsed: Bool
+    var hasRowsBelow = true
     let selected: ThreadKey?
     /// Opens the sheet that reorders and renames the Mac's warps.
     let arrange: (() -> Void)?
@@ -749,11 +926,11 @@ private struct WarpHeader: View {
     var lift: Lift?
     let toggle: () -> Void
 
-    /// The name's line at its least.
-    static let height: CGFloat = 40
+    /// Expanded header height (`8 pt` top + `28 pt` line + `0 pt` bottom) so the gap to the first thread matches the card's top padding.
+    static let height: CGFloat = 36
 
     struct Lift {
-        let width: CGFloat
+        let width: () -> CGFloat
         let scheme: ColorScheme
         /// The name is its whole card: no row follows it.
         let whole: Bool
@@ -768,7 +945,7 @@ private struct WarpHeader: View {
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
                     .rotationEffect(.degrees(collapsed ? 0 : 90))
-                    .frame(minWidth: 16, minHeight: 40)
+                    .frame(minWidth: 16, minHeight: 28)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -802,7 +979,7 @@ private struct WarpHeader: View {
                     Image(systemName: "plus")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.Palette.muted)
-                        .frame(width: 44, height: 40)
+                        .frame(width: 44, height: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -814,7 +991,9 @@ private struct WarpHeader: View {
         .padding(.leading, 14)
         // The button's target reaches the card's edge; its glyph lines up with the rows' ends.
         .padding(.trailing, start == nil ? 14 : 0)
-        .frame(minHeight: 40)
+        .padding(.top, hasRowsBelow ? 8 : 5)
+        .padding(.bottom, hasRowsBelow ? 0 : 5)
+        .frame(minHeight: hasRowsBelow ? 36 : 38)
         .contentShape(Rectangle())
         .onTapGesture(perform: toggle)
         // A long press offers what the warp can do; a computer that takes none of it shows no menu.
@@ -846,7 +1025,7 @@ private struct WarpHeader: View {
         copy.lift = nil
         let card = Theme.shape(Theme.Radius.warp)
         return AnyView(copy)
-            .frame(width: lift.width)
+            .frame(width: lift.width())
             .padding(.horizontal, lift.whole ? 0 : -5)
             .background {
                 if lift.whole {
@@ -1069,10 +1248,17 @@ struct SyncBanner: View {
         hasRows || emptyState == .empty
     }
 
+    var hasVisibleContent: Bool {
+        if !offlineLines.isEmpty { return true }
+        let busyShown = isBusy && saysBusy
+        return busyShown || (!busyShown && !effectiveTroubledHosts.isEmpty)
+    }
+
     var body: some View {
         // Nothing shows once every computer is up to date.
-        let troubled = troubledHosts
+        let troubled = effectiveTroubledHosts
         let offline = offlineLines
+        let busyShown = isBusy && saysBusy
         if !offline.isEmpty {
             // Several computers, some away: each says so on a line of its own, with its own Retry.
             VStack(spacing: 4) {
@@ -1086,10 +1272,10 @@ struct SyncBanner: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("sync-banner")
-        } else if (isBusy && saysBusy) || (!isBusy && !troubled.isEmpty) {
+        } else if busyShown || (!busyShown && !troubled.isEmpty) {
             line(
-                busy: isBusy, glyph: troubled.first?.name ?? "", label: syncLabel, retryId: "sync-retry",
-                retry: isBusy ? nil : retry.map { retry in { retry(troubled) } })
+                busy: busyShown, glyph: troubled.first?.name ?? "", label: syncLabel, retryId: "sync-retry",
+                retry: busyShown ? nil : retry.map { retry in { retry(troubled) } })
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("sync-banner")
         }
@@ -1122,11 +1308,18 @@ struct SyncBanner: View {
     }
 
     /// The offline computers that each get a line: only among several, once
-    /// nothing is syncing or connecting and none failed to sync, which the one
-    /// line says first.
+    /// nothing shown here is syncing or connecting and none failed to sync, which the one
+    /// line says first. When `saysBusy` is false (the Thread List's bar ring owns sync),
+    /// an online computer refreshing must never hide another offline computer's row.
     var offlineLines: [HostState] {
-        guard hosts.count > 1, !isBusy, !hosts.contains(where: { $0.error != nil }) else { return [] }
+        let blockedByBusy = saysBusy ? isBusy : !connectingHosts.isEmpty
+        guard hosts.count > 1, !blockedByBusy, !hosts.contains(where: { $0.error != nil }) else { return [] }
         return hosts.filter { !$0.online || activeConnection(for: $0) != .open }
+    }
+
+    private var effectiveTroubledHosts: [HostState] {
+        let connectingIDs = Set(connectingHosts.map(\.id))
+        return troubledHosts.filter { !connectingIDs.contains($0.id) }
     }
 
     /// How many of an offline computer's threads the phone still lists.

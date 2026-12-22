@@ -68,4 +68,13 @@ struct SplitLayoutTests {
         #expect(SplitLogic.replacing(old: [a, b], new: [a], fromList: true) == nil)
         #expect(SplitLogic.replacing(old: [a], new: [b], fromList: true) == nil)
     }
+
+    @Test func topClearanceTakesMaxOfRoundedCornerAndCameraOcclusion() {
+        let fold = FoldState()
+        fold.cornerTop = 12
+        fold.extraTop = 26
+        #expect(fold.topClearance == 26)
+        fold.cornerTop = 28
+        #expect(fold.topClearance == 28)
+    }
 }

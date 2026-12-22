@@ -283,8 +283,10 @@ it('lists the free models in the order the offer names them, not alphabetically'
   host([offer({ promotion: { ...offer().promotion!, models: ['other', 'kimi'] } })]);
   await act(async () => refreshSharing());
   await openMenu();
-  const free = [...container.querySelectorAll('[role="option"]:has(.model-free) strong')];
+  const free = [...container.querySelectorAll('[role="option"].promoted strong')];
   expect(free.map((item) => item.textContent)).toEqual(['hosted/other', 'hosted/kimi']);
+  const nonPromoted = [...container.querySelectorAll('[role="option"]:not(.promoted)')];
+  expect(nonPromoted.every((row) => !row.querySelector('.model-free'))).toBe(true);
 });
 
 const chip = () => container.querySelector<HTMLButtonElement>('.composer-offer .model-offer-pill');

@@ -3815,9 +3815,12 @@ export function App() {
     const buffered: Batch[] = [];
     const pigeonPost = createPigeonPost();
     const stops: (() => void)[] = [clearPigeons];
+    /** Thread IDs observed with `forkedFrom` in this store generation (covers same-ID replaced imports). */
+    const everForked = new Set<string>();
     // The host's rows confirm earlier edits; edits still in flight are laid
     // back over them, and reads the window showed hold until the host has them.
     const confirm = (thread: Thread) => {
+      if (thread.forkedFrom) everForked.add(thread.id);
       awaitingRow.current.delete(thread.id);
       answeredAt.current.delete(thread.id);
       if (uncertainCreates.current.has(thread.id)) {
@@ -3845,6 +3848,7 @@ export function App() {
       transcripts.applyRows(changes);
       for (const thread of changes.threads) confirm(thread);
       for (const id of changes.deletedThreads) {
+        everForked.delete(id);
         hostThreads.current.delete(id);
         closing.current.delete(id);
         forgetCreated(id);
@@ -3878,6 +3882,7 @@ export function App() {
       peerThreadsStore.set(peers.threads);
       if (event.kind === 'thread' && event.thread && !event.thread.deleted) confirm(event.thread);
       if (event.kind === 'threadDeleted' || event.thread?.deleted) {
+        everForked.delete(event.threadId);
         hostThreads.current.delete(event.threadId);
         closing.current.delete(event.threadId);
         forgetCreated(event.threadId);
@@ -3923,10 +3928,13 @@ export function App() {
             return;
           }
           // Open transcripts take item rows at once; the rest waits for the bootstrap.
-          transcripts.applyRows(applyBatch(emptyRows, payload).changes);
+          const changes = applyBatch(emptyRows, payload).changes;
+          for (const thread of changes.threads) if (thread.forkedFrom) everForked.add(thread.id);
+          transcripts.applyRows(changes);
           buffered.push(payload);
         }),
         await listen<RuntimeEvent>('river-pilot-event', ({ payload }) => {
+          if (payload.thread?.forkedFrom) everForked.add(payload.thread.id);
           transcripts.apply(payload);
           if (ready) applyPeer(payload);
           else {
@@ -3941,10 +3949,23 @@ export function App() {
           transcripts.applyLive(payload.threadId, payload.item);
         }),
         await listen<TranscriptStaleNotice>('river-pilot-transcript-stale', ({ payload }) => {
-          rereadStale(transcripts, stateRef.current.threads, payload);
+          if (!payload?.threads?.length) return;
+          rereadStale(
+            transcripts,
+            payload.inherited
+              ? stateRef.current.threads
+              : [
+                  ...rowsStore.get().threads.values(),
+                  ...peerThreadsStore.get(),
+                  ...stateRef.current.threads,
+                ],
+            payload,
+            everForked,
+          );
         }),
         await listen('river-pilot-rebase', () => {
           // Another store: every cached page and row is from the old one.
+          everForked.clear();
           transcripts.reset();
           clearDocumentCache();
           setResolvedControls((current) => (current.size ? new Set() : current));
@@ -4107,13 +4128,20 @@ export function App() {
         });
         if (disposed || start !== peerReadStart) return;
         closableTables.current = snapshot.closableTables ?? [];
-        for (const id of snapshot.deletedThreads ?? []) clearThreadPageData(id);
+        for (const id of snapshot.deletedThreads ?? []) {
+          everForked.delete(id);
+          clearThreadPageData(id);
+        }
         for (const thread of snapshot.threads ?? [])
-          if (thread.deleted) clearThreadPageData(thread.id);
+          if (thread.deleted) {
+            everForked.delete(thread.id);
+            clearThreadPageData(thread.id);
+          }
         const snapshotPeers = peersOf(snapshot, selfHostId(), peers);
         peers = replay.reduce(applyMetadataEvent, snapshotPeers);
         for (const event of replay) {
           if (event.kind === 'threadDeleted' || event.thread?.deleted) {
+            everForked.delete(event.threadId);
             forgetCreated(event.threadId);
             clearThreadPageData(event.threadId);
           }
@@ -4187,10 +4215,19 @@ export function App() {
         if (disposed) return;
         closableTables.current = snapshot.closableTables ?? [];
         const changes = rowsStore.reset(rows);
-        for (const id of changes.deletedThreads) clearThreadPageData(id);
-        for (const id of snapshot.deletedThreads ?? []) clearThreadPageData(id);
+        for (const id of changes.deletedThreads) {
+          everForked.delete(id);
+          clearThreadPageData(id);
+        }
+        for (const id of snapshot.deletedThreads ?? []) {
+          everForked.delete(id);
+          clearThreadPageData(id);
+        }
         for (const thread of snapshot.threads ?? [])
-          if (thread.deleted) clearThreadPageData(thread.id);
+          if (thread.deleted) {
+            everForked.delete(thread.id);
+            clearThreadPageData(thread.id);
+          }
         transcripts.applyRows(changes);
         transcripts.reconcileControls(rowsStore.get().threads.keys(), [
           ...rowsStore.get().items.values(),
@@ -4211,6 +4248,7 @@ export function App() {
         for (const event of replay) {
           rowsStore.peer({ threadId: event.threadId, event });
           if (event.kind === 'threadDeleted' || event.thread?.deleted) {
+            everForked.delete(event.threadId);
             forgetCreated(event.threadId);
             clearThreadPageData(event.threadId);
           }
@@ -4219,6 +4257,7 @@ export function App() {
           if (batch.through <= rows.through)
             for (const entry of batch.entries)
               if (entry.tbl === 'threads' && (!entry.row || (entry.row.body as Thread).deleted)) {
+                everForked.delete(entry.key);
                 forgetCreated(entry.key);
                 clearThreadPageData(entry.key);
               }
@@ -5529,11 +5568,14 @@ export function App() {
   const placeRecordPane = useCallback(
     (placement: 'beside' | 'takeover') => {
       // Moved to a sidebar, the tabs show there: an open sidebar, not
-      // a closed one that leaves nothing on screen.
+      // a closed one that leaves nothing on screen. Expanded from a
+      // sidebar with an open tab, keep that tab in front rather than
+      // hiding the workspace behind the chat.
       if (placement === 'beside') workspacePanes.set(selectedRef.current, true);
+      else setChatFront(paneTabs === 0);
       paneStart.set(placement);
     },
-    [workspacePanes],
+    [workspacePanes, paneTabs],
   );
   const revealActiveWorkspace = useCallback(
     (keyboard?: boolean) => revealWorkspace(selectedRef.current, keyboard),
@@ -5622,17 +5664,21 @@ export function App() {
   );
   /**
    * The sidebar's title-bar button, on `side` of the window: it shows and hides the workspace
-   * pane where the pane is a sidebar. As tabs in the chat's place there is nothing to hide.
+   * pane as a sidebar, and opens that sidebar when tabs are currently shown above the chat on a
+   * window wide enough for both.
    */
-  /**
-   * The sidebar's title-bar button, on `side` of the window: it shows and hides the workspace
-   * pane where the pane is a sidebar. As tabs in the chat's place there is nothing to hide.
-   */
-  const paneButton = (side: 'left' | 'right') =>
-    !takeover && (
+  const paneButton = (side: 'left' | 'right') => {
+    if (setupHidesList || (takeover && layout !== 'wide')) return null;
+    const sidebarOpen = !takeover && rightVisible;
+    const buttonLabel = sidebarOpen
+      ? `Hide ${side} pane`
+      : takeover && chatCovered
+        ? `Dock ${side} pane as sidebar`
+        : `Show ${side} pane`;
+    return (
       <button
         className="pane-toggle"
-        aria-label={rightVisible ? `Hide ${side} pane` : `Show ${side} pane`}
+        aria-label={buttonLabel}
         title={`Workspace pane ${label(config, 'toggle_record')}`}
         onClick={(e) => {
           const keyboard = e.detail === 0;
@@ -5641,13 +5687,14 @@ export function App() {
       >
         <PaneIcon side={side} />
         {/* Put away, the pane says how many tabs it holds. */}
-        {!rightVisible && !activity && paneTabs > 0 && (
+        {!takeover && !rightVisible && !activity && paneTabs > 0 && (
           <span className="pane-count" aria-label={`${paneTabs} open tabs`}>
             {paneTabs}
           </span>
         )}
       </button>
     );
+  };
   /** The thread list's title-bar button, on `side` of the window. */
   // No thread list while the setup wizard fills the window alone, so no way to show it.
   const listButton = (side: 'left' | 'right') =>

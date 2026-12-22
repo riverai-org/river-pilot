@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +70,7 @@ internal fun PilotSheet(
     dismissOnBack: Boolean = true,
     fillViewport: Boolean = false,
     containerColor: Color = RiverPilotPalette.colors.canvas,
+    edgeToEdge: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     LocalSheetCount.current?.let { count ->
@@ -98,7 +100,10 @@ internal fun PilotSheet(
         shape = RoundedCornerShape(topStart = 36.dp, topEnd = 36.dp),
         scrimColor = Color.Black.copy(alpha = 0.50f),
         // Keep Material's expand/collapse accessibility actions without the visible grabber.
-        dragHandle = { Spacer(Modifier.width(48.dp).height(4.dp)) },
+        dragHandle = { if (!edgeToEdge) Spacer(Modifier.width(48.dp).height(4.dp)) },
+        contentWindowInsets = {
+            if (edgeToEdge) WindowInsets(0, 0, 0, 0) else BottomSheetDefaults.modalWindowInsets
+        },
         containerColor = containerColor,
         contentColor = RiverPilotPalette.ink,
     ) {

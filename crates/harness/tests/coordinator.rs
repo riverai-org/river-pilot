@@ -8790,6 +8790,904 @@ async fn streamed_context_limit_on_a_tool_wake_compacts_and_retries_only_once() 
 }
 
 #[tokio::test]
+async fn http_413_request_too_large_compacts_and_recovers() {
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{StatusCode, header},
+        response::Response,
+        routing::post,
+    };
+    use river_pilot_harness::{AuthScheme, Credential, Endpoint, HttpClient, RetryPolicy};
+
+    let requests = Arc::new(Mutex::new(Vec::<Vec<Item>>::new()));
+    let seen = requests.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<Value>| {
+            let mut seen = seen.lock();
+            let index = seen.len();
+            seen.push(serde_json::from_value(body["input"].clone()).unwrap());
+            async move {
+                if index == 0 {
+                    Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"error":{
+                                "code":"request_too_large",
+                                "message":"the model service does not take a request body this large",
+                                "retryable":false,
+                                "retry_after_seconds":null
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                } else {
+                    let events = [
+                        json!({"type":"response.output_item.done","item":assistant("recovered after compaction")}),
+                        json!({"type":"response.completed","response":{"usage":{"total_tokens":120}}}),
+                    ];
+                    let stream = events
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Arc::new(
+        HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let old = vec![
+        Item::user(vec![
+            Content::input_text("earlier screenshot"),
+            Content::InputImage {
+                image_url: "data:image/png;base64,AAAA".into(),
+            },
+        ]),
+        call("old", "validate", json!({})),
+        Item::function_call_output("old", "x".repeat(12_000)),
+        assistant("earlier answer"),
+    ];
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        cfg,
+        History {
+            active: old.clone(),
+            originals: old,
+            input_id: None,
+        },
+        client,
+        host(),
+        tx,
+    );
+    say(&handle, "continue").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{turn:?}"
+    );
+    assert_eq!(
+        turn.iter()
+            .filter(|event| matches!(event, Event::Compacted(_)))
+            .count(),
+        1
+    );
+    assert!(
+        turn.iter()
+            .any(|event| assistant_said(event, "recovered after compaction"))
+    );
+    assert!(
+        !turn.iter().any(|event| matches!(event, Event::Error(_))),
+        "compaction recovered without needing image fallback or error: {turn:?}"
+    );
+    assert_eq!(requests.lock().len(), 2);
+    handle.kill();
+    server.abort();
+}
+
+#[tokio::test]
+async fn image_less_fallback_runs_only_after_compaction_fails_and_never_pollutes_history() {
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{StatusCode, header},
+        response::Response,
+        routing::post,
+    };
+    use river_pilot_harness::{AuthScheme, Credential, Endpoint, HttpClient, RetryPolicy};
+
+    let has_image = |items: &[Item]| {
+        items.iter().any(|item| {
+            matches!(
+                item,
+                Item::Message(message)
+                    if message
+                        .content
+                        .iter()
+                        .any(|part| matches!(part, Content::InputImage { .. }))
+            )
+        })
+    };
+
+    // Case A: 413 fails before AND after compaction while tail still carries an
+    // image; image-less fallback runs third, succeeds, tells the user in plain
+    // words, leaves persisted history untouched, and is remembered next turn.
+    let requests = Arc::new(Mutex::new(Vec::<Vec<Item>>::new()));
+    let seen = requests.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<Value>| {
+            let mut seen = seen.lock();
+            let input: Vec<Item> = serde_json::from_value(body["input"].clone()).unwrap();
+            let contains_image = has_image(&input);
+            seen.push(input);
+            let ordinal = seen.len();
+            async move {
+                if contains_image {
+                    Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"error":{
+                                "code":"request_too_large",
+                                "message":"the model service does not take a request body this large",
+                                "retryable":false,
+                                "retry_after_seconds":null
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                } else {
+                    let reply = format!("ok-{ordinal}");
+                    let events = [
+                        json!({"type":"response.output_item.done","item":assistant(&reply)}),
+                        json!({"type":"response.completed","response":{"usage":{"total_tokens":80}}}),
+                    ];
+                    let stream = events
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Arc::new(
+        HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let image_path = dir.path().join("screen.png");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    fs_err::write(&image_path, png.into_inner()).unwrap();
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let old = vec![
+        Item::user_text("old prompt"),
+        call("old", "validate", json!({})),
+        Item::function_call_output("old", "x".repeat(12_000)),
+        assistant("old answer"),
+    ];
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        cfg,
+        History {
+            active: old.clone(),
+            originals: old,
+            input_id: None,
+        },
+        client,
+        host(),
+        tx,
+    );
+    handle
+        .send(Input::User {
+            id: None,
+            text: "check that".into(),
+            attachments: vec![river_pilot_harness::coordinator::Attachment {
+                path: image_path.clone(),
+                name: "screen.png".into(),
+                media_type: "image/png".into(),
+            }],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{turn:?}"
+    );
+    assert_eq!(
+        turn.iter()
+            .filter(|event| matches!(event, Event::Compacted(_)))
+            .count(),
+        1,
+        "compaction must run first"
+    );
+    let notices: Vec<&str> = turn
+        .iter()
+        .filter_map(|event| match event {
+            Event::Error(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        vec!["This request was too large, so images were left out."],
+        "fallback must be visibly reported in plain words"
+    );
+    assert!(
+        !turn.iter().any(|event| match event {
+            Event::Persist { item, .. } => {
+                let wire = serde_json::to_string(item).unwrap();
+                wire.contains("images were left out") || wire.contains("An image was here")
+            }
+            _ => false,
+        }),
+        "fallback notice must never be persisted into stored history"
+    );
+    {
+        let sent = requests.lock();
+        assert_eq!(sent.len(), 3, "original -> compacted -> without images");
+        assert!(has_image(&sent[0]), "first request includes images");
+        assert!(
+            has_image(&sent[1]),
+            "compacted retry still keeps tail images before falling back"
+        );
+        assert!(
+            !has_image(&sent[2]),
+            "third request strips images only after compaction could not recover"
+        );
+    }
+    // Follow-up turn remembers the omitted prefix instead of hitting 413 again.
+    say(&handle, "next question").await;
+    let next = drain_until(&mut events, idle).await;
+    assert!(matches!(next.last(), Some(Event::Status(Status::Idle))));
+    assert!(
+        !next.iter().any(|event| matches!(event, Event::Error(_))),
+        "next turn reuses omitted prefix without another error: {next:?}"
+    );
+    assert_eq!(requests.lock().len(), 4);
+    handle.kill();
+    server.abort();
+
+    // Case B: Unrecoverable 413 even after compaction and stripping images stops
+    // after bounded retries with plain user-facing wording and zero raw JSON.
+    let unrecoverable_requests = Arc::new(Mutex::new(0_usize));
+    let count = unrecoverable_requests.clone();
+    let fail_app = Router::new().route(
+        "/responses",
+        post(move || {
+            *count.lock() += 1;
+            async move {
+                Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"error":{
+                            "code":"request_too_large",
+                            "message":"the model service does not take a request body this large",
+                            "retryable":false,
+                            "retry_after_seconds":null
+                        }})
+                        .to_string(),
+                    ))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, fail_app).await.unwrap() });
+    let client = Arc::new(
+        HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fail_image = dir.path().join("screen.png");
+    let mut fail_png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut fail_png, image::ImageFormat::Png)
+        .unwrap();
+    fs_err::write(&fail_image, fail_png.into_inner()).unwrap();
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let old = vec![
+        Item::user_text("old prompt"),
+        call("old", "validate", json!({})),
+        Item::function_call_output("old", "x".repeat(12_000)),
+        assistant("old answer"),
+    ];
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        cfg,
+        History {
+            active: old.clone(),
+            originals: old,
+            input_id: None,
+        },
+        client,
+        host(),
+        tx,
+    );
+    handle
+        .send(Input::User {
+            id: None,
+            text: "still too big".into(),
+            attachments: vec![river_pilot_harness::coordinator::Attachment {
+                path: fail_image,
+                name: "screen.png".into(),
+                media_type: "image/png".into(),
+            }],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    let failed_turn = drain_until(&mut events, idle).await;
+    assert!(matches!(
+        failed_turn.last(),
+        Some(Event::Status(Status::Failed))
+    ));
+    assert_eq!(
+        *unrecoverable_requests.lock(),
+        3,
+        "bounded: original + compacted + image-less, no loop"
+    );
+    let errors: Vec<&str> = failed_turn
+        .iter()
+        .filter_map(|event| match event {
+            Event::Error(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        vec![river_pilot_harness::responses::REQUEST_TOO_LARGE_MESSAGE],
+        "failed image-less retry must emit only the final plain error, never a premature omission notice or raw JSON"
+    );
+    handle.kill();
+    server.abort();
+}
+
+#[tokio::test]
+async fn when_compaction_is_unavailable_413_with_image_falls_back_visibly_and_recovers() {
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{StatusCode, header},
+        response::Response,
+        routing::post,
+    };
+    use river_pilot_harness::{AuthScheme, Credential, Endpoint, HttpClient, RetryPolicy};
+
+    let requests = Arc::new(Mutex::new(Vec::<Vec<Item>>::new()));
+    let seen = requests.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<Value>| {
+            let mut seen = seen.lock();
+            let input: Vec<Item> = serde_json::from_value(body["input"].clone()).unwrap();
+            let has_image = input.iter().any(|item| {
+                matches!(
+                    item,
+                    Item::Message(message)
+                        if message
+                            .content
+                            .iter()
+                            .any(|part| matches!(part, Content::InputImage { .. }))
+                )
+            });
+            seen.push(input);
+            async move {
+                if has_image {
+                    Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"error":{
+                                "code":"request_too_large",
+                                "message":"the model service does not take a request body this large",
+                                "retryable":false,
+                                "retry_after_seconds":null
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                } else {
+                    let events = [
+                        json!({"type":"response.output_item.done","item":assistant("recovered without compaction")}),
+                        json!({"type":"response.completed","response":{"usage":{"total_tokens":50}}}),
+                    ];
+                    let stream = events
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Arc::new(
+        HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let turn1_image = dir.path().join("screen.png");
+    let mut turn1_png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut turn1_png, image::ImageFormat::Png)
+        .unwrap();
+    fs_err::write(&turn1_image, turn1_png.into_inner()).unwrap();
+    let mut cfg = settings(dir.path());
+    // Unknown window disables automatic compaction; image-less fallback still rescues 413.
+    cfg.window = 0;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client, host(), tx);
+    handle
+        .send(Input::User {
+            id: None,
+            text: "check this".into(),
+            attachments: vec![river_pilot_harness::coordinator::Attachment {
+                path: turn1_image,
+                name: "screen.png".into(),
+                media_type: "image/png".into(),
+            }],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        !turn
+            .iter()
+            .any(|event| matches!(event, Event::Compacted(_))),
+        "compaction is disabled when window == 0: {turn:?}"
+    );
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{turn:?}"
+    );
+    assert!(
+        turn.iter()
+            .any(|event| assistant_said(event, "recovered without compaction"))
+    );
+    assert!(
+        turn.iter().any(|event| matches!(
+            event,
+            Event::Error(text) if text == "This request was too large, so images were left out."
+        )),
+        "expected visible notice: {turn:?}"
+    );
+    assert_eq!(requests.lock().len(), 2, "no wasted duplicate retry");
+    handle.kill();
+    server.abort();
+}
+
+#[tokio::test]
+async fn mid_flight_steer_during_image_less_retry_preserves_uncommitted_omission_rollback() {
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{StatusCode, header},
+        response::Response,
+        routing::post,
+    };
+    use river_pilot_harness::{AuthScheme, Credential, Endpoint, HttpClient, RetryPolicy};
+
+    let has_image = |items: &[Item]| {
+        items.iter().any(|item| {
+            matches!(
+                item,
+                Item::Message(message)
+                    if message
+                        .content
+                        .iter()
+                        .any(|part| matches!(part, Content::InputImage { .. }))
+            )
+        })
+    };
+
+    for steer_mode in [SamplingSteer::Preempt, SamplingSteer::Splice] {
+        let requests = Arc::new(Mutex::new(Vec::<Vec<Item>>::new()));
+        let retry_arrived = Arc::new(Notify::new());
+        let release_retry = Arc::new(Notify::new());
+        let seen = requests.clone();
+        let arrived = retry_arrived.clone();
+        let release = release_retry.clone();
+        let app = Router::new().route(
+            "/responses",
+            post(move |Json(body): Json<Value>| {
+                let input: Vec<Item> = serde_json::from_value(body["input"].clone()).unwrap();
+                let ordinal = {
+                    let mut seen = seen.lock();
+                    seen.push(input);
+                    seen.len()
+                };
+                let arrived = arrived.clone();
+                let release = release.clone();
+                async move {
+                    if ordinal == 1 {
+                        return Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                json!({"error":{
+                                    "code":"request_too_large",
+                                    "message":"the model service does not take a request body this large",
+                                    "retryable":false,
+                                    "retry_after_seconds":null
+                                }})
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    if ordinal == 2 {
+                        arrived.notify_one();
+                        release.notified().await;
+                        if steer_mode == SamplingSteer::Splice {
+                            return Response::builder()
+                                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(
+                                    json!({"error":{
+                                        "code":"request_too_large",
+                                        "message":"the model service does not take a request body this large",
+                                        "retryable":false,
+                                        "retry_after_seconds":null
+                                    }})
+                                    .to_string(),
+                                ))
+                                .unwrap();
+                        }
+                    }
+                    let events = [
+                        json!({"type":"response.output_item.done","item":assistant(&format!("ok-{ordinal}"))}),
+                        json!({"type":"response.completed","response":{"usage":{"total_tokens":40}}}),
+                    ];
+                    let stream = events
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Arc::new(
+            HttpClient::new(
+                Endpoint {
+                    base_url: format!("http://{address}"),
+                    auth: AuthScheme::Bearer,
+                    credential: Credential::Token("test".into()),
+                },
+                RetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("screen.png");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs_err::write(&img, png.into_inner()).unwrap();
+        let mut cfg = settings(dir.path());
+        cfg.window = 0;
+        cfg.sampling_steer = steer_mode;
+        let (tx, mut events) = mpsc::channel(256);
+        let handle = spawn(cfg, History::default(), client, host(), tx);
+        handle
+            .send(Input::User {
+                id: None,
+                text: "first with image".into(),
+                attachments: vec![river_pilot_harness::coordinator::Attachment {
+                    path: img,
+                    name: "screen.png".into(),
+                    media_type: "image/png".into(),
+                }],
+                skills: vec![],
+                fold_if_silent: false,
+            })
+            .await
+            .unwrap();
+        // Wait until the image-less fallback attempt (#2) is in flight.
+        retry_arrived.notified().await;
+        // Steer mid-flight before attempt #2 receives HTTP headers.
+        say(&handle, "mid-flight steer").await;
+        if steer_mode == SamplingSteer::Preempt {
+            let turn = drain_until(&mut events, idle).await;
+            assert!(
+                matches!(turn.last(), Some(Event::Status(Status::Idle))),
+                "{steer_mode:?}: {turn:?}"
+            );
+            assert!(
+                !turn.iter().any(|event| matches!(event, Event::Error(_))),
+                "aborted image-less retry must emit no notice: {turn:?}"
+            );
+            let sent = requests.lock();
+            assert_eq!(sent.len(), 3, "{steer_mode:?}: initial + aborted + steered");
+            assert!(has_image(&sent[0]));
+            assert!(!has_image(&sent[1]));
+            assert!(
+                has_image(&sent[2]),
+                "Preempt aborted uncommitted omission; steered request must keep the image"
+            );
+        } else {
+            // Release attempt #2 to fail with 413 after the steer was spliced.
+            release_retry.notify_one();
+            let failed_turn = drain_until(&mut events, idle).await;
+            assert!(
+                matches!(failed_turn.last(), Some(Event::Status(Status::Failed))),
+                "{steer_mode:?}: {failed_turn:?}"
+            );
+            let errors: Vec<&str> = failed_turn
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Error(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                errors,
+                vec![river_pilot_harness::responses::REQUEST_TOO_LARGE_MESSAGE],
+                "Splice failure must not loop or emit a premature omission notice"
+            );
+            // Next turn must still carry the image because attempt #2 never succeeded.
+            say(&handle, "after failed splice").await;
+            let next = drain_until(&mut events, idle).await;
+            assert!(matches!(next.last(), Some(Event::Status(Status::Idle))));
+            let sent = requests.lock();
+            assert_eq!(sent.len(), 3, "initial + failed image-less + next turn");
+            assert!(has_image(&sent[0]));
+            assert!(!has_image(&sent[1]));
+            assert!(
+                has_image(&sent[2]),
+                "failed image-less retry under Splice must not commit omission to later turns"
+            );
+        }
+        handle.kill();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn silent_tick_413_image_fallback_disqualifies_folding() {
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{StatusCode, header},
+        response::Response,
+        routing::post,
+    };
+    use river_pilot_harness::{AuthScheme, Credential, Endpoint, HttpClient, RetryPolicy};
+
+    let requests = Arc::new(Mutex::new(Vec::<Vec<Item>>::new()));
+    let seen = requests.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<Value>| {
+            let input: Vec<Item> = serde_json::from_value(body["input"].clone()).unwrap();
+            let has_image = input.iter().any(|item| {
+                matches!(
+                    item,
+                    Item::Message(message)
+                        if message
+                            .content
+                            .iter()
+                            .any(|part| matches!(part, Content::InputImage { .. }))
+                )
+            });
+            let ordinal = {
+                let mut seen = seen.lock();
+                seen.push(input);
+                seen.len()
+            };
+            async move {
+                // Turn 1 succeeds with the image so workspace context is settled.
+                // Tick (ordinal 2) fails with 413, triggering image-less fallback
+                // (ordinal 3, empty reply) which must disqualify folding and prompt
+                // a reminder (ordinal 4) rather than folding the tick away.
+                if ordinal >= 2 && has_image {
+                    Response::builder()
+                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"error":{
+                                "code":"request_too_large",
+                                "message":"the model service does not take a request body this large",
+                                "retryable":false,
+                                "retry_after_seconds":null
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                } else {
+                    let events = match ordinal {
+                        1 => vec![
+                            json!({"type":"response.output_item.done","item":assistant("Watching.")}),
+                            json!({"type":"response.completed","response":{"usage":{"total_tokens":30}}}),
+                        ],
+                        3 => vec![
+                            // Empty silent reply that would fold if silent_tick were not disqualified.
+                            json!({"type":"response.completed","response":{"usage":{"total_tokens":30}}}),
+                        ],
+                        _ => vec![
+                            json!({"type":"response.output_item.done","item":assistant("Tick handled.")}),
+                            json!({"type":"response.completed","response":{"usage":{"total_tokens":30}}}),
+                        ],
+                    };
+                    let stream = events
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Arc::new(
+        HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("screen.png");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    fs_err::write(&img, png.into_inner()).unwrap();
+    let mut cfg = settings(dir.path());
+    cfg.window = 0;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client, host(), tx);
+    handle
+        .send(Input::User {
+            id: None,
+            text: "watch with screenshot".into(),
+            attachments: vec![river_pilot_harness::coordinator::Attachment {
+                path: img,
+                name: "screen.png".into(),
+                media_type: "image/png".into(),
+            }],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    let turn1 = drain_until(&mut events, idle).await;
+    assert!(matches!(turn1.last(), Some(Event::Status(Status::Idle))));
+
+    handle
+        .send(Input::User {
+            id: Some("tick-1".into()),
+            text: "Tick: 60m elapsed.".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: true,
+        })
+        .await
+        .unwrap();
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{turn:?}"
+    );
+    assert!(
+        turn.iter().any(|event| matches!(
+            event,
+            Event::Error(text) if text == "This request was too large, so images were left out."
+        )),
+        "expected visible notice: {turn:?}"
+    );
+    assert!(
+        !turn
+            .iter()
+            .any(|event| matches!(event, Event::Folded { .. })),
+        "image fallback must disqualify silent tick folding: {turn:?}"
+    );
+    // Verify the tick stayed in history and images remain omitted on the next turn.
+    say(&handle, "follow up").await;
+    let follow_up = drain_until(&mut events, idle).await;
+    assert!(matches!(
+        follow_up.last(),
+        Some(Event::Status(Status::Idle))
+    ));
+    let last_input = serde_json::to_string(requests.lock().last().unwrap()).unwrap();
+    assert!(
+        last_input.contains("Tick: 60m elapsed."),
+        "disqualified tick must stay in history: {last_input}"
+    );
+    handle.kill();
+    server.abort();
+}
+
+#[tokio::test]
 async fn results_that_arrive_during_a_request_survive_the_next_compaction() {
     let dir = tempfile::tempdir().unwrap();
     // Gate all three tools in memory and release them only after request #2 is

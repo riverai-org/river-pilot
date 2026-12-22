@@ -108,4 +108,39 @@ struct FleetTests {
         let fleet = Fleet.threads(hosts: [host])
         #expect(fleet.first { $0.thread.id == thread.id }?.activity == .running(.search))
     }
+
+    @Test func fastISODateAndWaitingThreadCountMatchReferenceBehavior() throws {
+        let samples = [
+            "2026-12-19T01:15:38Z",
+            "2026-12-19T01:15:38.456Z",
+            "2024-02-29T23:59:59.123456Z",
+            "2026-07-04T14:30:00+02:00",
+            "2026-07-04T14:30:00.5-07:30",
+        ]
+        for raw in samples {
+            let expected = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+                ?? (try? Date.ISO8601FormatStyle().parse(raw))
+            let actual = ISODate.parse(raw)
+            let exp = try #require(expected)
+            let act = try #require(actual)
+            #expect(abs(act.timeIntervalSince1970 - exp.timeIntervalSince1970) < 0.000_001)
+        }
+        #expect(ISODate.parse("2025-02-29T00:00:00Z") == nil)
+        #expect(ISODate.parse("") == nil)
+        #expect(ISODate.parse(nil) == nil)
+
+        let threads = [
+            RiverPilotThread(id: "run", title: "run", status: .running),
+            RiverPilotThread(id: "ask", title: "ask"),
+            RiverPilotThread(id: "wait-st", title: "wait-st", status: .waiting),
+            RiverPilotThread(id: "later", title: "later", placement: .backlog),
+            RiverPilotThread(id: "later-asks", title: "later asks", placement: .backlog),
+            RiverPilotThread(id: "gone", title: "gone", placement: .retired, status: .waiting),
+            RiverPilotThread(id: "alerting", title: "alerting"),
+        ]
+        let items = [question("q1", thread: "ask"), question("q2", thread: "later-asks", kind: .approval)]
+        let h = host("h", threads: threads, items: items, alerts: ["alerting": 1])
+        #expect(Fleet.waitingThreadCount(hosts: [h]) == Fleet.ownedThreads(hosts: [h]).filter { $0.state == .needsYou }.count)
+        #expect(Fleet.waitingThreadCount(hosts: [h]) == 4)
+    }
 }

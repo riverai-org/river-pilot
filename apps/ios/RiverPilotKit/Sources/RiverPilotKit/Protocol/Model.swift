@@ -686,6 +686,11 @@ public struct Snapshot: Codable, Hashable, Sendable {
     /// listened, by thread. The phone's own: no host sends it, and a new snapshot starts without.
     public var notices: [String: ThreadNotice]?
 
+    /// Single-thread title lookup without allocating/merging all `retiredTitles`.
+    public func title(for threadId: String) -> String? {
+        threads.first { $0.id == threadId }?.title ?? retiredTitles?[threadId]
+    }
+
     /// Every thread's title, a retired one's that `threads` leaves out too.
     public var titles: [String: String] {
         Dictionary(threads.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })

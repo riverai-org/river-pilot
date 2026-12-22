@@ -22,11 +22,13 @@ use tracing::{debug, error, warn};
 use crate::{
     compaction,
     context::{self, Durable, Instructions, RUNNING_PLACEHOLDER},
-    item::{Content, FunctionCallOutput, Item, ReasoningSource, Role, data_url},
+    item::{Content, FunctionCallOutput, Item, Message, ReasoningSource, Role, data_url},
+    messages::{LeftOut, fingerprint},
     ops::{Discovery, Executor},
     repetition::Repetition,
     responses::{
-        Completion, Outage, RequestError, ResponsesClient, Retry, Routing, StreamEvent, Usage,
+        Completion, Outage, REQUEST_TOO_LARGE_MESSAGE, RequestError, ResponsesClient, Retry,
+        Routing, StreamEvent, Usage,
     },
     skills::Skill,
     tools::{self, Approval, Effect, Host, Operation, Outcome, Spec},
@@ -189,6 +191,11 @@ pub const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Appended once per turn after the model's first final answer, so later
 /// calls in the turn keep working instead of restating it.
 pub const REPLY_SENT_NOTE: &str = "An earlier response included an answer, but that does not establish task completion. Inspect newly delivered results or peer events and continue any unfinished authorized work, even if there is no new status to report. Finish required validation and bookkeeping. Only when the task is complete, avoid another message unless the outcome changed or a new failure or blocker needs attention. Do not repeat a previous answer merely because a milestone was recorded or a late result arrived.";
+/// Visible user notice when a request is resent without images after
+/// compaction could not bring it under the provider's size limit.
+pub const IMAGES_OMITTED_NOTICE: &str = "This request was too large, so images were left out.";
+const OMITTED_IMAGE_NOTE: &str =
+    "[An image was here. It was left out because the request was too large.]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -682,6 +689,12 @@ struct ModelRun {
     request_estimate: u64,
     /// `Routing::reasoning_included` of this request's response.
     reasoning_included: Option<bool>,
+    /// When this attempt is a fallback resend without images, holds the
+    /// `LeftOut` prefix stripped on the wire; committed to `Loop::images_omitted`
+    /// only once the server accepts or completes the attempt.
+    omitted_images: Option<LeftOut>,
+    /// Whether `IMAGES_OMITTED_NOTICE` has already been emitted for this run.
+    omitted_notice_emitted: bool,
 }
 
 /// What the loop is doing. Tools run independently in `Loop::running`; they
@@ -747,6 +760,12 @@ struct Loop {
     /// The failing model call was already compacted and retried once. A call
     /// that completes clears it, so each later failure gets its own retry.
     retried_after_compaction: bool,
+    /// The failing model call was already retried once without images after
+    /// compaction could not bring it under the limit.
+    retried_without_images: bool,
+    /// Prefix of `self.history` whose images are omitted on the wire without
+    /// mutating stored history, remembered once an image-less retry succeeds.
+    images_omitted: Option<LeftOut>,
     /// One replacement per turn, even when a follow-up joins the stream.
     retried_reasoning_burst: bool,
     retried_empty_completion: bool,
@@ -1052,6 +1071,8 @@ pub fn spawn(
             captures: HashSet::new(),
             history_bounded: false,
             retried_after_compaction: false,
+            retried_without_images: false,
+            images_omitted: None,
             retried_reasoning_burst: false,
             retried_empty_completion: false,
             stalled_truncations: 0,
@@ -1245,6 +1266,8 @@ impl Loop {
         self.held_answer = None;
         self.reply_noted = false;
         self.retried_after_compaction = false;
+        self.retried_without_images = false;
+        self.images_omitted = None;
         self.retried_empty_completion = false;
         self.stalled_truncations = 0;
         self.paused_continuations = 0;
@@ -1335,6 +1358,8 @@ impl Loop {
     async fn begin_turn(&mut self) {
         if matches!(self.phase, Phase::Idle) {
             self.phase = Phase::Turn;
+            self.retried_after_compaction = false;
+            self.retried_without_images = false;
             self.retried_reasoning_burst = false;
             self.turn.begun.fetch_add(1, Ordering::SeqCst);
             self.turn.busy.store(true, Ordering::SeqCst);
@@ -1505,7 +1530,8 @@ impl Loop {
                         Ok(items) => items,
                         Err(error) => {
                             warn!(%error, "compaction through the model failed; trimming locally");
-                            self.emit(Event::Error(format!("Compaction through the model failed ({error:#}); earlier tool activity was trimmed locally instead."))).await;
+                            let reason = compaction_failure_reason(&error);
+                            self.emit(Event::Error(format!("Compaction through the model failed ({reason}); earlier tool activity was trimmed locally instead."))).await;
                             run.fallback
                         }
                     };
@@ -1579,6 +1605,14 @@ impl Loop {
                     match result {
                         Ok(Ok(completion)) => {
                             self.retried_after_compaction = false;
+                            self.retried_without_images = false;
+                            if let Some(left_out) = run.omitted_images
+                                && !run.omitted_notice_emitted
+                            {
+                                self.images_omitted = Some(left_out);
+                                self.disqualify_silent_tick();
+                                self.emit(Event::Error(IMAGES_OMITTED_NOTICE.to_owned())).await;
+                            }
                             self.calibration_estimate = run.request_estimate
                                 + compaction::estimate_total(&completion.items);
                             self.calibration_reasoning_included = run.reasoning_included;
@@ -1601,20 +1635,37 @@ impl Loop {
                                 self.failed(format!("{error:#}")).await?;
                             }
                         }
-                        Ok(Err(error))
-                            if self.should_compact_and_retry(&error)
-                                && self.host.tool_unavailable("compact").is_none() =>
-                        {
-                            self.held.clear();
-                            warn!(%error, "model call failed near the context limit; compacting and retrying");
-                            self.retried_after_compaction = true;
-                            self.compact().await?;
-                            self.call_model().await?;
-                        }
                         Ok(Err(error)) => {
                             self.held.clear();
+                            if self.should_compact_and_retry(&error)
+                                && self.host.tool_unavailable("compact").is_none()
+                            {
+                                self.retried_after_compaction = true;
+                                if self.compact().await? {
+                                    warn!(%error, "model call failed near the context limit; compacting and retrying");
+                                    if matches!(self.phase, Phase::Turn) {
+                                        self.call_model().await?;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if run.omitted_images.is_none()
+                                && self.should_retry_without_images(&error)
+                            {
+                                warn!(%error, "model call still too large after compaction; retrying without images");
+                                self.disqualify_silent_tick();
+                                self.retried_without_images = true;
+                                self.call_model_with_omit_images(true).await?;
+                                continue;
+                            }
                             if let Some(RequestError::Exhausted { outage: Some(outage), .. }) = error.downcast_ref::<RequestError>() {
                                 self.emit(Event::Outage(outage.clone())).await;
+                            }
+                            if matches!(
+                                error.downcast_ref::<RequestError>(),
+                                Some(RequestError::ContextLimit(_))
+                            ) {
+                                warn!(%error, "model call failed at context or request size limit");
                             }
                             self.failed(format!("{error:#}")).await?
                         }
@@ -1888,6 +1939,7 @@ impl Loop {
             run.answers_current_request = false;
             self.wake = true;
         } else {
+            self.retried_without_images = false;
             self.call_model().await?;
         }
         Ok(())
@@ -1967,10 +2019,23 @@ impl Loop {
                 self.emit(Event::ReasoningDelta { item_id, delta }).await
             }
             StreamEvent::Answered(routing) => {
+                let mut notify_omitted = false;
                 if let Phase::Sampling(run) = &mut self.phase {
                     run.reasoning_included = routing.reasoning_included;
+                    if let Some(left_out) = run.omitted_images
+                        && !run.omitted_notice_emitted
+                    {
+                        run.omitted_notice_emitted = true;
+                        self.images_omitted = Some(left_out);
+                        notify_omitted = true;
+                    }
                     let input_id = run.input_id.clone();
                     self.emit(Event::Delivered { input_id }).await;
+                }
+                if notify_omitted {
+                    self.disqualify_silent_tick();
+                    self.emit(Event::Error(IMAGES_OMITTED_NOTICE.to_owned()))
+                        .await;
                 }
                 self.emit(Event::Answered(routing)).await
             }
@@ -2127,6 +2192,10 @@ fn build_workspace_context(
 
 impl Loop {
     async fn call_model(&mut self) -> Result<()> {
+        self.call_model_with_omit_images(false).await
+    }
+
+    async fn call_model_with_omit_images(&mut self, omit_images_now: bool) -> Result<()> {
         if !matches!(self.phase, Phase::Turn) {
             return Ok(());
         }
@@ -2186,13 +2255,15 @@ impl Loop {
                 return Ok(());
             }
         }
-        if let Some(plan) = self.requested_compaction.take() {
-            if self.host.tool_unavailable("compact").is_none() {
-                self.disqualify_silent_tick();
-                self.start_compaction(plan).await?;
+        if !omit_images_now {
+            if let Some(plan) = self.requested_compaction.take() {
+                if self.host.tool_unavailable("compact").is_none() {
+                    self.disqualify_silent_tick();
+                    self.start_compaction(plan).await?;
+                }
+            } else if self.host.tool_unavailable("compact").is_none() {
+                self.maybe_compact().await?;
             }
-        } else if self.host.tool_unavailable("compact").is_none() {
-            self.maybe_compact().await?;
         }
         if !matches!(self.phase, Phase::Turn) {
             return Ok(());
@@ -2237,7 +2308,7 @@ impl Loop {
             self.append(Item::function_call_output(call_id, RUNNING_PLACEHOLDER))
                 .await?;
         }
-        self.send_request().await
+        self.send_request_with_omit_images(omit_images_now).await
     }
 
     /// Sends the history as it stands. A paused server-tool turn resumes
@@ -2245,16 +2316,28 @@ impl Loop {
     /// response is the last thing sent, so context refresh, peer updates,
     /// notes, and compaction wait for the turn's next ordinary call.
     async fn send_request(&mut self) -> Result<()> {
+        self.send_request_with_omit_images(false).await
+    }
+
+    async fn send_request_with_omit_images(&mut self, omit_images_now: bool) -> Result<()> {
         let split = self.compacted_len.min(self.history.len());
-        let prefix = self.prefix_record();
+        let pending_omission = omit_images_now.then(|| LeftOut {
+            through: self.history.len(),
+            fingerprint: fingerprint(&self.history),
+        });
+        let sent_history = pending_omission
+            .or_else(|| self.active_images_omitted())
+            .map(|known| omit_images(&self.history, known.through));
+        let prefix = self.prefix_record(sent_history.as_deref());
+        let input = sent_history.as_deref().unwrap_or(&self.history);
         if !prefix.first
             && (prefix.system_changed || prefix.tools_changed || prefix.diverged_at.is_some())
         {
             debug!(?prefix, "request prefix differs from the previous request");
         }
         self.emit(Event::Context(Breakdown {
-            summary: compaction::estimate_total(&self.history[..split]),
-            conversation: compaction::estimate_total(&self.history[split..]),
+            summary: compaction::estimate_total(&input[..split]),
+            conversation: compaction::estimate_total(&input[split..]),
             prefix,
             ..self.fixed.clone()
         }))
@@ -2263,7 +2346,7 @@ impl Loop {
             &self.settings.model,
             self.settings.effort.as_deref(),
             &self.instructions,
-            &self.history,
+            input,
             &self.tool_definitions,
             &self.settings.thread_id,
             self.settings.web_search.as_ref(),
@@ -2283,12 +2366,15 @@ impl Loop {
             preemptible: true,
             request_estimate: self.estimated_context_tokens(),
             reasoning_included: None,
+            omitted_images: pending_omission,
+            omitted_notice_emitted: false,
         });
         self.last_activity = Instant::now();
         Ok(())
     }
 
-    fn prefix_record(&mut self) -> Prefix {
+    fn prefix_record(&mut self, override_history: Option<&[Item]>) -> Prefix {
+        let history = override_history.unwrap_or(&self.history);
         let prefix = match &self.last_request {
             None => Prefix {
                 first: true,
@@ -2301,7 +2387,7 @@ impl Loop {
                     .history
                     .iter()
                     .enumerate()
-                    .find(|(index, item)| self.history.get(*index) != Some(item))
+                    .find(|(index, item)| history.get(*index) != Some(item))
                     .map(|(index, _)| index);
                 let unbound_from = if system_changed || tools_changed {
                     Some(0)
@@ -2315,7 +2401,7 @@ impl Loop {
                     previous_items: last.history.len(),
                     diverged_at,
                     unbound_thinking: unbound_from.map_or(0, |from| {
-                        self.history[from.min(self.history.len())..]
+                        history[from.min(history.len())..]
                             .iter()
                             .filter(|item| {
                                 matches!(item, Item::Reasoning(reasoning)
@@ -2329,7 +2415,7 @@ impl Loop {
             }
         };
         let (request_hash, prefix_hash) =
-            self.prompt_hashes((!prefix.first).then_some(prefix.previous_items));
+            self.prompt_hashes(history, (!prefix.first).then_some(prefix.previous_items));
         let prefix = Prefix {
             request_hash,
             prefix_hash,
@@ -2338,7 +2424,7 @@ impl Loop {
         let previous = self.last_request.replace(LastRequest {
             instructions: self.instructions.clone(),
             tools: self.tool_definitions.clone(),
-            history: self.history.clone(),
+            history: history.to_vec(),
         });
         if let Some(tick) = &mut self.silent_tick
             && !tick.saved_last_request
@@ -2349,12 +2435,16 @@ impl Loop {
         prefix
     }
 
-    fn prompt_hashes(&self, previous_items: Option<usize>) -> (String, Option<String>) {
+    fn prompt_hashes(
+        &self,
+        history: &[Item],
+        previous_items: Option<usize>,
+    ) -> (String, Option<String>) {
         prompt_hashes(
             &self.settings.model,
             &self.instructions,
             &self.tool_definitions,
-            &self.history,
+            history,
             previous_items,
         )
     }
@@ -2389,7 +2479,8 @@ impl Loop {
             return Ok(());
         }
         debug!(used, trigger, "compacting");
-        self.compact().await
+        let _ = self.compact().await?;
+        Ok(())
     }
 
     /// One compaction per failing model call after a failure that looks like
@@ -2406,15 +2497,42 @@ impl Loop {
         !self.retried_after_compaction && window > 0 && self.history.len() > 1 && near_limit
     }
 
-    async fn compact(&mut self) -> Result<()> {
+    /// Bounded fallback after compaction cannot bring a `ContextLimit` / 413
+    /// request under the limit: resend once without images if any un-omitted
+    /// images remain in the active history.
+    fn should_retry_without_images(&self, error: &anyhow::Error) -> bool {
+        !self.retried_without_images
+            && matches!(
+                error.downcast_ref::<RequestError>(),
+                Some(RequestError::ContextLimit(_))
+            )
+            && self.has_unomitted_images()
+    }
+
+    fn active_images_omitted(&self) -> Option<LeftOut> {
+        self.images_omitted.filter(|known| {
+            known.through <= self.history.len()
+                && known.fingerprint == fingerprint(&self.history[..known.through])
+        })
+    }
+
+    fn has_unomitted_images(&self) -> bool {
+        let start = self
+            .active_images_omitted()
+            .map_or(0, |known| known.through);
+        has_images(&self.history[start..])
+    }
+
+    async fn compact(&mut self) -> Result<bool> {
         let stuck = self
             .compaction_left_us_over_trigger
             .then_some(self.compacted_head_tokens);
         let Some(plan) = compaction::plan(&self.originals, self.sent, &self.budget(), stuck) else {
             debug!("compaction: nothing to compact yet");
-            return Ok(());
+            return Ok(false);
         };
-        self.start_compaction(plan).await
+        self.start_compaction(plan).await?;
+        Ok(true)
     }
 
     async fn start_compaction(&mut self, plan: compaction::Plan) -> Result<()> {
@@ -2510,6 +2628,7 @@ impl Loop {
             );
         }
         self.history = history.clone();
+        self.images_omitted = None;
         self.compaction_left_us_over_trigger = self.estimated_context_tokens() >= budget.trigger();
         self.last_usage = Usage::default();
         self.emit(Event::Compacted(history)).await;
@@ -3369,6 +3488,75 @@ async fn join_model(
     }
 }
 
+fn has_images(items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            Item::Message(message)
+                if message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, Content::InputImage { .. }))
+        )
+    })
+}
+
+/// Returns `items` with images in the first `through` items replaced by a plain
+/// placeholder on the wire without touching stored history. Image-only
+/// non-initial user items (such as `view_image` screenshots) become developer
+/// notes so providers do not misread the placeholder as new user text.
+fn omit_images(items: &[Item], through: usize) -> Vec<Item> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Item::Message(message)
+                if index < through
+                    && message
+                        .content
+                        .iter()
+                        .any(|part| matches!(part, Content::InputImage { .. })) =>
+            {
+                let image_only = message
+                    .content
+                    .iter()
+                    .all(|part| matches!(part, Content::InputImage { .. }));
+                let role = if message.role == Role::User && image_only && index > 0 {
+                    Role::Developer
+                } else {
+                    message.role
+                };
+                Item::Message(Message {
+                    kind: message.kind,
+                    role,
+                    content: message
+                        .content
+                        .iter()
+                        .map(|part| match part {
+                            Content::InputImage { .. } => Content::input_text(OMITTED_IMAGE_NOTE),
+                            other => other.clone(),
+                        })
+                        .collect(),
+                    phase: message.phase.clone(),
+                    native_step: None,
+                    id: message.id.clone(),
+                })
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+fn compaction_failure_reason(error: &anyhow::Error) -> String {
+    if matches!(
+        error.downcast_ref::<RequestError>(),
+        Some(RequestError::ContextLimit(detail)) if detail == REQUEST_TOO_LARGE_MESSAGE
+    ) {
+        return "the request was too large for the model service".to_owned();
+    }
+    format!("{error:#}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3382,6 +3570,45 @@ mod tests {
         assert_eq!(heartbeat_wait(minutes(10), 3), HEARTBEAT_CAP);
         assert_eq!(heartbeat_wait(minutes(10), 40), HEARTBEAT_CAP);
         assert_eq!(heartbeat_wait(minutes(90), 5), minutes(90));
+    }
+
+    #[test]
+    fn omit_images_demotes_later_image_only_messages_to_developer_and_preserves_mixed_user_turns() {
+        let items = vec![
+            Item::user(vec![Content::InputImage {
+                image_url: "data:image/png;base64,AAAA".into(),
+            }]),
+            Item::user(vec![
+                Content::input_text("check this"),
+                Content::InputImage {
+                    image_url: "data:image/png;base64,BBBB".into(),
+                },
+            ]),
+            Item::user(vec![Content::InputImage {
+                image_url: "data:image/png;base64,CCCC".into(),
+            }]),
+            Item::user(vec![Content::InputImage {
+                image_url: "data:image/png;base64,DDDD".into(),
+            }]),
+        ];
+        let omitted = omit_images(&items, 3);
+        assert!(matches!(
+            &omitted[0],
+            Item::Message(m) if m.role == Role::User
+                && m.content == vec![Content::input_text(OMITTED_IMAGE_NOTE)]
+        ));
+        assert!(matches!(
+            &omitted[1],
+            Item::Message(m) if m.role == Role::User
+                && m.content == vec![Content::input_text("check this"), Content::input_text(OMITTED_IMAGE_NOTE)]
+        ));
+        assert!(matches!(
+            &omitted[2],
+            Item::Message(m) if m.role == Role::Developer
+                && m.content == vec![Content::input_text(OMITTED_IMAGE_NOTE)]
+        ));
+        // Items at or past `through` keep their images untouched.
+        assert_eq!(omitted[3], items[3]);
     }
 
     #[tokio::test]

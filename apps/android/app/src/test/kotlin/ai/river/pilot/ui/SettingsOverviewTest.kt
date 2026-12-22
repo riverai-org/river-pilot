@@ -1,5 +1,6 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.AppModel
 import ai.river.pilot.AppTab
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
@@ -9,7 +10,20 @@ import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.UsageEvent
 import ai.river.pilot.kit.UsageEvent.Screen
 import android.app.Application
+import android.os.Parcel
 import android.text.format.Formatter
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -33,6 +47,58 @@ import org.robolectric.annotation.GraphicsMode
 class SettingsOverviewTest : RiverPilotJourneyBase() {
     private val app
         get() = RuntimeEnvironment.getApplication() as Application
+
+    @Test
+    fun oldComputersTaskRestoresOverview() =
+        restoreOldPage("Computers", SettingsPage.Overview, "settings-computers")
+
+    @Test
+    fun oldThreadsTaskRestoresAppearance() =
+        restoreOldPage("Threads", SettingsPage.Appearance, "pure-black")
+
+    private fun restoreOldPage(name: String, destination: SettingsPage, control: String) {
+        val settings = AppModel(app)
+        try {
+            // A different entry makes a silently dropped Compose state fail both cases.
+            settings.settingsEntry = SettingsPage.Drafts
+            var registry by
+                mutableStateOf<SaveableStateRegistry?>(SaveableStateRegistry(null) { true })
+            compose.setContent {
+                registry?.let {
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides it) {
+                        RiverPilotTheme { SettingsScreen(settings, onDone = {}) }
+                    }
+                }
+            }
+            fun savedPage() =
+                checkNotNull(registry).performSave().entries.single { entry ->
+                    (entry.value.firstOrNull() as? MutableState<*>)?.value is SettingsPage
+                }
+            val key = compose.runOnIdle { savedPage().key }
+            compose.runOnIdle { registry = null }
+            compose.waitForIdle()
+            // Pre-update rememberSaveable persisted a parcelable MutableState containing the enum,
+            // not its name. Android must be able to decode it before any saver gets control.
+            val parcel = Parcel.obtain()
+            val restored =
+                try {
+                    parcel.writeValue(mutableStateOf(SettingsPage.valueOf(name)))
+                    parcel.setDataPosition(0)
+                    parcel.readValue(SettingsPage::class.java.classLoader) as MutableState<*>
+                } finally {
+                    parcel.recycle()
+                }
+            compose.runOnIdle {
+                registry = SaveableStateRegistry(mapOf(key to listOf(restored))) { true }
+            }
+            compose.onNodeWithTag(control).performScrollTo().assertIsDisplayed()
+            compose.runOnIdle {
+                assertEquals(destination, (savedPage().value.first() as MutableState<*>).value)
+            }
+        } finally {
+            runBlocking { settings.close() }
+        }
+    }
 
     @Test
     fun usageFollowsVisibleDestinationsRatherThanRecompositionOrHiddenTabs() {
@@ -76,7 +142,7 @@ class SettingsOverviewTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun groupedOverviewOpensComputerRoutesAndKeepsRecoveryOffTheMainPage() {
+    fun compactOverviewOpensEachComputersRouteAbovePreferences() {
         connect()
         host.publishMacs(includeSecond = true)
         settled { model.store.hosts.value.count { it.hasCurrentSnapshot } == 2 }
@@ -84,27 +150,35 @@ class SettingsOverviewTest : RiverPilotJourneyBase() {
         val computers = compose.onNodeWithTag("settings-computers").assertIsDisplayed()
         val alerts = compose.onNodeWithTag("settings-notifications").assertIsDisplayed()
         val appearance = compose.onNodeWithTag("settings-appearance").assertIsDisplayed()
-        assertTrue(
-            computers.getUnclippedBoundsInRoot().bottom <= alerts.getUnclippedBoundsInRoot().top
-        )
-        assertTrue(
-            alerts.getUnclippedBoundsInRoot().bottom <= appearance.getUnclippedBoundsInRoot().top
-        )
+        val storage = compose.onNodeWithTag("settings-storage").assertIsDisplayed()
+        listOf(computers, appearance, alerts, storage).zipWithNext { first, second ->
+            assertTrue(
+                first.getUnclippedBoundsInRoot().bottom <= second.getUnclippedBoundsInRoot().top
+            )
+        }
+        compose.onNodeWithTag("settings-threads").assertDoesNotExist()
         compose.onNodeWithTag("settings-drafts").assertDoesNotExist()
-        compose.onNodeWithTag("settings-reconnect").assertDoesNotExist()
         compose.onNodeWithTag("pure-black").assertDoesNotExist()
         compose.onNodeWithTag("thread-alerts").assertDoesNotExist()
-        computers.performClick()
+        computers.assertHasNoClickAction()
         val primary = compose.onNodeWithText("Ada's MacBook Pro")
         val linked = compose.onNodeWithText("Mac mini")
-        primary.assertTextContains(
-            app.getString(R.string.settings_paired_directly),
-            substring = true,
-        )
-        linked.assertTextContains(app.getString(R.string.settings_via_computer), substring = true)
+        compose.onNodeWithText("Last synced", substring = true).assertDoesNotExist()
+        primary.assertTextContains("Online").performClick()
+        compose
+            .onNodeWithText(app.getString(R.string.settings_paired_directly), substring = true)
+            .assertIsDisplayed()
+        compose.onNodeWithText("Last synced", substring = true).assertIsDisplayed()
+        backOnTheSheet()
+        linked.assertTextContains("Online").performClick()
+        compose
+            .onNodeWithText(app.getString(R.string.settings_via_computer), substring = true)
+            .assertIsDisplayed()
+        compose.onNodeWithText("Forget computer…").assertDoesNotExist()
+        backOnTheSheet()
         val reconnect = compose.onNodeWithTag("settings-reconnect").assertIsDisplayed()
         reconnect.assertTextContains(app.getString(R.string.settings_reconnect_all))
-        compose.onNodeWithTag("settings-appearance").assertDoesNotExist()
+        compose.onNodeWithTag("computer-actions-${host.secondHost}").assertDoesNotExist()
         host.publishMacs(includeSecond = false)
         settled { model.store.hosts.value.any { it.name == "Mac mini" && !it.online } }
         compose
@@ -118,32 +192,37 @@ class SettingsOverviewTest : RiverPilotJourneyBase() {
         connect()
         host.publishMacs(includeSecond = true)
         settled { model.store.hosts.value.count { it.hasCurrentSnapshot } == 2 }
-        val summary = compose.onNodeWithTag("settings-computers")
-        val sync = compose.onNodeWithText("Last synced", substring = true)
         val connected = app.resources.getQuantityString(R.plurals.settings_connected_count, 2, 2, 2)
-        for (selection in listOf("", ThreadGrouping.ALL_HOSTS)) {
+        for (selection in listOf("", host.id, ThreadGrouping.ALL_HOSTS)) {
             compose.runOnIdle {
                 model.chooseOrderingHost(selection)
                 model.showSettings = true
             }
-            summary.assertTextContains(app.getString(R.string.sidebar_all_computers))
-            summary.assertTextContains(connected)
-            compose.onNodeWithTag("settings-usage").assertDoesNotExist()
-            sync.assertDoesNotExist()
+            for (id in listOf(host.id, host.secondHost)) {
+                compose
+                    .onNodeWithTag("settings-computer-$id")
+                    .assertIsDisplayed()
+                    .assertHasClickAction()
+                    .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+                    .assertTextContains("Online")
+            }
+            compose.onNodeWithTag("settings-computer-all").assertDoesNotExist()
+            compose.onNodeWithText("Usage").assertDoesNotExist()
+            compose.onNodeWithText("Last synced", substring = true).assertDoesNotExist()
         }
         compose.onNodeWithTag("settings-storage").performScrollTo().performClick()
         compose.onNodeWithTag("connection-details").assertTextContains(connected)
         backOnTheSheet()
-        summary.performClick()
-        compose.onNodeWithTag("settings-computer-${host.id}").performClick()
+        compose.onNodeWithTag("forget-computer-${host.id}").assertDoesNotExist()
+        compose.onNodeWithTag("settings-computer-${host.id}").performScrollTo().performClick()
+        compose.onNodeWithTag("forget-computer-${host.id}").performClick()
+        compose.onNodeWithText("Keep").performClick()
+        compose.onNodeWithTag("forget-computer-confirm").assertDoesNotExist()
         backOnTheSheet()
-        summary.assertTextContains("Ada's MacBook Pro")
-        sync.performScrollTo().assertIsDisplayed()
-        summary.performScrollTo().performClick()
-        compose.onNodeWithTag("settings-computer-all").performClick()
+        compose.onNodeWithTag("settings-computers").assertIsDisplayed()
+        assertEquals(ThreadGrouping.ALL_HOSTS, model.orderingHost)
         backOnTheSheet()
-        summary.assertTextContains(connected)
-        sync.assertDoesNotExist()
+        compose.onNodeWithTag("sidebar-host").assertIsDisplayed()
         assertTrue(model.isUnifiedSidebar)
     }
 
