@@ -72,6 +72,7 @@ export const THREAD_REFERENCES: Readonly<Record<string, ThreadReferences>> = {
       set_scratchpad: ['action.id'],
       set_title: ['action.id'],
       set_unread: ['action.id'],
+      set_waiting: ['action.id', 'action.thread'],
       stop: ['action.id'],
       undo_placement: ['action.id'],
     },

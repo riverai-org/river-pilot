@@ -630,6 +630,7 @@ internal fun QueuedStart(
                 else -> "Waiting for connection"
             }
         Text("$computer · $status", style = MaterialTheme.typography.bodySmall)
+        row.refusal?.takeIf { row.failed && !busy && it.isNotBlank() }?.let { HostError(it) }
         Row {
             TextButton(enabled = !busy, onClick = { retry(start.id) }) { Text("Retry") }
             TextButton(enabled = !busy, onClick = { discard(start.id) }) { Text("Discard") }

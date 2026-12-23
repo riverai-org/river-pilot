@@ -833,12 +833,14 @@ where
             #[cfg(target_os = "macos")]
             let edit = menu(app, app_display_name)?;
             let background = river_pilot_core::agent::hands_off();
+            let webview_data = root.join("webview");
+            app.manage(crate::brief_pdf::WebviewData(webview_data.clone()));
             let mut window = window_scripts.add(
                 tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                     .focused(!background)
                     .focusable(!background)
                     .always_on_bottom(background)
-                    .data_directory(root.join("webview"))
+                    .data_directory(webview_data)
                     .on_navigation(crate::page_preview::allow_main_navigation),
             );
             if let Some(instance) = &instance_for_setup {
@@ -1034,6 +1036,8 @@ where
             save_attachment_as,
             copy_image,
             save_file,
+            crate::brief_pdf::brief_pdf,
+            crate::brief_pdf::clean_image,
             crate::file_dialog::pick_path,
             open_config,
             attach_resumed,
@@ -1141,12 +1145,13 @@ where
                 ]);
             // A browser tab's page is anyone's code. Tauri already refuses a remote origin
             // every command no capability names for it; this refuses the page's window
-            // whatever address it shows, the dev server's and `tauri.localhost` included.
+            // whatever address it shows, the dev server's and `tauri.localhost` included. A
+            // brief being printed can be anyone's page too.
             move |invoke| {
-                if crate::browser::is_page(invoke.message.webview().label()) {
-                    invoke
-                        .resolver
-                        .reject("a browser tab's page cannot call River Pilot");
+                let view = invoke.message.webview();
+                let label = view.label();
+                if crate::browser::is_page(label) || crate::brief_pdf::is_page(label) {
+                    invoke.resolver.reject("this page cannot call River Pilot");
                     return true;
                 }
                 commands(invoke)
@@ -1160,6 +1165,7 @@ where
                 refresh_edit_menu(window.app_handle(), None);
             }
             _ if crate::browser::is_page(window.label()) => {},
+            _ if crate::brief_pdf::is_page(window.label()) => {},
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let quitting = is_quitting(window.app_handle());

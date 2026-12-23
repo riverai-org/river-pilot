@@ -76,16 +76,45 @@ impl ExternalCallerIdentity {
     ) -> Self {
         let domain = company_domain.into().trim().to_ascii_lowercase();
         let email = email.into().trim().to_ascii_lowercase();
-        let email_domain_matches = email
-            .rsplit_once('@')
-            .is_some_and(|(_, d)| !domain.is_empty() && d == domain);
-        let verified_org = email_domain_matches
-            && owner_company_domain.is_some_and(|o| o.trim().eq_ignore_ascii_case(&domain));
+        let owner = owner_company_domain
+            .map(|o| o.trim().to_ascii_lowercase())
+            .filter(|o| !o.is_empty());
+        let ed = split_email(&email).map(|(_, d)| d);
+        let verified_org = owner.as_deref().is_some_and(|own| {
+            !domain.is_empty()
+                && email_matches_company_domain(&email, own)
+                && (domain == own || ed == Some(own))
+        });
         Self {
             peer_id: peer_id.into(),
             email: Some(email),
-            company_domain: (!domain.is_empty()).then_some(domain),
+            company_domain: if verified_org {
+                owner
+            } else {
+                (!domain.is_empty()).then_some(domain)
+            },
             verified_org,
+        }
+    }
+
+    /// Canonical organization domain derived solely from this identity's verified email and
+    /// `company_domain` claims (handles both subdomain emails and canonicalized alias sign-ins).
+    pub fn canonical_org_domain(&self) -> Option<String> {
+        let cd = self
+            .company_domain
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let em = self
+            .email
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        match (split_email(&em), cd) {
+            (Some(_), Some(c)) if email_matches_company_domain(&em, &c) => Some(c),
+            (Some((_, ed)), Some(_)) => Some(ed.to_owned()),
+            (None, Some(c)) => Some(c),
+            _ => None,
         }
     }
 
@@ -105,7 +134,7 @@ impl ExternalCallerIdentity {
             .map(|d| d.trim().to_ascii_lowercase())
             .filter(|d| !d.is_empty());
         let domain_consistent = match (&email, &company_domain) {
-            (Some(e), Some(d)) => e.rsplit_once('@').is_some_and(|(_, ed)| ed == d),
+            (Some(e), Some(d)) => email_matches_company_domain(e, d),
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
         };
@@ -116,6 +145,26 @@ impl ExternalCallerIdentity {
             verified_org: stored.verified_org && domain_consistent,
         }
     }
+}
+
+fn split_email(email: &str) -> Option<(&str, &str)> {
+    let (local, ed) = email.split_once('@')?;
+    let clean = |s: &str| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+    let ok = clean(local)
+        && clean(ed)
+        && !ed.contains('@')
+        && !ed.starts_with('.')
+        && !ed.ends_with('.')
+        && !ed.contains("..");
+    ok.then_some((local, ed))
+}
+
+fn email_matches_company_domain(email: &str, domain: &str) -> bool {
+    let Some((_, ed)) = split_email(email) else {
+        return false;
+    };
+    !domain.is_empty()
+        && (ed == domain || (ed.len() > domain.len() + 1 && ed.ends_with(&format!(".{domain}"))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +309,11 @@ fn check_share_header(
     };
     if !share_admits_caller(&share, caller) {
         return Ok(Err(AuthDenyReason::PeerNotAdmitted));
+    }
+    if share.audience_kind != AudienceKind::Peers
+        && db.directory_policy_freshness_error()?.is_some()
+    {
+        return Ok(Err(AuthDenyReason::SharingOff));
     }
     Ok(Ok((share, version)))
 }
@@ -778,11 +832,14 @@ impl ExternalTeamAuthContext {
         };
         let share_set_version = caller_version(&fresh_db, caller)?.max(pre_ver);
         let mut grants = Vec::new();
+        let hosted_stale = fresh_db.directory_policy_freshness_error()?.is_some();
         for sid in candidates {
             let Some(share) = fresh_db.get_share(&sid)? else {
                 continue;
             };
-            if !share_admits_caller(&share, caller) {
+            if !share_admits_caller(&share, caller)
+                || (share.audience_kind != AudienceKind::Peers && hosted_stale)
+            {
                 continue;
             }
             let title = match share.target_kind {

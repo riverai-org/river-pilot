@@ -4,7 +4,7 @@ import { requestShareOpen, useActiveShareKey } from './artifactShares';
 import { buildCommands, suggestedCommands } from './commands';
 import { highlight } from './FilePicker';
 import { fileHost } from './hosts';
-import { claimEscape, onBackdropClick, SharedClient, useEscape } from './hooks';
+import { claimEscape, onBackdropClick, SharedClient, ThreadTitles, useEscape } from './hooks';
 import { imeKey } from './keys';
 import {
   SCOPES,
@@ -18,6 +18,7 @@ import {
 import { reportUnscoped } from './report';
 import type { SettingTarget } from './settingsIndex';
 import { ThreadIndicator, threadIndicatorState } from './ThreadIndicator';
+import { waitingForLabel } from './ThreadWaits';
 import type { Config, Thread } from './types';
 import { track } from './usage';
 import { useFileMatches } from './useFileMatches';
@@ -416,6 +417,7 @@ function Group({
 }
 
 function RowBody({ row }: { row: Row }) {
+  const titles = useContext(ThreadTitles);
   switch (row.kind) {
     case 'command':
       return (
@@ -427,11 +429,21 @@ function RowBody({ row }: { row: Row }) {
         </>
       );
     case 'thread': {
-      const { status, unread, placement, title } = row.thread;
-      const state = threadIndicatorState({ status, unread }).label;
+      const { thread } = row;
+      const { placement, title } = thread;
+      const indicator = {
+        status: thread.status,
+        unread: thread.unread,
+        sleep: thread.sleep,
+        persistent: thread.persistent,
+        queuePaused: thread.queuePaused,
+        nudge: thread.nudge,
+        waitingOn: waitingForLabel(thread, titles),
+      };
+      const state = threadIndicatorState(indicator).label;
       return (
         <>
-          <ThreadIndicator status={status} unread={unread} nativeTooltip={false} />
+          <ThreadIndicator {...indicator} nativeTooltip={false} />
           <span className="commands-title">{marked(title, row.marks)}</span>
           <span className="commands-detail">
             {placement === 'active' ? state : `${state} · ${PLACEMENTS[placement]}`}

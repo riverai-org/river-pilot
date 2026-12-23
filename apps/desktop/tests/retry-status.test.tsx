@@ -74,7 +74,7 @@ describe('retry countdown', () => {
     expect(html).toContain('title="Provider unavailable"');
   });
 
-  it('names the unreachable gateway, the outage start, and an unbounded attempt', () => {
+  it('says the model service is unavailable, since when, and how to stop or switch', () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
     const html = renderToStaticMarkup(
@@ -94,7 +94,7 @@ describe('retry countdown', () => {
       second: '2-digit',
     });
     expect(html).toContain(
-      `Model gateway unreachable since ${since} · retrying · attempt 7 · in 40s`,
+      `Model service unavailable since ${since} · retrying in 40s · Stop to cancel or switch models`,
     );
     expect(html).not.toContain(' of ');
   });
@@ -146,9 +146,7 @@ describe('retry countdown', () => {
       });
       const status = container.querySelector('[role="status"]');
       expect(status?.textContent).toBe('Example is busy for this account, retrying in 5s');
-      expect(status?.getAttribute('aria-label')).toBe(
-        'Example is busy for this account, retrying',
-      );
+      expect(status?.getAttribute('aria-label')).toBe('Example is busy for this account, retrying');
       expect(status?.textContent).not.toContain('attempt');
       await act(async () => {
         vi.advanceTimersByTime(5_000);

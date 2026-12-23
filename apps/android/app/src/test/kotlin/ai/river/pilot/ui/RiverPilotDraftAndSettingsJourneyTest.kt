@@ -143,6 +143,8 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
                 .fetchSemanticsNodes()
                 .isNotEmpty()
         }
+        // What the computer said is there to read.
+        compose.onNodeWithText("the answer was lost").assertIsDisplayed()
         // Closed and opened again, the sheet keeps the draft, and sending it repeats the start.
         backOnTheSheet()
         waitFor("new-message-text", present = false)

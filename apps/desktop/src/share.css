@@ -386,6 +386,45 @@ button.share-live-pill:hover {
   line-height: 1.4;
 }
 
+.share-left-out,
+.share-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text);
+}
+.share-left-out p,
+.share-paths p {
+  margin: 0;
+}
+.share-left-out summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.share-left-out ul,
+.share-paths ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.share-left-out li {
+  display: flex;
+  flex-direction: column;
+}
+
+.share-paths p {
+  color: var(--warning);
+}
+.share-paths code {
+  overflow-wrap: anywhere;
+}
+
 /* Settings → Sharing → Active Shares */
 .active-shares-section {
   display: flex;

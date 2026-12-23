@@ -7448,6 +7448,11 @@ fn turn_end_queries_search_their_indexes() -> Result<()> {
             &["SCAN threads", "threads_host"][..],
         ),
         (
+            crate::sleep::DUE_BUSY_TICKS.replace("?1", "'z'").replace("?2", "'h'"),
+            &["threads_busy_tick"][..],
+            &["SCAN threads", "threads_host"][..],
+        ),
+        (
             crate::sleep::DUE_IDLE_REMINDERS.replace("?1", "'z'").replace("?2", "'h'"),
             &["thread_sleep_deadline"][..],
             &["SCAN threads", "threads_host"][..],

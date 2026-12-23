@@ -130,6 +130,8 @@ pub fn validate_batch(
 /// The text of a skill by its listed path, built in or on disk.
 pub fn read(path: &str) -> Result<String> {
     let Some(name) = path.strip_prefix(BUILTIN_PREFIX) else {
+        // What was a skill when it was listed may be a symlink by now.
+        crate::own_credentials::ensure_not_own(Path::new(path))?;
         return fs_err::read_to_string(path)
             .map_err(anyhow::Error::from)
             .with_context(|| format!("reading {path}"));

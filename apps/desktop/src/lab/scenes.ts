@@ -8,6 +8,7 @@ import type {
   Config,
   Item,
   KeyAction,
+  NeedsYouNotice,
   PhoneOfferState,
   Snapshot,
   Thread,
@@ -46,6 +47,7 @@ type StartupSnapshot = Omit<Snapshot, 'activity'> & {
   configPath: string;
   home: string;
   welcome: WelcomeState;
+  notices?: NeedsYouNotice[];
 };
 
 /** Everything the window can ask the lab host for. */
@@ -460,6 +462,53 @@ function documentScene(kind: 'plan' | 'brief'): Scene {
         ...reads[planned],
         details: () => ({ ...(reads[planned].details as object), artifacts: [document] }),
         [kind === 'plan' ? 'update_plan' : 'update_note']: update,
+      },
+    },
+  };
+}
+
+/** The sample brief with two pictures and two paths, on a host that shares by a public link. */
+function shareScene(): Scene {
+  const base = documentScene('brief');
+  const attach = base.backend.attach as typeof recorded.backend.attach;
+  const reason = 'GitHub · Gist links can’t include images yet.';
+  return {
+    ...base,
+    about: 'A brief with two pictures and two paths, to open Share on.',
+    backend: {
+      ...base.backend,
+      attach: {
+        ...attach,
+        daemon: {
+          ...attach.daemon,
+          capabilities: [...attach.daemon.capabilities, 'peer_share_preview'],
+        },
+      },
+    },
+    threads: {
+      ...base.threads,
+      [planned]: {
+        ...base.threads[planned],
+        share_list: { shares: [] },
+        share_providers: {
+          providers: [
+            {
+              id: 'github-gist',
+              label: 'GitHub · Gist',
+              audienceKind: 'anyone_with_link',
+              audienceLabel: 'Anyone with the link',
+              capabilities: { liveUpdates: true, supportsEmailAcl: false },
+              status: { kind: 'ready' },
+            },
+          ],
+        },
+        share_preview: {
+          leftOut: [
+            { name: 'range.png', alt: 'Tidal range at the three stations', reason },
+            { name: 'map.png', alt: 'Where the stations are', reason },
+          ],
+          paths: ['/Users/ann/tides/raw/2026.csv', '~/tides/notes.md'],
+        },
       },
     },
   };
@@ -966,6 +1015,7 @@ export const scenes = {
   },
   plan: documentScene('plan'),
   brief: documentScene('brief'),
+  share: shareScene(),
   'empty-inbox': emptyPage('inbox', 'Inbox with no open decisions or approvals.'),
   'empty-history': emptyPage('history', 'History before the first recorded outcome.'),
   'empty-prs': emptyPage('prs', 'Pull requests before any are attached.'),
@@ -1474,6 +1524,61 @@ export const scenes = {
           },
           ...recorded.backend.provider_presets,
         ],
+      },
+    },
+  ),
+  'account-blocked': scene(
+    'Settings for a sign-in whose account is blocked, and, once it closes, the card that says so.',
+    {
+      rows,
+      snapshot: {
+        ...snapshot,
+        notices: [
+          {
+            id: 'blocked',
+            title: 'Your Example account is blocked',
+            text: 'River Pilot can’t use it. If you think this is a mistake, submit an appeal.',
+            url: 'https://example.com/appeal',
+            urlLabel: 'Submit an appeal',
+          },
+        ],
+        config: {
+          ...snapshot.config,
+          providers: [
+            {
+              id: 'example',
+              name: 'Example',
+              api: 'responses',
+              baseUrl: 'https://models.example.com/v1',
+              auth: 'bearer',
+              credential: 'session:example',
+            },
+            ...snapshot.config.providers,
+          ],
+          signIns: {
+            example: {
+              name: 'Example',
+              issuer: 'https://auth.example.com',
+              clientId: 'river-pilot',
+            },
+          },
+        },
+      },
+      selected: finishedFix,
+      settingsPage: 'endpoints',
+      commands: {
+        sign_in_status: {
+          signedIn: true,
+          ready: false,
+          requiresReauth: true,
+          appealUrl: 'https://example.com/appeal',
+          email: null,
+          plan: null,
+          pending: false,
+          error: 'Your Example account is blocked.',
+          codeSignIn: false,
+          awaitingCode: false,
+        },
       },
     },
   ),

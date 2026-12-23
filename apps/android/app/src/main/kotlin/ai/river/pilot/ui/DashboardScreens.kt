@@ -505,4 +505,5 @@ internal fun ThreadMark.localizedLabel(): String = stringResource(when (this) {
     ThreadMark.Ready -> R.string.thread_mark_ready
     ThreadMark.Blocked -> R.string.thread_mark_blocked
     ThreadMark.Draft -> R.string.thread_mark_draft
+    ThreadMark.WorkLeft -> R.string.thread_mark_work_left
 })

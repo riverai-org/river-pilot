@@ -70,6 +70,7 @@
     <string name="thread_mark_ready">Subagents awaiting review</string>
     <string name="thread_mark_blocked">Delegated work needs attention</string>
     <string name="thread_mark_draft">Unsent draft</string>
+    <string name="thread_mark_work_left">Waiting</string>
     <string name="thread_mark_count">%1$d %2$s</string>
     <plurals name="thread_alert_count">
         <item quantity="one">%1$d undismissed alert</item>
@@ -80,6 +81,8 @@
         <item quantity="other">Waiting on %1$d tools</item>
     </plurals>
     <string name="thread_wait_target">Waiting on %1$s</string>
+    <string name="thread_wait_text">Waiting for %1$s</string>
+    <string name="thread_wait_merge">Waiting to merge PR %1$s</string>
     <plurals name="thread_quiet_count">
         <item quantity="one">%1$d quiet thread</item>
         <item quantity="other">%1$d quiet threads</item>

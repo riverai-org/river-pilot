@@ -3910,6 +3910,10 @@ impl Store {
     /// takes from the database an item at a time (`stage_transcript`).
     pub(crate) fn manifest_around(&self, id: &str) -> Result<Value> {
         let mut details = self.details(id)?;
+        // What it waits for names threads and pull requests of this store.
+        if let Some(thread) = details["thread"].as_object_mut() {
+            thread.remove("waitingFor");
+        }
         // Never export unsettled or resumable external-team requests into
         // portable schema-4/5 archives (which pre-Team binaries could open and
         // resume without external authorization): quiesce any unfinished

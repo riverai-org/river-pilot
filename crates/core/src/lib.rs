@@ -125,6 +125,9 @@ mod hosted_search_tests;
 pub(crate) mod http_body;
 #[cfg(test)]
 mod http_body_tests;
+pub mod image_metadata;
+#[cfg(test)]
+mod image_metadata_tests;
 pub mod instance;
 pub mod instructions;
 #[cfg(all(test, unix))]
@@ -220,6 +223,8 @@ pub mod oauth;
 pub mod open_files;
 #[cfg(test)]
 mod open_files_tests;
+#[cfg(test)]
+mod own_credentials_tests;
 pub mod page_storage;
 #[cfg(test)]
 mod peer_answer_tests;
@@ -356,6 +361,9 @@ mod share_byo_tests;
 pub mod share_github;
 #[cfg(test)]
 mod share_github_tests;
+pub(crate) mod share_paths;
+#[cfg(test)]
+mod share_paths_tests;
 pub mod sharing;
 #[cfg(all(test, unix))]
 mod sharing_tests;
@@ -429,6 +437,9 @@ pub mod user_context;
 mod user_context_tests;
 #[cfg(test)]
 mod video_tests;
+pub mod waiting;
+#[cfg(test)]
+mod waiting_tests;
 pub mod warps;
 #[cfg(test)]
 mod warps_tests;

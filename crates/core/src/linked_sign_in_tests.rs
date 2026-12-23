@@ -46,7 +46,7 @@ fn a_sign_in_of_no_preset_adds_the_sign_in_alone() {
             &Config::default(),
             &preset.sign_in,
             sign_in("https://auth.example"),
-            Some(&preset.id),
+            Some(preset),
         )
         .unwrap();
         assert_eq!(
@@ -68,7 +68,7 @@ fn a_presets_sign_in_adds_its_providers_ahead_unless_one_uses_the_account() {
     let mut taken = preset.providers[0].clone();
     taken.credential = Credential::Env("KEY".into());
     current.providers = vec![taken.clone()];
-    let patch = addition(&current, &preset.sign_in, oauth.clone(), Some(&preset.id)).unwrap();
+    let patch = addition(&current, &preset.sign_in, oauth.clone(), Some(preset)).unwrap();
     assert_eq!(
         patch["signIns"][&preset.sign_in],
         serde_json::to_value(&oauth).unwrap()
@@ -82,7 +82,7 @@ fn a_presets_sign_in_adds_its_providers_ahead_unless_one_uses_the_account() {
     let mut using = taken;
     using.credential = Credential::Session(preset.sign_in.clone());
     current.providers = vec![using];
-    let patch = addition(&current, &preset.sign_in, oauth, Some(&preset.id)).unwrap();
+    let patch = addition(&current, &preset.sign_in, oauth, Some(preset)).unwrap();
     assert!(patch.get("providers").is_none(), "{patch}");
 }
 

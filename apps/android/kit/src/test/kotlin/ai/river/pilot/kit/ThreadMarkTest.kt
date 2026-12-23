@@ -81,6 +81,7 @@ class ThreadMarkTest {
                 ThreadMark.Sleeping,
                 ThreadMark.Armed,
                 ThreadMark.Cooldown,
+                ThreadMark.WorkLeft,
             )
         }
         assertEquals(expected, ThreadMark.entries.associateWith { it.shape to it.tone })
@@ -115,6 +116,29 @@ class ThreadMarkTest {
         assertEquals(
             ThreadMark.Running,
             working.copy(indicator = ThreadIndicator(reminderAt = timer.sleepUntil)).mark(),
+        )
+    }
+
+    @Test
+    fun workLeftIsMutedAndYieldsToEveryFinerState() {
+        // `openTask` comes along for apps from before `waitingFor`.
+        val waits =
+            ThreadIndicator(
+                openTask = true,
+                hasDraft = true,
+                waitingFor = WaitingFor(prs = listOf(35880)),
+            )
+        val held = idle.copy(unread = true, indicator = waits)
+        assertEquals(ThreadMark.WorkLeft, held.mark())
+        assertEquals(MarkShape.DashedRing, held.mark().shape)
+        assertEquals(MarkTone.Muted, held.mark().tone)
+        assertEquals(ThreadMark.Waiting, held.mark(alerts = 1))
+        assertEquals(ThreadMark.Blocked, held.mark(children = ChildWork.Blocked))
+        assertEquals(ThreadMark.Ready, held.mark(children = ChildWork.Ready))
+        assertEquals(ThreadMark.Running, held.copy(status = ThreadStatus.Running).mark())
+        assertEquals(
+            ThreadMark.OpenTask,
+            held.copy(indicator = waits.copy(waitingFor = null)).mark(),
         )
     }
 
@@ -362,6 +386,18 @@ class ThreadMarkTest {
         assertEquals(ThreadWait("Build", 1), snapshot.waitingOn[idle.id])
         assertEquals(ThreadWait("Build", 0), snapshot.waitingOn["other"])
         assertEquals(null, snapshot.copy(threads = listOf(idle)).waitingOn[idle.id])
+        val said = idle.copy(indicator = ThreadIndicator(waitingFor = WaitingFor(thread = "build")))
+        val waits =
+            snapshot.copy(
+                threads = listOf(said, thread("build").copy(title = "Build")),
+                outstandingRequests = null,
+            )
+        assertEquals(ThreadWait("Build", 0), waits.waitOf(said))
+        assertEquals(null, snapshot.waitOf(idle))
+        assertEquals(
+            ThreadWait("Build", 1),
+            snapshot.waitOf(said.copy(status = ThreadStatus.Delegating)),
+        )
     }
 
     // Both released phones read these keys and ignore additions. Keep the original status, not
@@ -372,7 +408,13 @@ class ThreadMarkTest {
     @Test
     fun legacyReadersStillSeeTheTurnAndUnreadOnBothWireRows() {
         for (status in ThreadStatus.entries) {
-            val meta = timer.copy(persistent = true, tick = true)
+            val meta =
+                timer.copy(
+                    persistent = true,
+                    tick = true,
+                    openTask = true,
+                    waitingFor = WaitingFor(prs = listOf(41)),
+                )
             val owner = idle.copy(status = status, unread = true, indicator = meta)
             val replica =
                 SidebarThread(

@@ -240,6 +240,15 @@ with `WWW-Authenticate: Bearer error="invalid_token"`. Sign-out removes the
 session and revokes its refresh token (RFC 7009). Each host signs in for
 itself.
 
+A server that refuses to renew a session (`invalid_grant`) ended it: Settings
+and a card on Needs you say it expired, with **Sign in again**. When the
+refusal's `error_uri` is exactly the `appealUrl` of the preset the sign-in came
+from, the account is blocked: they say that instead and link that page, and
+River Pilot does not ask the server about the session again. It keeps the ended
+session only to say so, until you sign out or sign in again. What the server
+writes about the block is not shown. A session that ended while an older
+River Pilot ran is asked about once more, as that version did not keep why.
+
 ### Signing in linked hosts
 
 A server whose metadata lists token exchange (RFC 8693,
@@ -303,16 +312,36 @@ over a link that dropped; the next attempt asks what became of it.
 
 ### Signing in with a code
 
-A sign-in with a `codeRedirect` also offers **Sign in with a code**: the
-server's page opens in any browser, on any device, and shows a code to
-paste back into Settings. A host no River Pilot window reaches signs in from a
-shell the same way:
+A host no River Pilot window reaches, such as a server, signs in from a shell.
+`river-pilot-daemon onboard doctor` prints the first command with the hosted
+account this build has; for an account of your own, use its `[signIns]` name:
 
 ```sh
-river-pilot-daemon sign-in code claude    # prints the page, then reads the code
-river-pilot-daemon sign-in status claude
-river-pilot-daemon sign-in sign-out claude
+river-pilot-daemon sign-in code example      # prints a page, then reads the code
+river-pilot-daemon sign-in status example
+river-pilot-daemon sign-in sharing example   # what its service asks to share, and your answer
+river-pilot-daemon sign-in sign-out example
 ```
+
+The page opens in any browser, on any device. It shows a code to paste back
+into the terminal, and nowhere else. The code works once and for a few
+minutes. An account a preset signs in to needs no setup first: the sign-in
+and the preset's providers are added once the server has accepted the code.
+An attempt that is stopped, refused or left for 10 minutes changes nothing on
+the host, and running the command again starts a new one.
+
+The server decides whether this works, by naming its page as
+`code_redirect_uri` in its metadata. River Pilot takes only a page at the
+issuer's own origin and under its path. A server that names none is said not
+to support signing in from a terminal yet. The page shows
+`<code>#<state>#<issuer>`, and River Pilot checks the state and the issuer
+before it sends the code anywhere. Both requests name this host
+(`device_name`), so the page can say which computer asks. To send another
+name, set `device_name` in `authorizeParameters`; it then goes on every
+request that names the host.
+
+A sign-in may name its page itself, as `codeRedirect`; Settings then offers
+**Sign in with a code** too. Such a page may leave out the issuer.
 
 ## Data sharing a provider offers
 
@@ -347,6 +376,16 @@ and a check given to words or a sign-in that change before then is cleared.
 Sharing that is on while the service no longer offers it can still be
 turned off there.
 
+On a host with no window, `river-pilot-daemon sign-in code <account>` asks the
+same question in the terminal after the sign-in, in the same words: 1 shares,
+2 does not, and Enter alone asks again. It asks only a person at a terminal;
+otherwise, or when the input ends, sharing stays off and unanswered.
+`river-pilot-daemon sign-in sharing <account>` shows the words and the answer.
+`sign-in sharing <account> on` shows the words and asks the same question, every
+time, so sharing is only ever turned on by someone who was just shown what is
+shared; without a terminal it changes nothing and fails. `sign-in sharing
+<account> off` turns it off at once, with or without a terminal.
+
 An account not signed in, a service without the URL (404), an error or an
 answer that is neither an offer nor sharing that is on shows nothing,
 quietly. Only this computer's user may read or answer it; an answer given
@@ -370,8 +409,30 @@ remaining percentage and reset time, and Settings → Providers shows the same
 meters inside that provider's row. Signed-out accounts, accounts with no
 windows (`{"windows": []}`), and services without the route (`404`) hide the
 widget completely. Only this computer's user may call `provider_limits`.
+An agent reads a summary [of its own](#what-agents-can-see-of-your-accounts).
 A [directly paired phone](phones.md#usage-on-android) can request a smaller,
 read-only summary through `account_limits` without account identifiers.
+
+## What agents can see of your accounts
+
+An agent can ask River Pilot how much of your usage limits is left, as
+percentages and reset times, and which models you can use (`read_providers`).
+It gets no amounts of money, no account name and no key.
+
+River Pilot keeps its own sign-ins and keys from agents: the sessions of the
+accounts you signed in to, the API keys you saved, and the keys your other
+computers and phones know this one by. This asks you nothing and no approval
+setting changes it:
+
+- **File tools** never open these files, however the path is written and through
+  a symlink too, and a search leaves them out.
+- **Shell commands** that name one of these files do not start. This guards
+  against accidents. It is not a security boundary: a command runs as you, so a
+  script that works out the path as it runs, or one that reads the whole folder
+  above, can still open what you can open.
+
+A key you keep elsewhere, such as in `config.toml`, a file of your own or an
+environment variable, is not covered.
 
 ## When a provider refuses a request
 
@@ -406,19 +467,44 @@ server's own message, which says what to do.
 
 ## Model gateway outages
 
-A request that never reaches the endpoint — DNS, a refused or timed-out
-connect, a TLS handshake — is retried with exponential backoff (0.5 s doubling
-to 60 s, with jitter) for a wall-clock window, `harness.connectRetryMinutes`
-(10 by default; 0 retries it like an answered failure, four attempts over
-seconds). The thread stays running and the transcript shows one live line,
-"Model gateway unreachable since 23:16:04 · retrying · attempt 7 · in 40s", in
-place of an error per attempt. Stop ends the wait at once. An HTTP 408 counts
-as unreachable. So does a sign-in server that cannot be reached when a
-signed-in provider's token has to be renewed before the request goes out. A
-request whose connection was made but that got no response headers, a read
-timeout or a reset, may have reached the provider: it is retried as an answered
-failure, within the four attempts, and its message says the provider's
-acceptance is unknown.
+A request the model never got, or that the service turned away before any
+answer, rides out an outage: DNS, a refused or timed-out connect, a TLS
+handshake, an HTTP 408, and an HTTP 503 the service sends before any answer
+(unless its body says `retryable: false`, or that the service is `busy`,
+which waits as a rate limit does). So does a sign-in server that cannot be
+reached when a signed-in provider's token has to be renewed before the request
+goes out. It is retried with exponential backoff and full jitter (each wait
+picked at random up to 0.5 s doubling to 60 s, and at least any
+`Retry-After`) for a wall-clock window, `harness.connectRetryMinutes` (30 by
+default, long enough to ride out an outage like the 19-minute one of
+2026-12-23, whose failures were 503s; 0 retries it like an answered failure,
+four attempts over seconds). A 503 does not prove the model never got the
+request, so a provider may do the work twice; it is meant for a service that
+charges nothing for a request it answers with one. A provider whose preset
+names a `repeatableHeader` has its 503s waited out only when they carry that
+header; its unmarked 503s keep the four attempts of an answered failure.
+
+The threads using one account share the wait for each model: while one asks
+whether the model is back, the others wait until it gets an answer, fails or
+is stopped, so an app sends one request at a time per model however many
+threads wait, and one model's outage holds back no other. The thread stays
+running and the transcript shows one live line, "Model service unavailable
+since 23:16:04 · retrying in 40s · Stop to cancel or switch models", in place
+of an error per attempt. Stop ends the wait at once. Each retry carries the
+header `x-river-pilot-retry: outage` (`outage-last` on the try after which the
+turn gives up), with no identifier, so the service can count the apps waiting
+out an outage. Once the window runs out the thread fails. A thread whose window runs out
+while another's request is out waits one more turn of the shared wait, and
+sends its last try only if that turn lets it through, so it never adds a
+request beside the one in flight. If it never
+connected, one probe per endpoint resumes it when the endpoint answers again;
+a service that kept answering 503 is not resumed that way, because its front
+door answering does not show the model is back.
+
+A 502 or 504 says a gateway lost or gave up on a request the model may have,
+so it keeps the four attempts of an answered failure, as does a request whose
+connection was made but that got no response headers (a read timeout or a
+reset): its message says the provider's acceptance is unknown.
 
 A request with images can also be too large to send in time. River Pilot sends such
 a request in pieces and knows how much of it has gone out. On the Messages

@@ -1,13 +1,14 @@
-//! Read-only projections for a directly paired phone. Never serialize a desktop
-//! snapshot: account names, sign-in epochs and service-defined labels stay local.
+//! Read-only projections for a directly paired phone, and for an agent on this
+//! computer (`super::agent`). Never serialize a desktop snapshot: account names
+//! and sign-in epochs stay local, and a phone gets no service-defined labels.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
 use super::{
-    Core, Outcome, Preset, ProviderLimitSnapshot, UsageLimitWindow, bound_accounts, read_one,
-    session_still_current,
+    Core, Outcome, Preset, ProviderLimitSnapshot, UsageLimitPool, UsageLimitWindow, bound_accounts,
+    read_one, session_still_current,
 };
 
 fn hosted(presets: &[Preset]) -> Option<&Preset> {
@@ -41,7 +42,20 @@ pub(crate) fn invalidator(core: &Core) -> impl Fn(&Core, &str, u64, bool) + use<
     }
 }
 
+/// Whom a reading is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reader {
+    Phone,
+    /// Told which models each pool of usage is for, by the names the service
+    /// gives them, and nothing of a plan's credits, which are an amount.
+    Agent,
+}
+
 pub(crate) async fn read(core: &Core, presets: &[Preset]) -> Value {
+    read_for(core, presets, Reader::Phone).await
+}
+
+pub(super) async fn read_for(core: &Core, presets: &[Preset], reader: Reader) -> Value {
     let mut providers = Vec::new();
     let hosted_read = async {
         let preset = hosted(presets)?;
@@ -66,7 +80,7 @@ pub(crate) async fn read(core: &Core, presets: &[Preset]) -> Value {
         && session_still_current(core, &preset.sign_in, sign_in)
     {
         let windows = match outcome {
-            Outcome::Limits(snapshot) => Some(rows(&snapshot)),
+            Outcome::Limits(snapshot) => Some(rows(&snapshot, reader)),
             Outcome::Empty => Some(Vec::new()),
             Outcome::Transient { .. } | Outcome::Stale => None,
         };
@@ -75,18 +89,21 @@ pub(crate) async fn read(core: &Core, presets: &[Preset]) -> Value {
     #[cfg(river_pilot_chatgpt_sign_in)]
     if chatgpt.status().ready && epoch == chatgpt.usage_epoch() {
         let snapshot = chatgpt.usage_since(revision);
-        providers.push(json!({
+        let mut provider = json!({
             "provider":"ChatGPT",
-            "windows":snapshot.as_ref().map(rows),
-            "credits":snapshot.and_then(|s| s.credits),
-        }));
+            "windows":snapshot.as_ref().map(|s| rows(s, reader)),
+        });
+        if reader == Reader::Phone {
+            provider["credits"] = json!(snapshot.and_then(|s| s.credits));
+        }
+        providers.push(provider);
     }
     json!({"providers":providers})
 }
 
-fn rows(snapshot: &ProviderLimitSnapshot) -> Vec<Value> {
+fn rows(snapshot: &ProviderLimitSnapshot, reader: Reader) -> Vec<Value> {
     let mut rows = Vec::new();
-    let mut append = |windows: &[UsageLimitWindow], pool: Option<usize>| {
+    let mut append = |windows: &[UsageLimitWindow], pool: Option<(usize, &UsageLimitPool)>| {
         for (index, window) in windows.iter().enumerate() {
             let label = match window.window_seconds {
                 Some(s) if s % 86400 == 0 => format!("{}d", s / 86400),
@@ -101,8 +118,15 @@ fn rows(snapshot: &ProviderLimitSnapshot) -> Vec<Value> {
                 },
             };
             let mut row = json!({"label":label, "remainingPercent":window.remaining_percent});
-            if let Some(number) = pool {
-                row["pool"] = json!(format!("Pool {number}"));
+            match pool {
+                Some((number, _)) if reader == Reader::Phone => {
+                    row["pool"] = json!(format!("Pool {number}"));
+                }
+                Some((_, pool)) => {
+                    row["pool"] = json!(pool.label);
+                    row["models"] = json!(pool.models);
+                }
+                None => {}
             }
             if let Some(reset) = &window.resets_at {
                 row["resetsAt"] = json!(reset);
@@ -115,8 +139,11 @@ fn rows(snapshot: &ProviderLimitSnapshot) -> Vec<Value> {
         append(&snapshot.windows, None);
     }
     for (index, pool) in snapshot.pools.iter().enumerate() {
-        let grouped = snapshot.pools.len() > 1 || snapshot.primary_pool_key.is_none();
-        append(&pool.windows, grouped.then_some(index + 1));
+        let grouped = snapshot.pools.len() > 1
+            || snapshot.primary_pool_key.is_none()
+            // Which models a lone pool is for is said nowhere else.
+            || reader == Reader::Agent;
+        append(&pool.windows, grouped.then_some((index + 1, pool)));
     }
     rows
 }

@@ -829,6 +829,7 @@ impl Store {
                 [row["seq"].as_i64().context("Peer event sequence missing")?],
             )?;
         }
+        Self::answer_waiting(&tx, owner, &events)?;
         tx.execute(
             "INSERT INTO events(at,thread_id,body) VALUES(?1,?2,?3)",
             params![at, owner, event.to_string()],
@@ -1021,6 +1022,7 @@ impl Store {
         thread.retire_on_idle = false;
         thread.sleep = None;
         thread.nudge = None;
+        thread.waiting_for = None;
         thread.allowed.clear();
         let actor = match parent {
             Some(parent) => JournalActor::Thread(parent.to_owned()),

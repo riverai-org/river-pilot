@@ -65,9 +65,10 @@ Download one of the Windows x86_64 artifacts from the
 
 Each Windows bundle includes the local daemon (`river-pilot-daemon.exe`) and
 CLI. Local IPC uses per-user Windows Named Pipes restricted to your Windows user
-SID, secrets are encrypted with Windows DPAPI + owner-only NTFS ACLs, and agent
-commands run inside Win32 Job Objects via PowerShell (`pwsh.exe` if installed,
-else Windows `powershell.exe`).
+SID. API keys you save are encrypted with Windows DPAPI; sign-in sessions and
+this computer's connection key are files only your Windows user can open, and are
+not encrypted. Agent commands run inside Win32 Job Objects via PowerShell
+(`pwsh.exe` if installed, else Windows `powershell.exe`).
 
 > **Note on Windows SmartScreen:** Every Windows artifact is published with
 > `SHA256SUMS`, a minisign signature (`*.sig`), and a GitHub SLSA provenance
@@ -218,6 +219,19 @@ start threads there. River Pilot checks the host and offers to install or update
 its daemon. `river-pilot daemon install <host>` does the same from a terminal. See [Hosts](hosts.md) and
 [The daemon and the CLI](daemon-and-cli.md).
 
+A new server has no model to use yet. Once its daemon runs, ask what is left
+to set up:
+
+```sh
+~/.local/share/river-pilot/daemon/current/river-pilot-daemon onboard doctor
+```
+
+It prints the exact command to run next, with the daemon's path, so you can
+copy it as it is. To use a hosted account, that is a `sign-in code` command:
+it prints a page to open on any device, such as your phone, and reads the code
+that page shows
+([Signing in with a code](providers.md#signing-in-with-a-code)).
+
 ## Verifying downloads
 
 Every desktop/daemon release publishes `SHA256SUMS` (signed with the updater
@@ -265,8 +279,9 @@ also work for development and automation. A build you make yourself sends no usa
 
 On a host without a window, `river-pilot-daemon onboard` sets and checks the same
 state from a shell (`~/.local/share/river-pilot/daemon/current/river-pilot-daemon` on a
-host where `install.sh` installed it). Pass keys on stdin so they stay out of
-your shell history:
+host where `install.sh` installed it). `onboard doctor` prints the command that
+signs in to a hosted account. To add a key of your own instead, pass it on
+stdin so it stays out of your shell history:
 
 ```sh
 printf '%s' "$OPENAI_API_KEY" | river-pilot-daemon onboard provider openai --key-stdin

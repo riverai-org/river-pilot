@@ -419,6 +419,24 @@ import Testing
         #expect(Set(TurnTotals.footers(entries: entriesRunning, work: byID, running: true).keys) == ["a1"])
     }
 
+    @Test func anErrorLinksOnlyTheHttpsPagesItNames() {
+        let text = """
+            Your Example account is blocked. Submit an appeal: https://svc.example/appeal
+            See src/main.rs:12 and http://127.0.0.1:8080/x, or thread:abc (https://svc.example/help).
+            """
+        let linked = TextReference.linkingPages(in: text)
+        #expect(String(linked.characters) == text)
+        let links = linked.runs.compactMap { run in run.link.map { ($0.absoluteString, String(linked[run.range].characters)) } }
+        #expect(links.map(\.0) == ["https://svc.example/appeal", "https://svc.example/help"])
+        #expect(links.map(\.1) == links.map(\.0))
+        #expect(TextReference.linkingPages(in: "").characters.isEmpty)
+        // Cut short, as a saved conversation keeps a long error, the last may be another page's.
+        for end in ["", "…", ")…"] {
+            let cut = TextReference.linkingPages(in: "At https://svc.example/one or https://svc.example/app\(end)", cut: true)
+            #expect(cut.runs.compactMap(\.link).map(\.absoluteString) == ["https://svc.example/one"])
+        }
+    }
+
     @Test func taskItemsAreTakenApart() {
         let blocks = MarkdownParser.blocks("- [x] done\n- [ ] todo\n- plain")
         guard case .list(_, _, let items) = blocks.first, case .paragraph(_, let first) = items[0].first,

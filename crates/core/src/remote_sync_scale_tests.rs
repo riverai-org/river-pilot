@@ -151,6 +151,8 @@ struct LiveSession {
         )>,
     >,
     items_hook: Mutex<Option<ItemsHook>>,
+    instance: Mutex<String>,
+    slept: Mutex<Option<Duration>>,
 }
 
 impl LiveSession {
@@ -196,6 +198,8 @@ impl LiveSession {
             args_hook: Mutex::new(None),
             boot_tail_gate: Mutex::new(None),
             items_hook: Mutex::new(None),
+            instance: Mutex::new(String::new()),
+            slept: Mutex::new(None),
         })
     }
 }
@@ -330,6 +334,18 @@ impl Session for LiveSession {
 
     fn data_lane(&self) -> bool {
         true
+    }
+
+    fn instance(&self) -> String {
+        self.instance.lock().clone()
+    }
+
+    fn woke(&self) -> Option<Duration> {
+        self.slept.lock().take().map(|_| Duration::ZERO)
+    }
+
+    fn slept(&self) -> Option<Duration> {
+        *self.slept.lock()
     }
 }
 
@@ -1880,6 +1896,8 @@ async fn mixed_version_peer_without_agent_reads_marks_unsynced_stale_and_preserv
         args_hook: Mutex::new(None),
         boot_tail_gate: Mutex::new(None),
         items_hook: Mutex::new(None),
+        instance: Mutex::new(String::new()),
+        slept: Mutex::new(None),
     });
     let peer = Arc::new(Peer::new(
         remote_host.clone(),
@@ -9650,5 +9668,735 @@ async fn a_page_of_a_withheld_thread_is_refused() -> Result<()> {
             .await;
         assert!(page.is_err(), "shared={shared}: {page:?}");
     }
+    Ok(())
+}
+
+/// Bulk sync and large data-lane reads get a 180 s peer deadline on slow links
+/// instead of the 30 s control default, while control calls and non-bulk pulls
+/// keep 30 s.
+#[test]
+fn peer_timeout_raises_bulk_sync_and_data_deadlines_while_keeping_control_at_30s() {
+    assert!(
+        crate::peers::DIAL_CAPABILITIES.contains(&crate::link::SYNC_DIGESTS),
+        "SYNC_DIGESTS capability must be advertised"
+    );
+    let bulk_180 = [
+        Request::Snapshot,
+        Request::SnapshotSince {
+            generation: "g".into(),
+            after: 0,
+            refresh: Vec::new(),
+            need_digests: None,
+            repos_digest: None,
+        },
+        Request::Pull {
+            call: "sync".into(),
+            args: json!({"replica": true}),
+            bulk: true,
+        },
+        Request::TranscriptPage {
+            thread_id: "t".into(),
+            before: None,
+            allow_stale: false,
+            lean: false,
+        },
+        Request::ListWorkspaceFiles {
+            cwd: "/work".into(),
+            host: None,
+            known: None,
+        },
+    ];
+    for req in bulk_180 {
+        assert_eq!(
+            req.peer_timeout(),
+            Some(Duration::from_secs(180)),
+            "expected 180s peer_timeout for {req:?}"
+        );
+    }
+    let interactive_30 = [
+        Request::Ping {
+            sent_at: "now".into(),
+        },
+        Request::Pull {
+            call: "turns".into(),
+            args: json!({}),
+            bulk: false,
+        },
+    ];
+    for req in interactive_30 {
+        assert_eq!(
+            req.peer_timeout(),
+            Some(Duration::from_secs(30)),
+            "expected 30s peer_timeout for {req:?}"
+        );
+    }
+}
+
+/// End-to-end brief `Data` reconnect + content-hash needs/repo dedupe +
+/// macOS-sleep / remote-restart / legacy-owner fallback + live-event race.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_brief_data_reconnect_stays_incremental_and_reconciles_needs_by_digest()
+-> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let workspace = ws("/work", None, None);
+    let mut tids = Vec::new();
+    {
+        let mut store = remote.state.store.lock();
+        for n in 0..80 {
+            let id = format!("b{n:07}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("Brief {n}"), workspace.clone())?;
+            tids.push(id);
+        }
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', 'https://github.com/acme/app'))",
+            [],
+        )?;
+        for n in 0..3 {
+            store.create_warp(&format!("Warp {n}"))?;
+        }
+        for n in 0..10 {
+            let need_id = format!("decision:{}:pr:{n}", tids[0]);
+            let pr_url = format!("https://github.com/acme/app/pull/{}", 200 + n);
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": format!("Review PR #{n}"),
+                "url": pr_url,
+                "prUrl": pr_url,
+                "threadId": tids[0],
+                "threadTitle": "Brief 0",
+                "since": format!("2026-12-20T00:00:{n:02}Z"),
+                "context": "x".repeat(400),
+                "pr": {
+                    "id": pr_url,
+                    "url": pr_url,
+                    "number": 200 + n,
+                    "title": format!("PR {n}"),
+                    "state": "OPEN",
+                    "checks": "pending",
+                    "checkDetails": [
+                        {"name": "ci", "state": "pending", "link": "", "required": true}
+                    ]
+                }
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tids[0], body.to_string()],
+            )?;
+        }
+    }
+
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    *session.instance.lock() = "inst-1".into();
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    // 1. Initial sync boots cleanly and populates needs + repo_urls.
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert!(peer.synced());
+    assert_eq!(peer.needs_human.lock().as_array().map(Vec::len), Some(10));
+    assert_eq!(
+        peer.repo_urls.lock().as_object().map(serde_json::Map::len),
+        Some(80)
+    );
+
+    // Record every `sync::replica` call's args + reply on subsequent reconnects.
+    let seen_args: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let seen_args = seen_args.clone();
+        *session.args_hook.lock() = Some(Box::new(move |args: &mut Value| {
+            seen_args.lock().push(args.clone());
+        }));
+        let seen_replies = seen_replies.clone();
+        *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+            seen_replies.lock().push(reply.clone());
+        }));
+    }
+
+    // 2. Brief Data reconnect with zero changes: stays incremental (`full: false, checkNeeds: true`)
+    // and transfers zero need, repo, or warp entries.
+    peer.mark_disconnected();
+    assert!(!peer.synced());
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert!(peer.synced());
+    {
+        let args = seen_args.lock();
+        assert_eq!(args.len(), 1);
+        assert_eq!(
+            args[0]["full"], false,
+            "brief reconnect must not force full:true"
+        );
+        assert_eq!(args[0]["checkNeeds"], true);
+        assert!(args[0]["needDigests"].is_object());
+        assert!(args[0]["reposDigest"].is_string());
+    }
+    {
+        let replies = seen_replies.lock();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["needsDelta"], true);
+        assert_eq!(replies[0]["reposUnchanged"], true);
+        assert_eq!(replies[0]["warps"], false);
+        assert!(
+            replies[0]["entries"].as_array().is_some_and(Vec::is_empty),
+            "unchanged brief reconnect must emit zero entries: {}",
+            replies[0]
+        );
+    }
+
+    // 3. Brief Data reconnect after 1 need changed + 1 need removed + 1 queued message added
+    // while Data was down: surgical delta + incremental queue touch, zero unchanged needs/repos.
+    seen_args.lock().clear();
+    seen_replies.lock().clear();
+    let changed_id = format!("decision:{}:pr:1", tids[0]);
+    let removed_id = format!("decision:{}:pr:4", tids[0]);
+    {
+        let mut store = remote.state.store.lock();
+        store.conn.execute(
+            "UPDATE human_decisions SET body = json_set(body, '$.pr.checks', 'passed', '$.pr.checkDetails', json('[]')) WHERE id=?1",
+            [&changed_id],
+        )?;
+        store
+            .conn
+            .execute("DELETE FROM human_decisions WHERE id=?1", [&removed_id])?;
+        store.enqueue(
+            &tids[1],
+            "queued during blip".into(),
+            Vec::new(),
+            Vec::new(),
+        )?;
+    }
+    peer.mark_disconnected();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    {
+        let args = seen_args.lock();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0]["full"], false);
+        assert_eq!(args[0]["checkNeeds"], true);
+    }
+    {
+        let replies = seen_replies.lock();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["needsDelta"], true);
+        assert_eq!(replies[0]["needsRemoved"], json!([removed_id]));
+        assert_eq!(replies[0]["reposUnchanged"], true);
+        let need_rows: Vec<&str> = replies[0]["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["tbl"] == "need")
+            .filter_map(|e| e["row"]["id"].as_str())
+            .collect();
+        assert_eq!(need_rows, vec![changed_id.as_str()]);
+    }
+    {
+        let held_needs = peer.needs_human.lock();
+        let arr = held_needs.as_array().expect("needs array");
+        assert_eq!(arr.len(), 9);
+        assert!(!arr.iter().any(|n| n["id"] == removed_id));
+        let updated = arr
+            .iter()
+            .find(|n| n["id"] == changed_id)
+            .expect("updated need");
+        assert_eq!(updated["pr"]["checks"], "passed");
+        assert_eq!(hub.state.store.lock().queued(Some(&tids[1]))?.len(), 1);
+    }
+
+    // 4. Wall-clock advance past BRIEF_RECONNECT_WINDOW (e.g. macOS sleep):
+    // escalates back to `full: true`, while still sending digests to skip unchanged needs/repos.
+    seen_args.lock().clear();
+    seen_replies.lock().clear();
+    peer.mark_disconnected();
+    peer.sleep(crate::peers::BRIEF_RECONNECT_WINDOW + Duration::from_secs(10));
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    {
+        let args = seen_args.lock();
+        assert_eq!(args.len(), 1);
+        assert_eq!(
+            args[0]["full"], true,
+            "sleep past brief window must run full:true"
+        );
+        assert!(args[0]["needDigests"].is_object());
+        assert!(args[0]["reposDigest"].is_string());
+    }
+    {
+        let replies = seen_replies.lock();
+        assert_eq!(replies[0]["needsDelta"], true);
+        assert_eq!(replies[0]["reposUnchanged"], true);
+    }
+
+    // 5. Remote daemon restart (`instance` changes): escalates back to `full: true`.
+    seen_args.lock().clear();
+    peer.mark_disconnected();
+    *session.instance.lock() = "inst-2".into();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert_eq!(
+        seen_args.lock()[0]["full"],
+        true,
+        "remote daemon restart must run full:true"
+    );
+
+    // 6. Live `river-pilot-needs-human` arriving while a `needsDelta` sync RPC is
+    // in flight must not be overwritten by the stale delta.
+    let live_override_id = format!("decision:{}:pr:live", tids[0]);
+    {
+        let hub_clone = hub.clone();
+        let host_clone = host.clone();
+        let tid0 = tids[0].clone();
+        let live_id = live_override_id.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        *session.reply_hook.lock() = Some(Box::new(move |_reply: &mut Value| {
+            if !fired.swap(true, Ordering::Relaxed) {
+                let live_payload = json!([{
+                    "id": live_id,
+                    "kind": "decision",
+                    "title": "Fresher live card",
+                    "url": format!("thread:{tid0}"),
+                    "threadId": tid0,
+                    "threadTitle": "Brief 0",
+                    "since": "2026-12-20T02:00:00Z",
+                    "ownerHost": host_clone,
+                }]);
+                crate::peers::receive(
+                    &hub_clone,
+                    &host_clone,
+                    "river-pilot-needs-human",
+                    &live_payload,
+                )
+                .expect("deliver live needs");
+            }
+        }));
+    }
+    {
+        let store = remote.state.store.lock();
+        store.conn.execute(
+            "UPDATE human_decisions SET body = json_set(body, '$.title', 'Stale delta title') WHERE id=?1",
+            [&changed_id],
+        )?;
+    }
+    peer.mark_disconnected();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    {
+        let held_needs = peer.needs_human.lock();
+        let ids: Vec<&str> = held_needs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![live_override_id.as_str()],
+            "fresher live needs event must win over in-flight needsDelta"
+        );
+    }
+
+    // 7. Backwards compatibility: an older owner without `SYNC_DIGESTS` gets
+    // `full: true` with no `checkNeeds`/`needDigests`/`reposDigest`.
+    let legacy_hub_root = tempfile::tempdir()?;
+    let legacy_hub = core_with(legacy_hub_root.path(), Arc::new(Capture::default()))?;
+    let mut legacy_caps = crate::peers::dial_capabilities();
+    legacy_caps.retain(|c| c != crate::link::SYNC_DIGESTS);
+    let legacy_session = Arc::new(LiveSession {
+        capabilities: legacy_caps,
+        ..Arc::try_unwrap(LiveSession::tailing(
+            remote.clone(),
+            legacy_hub.state.host.clone(),
+        ))
+        .ok()
+        .expect("unique Arc")
+    });
+    *legacy_session.instance.lock() = "inst-old".into();
+    let legacy_peer = Arc::new(Peer::new(
+        host.clone(),
+        "old-vm".into(),
+        legacy_session.clone(),
+    ));
+    legacy_hub.state.peers.register(legacy_peer.clone())?;
+    crate::peers::tail_sync(&legacy_hub, &legacy_peer, 0).await?;
+    let legacy_args: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let legacy_args = legacy_args.clone();
+        *legacy_session.args_hook.lock() = Some(Box::new(move |args: &mut Value| {
+            legacy_args.lock().push(args.clone());
+        }));
+    }
+    legacy_peer.mark_disconnected();
+    crate::peers::tail_sync(&legacy_hub, &legacy_peer, 0).await?;
+    {
+        let args = legacy_args.lock();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0]["full"], true);
+        assert!(args[0].get("checkNeeds").is_none());
+        assert!(args[0].get("needDigests").is_none());
+        assert!(args[0].get("reposDigest").is_none());
+    }
+    assert_eq!(
+        legacy_peer.needs_human.lock().as_array().map(Vec::len),
+        Some(9)
+    );
+    Ok(())
+}
+
+/// Reverse-direction (`SnapshotSince`, non-`PEER_TAIL`) content-hash dedupe.
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_since_need_digests_and_repos_digest_skip_unchanged_and_apply_deltas() -> Result<()>
+{
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let tid = Uuid::new_v4().to_string();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&tid, "SnapshotSince Thread", ws("/work", None, None))?;
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', 'https://github.com/acme/app'))",
+            [],
+        )?;
+        for n in 0..5 {
+            let need_id = format!("decision:{tid}:s:{n}");
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": format!("Decision {n}"),
+                "url": format!("thread:{tid}"),
+                "threadId": tid,
+                "threadTitle": "SnapshotSince Thread",
+                "since": format!("2026-12-20T00:00:{n:02}Z"),
+                "context": "details",
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tid, body.to_string()],
+            )?;
+        }
+    }
+
+    let session = LiveSession::new(remote.clone(), hub.state.host.clone());
+    let peer = Arc::new(Peer::new(
+        host.clone(),
+        "remote-mac".into(),
+        session.clone(),
+    ));
+    hub.state.peers.register(peer.clone())?;
+
+    // 1. Initial `peers::sync` takes full `Snapshot`.
+    crate::peers::sync(&hub, &peer, 0).await?;
+    assert_eq!(peer.needs_human.lock().as_array().map(Vec::len), Some(5));
+    assert_eq!(
+        peer.repo_urls.lock().as_object().map(serde_json::Map::len),
+        Some(1)
+    );
+
+    // 2. Second `peers::sync` sends `SnapshotSince` with digests -> unchanged bytes skipped.
+    let bytes_before = session.reply_bytes.load(Ordering::Relaxed);
+    crate::peers::sync(&hub, &peer, 0).await?;
+    let bytes_unchanged = session.reply_bytes.load(Ordering::Relaxed) - bytes_before;
+    assert_eq!(session.since_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(peer.needs_human.lock().as_array().map(Vec::len), Some(5));
+    assert_eq!(
+        peer.repo_urls.lock()[&tid].as_str(),
+        Some("https://github.com/acme/app")
+    );
+
+    // 3. Mutate 1 need + delete 1 need -> `SnapshotSince` delivers surgical delta.
+    let changed_id = format!("decision:{tid}:s:1");
+    let removed_id = format!("decision:{tid}:s:3");
+    {
+        let store = remote.state.store.lock();
+        store.conn.execute(
+            "UPDATE human_decisions SET body = json_set(body, '$.title', 'Updated Decision 1') WHERE id=?1",
+            [&changed_id],
+        )?;
+        store
+            .conn
+            .execute("DELETE FROM human_decisions WHERE id=?1", [&removed_id])?;
+    }
+    crate::peers::sync(&hub, &peer, 0).await?;
+    assert_eq!(session.since_calls.load(Ordering::Relaxed), 2);
+    {
+        let held = peer.needs_human.lock();
+        let arr = held.as_array().expect("needs array");
+        assert_eq!(arr.len(), 4);
+        assert!(!arr.iter().any(|n| n["id"] == removed_id));
+        let updated = arr
+            .iter()
+            .find(|n| n["id"] == changed_id)
+            .expect("updated need");
+        assert_eq!(updated["title"], "Updated Decision 1");
+    }
+    assert!(
+        bytes_unchanged < 1024,
+        "unchanged SnapshotSince reply should be tiny without needs/repos, got {bytes_unchanged} B"
+    );
+    Ok(())
+}
+
+/// Mixed Control/Data capability regression: if Control advertised
+/// `SYNC_DIGESTS` (new build) while the Data connection still talks to an older
+/// daemon that ignores `checkNeeds`, `needDigests`, and `reposDigest`, a brief
+/// reconnect must detect the missing needs/repos acknowledgment before
+/// advancing the cursor and immediately retry the same cursor with `full: true`
+/// and no digests.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_brief_reconnect_falls_back_to_full_when_data_peer_ignores_check_needs()
+-> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let tid = Uuid::new_v4().to_string();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&tid, "Mixed Build Thread", ws("/work", None, None))?;
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', 'https://github.com/acme/old-url'))",
+            [],
+        )?;
+        let need_id = format!("decision:{tid}:initial");
+        let body = json!({
+            "id": need_id,
+            "kind": "decision",
+            "title": "Initial Need",
+            "url": format!("thread:{tid}"),
+            "threadId": tid,
+            "threadTitle": "Mixed Build Thread",
+            "since": "2026-12-23T00:00:00Z",
+        });
+        store.conn.execute(
+            "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+            rusqlite::params![need_id, tid, body.to_string()],
+        )?;
+    }
+
+    // Control advertises `SYNC_DIGESTS` (new build).
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    *session.instance.lock() = "inst-mixed".into();
+    let peer = Arc::new(Peer::new(host.clone(), "mixed-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert_eq!(peer.needs_human.lock().as_array().map(Vec::len), Some(1));
+
+    // Mutate both a need and the repo URL while Data is down.
+    let new_need_id = format!("decision:{tid}:missed-blip");
+    {
+        let store = remote.state.store.lock();
+        let body = json!({
+            "id": new_need_id,
+            "kind": "decision",
+            "title": "Added During Blip",
+            "url": format!("thread:{tid}"),
+            "threadId": tid,
+            "threadTitle": "Mixed Build Thread",
+            "since": "2026-12-23T00:01:00Z",
+        });
+        store.conn.execute(
+            "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+            rusqlite::params![new_need_id, tid, body.to_string()],
+        )?;
+        store.conn.execute(
+            "UPDATE repo_urls SET body = json_object('url', 'https://github.com/acme/new-url')",
+            [],
+        )?;
+    }
+
+    // Simulate an older Data connection that silently drops unknown fields
+    // (`checkNeeds`, `needDigests`, `reposDigest`), while recording the raw
+    // args the hub sent on each call.
+    let sent_args: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let sent_args = sent_args.clone();
+        *session.args_hook.lock() = Some(Box::new(move |args: &mut Value| {
+            sent_args.lock().push(args.clone());
+            if let Some(obj) = args.as_object_mut() {
+                obj.remove("checkNeeds");
+                obj.remove("needDigests");
+                obj.remove("reposDigest");
+            }
+        }));
+    }
+
+    peer.mark_disconnected();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+
+    // Call 1: brief reconnect (`full: false, checkNeeds: true`); Data ignored it.
+    // Call 2: automatic fallback retry (`full: true`, no `checkNeeds`/digests) on same cursor.
+    {
+        let calls = sent_args.lock();
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected brief call + full fallback retry: {calls:?}"
+        );
+        assert_eq!(calls[0]["full"], false);
+        assert_eq!(calls[0]["checkNeeds"], true);
+        assert_eq!(calls[1]["full"], true);
+        assert_eq!(
+            calls[1]["after"], calls[0]["after"],
+            "fallback must reuse same cursor"
+        );
+        assert!(calls[1].get("checkNeeds").is_none());
+        assert!(calls[1].get("needDigests").is_none());
+        assert!(calls[1].get("reposDigest").is_none());
+    }
+    assert_eq!(peer.needs_human.lock().as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        peer.repo_urls.lock()[&tid].as_str(),
+        Some("https://github.com/acme/new-url")
+    );
+    Ok(())
+}
+
+/// Regression for Pit Crew P2 #1: `dissolved_warps` is not in the change log.
+/// When the remote learns a dissolved-warp tombstone for a warp absent from its
+/// own `warps` table (creating zero `warps` log entries) while `Data` is down,
+/// a brief reconnect (`full: false, checkNeeds: true`) must still deliver that
+/// tombstone and dissolve the stale warp on the hub.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_brief_reconnect_reconciles_unlogged_dissolved_warp_tombstones() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let tid = Uuid::new_v4().to_string();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&tid, "Dissolved Warp Test", ws("/work", None, None))?;
+    }
+    let stale_warp_id = hub.state.store.lock().create_warp("Stale Hub Warp")?.id;
+
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    *session.instance.lock() = "inst-dissolve".into();
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert!(hub.state.store.lock().warp(&stale_warp_id).is_ok());
+
+    // Remote learns the tombstone for `stale_warp_id` WITHOUT having that warp
+    // in its own `warps` table -> zero `warps` change-log entries are written.
+    let log_head_before = crate::log::head(&remote.state.reader.lock().conn)?.0;
+    remote
+        .state
+        .store
+        .lock()
+        .forget_dissolved_warps(std::slice::from_ref(&stale_warp_id))?;
+    let log_head_after = crate::log::head(&remote.state.reader.lock().conn)?.0;
+    assert_eq!(
+        log_head_before, log_head_after,
+        "learning a tombstone for an absent warp produces no log entry"
+    );
+
+    let seen_args: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let seen_args = seen_args.clone();
+        *session.args_hook.lock() = Some(Box::new(move |args: &mut Value| {
+            seen_args.lock().push(args.clone());
+        }));
+        let seen_replies = seen_replies.clone();
+        *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+            seen_replies.lock().push(reply.clone());
+        }));
+    }
+
+    peer.mark_disconnected();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+
+    assert_eq!(seen_args.lock()[0]["full"], false);
+    assert_eq!(seen_args.lock()[0]["checkNeeds"], true);
+    assert_eq!(seen_replies.lock()[0]["dissolved"], true);
+    assert!(
+        hub.state.store.lock().warp(&stale_warp_id).is_err(),
+        "brief reconnect must deliver unlogged dissolved-warp tombstone and remove stale warp"
+    );
+    assert!(
+        hub.state
+            .store
+            .lock()
+            .dissolved_warps()?
+            .contains(&stale_warp_id)
+    );
+    Ok(())
+}
+
+/// Regression for Pit Crew P2 #2: when a healthy Mac sleeps while `peer.synced`
+/// is true, `Link::tick` only detects the sleep and disconnects AFTER waking,
+/// so `disconnected_at` misses the entire sleep duration. `is_brief_reconnect`
+/// must include `session.slept()` so sleeping beyond `BRIEF_RECONNECT_WINDOW`
+/// forces `full: true`, and once that catch-up completes and consumes `woke()`,
+/// a subsequent brief Wi-Fi blip stays incremental.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_sleep_while_synced_forces_full_reconnect_then_resumes_brief_mode() -> Result<()>
+{
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let tid = Uuid::new_v4().to_string();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&tid, "Sleep While Synced", ws("/work", None, None))?;
+    }
+
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    *session.instance.lock() = "inst-sleep".into();
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert!(peer.synced());
+
+    let seen_args: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let seen_args = seen_args.clone();
+        *session.args_hook.lock() = Some(Box::new(move |args: &mut Value| {
+            seen_args.lock().push(args.clone());
+        }));
+    }
+
+    // Machine sleeps 5 minutes WHILE synced; on wake `Link::tick` records
+    // `slept = 300s` and closes the link (`mark_disconnected()` runs at wake,
+    // so `disconnected_at` is ~0s ago).
+    *session.slept.lock() = Some(Duration::from_secs(300));
+    peer.mark_disconnected();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert_eq!(
+        seen_args.lock()[0]["full"],
+        true,
+        "sleep > BRIEF_RECONNECT_WINDOW while synced must force full: true on wake"
+    );
+    assert!(
+        session.slept().is_none(),
+        "completed catch-up must consume woke()/slept()"
+    );
+
+    // Case 2: EOF on wake before `Link::tick` ran (`session.slept()` is `None`),
+    // while the machine slept 5 minutes BEFORE `mark_disconnected()` ran.
+    // `Peer::synced_at` wall-minus-monotonic drift still forces `full: true`.
+    seen_args.lock().clear();
+    assert!(session.slept().is_none());
+    peer.sleep(Duration::from_secs(300));
+    peer.mark_disconnected();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert_eq!(
+        seen_args.lock()[0]["full"],
+        true,
+        "EOF-before-tick wake after sleep > BRIEF_RECONNECT_WINDOW must force full: true"
+    );
+
+    // Subsequent brief Wi-Fi drop with no sleep stays incremental.
+    seen_args.lock().clear();
+    peer.mark_disconnected();
+    crate::peers::tail_sync(&hub, &peer, 0).await?;
+    assert_eq!(seen_args.lock()[0]["full"], false);
+    assert_eq!(seen_args.lock()[0]["checkNeeds"], true);
     Ok(())
 }

@@ -1689,7 +1689,8 @@ pub fn protocol<R: Runtime>(
     request: HttpRequest<Vec<u8>>,
     responder: UriSchemeResponder,
 ) {
-    if ctx.webview_label() != "main" {
+    // A brief being printed loads its page as the reader does; its session serves nothing else.
+    if ctx.webview_label() != "main" && !crate::brief_pdf::is_page(ctx.webview_label()) {
         responder.respond(not_found());
         return;
     }

@@ -35,7 +35,17 @@ preserveToolChoiceOnCompactionOwners = ["river"]
 # messages into the leading system block ahead of tool declarations, so send
 # in-conversation developer updates as `user` messages to keep prefixes cached.
 inlineDeveloperAsUserOwners = ["river"]
+# Claude searches with River Pilot's own `web_search` tool while a session
+# has it: the service takes Anthropic's search out of most accounts' requests.
+searchToolOwners = ["anthropic"]
 gateway = true
+# River's service marks a 503 it turned a request away with before sending it
+# on, or that the model service answered itself, with this header: such a
+# request may be sent again, so River Pilot waits it out as an outage. A 503
+# without it, such as one from the load balancer in front, keeps four tries.
+repeatableHeader = "x-river-repeatable"
+# Where someone whose account River blocked can appeal.
+appealUrl = "https://services.river.ai/river-pilot/appeal"
 # Where to get River Pilot's phone apps, linked from the window's phone button:
 # the downloads on River Pilot's page, for the iPhone, Android and computers.
 iosAppUrl = "https://www.river.ai/pilot#download"

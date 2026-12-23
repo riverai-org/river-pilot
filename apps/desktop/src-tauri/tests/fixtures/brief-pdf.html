@@ -1,0 +1,753 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Quarterly report</title><style>
+* { filter: none !important; backdrop-filter: none !important; mix-blend-mode: normal !important; }
+a[href], :has(a[href]) { opacity: 1 !important; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+h1, h2, h3, h4, h5, h6 { break-inside: avoid; break-after: avoid; }
+h1::after, h2::after, h3::after, h4::after, h5::after, h6::after {
+  content: ""; display: block; height: 80px; margin-bottom: -80px;
+}
+p, li { orphans: 3; widows: 3; }
+img, svg, figure { break-inside: avoid; max-width: 100%; }
+img { max-height: 740px; object-fit: contain; }
+pre, pre code { white-space: pre-wrap !important; overflow-wrap: anywhere; }
+pre, :has(> table), :has(> pre) { overflow: visible !important; max-height: none !important; }
+td, th { overflow-wrap: anywhere; }
+tr { break-inside: avoid; }
+.pdf-note { color: #6b6b6b; font-style: italic; }
+
+:root { color-scheme: light; }
+body {
+  margin: 0; background: #fff; color: #1c1c1c;
+  font: 13.5px/1.55 "Helvetica Neue", "Segoe UI", "Noto Sans", "Liberation Sans", Arial, sans-serif;
+  overflow-wrap: break-word;
+}
+header { margin-bottom: 24px; padding-bottom: 12px; border-bottom: 1px solid #d9d9d6; }
+header h1 { margin: 0; font-size: 27px; }
+header p { margin: 6px 0 0; color: #6b6b6b; font-size: 12px; }
+h1, h2, h3, h4, h5, h6 { margin: 1.5em 0 0.5em; line-height: 1.25; }
+h1 { font-size: 23px; } h2 { font-size: 19px; } h3 { font-size: 16px; }
+h4, h5, h6 { font-size: 13.5px; }
+p, ul, ol, blockquote, pre, table { margin: 0 0 0.85em; }
+ul, ol { padding-inline-start: 1.7em; }
+li > ul, li > ol, li > p:last-child { margin-bottom: 0; }
+li + li { margin-top: 0.25em; }
+a[href] { color: #14609c; }
+hr { margin: 1.6em 0; border: 0; border-top: 1px solid #d9d9d6; }
+blockquote { margin-inline: 0; padding-inline-start: 14px; border-inline-start: 3px solid #d0d0cc; color: #4a4a4a; }
+code { font: 0.88em/1.5 ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; unicode-bidi: isolate; }
+:not(pre) > code { padding: 0.1em 0.3em; border-radius: 3px; background: #f1f1ee; }
+pre { padding: 10px 12px; border-radius: 5px; background: #f6f6f3; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 6px 10px 6px 0; border-bottom: 1px solid #d9d9d6; vertical-align: top; text-align: start; }
+th { border-bottom-color: #8a8a86; }
+td > div, th > div, .keep { break-inside: avoid; }
+table[data-columns="many"] { font-size: 11px; }
+table[data-columns="most"] { font-size: 8.5px; }
+table[data-columns] :is(th, td) { padding-inline-end: 5px; }
+.figure, .diagram { display: block; box-sizing: border-box; margin: 0 auto 14px; }
+.figure { border: 1px solid #e0e0dc; border-radius: 5px; }
+.task { list-style: none; }
+.task-mark { display: inline-block; width: 11px; height: 11px; margin-inline: -1.45em 0.5em; border: 1px solid #8a8a86; border-radius: 3px; font: 700 10px/11px sans-serif; text-align: center; vertical-align: -1px; }
+.math-display { display: block; margin: 0.9em 0; text-align: center; }
+.tok-keyword, .tok-tagName { color: #8f2f8a; } .tok-string { color: #1d6b3c; }
+.tok-number, .tok-propertyName { color: #8a4b08; } .tok-function, .tok-link { color: #14609c; }
+.tok-comment { color: #6b6b6b; } .tok-invalid { color: #b3261e; }
+.tok-strong { font-weight: 700; } .tok-emphasis { font-style: italic; } .tok-strikethrough { text-decoration: line-through; }
+</style></head><body><header><h1 dir="auto">Quarterly report</h1><p>December 17, 2026</p></header><p dir="auto">See <a href="#section-12">the far section</a>, <a href="https://example.com/report?a=b">the source</a> and <a>the code</a>.</p>
+<p dir="auto">Кириллица, Ελληνικά, 中文文本, 日本語, 한국어, 😀 🚀.</p>
+<p dir="auto">هذه فقرة باللغة العربية مع أرقام 123.</p>
+<h2 dir="auto" id="section-1">Section 1</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-2">Section 2</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-3">Section 3</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-4">Section 4</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-5">Section 5</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-6">Section 6</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-7">Section 7</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-8">Section 8</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-9">Section 9</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-10">Section 10</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-11">Section 11</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-12">Section 12</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-13">Section 13</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="section-14">Section 14</h2>
+<p dir="auto">The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer. The quick brown fox jumps over the lazy dog while the committee reads the report and writes a careful answer.</p>
+<h2 dir="auto" id="wide-table">Wide table</h2>
+<table dir="auto" data-columns="most">
+<thead>
+<tr>
+<th><div>Column 1</div></th>
+<th><div>Column 2</div></th>
+<th><div>Column 3</div></th>
+<th><div>Column 4</div></th>
+<th><div>Column 5</div></th>
+<th><div>Column 6</div></th>
+<th><div>Column 7</div></th>
+<th><div>Column 8</div></th>
+<th><div>Column 9</div></th>
+<th><div>Column 10</div></th>
+<th><div>Column 11</div></th>
+<th><div>Column 12</div></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><div>r0c1</div></td>
+<td><div>r0c2</div></td>
+<td><div>r0c3</div></td>
+<td><div>r0c4</div></td>
+<td><div>r0c5</div></td>
+<td><div>r0c6</div></td>
+<td><div>r0c7</div></td>
+<td><div>r0c8</div></td>
+<td><div>r0c9</div></td>
+<td><div>r0c10</div></td>
+<td><div>r0c11</div></td>
+<td><div>r0c12</div></td>
+</tr>
+<tr>
+<td><div>r1c1</div></td>
+<td><div>r1c2</div></td>
+<td><div>r1c3</div></td>
+<td><div>r1c4</div></td>
+<td><div>r1c5</div></td>
+<td><div>r1c6</div></td>
+<td><div>r1c7</div></td>
+<td><div>r1c8</div></td>
+<td><div>r1c9</div></td>
+<td><div>r1c10</div></td>
+<td><div>r1c11</div></td>
+<td><div>r1c12</div></td>
+</tr>
+<tr>
+<td><div>r2c1</div></td>
+<td><div>r2c2</div></td>
+<td><div>r2c3</div></td>
+<td><div>r2c4</div></td>
+<td><div>r2c5</div></td>
+<td><div>r2c6</div></td>
+<td><div>r2c7</div></td>
+<td><div>r2c8</div></td>
+<td><div>r2c9</div></td>
+<td><div>r2c10</div></td>
+<td><div>r2c11</div></td>
+<td><div>r2c12</div></td>
+</tr>
+<tr>
+<td><div>r3c1</div></td>
+<td><div>r3c2</div></td>
+<td><div>r3c3</div></td>
+<td><div>r3c4</div></td>
+<td><div>r3c5</div></td>
+<td><div>r3c6</div></td>
+<td><div>r3c7</div></td>
+<td><div>r3c8</div></td>
+<td><div>r3c9</div></td>
+<td><div>r3c10</div></td>
+<td><div>r3c11</div></td>
+<td><div>r3c12</div></td>
+</tr>
+<tr>
+<td><div>r4c1</div></td>
+<td><div>r4c2</div></td>
+<td><div>r4c3</div></td>
+<td><div>r4c4</div></td>
+<td><div>r4c5</div></td>
+<td><div>r4c6</div></td>
+<td><div>r4c7</div></td>
+<td><div>r4c8</div></td>
+<td><div>r4c9</div></td>
+<td><div>r4c10</div></td>
+<td><div>r4c11</div></td>
+<td><div>r4c12</div></td>
+</tr>
+<tr>
+<td><div>r5c1</div></td>
+<td><div>r5c2</div></td>
+<td><div>r5c3</div></td>
+<td><div>r5c4</div></td>
+<td><div>r5c5</div></td>
+<td><div>r5c6</div></td>
+<td><div>r5c7</div></td>
+<td><div>r5c8</div></td>
+<td><div>r5c9</div></td>
+<td><div>r5c10</div></td>
+<td><div>r5c11</div></td>
+<td><div>r5c12</div></td>
+</tr>
+<tr>
+<td><div>r6c1</div></td>
+<td><div>r6c2</div></td>
+<td><div>r6c3</div></td>
+<td><div>r6c4</div></td>
+<td><div>r6c5</div></td>
+<td><div>r6c6</div></td>
+<td><div>r6c7</div></td>
+<td><div>r6c8</div></td>
+<td><div>r6c9</div></td>
+<td><div>r6c10</div></td>
+<td><div>r6c11</div></td>
+<td><div>r6c12</div></td>
+</tr>
+<tr>
+<td><div>r7c1</div></td>
+<td><div>r7c2</div></td>
+<td><div>r7c3</div></td>
+<td><div>r7c4</div></td>
+<td><div>r7c5</div></td>
+<td><div>r7c6</div></td>
+<td><div>r7c7</div></td>
+<td><div>r7c8</div></td>
+<td><div>r7c9</div></td>
+<td><div>r7c10</div></td>
+<td><div>r7c11</div></td>
+<td><div>r7c12</div></td>
+</tr>
+<tr>
+<td><div>r8c1</div></td>
+<td><div>r8c2</div></td>
+<td><div>r8c3</div></td>
+<td><div>r8c4</div></td>
+<td><div>r8c5</div></td>
+<td><div>r8c6</div></td>
+<td><div>r8c7</div></td>
+<td><div>r8c8</div></td>
+<td><div>r8c9</div></td>
+<td><div>r8c10</div></td>
+<td><div>r8c11</div></td>
+<td><div>r8c12</div></td>
+</tr>
+<tr>
+<td><div>r9c1</div></td>
+<td><div>r9c2</div></td>
+<td><div>r9c3</div></td>
+<td><div>r9c4</div></td>
+<td><div>r9c5</div></td>
+<td><div>r9c6</div></td>
+<td><div>r9c7</div></td>
+<td><div>r9c8</div></td>
+<td><div>r9c9</div></td>
+<td><div>r9c10</div></td>
+<td><div>r9c11</div></td>
+<td><div>r9c12</div></td>
+</tr>
+<tr>
+<td><div>r10c1</div></td>
+<td><div>r10c2</div></td>
+<td><div>r10c3</div></td>
+<td><div>r10c4</div></td>
+<td><div>r10c5</div></td>
+<td><div>r10c6</div></td>
+<td><div>r10c7</div></td>
+<td><div>r10c8</div></td>
+<td><div>r10c9</div></td>
+<td><div>r10c10</div></td>
+<td><div>r10c11</div></td>
+<td><div>r10c12</div></td>
+</tr>
+<tr>
+<td><div>r11c1</div></td>
+<td><div>r11c2</div></td>
+<td><div>r11c3</div></td>
+<td><div>r11c4</div></td>
+<td><div>r11c5</div></td>
+<td><div>r11c6</div></td>
+<td><div>r11c7</div></td>
+<td><div>r11c8</div></td>
+<td><div>r11c9</div></td>
+<td><div>r11c10</div></td>
+<td><div>r11c11</div></td>
+<td><div>r11c12</div></td>
+</tr>
+<tr>
+<td><div>r12c1</div></td>
+<td><div>r12c2</div></td>
+<td><div>r12c3</div></td>
+<td><div>r12c4</div></td>
+<td><div>r12c5</div></td>
+<td><div>r12c6</div></td>
+<td><div>r12c7</div></td>
+<td><div>r12c8</div></td>
+<td><div>r12c9</div></td>
+<td><div>r12c10</div></td>
+<td><div>r12c11</div></td>
+<td><div>r12c12</div></td>
+</tr>
+<tr>
+<td><div>r13c1</div></td>
+<td><div>r13c2</div></td>
+<td><div>r13c3</div></td>
+<td><div>r13c4</div></td>
+<td><div>r13c5</div></td>
+<td><div>r13c6</div></td>
+<td><div>r13c7</div></td>
+<td><div>r13c8</div></td>
+<td><div>r13c9</div></td>
+<td><div>r13c10</div></td>
+<td><div>r13c11</div></td>
+<td><div>r13c12</div></td>
+</tr>
+<tr>
+<td><div>r14c1</div></td>
+<td><div>r14c2</div></td>
+<td><div>r14c3</div></td>
+<td><div>r14c4</div></td>
+<td><div>r14c5</div></td>
+<td><div>r14c6</div></td>
+<td><div>r14c7</div></td>
+<td><div>r14c8</div></td>
+<td><div>r14c9</div></td>
+<td><div>r14c10</div></td>
+<td><div>r14c11</div></td>
+<td><div>r14c12</div></td>
+</tr>
+<tr>
+<td><div>r15c1</div></td>
+<td><div>r15c2</div></td>
+<td><div>r15c3</div></td>
+<td><div>r15c4</div></td>
+<td><div>r15c5</div></td>
+<td><div>r15c6</div></td>
+<td><div>r15c7</div></td>
+<td><div>r15c8</div></td>
+<td><div>r15c9</div></td>
+<td><div>r15c10</div></td>
+<td><div>r15c11</div></td>
+<td><div>r15c12</div></td>
+</tr>
+<tr>
+<td><div>r16c1</div></td>
+<td><div>r16c2</div></td>
+<td><div>r16c3</div></td>
+<td><div>r16c4</div></td>
+<td><div>r16c5</div></td>
+<td><div>r16c6</div></td>
+<td><div>r16c7</div></td>
+<td><div>r16c8</div></td>
+<td><div>r16c9</div></td>
+<td><div>r16c10</div></td>
+<td><div>r16c11</div></td>
+<td><div>r16c12</div></td>
+</tr>
+<tr>
+<td><div>r17c1</div></td>
+<td><div>r17c2</div></td>
+<td><div>r17c3</div></td>
+<td><div>r17c4</div></td>
+<td><div>r17c5</div></td>
+<td><div>r17c6</div></td>
+<td><div>r17c7</div></td>
+<td><div>r17c8</div></td>
+<td><div>r17c9</div></td>
+<td><div>r17c10</div></td>
+<td><div>r17c11</div></td>
+<td><div>r17c12</div></td>
+</tr>
+<tr>
+<td><div>r18c1</div></td>
+<td><div>r18c2</div></td>
+<td><div>r18c3</div></td>
+<td><div>r18c4</div></td>
+<td><div>r18c5</div></td>
+<td><div>r18c6</div></td>
+<td><div>r18c7</div></td>
+<td><div>r18c8</div></td>
+<td><div>r18c9</div></td>
+<td><div>r18c10</div></td>
+<td><div>r18c11</div></td>
+<td><div>r18c12</div></td>
+</tr>
+<tr>
+<td><div>r19c1</div></td>
+<td><div>r19c2</div></td>
+<td><div>r19c3</div></td>
+<td><div>r19c4</div></td>
+<td><div>r19c5</div></td>
+<td><div>r19c6</div></td>
+<td><div>r19c7</div></td>
+<td><div>r19c8</div></td>
+<td><div>r19c9</div></td>
+<td><div>r19c10</div></td>
+<td><div>r19c11</div></td>
+<td><div>r19c12</div></td>
+</tr>
+<tr>
+<td><div>r20c1</div></td>
+<td><div>r20c2</div></td>
+<td><div>r20c3</div></td>
+<td><div>r20c4</div></td>
+<td><div>r20c5</div></td>
+<td><div>r20c6</div></td>
+<td><div>r20c7</div></td>
+<td><div>r20c8</div></td>
+<td><div>r20c9</div></td>
+<td><div>r20c10</div></td>
+<td><div>r20c11</div></td>
+<td><div>r20c12</div></td>
+</tr>
+<tr>
+<td><div>r21c1</div></td>
+<td><div>r21c2</div></td>
+<td><div>r21c3</div></td>
+<td><div>r21c4</div></td>
+<td><div>r21c5</div></td>
+<td><div>r21c6</div></td>
+<td><div>r21c7</div></td>
+<td><div>r21c8</div></td>
+<td><div>r21c9</div></td>
+<td><div>r21c10</div></td>
+<td><div>r21c11</div></td>
+<td><div>r21c12</div></td>
+</tr>
+<tr>
+<td><div>r22c1</div></td>
+<td><div>r22c2</div></td>
+<td><div>r22c3</div></td>
+<td><div>r22c4</div></td>
+<td><div>r22c5</div></td>
+<td><div>r22c6</div></td>
+<td><div>r22c7</div></td>
+<td><div>r22c8</div></td>
+<td><div>r22c9</div></td>
+<td><div>r22c10</div></td>
+<td><div>r22c11</div></td>
+<td><div>r22c12</div></td>
+</tr>
+<tr>
+<td><div>r23c1</div></td>
+<td><div>r23c2</div></td>
+<td><div>r23c3</div></td>
+<td><div>r23c4</div></td>
+<td><div>r23c5</div></td>
+<td><div>r23c6</div></td>
+<td><div>r23c7</div></td>
+<td><div>r23c8</div></td>
+<td><div>r23c9</div></td>
+<td><div>r23c10</div></td>
+<td><div>r23c11</div></td>
+<td><div>r23c12</div></td>
+</tr>
+<tr>
+<td><div>r24c1</div></td>
+<td><div>r24c2</div></td>
+<td><div>r24c3</div></td>
+<td><div>r24c4</div></td>
+<td><div>r24c5</div></td>
+<td><div>r24c6</div></td>
+<td><div>r24c7</div></td>
+<td><div>r24c8</div></td>
+<td><div>r24c9</div></td>
+<td><div>r24c10</div></td>
+<td><div>r24c11</div></td>
+<td><div>r24c12</div></td>
+</tr>
+<tr>
+<td><div>r25c1</div></td>
+<td><div>r25c2</div></td>
+<td><div>r25c3</div></td>
+<td><div>r25c4</div></td>
+<td><div>r25c5</div></td>
+<td><div>r25c6</div></td>
+<td><div>r25c7</div></td>
+<td><div>r25c8</div></td>
+<td><div>r25c9</div></td>
+<td><div>r25c10</div></td>
+<td><div>r25c11</div></td>
+<td><div>r25c12</div></td>
+</tr>
+<tr>
+<td><div>r26c1</div></td>
+<td><div>r26c2</div></td>
+<td><div>r26c3</div></td>
+<td><div>r26c4</div></td>
+<td><div>r26c5</div></td>
+<td><div>r26c6</div></td>
+<td><div>r26c7</div></td>
+<td><div>r26c8</div></td>
+<td><div>r26c9</div></td>
+<td><div>r26c10</div></td>
+<td><div>r26c11</div></td>
+<td><div>r26c12</div></td>
+</tr>
+<tr>
+<td><div>r27c1</div></td>
+<td><div>r27c2</div></td>
+<td><div>r27c3</div></td>
+<td><div>r27c4</div></td>
+<td><div>r27c5</div></td>
+<td><div>r27c6</div></td>
+<td><div>r27c7</div></td>
+<td><div>r27c8</div></td>
+<td><div>r27c9</div></td>
+<td><div>r27c10</div></td>
+<td><div>r27c11</div></td>
+<td><div>r27c12</div></td>
+</tr>
+<tr>
+<td><div>r28c1</div></td>
+<td><div>r28c2</div></td>
+<td><div>r28c3</div></td>
+<td><div>r28c4</div></td>
+<td><div>r28c5</div></td>
+<td><div>r28c6</div></td>
+<td><div>r28c7</div></td>
+<td><div>r28c8</div></td>
+<td><div>r28c9</div></td>
+<td><div>r28c10</div></td>
+<td><div>r28c11</div></td>
+<td><div>r28c12</div></td>
+</tr>
+<tr>
+<td><div>r29c1</div></td>
+<td><div>r29c2</div></td>
+<td><div>r29c3</div></td>
+<td><div>r29c4</div></td>
+<td><div>r29c5</div></td>
+<td><div>r29c6</div></td>
+<td><div>r29c7</div></td>
+<td><div>r29c8</div></td>
+<td><div>r29c9</div></td>
+<td><div>r29c10</div></td>
+<td><div>r29c11</div></td>
+<td><div>r29c12</div></td>
+</tr>
+<tr>
+<td><div>r30c1</div></td>
+<td><div>r30c2</div></td>
+<td><div>r30c3</div></td>
+<td><div>r30c4</div></td>
+<td><div>r30c5</div></td>
+<td><div>r30c6</div></td>
+<td><div>r30c7</div></td>
+<td><div>r30c8</div></td>
+<td><div>r30c9</div></td>
+<td><div>r30c10</div></td>
+<td><div>r30c11</div></td>
+<td><div>r30c12</div></td>
+</tr>
+<tr>
+<td><div>r31c1</div></td>
+<td><div>r31c2</div></td>
+<td><div>r31c3</div></td>
+<td><div>r31c4</div></td>
+<td><div>r31c5</div></td>
+<td><div>r31c6</div></td>
+<td><div>r31c7</div></td>
+<td><div>r31c8</div></td>
+<td><div>r31c9</div></td>
+<td><div>r31c10</div></td>
+<td><div>r31c11</div></td>
+<td><div>r31c12</div></td>
+</tr>
+<tr>
+<td><div>r32c1</div></td>
+<td><div>r32c2</div></td>
+<td><div>r32c3</div></td>
+<td><div>r32c4</div></td>
+<td><div>r32c5</div></td>
+<td><div>r32c6</div></td>
+<td><div>r32c7</div></td>
+<td><div>r32c8</div></td>
+<td><div>r32c9</div></td>
+<td><div>r32c10</div></td>
+<td><div>r32c11</div></td>
+<td><div>r32c12</div></td>
+</tr>
+<tr>
+<td><div>r33c1</div></td>
+<td><div>r33c2</div></td>
+<td><div>r33c3</div></td>
+<td><div>r33c4</div></td>
+<td><div>r33c5</div></td>
+<td><div>r33c6</div></td>
+<td><div>r33c7</div></td>
+<td><div>r33c8</div></td>
+<td><div>r33c9</div></td>
+<td><div>r33c10</div></td>
+<td><div>r33c11</div></td>
+<td><div>r33c12</div></td>
+</tr>
+<tr>
+<td><div>r34c1</div></td>
+<td><div>r34c2</div></td>
+<td><div>r34c3</div></td>
+<td><div>r34c4</div></td>
+<td><div>r34c5</div></td>
+<td><div>r34c6</div></td>
+<td><div>r34c7</div></td>
+<td><div>r34c8</div></td>
+<td><div>r34c9</div></td>
+<td><div>r34c10</div></td>
+<td><div>r34c11</div></td>
+<td><div>r34c12</div></td>
+</tr>
+<tr>
+<td><div>r35c1</div></td>
+<td><div>r35c2</div></td>
+<td><div>r35c3</div></td>
+<td><div>r35c4</div></td>
+<td><div>r35c5</div></td>
+<td><div>r35c6</div></td>
+<td><div>r35c7</div></td>
+<td><div>r35c8</div></td>
+<td><div>r35c9</div></td>
+<td><div>r35c10</div></td>
+<td><div>r35c11</div></td>
+<td><div>r35c12</div></td>
+</tr>
+<tr>
+<td><div>r36c1</div></td>
+<td><div>r36c2</div></td>
+<td><div>r36c3</div></td>
+<td><div>r36c4</div></td>
+<td><div>r36c5</div></td>
+<td><div>r36c6</div></td>
+<td><div>r36c7</div></td>
+<td><div>r36c8</div></td>
+<td><div>r36c9</div></td>
+<td><div>r36c10</div></td>
+<td><div>r36c11</div></td>
+<td><div>r36c12</div></td>
+</tr>
+<tr>
+<td><div>r37c1</div></td>
+<td><div>r37c2</div></td>
+<td><div>r37c3</div></td>
+<td><div>r37c4</div></td>
+<td><div>r37c5</div></td>
+<td><div>r37c6</div></td>
+<td><div>r37c7</div></td>
+<td><div>r37c8</div></td>
+<td><div>r37c9</div></td>
+<td><div>r37c10</div></td>
+<td><div>r37c11</div></td>
+<td><div>r37c12</div></td>
+</tr>
+<tr>
+<td><div>r38c1</div></td>
+<td><div>r38c2</div></td>
+<td><div>r38c3</div></td>
+<td><div>r38c4</div></td>
+<td><div>r38c5</div></td>
+<td><div>r38c6</div></td>
+<td><div>r38c7</div></td>
+<td><div>r38c8</div></td>
+<td><div>r38c9</div></td>
+<td><div>r38c10</div></td>
+<td><div>r38c11</div></td>
+<td><div>r38c12</div></td>
+</tr>
+<tr>
+<td><div>r39c1</div></td>
+<td><div>r39c2</div></td>
+<td><div>r39c3</div></td>
+<td><div>r39c4</div></td>
+<td><div>r39c5</div></td>
+<td><div>r39c6</div></td>
+<td><div>r39c7</div></td>
+<td><div>r39c8</div></td>
+<td><div>r39c9</div></td>
+<td><div>r39c10</div></td>
+<td><div>r39c11</div></td>
+<td><div>r39c12</div></td>
+</tr>
+</tbody>
+</table>
+<h2 dir="auto" id="long-code">Long code</h2>
+<pre dir="ltr"><code class="language-ts"><span class="tok-keyword">const</span> line0 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end0);
+<span class="tok-keyword">const</span> line1 = <span class="tok-function">compute</span>(argument, argument, end1);
+<span class="tok-keyword">const</span> line2 = <span class="tok-function">compute</span>(argument, argument, end2);
+<span class="tok-keyword">const</span> line3 = <span class="tok-function">compute</span>(argument, argument, end3);
+<span class="tok-keyword">const</span> line4 = <span class="tok-function">compute</span>(argument, argument, end4);
+<span class="tok-keyword">const</span> line5 = <span class="tok-function">compute</span>(argument, argument, end5);
+<span class="tok-keyword">const</span> line6 = <span class="tok-function">compute</span>(argument, argument, end6);
+<span class="tok-keyword">const</span> line7 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end7);
+<span class="tok-keyword">const</span> line8 = <span class="tok-function">compute</span>(argument, argument, end8);
+<span class="tok-keyword">const</span> line9 = <span class="tok-function">compute</span>(argument, argument, end9);
+<span class="tok-keyword">const</span> line10 = <span class="tok-function">compute</span>(argument, argument, end10);
+<span class="tok-keyword">const</span> line11 = <span class="tok-function">compute</span>(argument, argument, end11);
+<span class="tok-keyword">const</span> line12 = <span class="tok-function">compute</span>(argument, argument, end12);
+<span class="tok-keyword">const</span> line13 = <span class="tok-function">compute</span>(argument, argument, end13);
+<span class="tok-keyword">const</span> line14 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end14);
+<span class="tok-keyword">const</span> line15 = <span class="tok-function">compute</span>(argument, argument, end15);
+<span class="tok-keyword">const</span> line16 = <span class="tok-function">compute</span>(argument, argument, end16);
+<span class="tok-keyword">const</span> line17 = <span class="tok-function">compute</span>(argument, argument, end17);
+<span class="tok-keyword">const</span> line18 = <span class="tok-function">compute</span>(argument, argument, end18);
+<span class="tok-keyword">const</span> line19 = <span class="tok-function">compute</span>(argument, argument, end19);
+<span class="tok-keyword">const</span> line20 = <span class="tok-function">compute</span>(argument, argument, end20);
+<span class="tok-keyword">const</span> line21 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end21);
+<span class="tok-keyword">const</span> line22 = <span class="tok-function">compute</span>(argument, argument, end22);
+<span class="tok-keyword">const</span> line23 = <span class="tok-function">compute</span>(argument, argument, end23);
+<span class="tok-keyword">const</span> line24 = <span class="tok-function">compute</span>(argument, argument, end24);
+<span class="tok-keyword">const</span> line25 = <span class="tok-function">compute</span>(argument, argument, end25);
+<span class="tok-keyword">const</span> line26 = <span class="tok-function">compute</span>(argument, argument, end26);
+<span class="tok-keyword">const</span> line27 = <span class="tok-function">compute</span>(argument, argument, end27);
+<span class="tok-keyword">const</span> line28 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end28);
+<span class="tok-keyword">const</span> line29 = <span class="tok-function">compute</span>(argument, argument, end29);
+<span class="tok-keyword">const</span> line30 = <span class="tok-function">compute</span>(argument, argument, end30);
+<span class="tok-keyword">const</span> line31 = <span class="tok-function">compute</span>(argument, argument, end31);
+<span class="tok-keyword">const</span> line32 = <span class="tok-function">compute</span>(argument, argument, end32);
+<span class="tok-keyword">const</span> line33 = <span class="tok-function">compute</span>(argument, argument, end33);
+<span class="tok-keyword">const</span> line34 = <span class="tok-function">compute</span>(argument, argument, end34);
+<span class="tok-keyword">const</span> line35 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end35);
+<span class="tok-keyword">const</span> line36 = <span class="tok-function">compute</span>(argument, argument, end36);
+<span class="tok-keyword">const</span> line37 = <span class="tok-function">compute</span>(argument, argument, end37);
+<span class="tok-keyword">const</span> line38 = <span class="tok-function">compute</span>(argument, argument, end38);
+<span class="tok-keyword">const</span> line39 = <span class="tok-function">compute</span>(argument, argument, end39);
+<span class="tok-keyword">const</span> line40 = <span class="tok-function">compute</span>(argument, argument, end40);
+<span class="tok-keyword">const</span> line41 = <span class="tok-function">compute</span>(argument, argument, end41);
+<span class="tok-keyword">const</span> line42 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end42);
+<span class="tok-keyword">const</span> line43 = <span class="tok-function">compute</span>(argument, argument, end43);
+<span class="tok-keyword">const</span> line44 = <span class="tok-function">compute</span>(argument, argument, end44);
+<span class="tok-keyword">const</span> line45 = <span class="tok-function">compute</span>(argument, argument, end45);
+<span class="tok-keyword">const</span> line46 = <span class="tok-function">compute</span>(argument, argument, end46);
+<span class="tok-keyword">const</span> line47 = <span class="tok-function">compute</span>(argument, argument, end47);
+<span class="tok-keyword">const</span> line48 = <span class="tok-function">compute</span>(argument, argument, end48);
+<span class="tok-keyword">const</span> line49 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end49);
+<span class="tok-keyword">const</span> line50 = <span class="tok-function">compute</span>(argument, argument, end50);
+<span class="tok-keyword">const</span> line51 = <span class="tok-function">compute</span>(argument, argument, end51);
+<span class="tok-keyword">const</span> line52 = <span class="tok-function">compute</span>(argument, argument, end52);
+<span class="tok-keyword">const</span> line53 = <span class="tok-function">compute</span>(argument, argument, end53);
+<span class="tok-keyword">const</span> line54 = <span class="tok-function">compute</span>(argument, argument, end54);
+<span class="tok-keyword">const</span> line55 = <span class="tok-function">compute</span>(argument, argument, end55);
+<span class="tok-keyword">const</span> line56 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end56);
+<span class="tok-keyword">const</span> line57 = <span class="tok-function">compute</span>(argument, argument, end57);
+<span class="tok-keyword">const</span> line58 = <span class="tok-function">compute</span>(argument, argument, end58);
+<span class="tok-keyword">const</span> line59 = <span class="tok-function">compute</span>(argument, argument, end59);
+<span class="tok-keyword">const</span> line60 = <span class="tok-function">compute</span>(argument, argument, end60);
+<span class="tok-keyword">const</span> line61 = <span class="tok-function">compute</span>(argument, argument, end61);
+<span class="tok-keyword">const</span> line62 = <span class="tok-function">compute</span>(argument, argument, end62);
+<span class="tok-keyword">const</span> line63 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end63);
+<span class="tok-keyword">const</span> line64 = <span class="tok-function">compute</span>(argument, argument, end64);
+<span class="tok-keyword">const</span> line65 = <span class="tok-function">compute</span>(argument, argument, end65);
+<span class="tok-keyword">const</span> line66 = <span class="tok-function">compute</span>(argument, argument, end66);
+<span class="tok-keyword">const</span> line67 = <span class="tok-function">compute</span>(argument, argument, end67);
+<span class="tok-keyword">const</span> line68 = <span class="tok-function">compute</span>(argument, argument, end68);
+<span class="tok-keyword">const</span> line69 = <span class="tok-function">compute</span>(argument, argument, end69);
+<span class="tok-keyword">const</span> line70 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end70);
+<span class="tok-keyword">const</span> line71 = <span class="tok-function">compute</span>(argument, argument, end71);
+<span class="tok-keyword">const</span> line72 = <span class="tok-function">compute</span>(argument, argument, end72);
+<span class="tok-keyword">const</span> line73 = <span class="tok-function">compute</span>(argument, argument, end73);
+<span class="tok-keyword">const</span> line74 = <span class="tok-function">compute</span>(argument, argument, end74);
+<span class="tok-keyword">const</span> line75 = <span class="tok-function">compute</span>(argument, argument, end75);
+<span class="tok-keyword">const</span> line76 = <span class="tok-function">compute</span>(argument, argument, end76);
+<span class="tok-keyword">const</span> line77 = <span class="tok-function">compute</span>(argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, argument, end77);
+<span class="tok-keyword">const</span> line78 = <span class="tok-function">compute</span>(argument, argument, end78);
+<span class="tok-keyword">const</span> line79 = <span class="tok-function">compute</span>(argument, argument, end79);
+</code></pre>
+
+<div class="keep"><h2 dir="auto" id="pictures">Pictures</h2><p dir="auto"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAA+gAAAJxCAIAAABe3w+MAAAMpElEQVR4nO3WMQ0AIADAMPwgCnvIRAInLGlSATs35toAAMDnxvMCAADgyrgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEHAAwCDpS7M5P1AAAAAASUVORK5CYII=" alt="Wide" class="figure"></p></div><p dir="auto"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAlgAAARqCAIAAAAbZpwXAAAQrUlEQVR4nO3VMQ0AMAzAsPIZoyEczMHoEUsGkC/z7gGArFkvAIBFRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpRghAmhECkGaEAKQZIQBpH1V2sifd6s+PAAAAAElFTkSuQmCC" alt="Tall" class="figure"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAA+gAAAJxCAIAAABe3w+MAAAMpElEQVR4nO3WMQ0AIADAMPzgDGXIRAInLGlSATs35l4AAMDnxvMCAADgyrgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEGDcAQAgwLgDAECAcQcAgADjDgAAAcYdAAACjDsAAAQYdwAACDDuAAAQYNwBACDAuAMAQIBxBwCAAOMOAAABxh0AAAKMOwAABBh3AAAIMO4AABBg3AEAIMC4AwBAgHEHAIAA4w4AAAHGHQAAAow7AAAEGHcAAAgw7gAAEHAAQBPW6uy9m30AAAAASUVORK5CYII=" alt="Other" class="figure"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAAB4CAIAAAA48Cq8AAABTUlEQVR4nO3SQQkAIADAQPvY0ETGtIRDkIMLsMfGmhuuG88L+JKxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIuEsUgYi4SxSBiLhLFIGIvEAZeM+dhdg4DuAAAAAElFTkSuQmCC" alt="Small" class="figure"><span class="pdf-note">[Image not included: Lost chart]</span></p>
+<p dir="auto">The end.</p></body></html>

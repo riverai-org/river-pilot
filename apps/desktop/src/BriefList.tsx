@@ -15,8 +15,8 @@ import {
   useBriefState,
   type BriefTarget,
 } from './briefState';
-import { downloadBrief } from './briefDownload';
-import { SaveIcon } from './contentActions';
+import { briefDownloads } from './briefDownload';
+import { BriefDownloadButton } from './BriefDownloadButton';
 import { FileList, type FileColumn } from './FileList';
 import {
   cancelPrefetchSource,
@@ -471,15 +471,13 @@ export function BriefList({
                   />
                 </svg>
               </button>
-              <button
-                type="button"
+              <BriefDownloadButton
                 className="brief-row-icon"
-                aria-label={`Download ${brief.title}`}
-                title="Download"
-                onClick={(event) => void downloadBrief(brief, event.currentTarget, fail)}
-              >
-                <SaveIcon />
-              </button>
+                label={`Download ${brief.title}`}
+                downloads={(anchor) =>
+                  briefDownloads(brief, threads.get(brief.threadId), anchor, fail)
+                }
+              />
               {referenceBrief && (
                 <button
                   type="button"

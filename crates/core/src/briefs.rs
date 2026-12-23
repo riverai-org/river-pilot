@@ -1094,7 +1094,7 @@ fn normalize_markdown(s: &str) -> String {
     out.trim().to_owned()
 }
 
-fn decode_html_entities(s: &str) -> String {
+pub(crate) fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }

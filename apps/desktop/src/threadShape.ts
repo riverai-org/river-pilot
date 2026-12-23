@@ -25,6 +25,8 @@ export interface ShapeInput {
   review: boolean;
   /** What the thread's subthreads are doing while it waits on them. */
   subthreads?: 'working' | 'blocked' | 'ready';
+  /** The idle thread has work left that waits on someone else. */
+  waits?: boolean;
 }
 
 export interface ShapeState {
@@ -59,6 +61,7 @@ function shapeOf({
   openTask,
   review,
   subthreads,
+  waits,
 }: ShapeInput): [ThreadShape, ShapeTone, string] {
   if (hasAlert) return ['diamond', 'warning', 'alert'];
   // An open task waits on the nudge that brings the thread back.
@@ -71,6 +74,7 @@ function shapeOf({
   if (status === 'idle' && review) return ['dashed-ring', 'muted', 'review-wait'];
   if (status === 'delegating' || (status === 'idle' && subthreads))
     return ['dashed-ring', subthreads === 'blocked' ? 'warning' : 'muted', 'thread-wait'];
+  if (status === 'idle' && waits) return ['dashed-ring', 'muted', 'wait'];
   if (status === 'idle') return unread ? ['dot', 'unread', 'idle'] : ['ring', 'subtle', 'idle'];
   if (status === 'waiting') return ['diamond', 'warning', 'question'];
   if (status === 'killed') return ['square', 'subtle', 'stopped'];

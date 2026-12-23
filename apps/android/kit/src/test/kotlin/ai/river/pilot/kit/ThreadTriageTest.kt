@@ -128,15 +128,21 @@ class ThreadTriageTest {
         val child = thread("child", status = ThreadStatus.Running, parent = parent.id).copy(runningTools = listOf("call-17"))
         val named = thread("named", status = ThreadStatus.Running).copy(runningTools = listOf("write_file"))
         val unknown = thread("unknown", status = ThreadStatus.Running).copy(runningTools = listOf("custom_tool"))
+        val retry = RetryState(attempt = 3, maxAttempts = 4, retryAt = "2026-12-23T06:00:10Z", reason = "HTTP 500")
+        val retrying = thread("retrying", status = ThreadStatus.Running).copy(retry = retry)
+        val outage = thread("outage", status = ThreadStatus.Running)
+            .copy(retry = retry.copy(maxAttempts = 0, unreachableSince = "2026-12-23T05:48:00Z"))
         val tool = Item("call-17", threadId = child.id, kind = ItemKind.Tool, text = "", state = ItemState.Running,
             tool = ToolCall("read_file", JsonNull))
-        val snapshot = fixture.copy(threads = listOf(parent, child, named, unknown), sidebarThreads = null, items = listOf(tool), alerts = emptyMap())
+        val snapshot = fixture.copy(threads = listOf(parent, child, named, unknown, retrying, outage), sidebarThreads = null, items = listOf(tool), alerts = emptyMap())
         val labels = ThreadTriage.sections(listOf(host("mac", snapshot)), "mac", Placement.Active)
             .flatMap { it.rows }.associate { it.thread.id to it.activity }
         assertEquals("Waiting on 1 subthread", labels["lead"])
         assertEquals("Reading files", labels["child"])
         assertEquals("Editing a file", labels["named"])
         assertEquals("Using a tool", labels["unknown"])
+        assertEquals("Retrying the model", labels["retrying"])
+        assertEquals("Model service unavailable, retrying", labels["outage"])
     }
 
     @Test

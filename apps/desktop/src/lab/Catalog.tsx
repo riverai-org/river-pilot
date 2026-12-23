@@ -37,7 +37,7 @@ export const groups: Record<string, SceneName[]> = {
     'approval',
     'approval-thread',
   ],
-  Workspace: ['plan', 'brief', 'document-reader', 'changes', 'quick-open', 'palette'],
+  Workspace: ['plan', 'brief', 'share', 'document-reader', 'changes', 'quick-open', 'palette'],
   Activity: [
     'history',
     'empty-history',
@@ -70,6 +70,7 @@ export const groups: Record<string, SceneName[]> = {
     'usage-limits',
     'linked-hosts',
     'signed-in-by-host',
+    'account-blocked',
   ],
   Phones: [
     'phones',

@@ -182,7 +182,8 @@ impl Provider {
     /// provider adds what it keeps out of saved dialects
     /// (`Preset::chat_cache_key`, `Preset::progress_keepalive_owners`,
     /// `Preset::preserve_tool_choice_on_compaction_owners`,
-    /// `Preset::inline_developer_as_user_owners`), and gives a model
+    /// `Preset::inline_developer_as_user_owners`,
+    /// `Preset::search_tool_owners`), and gives a model
     /// it names its own efforts (`Preset::model_efforts`) where the provider
     /// takes any.
     pub fn dialect_for(&self, model: &str, owned_by: Option<&str>) -> Dialect {
@@ -199,6 +200,7 @@ impl Provider {
         if preset.is_some_and(|preset| preset.chat_cache_key) {
             dialect.chat_cache_key = true;
         }
+        dialect.repeatable_header = preset.and_then(|preset| preset.repeatable_header.clone());
         if self.open_router() {
             dialect.open_router = true;
             dialect.progress_keepalives = true;
@@ -212,6 +214,9 @@ impl Provider {
             }
             if self.owner_matches(&preset.inline_developer_as_user_owners, owned_by) {
                 dialect.inline_developer_as_user = true;
+            }
+            if self.owner_matches(&preset.search_tool_owners, owned_by) {
+                dialect.prefers_search_tool = true;
             }
         }
         if let Some(efforts) = preset.and_then(|preset| preset.model_efforts.get(model))
@@ -261,27 +266,33 @@ impl Provider {
     }
 
     /// Whether resolving preset-level owner-scoped flags (`progress_keepalives`,
-    /// `preserve_tool_choice_on_compaction`, `inline_developer_as_user`) or an
-    /// owner dialect inherited from the preset (`owner_dialect`) needs the
-    /// listing's `owned_by` for a model on this provider. Otherwise providers
-    /// restricted solely to listed or non-listed owners (`models.owned_by`) or
-    /// non-Responses/Chat wire APIs settle those flags without a listing lookup.
+    /// `preserve_tool_choice_on_compaction`, `inline_developer_as_user`,
+    /// `prefers_search_tool`) or an owner dialect inherited from the preset
+    /// (`owner_dialect`) needs the listing's `owned_by` for a model on this
+    /// provider. Only the flags its wire API reads count, and providers
+    /// restricted solely to listed or non-listed owners (`models.owned_by`)
+    /// settle them without a listing lookup.
     pub fn needs_preset_owner_lookup(&self) -> bool {
-        if !matches!(self.api, Api::Responses | Api::Chat) {
-            return false;
-        }
         let Some(preset) = preset(&self.preset) else {
             return false;
         };
-        if self.has_owner_dialects() {
+        let messages = self.api == Api::Messages;
+        let responses = self.api == Api::Responses;
+        let chat = self.api == Api::Chat;
+        if (responses || chat) && self.has_owner_dialects() {
             return true;
         }
         let lists = [
-            preset.progress_keepalive_owners.as_slice(),
-            preset.preserve_tool_choice_on_compaction_owners.as_slice(),
-            preset.inline_developer_as_user_owners.as_slice(),
+            (responses || chat, &preset.progress_keepalive_owners),
+            (
+                responses || chat,
+                &preset.preserve_tool_choice_on_compaction_owners,
+            ),
+            (responses || chat, &preset.inline_developer_as_user_owners),
+            (responses || messages, &preset.search_tool_owners),
         ];
-        lists.into_iter().any(|owners| {
+        let read = lists.into_iter().filter(|(reads, _)| *reads);
+        read.map(|(_, owners)| owners).any(|owners| {
             if owners.is_empty() {
                 return false;
             }
@@ -644,6 +655,11 @@ pub struct Preset {
     /// phone button; an https URL, opened only on the user's click.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ios_app_url: String,
+    /// Where someone whose account its service blocked can appeal, for a
+    /// sign-in preset; an https URL. The service names the same page when it
+    /// refuses to renew that account's session (`appeal_page`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub appeal_url: String,
     /// The data sharing its service may offer a signed-in account
     /// (`crate::sharing`), for a sign-in preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -682,6 +698,12 @@ pub struct Preset {
     /// at this preset's own API. Like `chat_cache_key`, never saved.
     #[serde(default, skip_serializing)]
     pub open_router: bool,
+    /// The header its service marks a 503 it may be sent again after with
+    /// (`Dialect::repeatable_header`): its providers wait out only a 503 that
+    /// has it, and give one without it, such as a load balancer's own, the
+    /// answered-retry budget. Like `chat_cache_key`, never saved.
+    #[serde(default, skip_serializing)]
+    pub repeatable_header: Option<String>,
     /// The reasoning efforts a model its providers serve takes, by model
     /// id, lowest first, where they differ from its provider's
     /// (`Dialect::efforts`): a model that thinks at a level the provider's
@@ -715,6 +737,12 @@ pub struct Preset {
     /// providers get it on upgrade and saved configs remain rollback-compatible.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_developer_as_user_owners: Vec<String>,
+    /// Model `owned_by` values that search with River Pilot's own `web_search`
+    /// tool while a session has it, rather than with the provider's hosted
+    /// search (`Dialect::prefers_search_tool`). Kept on the preset rather than
+    /// in saved dialects, as `inline_developer_as_user_owners` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_tool_owners: Vec<String>,
     /// Whether this preset routes requests through a multi-vendor gateway or
     /// relay (used for latency route classification). Kept on the preset
     /// rather than in saved provider configs so older builds never reject an
@@ -1017,7 +1045,13 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
             "presets/{file}.toml: noticeUrl must be https"
         );
     }
-    validate_https_urls(file, &[("iosAppUrl", preset.ios_app_url.as_str(), false)])?;
+    validate_https_urls(
+        file,
+        &[
+            ("iosAppUrl", preset.ios_app_url.as_str(), false),
+            ("appealUrl", preset.appeal_url.as_str(), false),
+        ],
+    )?;
     if let Some(sharing) = &preset.sharing {
         ensure!(
             preset.connect == Connect::SignIn && preset.oauth.is_some(),
@@ -1200,6 +1234,32 @@ pub(crate) fn is_preset_service_url(url: &str) -> bool {
 
 pub fn preset(id: &str) -> Option<&'static Preset> {
     presets().iter().find(|preset| preset.id == id)
+}
+
+/// The account to sign in to from a shell on a host with no provider set up:
+/// that of the first preset offered at first run that signs in through
+/// `[oauth]`, if this build has one.
+pub fn first_sign_in() -> Option<&'static str> {
+    presets()
+        .iter()
+        .find(|preset| preset.first_run && preset.oauth.is_some())
+        .map(|preset| preset.sign_in.as_str())
+}
+
+/// Where an account blocked at `issuer` can appeal, for a preset's own
+/// sign-in there as `client_id`. A server may link any refusal to a page that
+/// explains it, so only a link to this very page says the account is blocked.
+pub(crate) fn appeal_page(issuer: &str, client_id: &str) -> Option<&'static str> {
+    presets()
+        .iter()
+        .find(|preset| {
+            preset
+                .oauth
+                .as_ref()
+                .is_some_and(|oauth| oauth.issuer == issuer && oauth.client_id == client_id)
+        })
+        .map(|preset| preset.appeal_url.as_str())
+        .filter(|url| !url.is_empty())
 }
 
 /// The providers River Pilot starts with before it knows any account: those of

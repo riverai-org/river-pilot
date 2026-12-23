@@ -215,6 +215,69 @@ fn phone_indicators_survive_snapshots_and_events_without_sending_private_bodies(
 }
 
 #[test]
+fn a_phone_is_sent_what_an_idle_thread_waits_for_and_an_older_one_still_draws_a_ring() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = thread(&mut store, root.path(), "Held")?;
+    let long = "x".repeat(200);
+    let mut t = store.thread(&id)?;
+    for (waiting, nudge, status, expected) in [
+        (
+            json!({"prs":[41]}),
+            json!(null),
+            "idle",
+            json!({"openTask":true,"waitingFor":{"prs":[41]}}),
+        ),
+        (
+            json!({"thread":"captain"}),
+            json!(null),
+            "idle",
+            json!({"openTask":true,"waitingFor":{"thread":"captain"}}),
+        ),
+        (
+            json!({"text":long}),
+            json!(null),
+            "idle",
+            json!({"openTask":true,"waitingFor":{"text":long[..160]}}),
+        ),
+        // Another computer's thread whose wait it keeps to itself.
+        (
+            json!({}),
+            json!(null),
+            "idle",
+            json!({"openTask":true,"waitingFor":{}}),
+        ),
+        // An open task is drawn instead, and a working thread waits for nothing.
+        (
+            json!({"prs":[41]}),
+            json!({"task":"PR #41: checks failed"}),
+            "idle",
+            json!({"openTask":true}),
+        ),
+        (
+            json!({"thread":"captain"}),
+            json!(null),
+            "running",
+            json!(null),
+        ),
+    ] {
+        t.waiting_for = serde_json::from_value(waiting)?;
+        t.nudge = serde_json::from_value(nudge)?;
+        t.status = serde_json::from_value(json!(status))?;
+        let event = crate::warps::thread_event(&store, &t)?;
+        let live = for_phone("river-pilot-event", &event);
+        let compact =
+            crate::remote_control::sidebar_thread(&event["thread"], &Default::default()).unwrap();
+        for row in [&live["thread"], &compact] {
+            assert_eq!(row["indicator"], expected);
+            assert_eq!(row["sidebarPending"], true);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_ready_result_always_reports_whether_the_parent_accepted_it() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;

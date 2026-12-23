@@ -267,11 +267,13 @@ pub(crate) fn submit_as(
         let steer = from_user && delivery == Delivery::Steer;
         let (message, mut dismissed_alerts) = match origin {
             RequestOrigin::Resume { request } => {
-                if !crate::team_sharing::authorize_external_team_thread_resume(
+                let hosted_owner = crate::team_sharing::hosted_owner_check(core);
+                if !crate::team_sharing::authorize_external_team_thread_resume_for_owner(
                     &state.root,
                     &team_cfg,
                     &mut store,
                     id,
+                    hosted_owner.as_ref().map(Option::as_deref),
                 )? {
                     bail!("External team request is no longer authorized to resume");
                 }
@@ -2010,7 +2012,7 @@ impl Store {
                 crate::store::ensure_flag_schema_version_conn(&store.conn, 6)?;
             }
             store.conn.execute(
-                "UPDATE threads SET body=json_remove(json_set(body,'$.retireOnIdle',json('false')),'$.sleep') WHERE id=?1",
+                "UPDATE threads SET body=json_remove(json_set(body,'$.retireOnIdle',json('false')),'$.sleep','$.persistent.busyTick') WHERE id=?1",
                 [id],
             )?;
             let mut dismissed_alerts = Vec::new();
@@ -2516,6 +2518,9 @@ impl Store {
             .is_some_and(|sleep| sleep.pending || sleep.tick)
         {
             thread.sleep = None;
+        }
+        if let Some(persistent) = &mut thread.persistent {
+            persistent.busy_tick = None;
         }
         self.save_thread(&thread)
     }

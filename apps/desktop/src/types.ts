@@ -100,6 +100,7 @@ export interface Thread {
   } | null;
   /** The open task the thread went idle with, and the nudge that brings it back. */
   nudge?: { task?: string; due?: string; count?: number; request?: string } | null;
+  waitingFor?: WaitingFor | null;
   /** Sorted first within its placement; pins its warp's run. */
   compacting?: boolean;
   runningTools?: string[];
@@ -564,6 +565,18 @@ export interface StatusStats {
   prsMergedToday: number;
 }
 
+/**
+ * What an idle thread still waits for, which nothing wakes it for: another
+ * thread, what it said in its own words, or its open pull requests to merge.
+ * Absent from an older daemon.
+ */
+export interface WaitingFor {
+  thread?: string;
+  text?: string;
+  /** The numbers of the open pull requests it drives. */
+  prs?: number[];
+}
+
 export interface ActivityPart {
   kind: 'thread' | 'pr' | 'warp' | 'text';
   label: string;
@@ -574,6 +587,9 @@ export interface ActivityPart {
   url?: string;
   target?: 'milestone' | 'question' | 'record' | 'reply';
   status?: Status | null;
+  /** The thread's open task and wait, as its sidebar row shows them. Absent from an older daemon. */
+  openTask?: string;
+  waitingFor?: WaitingFor;
   state?: 'OPEN' | 'MERGED' | 'CLOSED' | null;
   warp?: Warp | null;
 }
@@ -2366,6 +2382,20 @@ export interface ShareProviderInfo {
   supportedAudiences?: ShareAudienceOption[];
   capabilities: ShareProviderCapabilities;
   status: ShareProviderStatus;
+}
+
+/** An image a link describes instead of showing (`share_preview`). */
+export interface ShareImageLeftOut {
+  name: string;
+  alt: string;
+  reason: string;
+}
+
+/** What a new link would hold, read before publishing it (`share_preview`). */
+export interface SharePreview {
+  leftOut: ShareImageLeftOut[];
+  /** What the text says about the user's computers and they have not confirmed. */
+  paths: string[];
 }
 
 /** One shared artifact link tracked by a daemon (`share_list`, `share_create`, etc.). */

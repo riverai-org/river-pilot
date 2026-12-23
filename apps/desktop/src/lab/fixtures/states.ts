@@ -6,7 +6,7 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE).toISOSt
 const later = (minutes: number) => new Date(Date.now() + minutes * MINUTE).toISOString();
 
 /** The index of the thread the scene opens on: plain idle. */
-const OPEN = 11;
+const OPEN = 12;
 
 /** One thread per state the sidebar draws, in the order of the six shapes. */
 const states: [title: string, patch: Partial<Thread>, alerts?: number][] = [
@@ -29,6 +29,7 @@ const states: [title: string, patch: Partial<Thread>, alerts?: number][] = [
     },
   ],
   ['Idle with an open task', { nudge: { task: 'Port the CLI to TypeScript' } }],
+  ['Idle with a pull request to merge', { waitingFor: { prs: [128] } }],
   ['Done since you last looked', { unread: true, lastUsedAt: ago(6) }],
   ['Idle', { lastUsedAt: ago(3 * 60) }],
   ['Idle since yesterday', { lastUsedAt: ago(26 * 60) }],

@@ -659,7 +659,7 @@ internal fun ThreadHeading(
         host.syncing -> stringResource(R.string.connection_syncing)
         else -> null
     }
-    val status = thread.markLabel(mark, alerts, snapshot?.waitingOn?.get(thread.id), connection)
+    val status = thread.markLabel(mark, alerts, snapshot?.waitOf(thread), connection)
     val badges = listOfNotNull(
         thread.badgeLabels(important),
         if (waiting > 0) pluralStringResource(R.plurals.threads_waiting, waiting, waiting) else null,

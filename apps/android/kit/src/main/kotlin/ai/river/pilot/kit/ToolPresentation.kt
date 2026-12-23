@@ -175,6 +175,7 @@ fun ToolCall.title(active: Boolean, preferCommand: Boolean = false): String {
                     "open_document" -> "Open document" to file(arg("document"))
                     "set_placement" -> "Move thread" to arg("placement")
                     "set_hold" -> "Change hold" to arg("hold")
+                    "set_waiting" -> "Set what it waits for" to arg("waiting_for")
                     "set_title" -> "Rename thread" to arg("title")
                     else -> "Adjust UI" to ""
                 }

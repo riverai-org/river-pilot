@@ -7,6 +7,8 @@ import type {
   ArtifactShare,
   ShareAudienceKind,
   ShareAudienceOption,
+  ShareImageLeftOut,
+  SharePreview,
   ShareProviderCapabilities,
   ShareProviderInfo,
   ShareProviderStatus,
@@ -17,6 +19,8 @@ export type {
   ArtifactShare,
   ShareAudienceKind,
   ShareAudienceOption,
+  ShareImageLeftOut,
+  SharePreview,
   ShareProviderCapabilities,
   ShareProviderInfo,
   ShareProviderStatus,
@@ -28,6 +32,9 @@ export const SHARES_CHANGED_EVENT = 'river-pilot-shares-changed';
 
 /** Daemon capability gating personal-peer artifact sharing across linked computers. */
 export const PEER_ARTIFACT_SHARES_CAPABILITY = 'peer_artifact_shares';
+
+/** Daemon capability: `share_preview` answers what a link would leave out. */
+export const SHARE_PREVIEW_CAPABILITY = 'peer_share_preview';
 
 export type ShareHostMode =
   | { kind: 'local' }
@@ -77,6 +84,21 @@ export interface CreateArtifactShareInput {
   liveSync?: boolean;
   audienceKind?: ShareAudienceKind;
   audienceEmails?: string[];
+  /** Paths the user was shown and lets the link name. */
+  confirmedPaths?: string[];
+}
+
+export interface SharePreviewInput {
+  host?: string;
+  threadId?: string;
+  provider: string;
+  targetKind: ShareTargetKind;
+  targetRef: string;
+  cwd?: string;
+  /** The title the link would have, which is checked too. */
+  title?: string;
+  /** The link to update, which is not asked again about what it may already say. */
+  shareId?: string;
 }
 
 /** Whether a thread carries a private flag that disallows external artifact sharing. */
@@ -998,28 +1020,60 @@ export async function refreshAllArtifactShares(host?: string): Promise<ArtifactS
   }
 }
 
+/** The part of a request that names an artifact, for the computer that has it. */
+function shareTargetPayload({
+  host,
+  targetKind,
+  targetRef,
+  cwd,
+}: Pick<SharePreviewInput, 'host' | 'targetKind' | 'targetRef' | 'cwd'>) {
+  const remote = isRemoteShareHost(host);
+  return {
+    ...remoteHostPayload(host),
+    targetKind,
+    targetRef: remote && targetKind === 'file' ? resolveRemoteFileRef(targetRef, cwd) : targetRef,
+    ...(cwd && !remote ? { cwd } : {}),
+  };
+}
+
+/** Reads what a link would leave out and give away, without publishing anything. */
+export const previewArtifactShare = (input: SharePreviewInput): Promise<SharePreview> =>
+  runWorkflow(input.threadId ?? '', 'share_preview', {
+    ...shareTargetPayload(input),
+    provider: input.provider,
+    ...(input.title ? { title: input.title } : {}),
+    ...(input.shareId ? { shareId: input.shareId } : {}),
+  });
+
+/**
+ * Starts watching for a linked computer to withdraw one of `threadIds`. The answer
+ * says whether it did, so a reply that comes late is not kept.
+ */
+function watchWithdrawal(host: string | undefined, ...threadIds: (string | null | undefined)[]) {
+  const remote = isRemoteShareHost(host);
+  const startWithdrawalEpoch = withdrawalEpoch;
+  const startTrackingEpoch = trackingEpoch;
+  return (repliedThreadId?: string | null) =>
+    remote &&
+    (trackingEpoch !== startTrackingEpoch ||
+      [...threadIds, repliedThreadId].some(
+        (id) => Boolean(id) && (withdrawnThreadSeq.get(id!) ?? 0) > startWithdrawalEpoch,
+      ));
+}
+
 /** Creates a new artifact share and caches it immediately on resolution. */
 export async function createArtifactShare(
   input: CreateArtifactShareInput & { host?: string; threadId?: string },
 ): Promise<ArtifactShare> {
   const { host, threadId, ...rest } = input;
-  const remote = isRemoteShareHost(host);
-  const startWithdrawalEpoch = withdrawalEpoch;
-  const startTrackingEpoch = trackingEpoch;
-  const payload: Record<string, unknown> = {
-    ...remoteHostPayload(host),
-    targetKind: rest.targetKind,
-    targetRef:
-      remote && rest.targetKind === 'file'
-        ? resolveRemoteFileRef(rest.targetRef, rest.cwd)
-        : rest.targetRef,
-  };
+  const wasWithdrawn = watchWithdrawal(host, threadId);
+  const payload: Record<string, unknown> = shareTargetPayload(input);
   if (rest.provider) payload.provider = rest.provider;
-  if (rest.cwd && !remote) payload.cwd = rest.cwd;
   if (rest.title) payload.title = rest.title;
   if (rest.liveSync !== undefined) payload.liveSync = rest.liveSync;
   if (rest.audienceKind) payload.audienceKind = rest.audienceKind;
   if (rest.audienceEmails?.length) payload.audienceEmails = rest.audienceEmails;
+  if (rest.confirmedPaths?.length) payload.confirmedPaths = rest.confirmedPaths;
   const response = await runWorkflow<{ share: ArtifactShare }>(
     threadId ?? '',
     'share_create',
@@ -1028,13 +1082,7 @@ export async function createArtifactShare(
   const rawShare = response.share;
   const share =
     host && isRemoteShareHost(host) && !rawShare.host ? { ...rawShare, host } : rawShare;
-  if (
-    remote &&
-    (trackingEpoch !== startTrackingEpoch ||
-      [threadId, share.threadId].some(
-        (id) => Boolean(id) && (withdrawnThreadSeq.get(id!) ?? 0) > startWithdrawalEpoch,
-      ))
-  ) {
+  if (wasWithdrawn(share.threadId)) {
     throw new Error('This thread is no longer available for sharing.');
   }
   const key = targetQueryKey(host, threadId, rest.targetKind, rest.targetRef, rest.cwd);
@@ -1047,13 +1095,10 @@ export async function createArtifactShare(
 export function updateArtifactShare(
   share: ArtifactShare,
   threadId?: string,
+  confirmedPaths?: string[],
 ): Promise<ArtifactShare> {
-  if (isRemoteShareHost(share.host)) {
-    return Promise.reject(
-      new Error(`Ask the agent on ${remoteHostDisplayName(share.host)} to update this link.`),
-    );
-  }
   const id = share.id;
+  const wasWithdrawn = watchWithdrawal(share.host, threadId, share.threadId);
   if (!confirmedSharesById.has(id)) setConfirmedShareEntry(id, share);
   const seq = beginMutation(id);
   return enqueueShareMutation(id, async () => {
@@ -1061,14 +1106,24 @@ export function updateArtifactShare(
       const response = await runWorkflow<{ share: ArtifactShare }>(
         share.threadId ?? threadId ?? '',
         'share_update',
-        { id },
+        {
+          ...remoteHostPayload(share.host),
+          id,
+          ...(confirmedPaths?.length ? { confirmedPaths } : {}),
+        },
       );
-      setConfirmedShareEntry(id, response.share);
-      if (mutationSeq.get(id) === seq) {
-        setShareEntry(id, response.share);
-        bump();
+      const updated =
+        share.host && !response.share.host
+          ? { ...response.share, host: share.host }
+          : response.share;
+      if (!wasWithdrawn(updated.threadId)) {
+        setConfirmedShareEntry(id, updated);
+        if (mutationSeq.get(id) === seq) {
+          setShareEntry(id, updated);
+          bump();
+        }
       }
-      return response.share;
+      return updated;
     } finally {
       if (endMutation(id)) {
         refreshQueriesForShare(confirmedSharesById.get(id) ?? share);
@@ -1147,14 +1202,7 @@ export function revokeArtifactShare(
 ): Promise<ArtifactShare> {
   const id = share.id;
   const remote = isRemoteShareHost(share.host);
-  const startWithdrawalEpoch = withdrawalEpoch;
-  const startTrackingEpoch = trackingEpoch;
-  const wasWithdrawn = (updatedThreadId?: string) =>
-    remote &&
-    (trackingEpoch !== startTrackingEpoch ||
-      [threadId, share.threadId, updatedThreadId].some(
-        (tid) => Boolean(tid) && (withdrawnThreadSeq.get(tid!) ?? 0) > startWithdrawalEpoch,
-      ));
+  const wasWithdrawn = watchWithdrawal(share.host, threadId, share.threadId);
   if (!confirmedSharesById.has(id)) setConfirmedShareEntry(id, share);
   const current = sharesById.get(id) ?? share;
   const seq = beginMutation(id);
@@ -1170,7 +1218,7 @@ export function revokeArtifactShare(
       );
       const updated =
         remote && !response.share.host ? { ...response.share, host: share.host } : response.share;
-      if (!wasWithdrawn(updated.threadId ?? undefined)) {
+      if (!wasWithdrawn(updated.threadId)) {
         setConfirmedShareEntry(id, updated);
         if (mutationSeq.get(id) === seq) {
           setShareEntry(id, updated);

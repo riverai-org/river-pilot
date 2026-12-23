@@ -18,6 +18,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use std::sync::LazyLock;
+
 use sha2::{Digest, Sha256};
 
 /// Environment variable carrying the resolved side-by-side instance ID
@@ -162,6 +164,95 @@ pub fn derive_id(display_name: &str) -> String {
     let digest = Sha256::digest(display_name.as_bytes());
     let suffix = hex::encode(&digest[..HASH_HEX_LEN / 2]);
     format!("{slug}-{suffix}")
+}
+
+/// The daemon's program as a person types it in a shell on this host: the
+/// installed one by its path, since installing puts it on no `PATH`, or else
+/// its bare name. This process's own `PATH` says nothing of theirs, nor does
+/// their shell have what picked this process's daemon (`with_profile`).
+pub fn daemon_command() -> &'static str {
+    static COMMAND: LazyLock<String> = LazyLock::new(|| {
+        let name = crate::flavor::current().installer.daemon_name;
+        let command = std::env::current_exe()
+            .ok()
+            .and_then(|exe| installed_command(&exe, &home_dir(), name))
+            .unwrap_or_else(|| name.to_owned());
+        let env = |name: &str| {
+            let value = std::env::var_os(name)?;
+            // Where every shell of theirs looks without it.
+            let usual = river_pilot_harness::isolation::user_runtime_dir();
+            (name != "XDG_RUNTIME_DIR" || Path::new(&value) != usual).then_some(value)
+        };
+        with_profile(env, command)
+    });
+    &COMMAND
+}
+
+/// `command` after each variable `env` has that picks a process's
+/// directories, and by them its daemon (`Dirs::resolve`), just as it is: in
+/// another shell the command then reaches this process's daemon.
+fn with_profile(env: impl Fn(&str) -> Option<std::ffi::OsString>, command: String) -> String {
+    const NAMES: [&str; 9] = [
+        crate::config::DEV_BUILD,
+        "RIVER_PILOT_HOME",
+        "RIVER_PILOT_DATA_DIR",
+        "RIVER_PILOT_CONFIG_DIR",
+        INSTANCE_HOME_ENV,
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    ];
+    let set = NAMES.iter().filter_map(|name| {
+        let value = env(name).filter(|value| !value.is_empty())?;
+        Some(format!("{name}={} ", word(&value.to_string_lossy())))
+    });
+    set.chain([command]).collect()
+}
+
+/// `text` as one word of a shell's command, quoted only where it must be.
+fn word(text: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+".contains(&byte);
+    if text.bytes().all(plain) {
+        text.to_owned()
+    } else {
+        crate::ssh::quote(text)
+    }
+}
+
+/// `daemon_command`, when this process is the daemon: what messages may tell
+/// a person to run here. The desktop app runs this core in a process of its
+/// own, and has Settings instead.
+pub(crate) fn own_command() -> Option<&'static str> {
+    let exe = std::env::current_exe().ok()?;
+    is_daemon(&exe, crate::flavor::current().installer.daemon_name).then(daemon_command)
+}
+
+/// Whether `exe` is the program `name`; Linux says of one an update has
+/// removed that it is deleted.
+fn is_daemon(exe: &Path, name: &str) -> bool {
+    let file = exe.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    file.strip_suffix(" (deleted)").unwrap_or(file) == name
+}
+
+/// `<data directory>/daemon/current/<name>` as a shell takes it, when `exe` is
+/// one of the builds beside `current`: also one an update has since replaced.
+fn installed_command(exe: &Path, home: &Path, name: &str) -> Option<String> {
+    let builds = exe.parent()?.parent()?;
+    let command = builds.join("current").join(name);
+    if builds.file_name()? != "daemon" || !command.exists() {
+        return None;
+    }
+    // The system may name the home folder by where it really is.
+    let homes = [Some(home.to_owned()), home.canonicalize().ok()];
+    let below = homes
+        .iter()
+        .flatten()
+        // A service may run with `/` as its home; a person's shell does not.
+        .filter(|_| home.is_absolute() && home.parent().is_some())
+        .find_map(|home| command.strip_prefix(home).ok());
+    let (start, path) = below.map_or(("", command.as_path()), |below| ("~/", below));
+    Some(format!("{start}{}", word(path.to_str()?)))
 }
 
 /// User home directory across Unix (`HOME`) and Windows (`USERPROFILE`,
@@ -563,6 +654,100 @@ fn strip_suffix_ascii_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The installed daemon is named by the path `install.sh` gives it, as a
+    /// shell reads it; any other copy by its bare name.
+    #[test]
+    fn the_daemon_is_named_as_a_shell_finds_it() {
+        const NAME: &str = "river-pilot-daemon";
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let install = |data: &Path| {
+            let builds = data.join("daemon");
+            for build in ["old", "new"] {
+                fs_err::create_dir_all(builds.join(build)).unwrap();
+                fs_err::write(builds.join(build).join(NAME), "").unwrap();
+            }
+            builds.join("old").join(NAME)
+        };
+        let running = install(&home.join(".local/share/river-pilot"));
+        // Nothing is named before `current` leads to a build.
+        assert_eq!(installed_command(&running, &home, NAME), None);
+        #[cfg(unix)]
+        {
+            let link = |running: &Path| {
+                let builds = running.parent().unwrap().parent().unwrap();
+                let current = builds.join("current");
+                std::os::unix::fs::symlink(builds.join("new"), &current).unwrap();
+                current.join(NAME)
+            };
+            let current = link(&running);
+            // The build that runs was replaced by an update: `current` stands.
+            let named = Some("~/.local/share/river-pilot/daemon/current/river-pilot-daemon".into());
+            assert_eq!(installed_command(&running, &home, NAME), named);
+            // A home folder reached through a link is still `~`.
+            let linked = home.join("linked-home");
+            std::os::unix::fs::symlink(&home, &linked).unwrap();
+            assert_eq!(installed_command(&running, &linked, NAME), named);
+            // A data directory elsewhere, or with a space, still runs.
+            let elsewhere = Path::new("/nobody");
+            assert_eq!(
+                installed_command(&running, elsewhere, NAME),
+                Some(current.display().to_string())
+            );
+            assert_eq!(
+                installed_command(&running, Path::new("/"), NAME),
+                Some(current.display().to_string())
+            );
+            let spaced = install(&home.join("my data"));
+            link(&spaced);
+            assert_eq!(
+                installed_command(&spaced, &home, NAME).as_deref(),
+                Some("~/'my data/daemon/current/river-pilot-daemon'")
+            );
+        }
+        // A build from source, and this test, go by the bare name.
+        let built = home.join("target/debug").join(NAME);
+        assert_eq!(installed_command(&built, &home, NAME), None);
+        assert_eq!(daemon_command().rsplit(' ').next(), Some(NAME));
+        // Only the daemon itself has a command to name: not this test, nor
+        // the app, whatever it bundles.
+        assert_eq!(own_command(), None);
+        assert!(is_daemon(&running, NAME));
+        assert!(is_daemon(
+            Path::new("/x/river-pilot-daemon (deleted)"),
+            NAME
+        ));
+        for app in ["river-pilot", "river-pilot-daemon.exe"] {
+            assert!(!is_daemon(&home.join(app), NAME), "{app}");
+        }
+    }
+
+    #[test]
+    fn a_command_carries_what_picked_its_daemon() {
+        let named = |set: &[(&str, &str)]| {
+            let env = |name: &str| {
+                let found = set.iter().find(|(set, _)| *set == name);
+                found.map(|(_, value)| value.into())
+            };
+            with_profile(env, "run it".into())
+        };
+        assert_eq!(named(&[]), "run it");
+        assert_eq!(named(&[("RIVER_PILOT_HOME", "")]), "run it");
+        assert_eq!(named(&[("PATH", "/bin")]), "run it");
+        assert_eq!(
+            named(&[("RIVER_PILOT_HOME", "/srv/b/"), ("RIVER_PILOT_DEV", "1")]),
+            "RIVER_PILOT_DEV=1 RIVER_PILOT_HOME=/srv/b/ run it"
+        );
+        assert_eq!(
+            named(&[
+                ("RIVER_PILOT_DATA_DIR", "/srv/a b"),
+                ("RIVER_PILOT_CONFIG_DIR", "/srv/bob's"),
+                ("RIVER_PILOT_INSTANCE_HOME", "c"),
+            ]),
+            r"RIVER_PILOT_DATA_DIR='/srv/a b' RIVER_PILOT_CONFIG_DIR='/srv/bob'\''s' RIVER_PILOT_INSTANCE_HOME=c run it"
+        );
+    }
 
     fn macos_input<'a>(exe: &'a Path) -> DetectInput<'a> {
         DetectInput {

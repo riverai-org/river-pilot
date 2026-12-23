@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { ThreadTooltip, useThreadTooltips } from './ThreadTooltip';
 import { OpenThread, ThreadTitles } from './hooks';
 import { ThreadReference } from './ThreadReference';
-import type { OutstandingRequest } from './types';
+import type { OutstandingRequest, Status, WaitingFor } from './types';
 
 export type WaitState = 'queued' | 'active' | 'question';
 
@@ -51,6 +51,22 @@ export function threadWaitLabel(
   if (!targets.length) return 'Waiting on threads';
   const first = titles[targets[0]] || 'Unavailable thread';
   return `Waiting on ${first}${targets.length > 1 ? ` + ${targets.length - 1} more` : ''}`;
+}
+
+/** What an idle thread still waits for; undefined when nothing is left, or while it is not idle.
+ *  A linked computer that hides a thread from this one says only that it waits. */
+export function waitingForLabel(
+  { status, waitingFor: waiting }: { status?: Status | null; waitingFor?: WaitingFor | null },
+  titles: Record<string, string>,
+): string | undefined {
+  if (status !== 'idle' || !waiting) return undefined;
+  if (waiting.thread) {
+    const title = titles[waiting.thread];
+    return title ? `Waiting on ${title}` : 'Waiting';
+  }
+  if (waiting.text) return `Waiting for ${waiting.text}`;
+  if (!waiting.prs?.length) return 'Waiting';
+  return `Waiting to merge PR ${waiting.prs.map((number) => `#${number}`).join(', ')}`;
 }
 
 const key = (threadId: string) => `river-pilot:thread-waits:${threadId}`;

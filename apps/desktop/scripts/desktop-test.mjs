@@ -76,6 +76,7 @@ const SCENARIO_SECONDS = {
   'reply-attention': 19,
   'startup-latency': 12,
   'gateway-outage': 12,
+  'service-outage': 20,
   'new-thread-latency': 11,
   simulator: 240,
 };

@@ -1,7 +1,9 @@
-import { useId, type ButtonHTMLAttributes, type CSSProperties } from 'react';
+import { useContext, useId, type ButtonHTMLAttributes, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { ThreadIndicator, threadIndicatorState } from './ThreadIndicator';
 import { ThreadTooltip } from './ThreadTooltip';
+import { waitingForLabel } from './ThreadWaits';
+import { ThreadTitles } from './hooks';
 import { Truncated } from './Truncated';
 import { warpAccent } from './warpStyle';
 import type { ActivityPart } from './types';
@@ -16,23 +18,22 @@ export function ThreadChip({
   ...button
 }: { thread: ActivityPart } & ButtonHTMLAttributes<HTMLButtonElement>) {
   const tooltipId = useId();
+  const titles = useContext(ThreadTitles);
   const warp = thread.warp ?? undefined;
+  const indicator = thread.status && {
+    status: thread.status,
+    unread: false,
+    nudge: { task: thread.openTask },
+    waitingOn: waitingForLabel(thread, titles),
+  };
   return (
     <>
       {createPortal(
         <ThreadTooltip
           id={tooltipId}
           thread={{ id: thread.id ?? '', title: thread.title ?? thread.label }}
-          status={
-            thread.status
-              ? threadIndicatorState({ status: thread.status, unread: false }).label
-              : 'Unavailable'
-          }
-          statusIcon={
-            thread.status && (
-              <ThreadIndicator status={thread.status} unread={false} nativeTooltip={false} />
-            )
-          }
+          status={indicator ? threadIndicatorState(indicator).label : 'Unavailable'}
+          statusIcon={indicator && <ThreadIndicator {...indicator} nativeTooltip={false} />}
           warp={warp ?? null}
         />,
         document.body,

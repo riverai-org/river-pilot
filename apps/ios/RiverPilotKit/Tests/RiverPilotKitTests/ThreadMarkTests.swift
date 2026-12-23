@@ -66,6 +66,7 @@ struct ThreadMarkTests {
             #""indicator":{"sleepUntil":"2030-06-01T12:00:00Z"}"#,
             #""indicator":{"sleepUntil":"2030-06-01T12:00:00Z","persistent":true,"tick":true}"#,
             #""indicator":{"openTask":true}"#,
+            #""indicator":{"openTask":true,"waitingFor":{"prs":[35880]}}"#,
             #""parent":"root","delegation":"result_ready","indicator":{"acknowledged":false}"#,
         ] {
             let owner = try JSONDecoder().decode(RiverPilotThread.self, from: Data("{\(fields),\"cwd\":\"\",\"model\":\"\",\(extra)}".utf8))
@@ -123,6 +124,22 @@ struct ThreadMarkTests {
         #expect(ThreadMark(thread, children: .working, live: false).shape == .ring)
         thread.status = .failed
         #expect(ThreadMark(thread, live: false).state == .failed)
+    }
+
+    @Test func workLeftIsMutedAndYieldsToEveryFinerState() {
+        var thread = RiverPilotThread(id: "t", title: "Build", unread: true)
+        // `openTask` comes along for apps from before `waitingFor`.
+        thread.indicator = ThreadIndicator(hasDraft: true, openTask: true, waitingFor: WaitingFor(prs: [35880]))
+        let mark = ThreadMark(thread)
+        #expect(mark.state == .workLeft && mark.shape == .dashedRing && mark.tone == .muted && mark.unreadBadge)
+        #expect(ThreadMark(thread, alerts: 1).state == .waiting)
+        #expect(ThreadMark(thread, children: .blocked).state == .blocked)
+        #expect(ThreadMark(thread, children: .ready).state == .ready)
+        thread.status = .running
+        #expect(ThreadMark(thread).state == .running)
+        thread.status = .idle
+        thread.indicator?.waitingFor = nil
+        #expect(ThreadMark(thread).state == .openTask)
     }
 
     @Test func idlePriorityIsAlertTaskWorkReviewUnreadDraftQuiet() {

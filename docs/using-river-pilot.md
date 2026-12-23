@@ -437,6 +437,27 @@ Matches follow the transcript as new messages arrive. Esc also closes the bar
 from elsewhere in the chat, unless a text box has the focus. In a file or plan
 editor, ⌘F finds in the editor instead.
 
+## Thread icons
+
+The icon beside a thread's title says what the thread is doing. The phone apps
+draw the same ones. Point at a row to read it in words.
+
+| Icon                | Meaning                                                                                            |
+| ------------------- | -------------------------------------------------------------------------------------------------- |
+| Turning arc         | Working.                                                                                           |
+| Orange diamond      | Needs you: a question, an approval, or an alert you haven't dismissed.                             |
+| Orange dashed ring  | Stopped with work of its own unfinished, or work it handed out needs attention, or its computer isn't responding. |
+| Gray dashed ring    | Waiting: for another thread, a pull request to merge, a set time, or its next check-in.             |
+| Blue dot            | Idle, with a reply you haven't read.                                                                |
+| Gray circle         | Idle, with nothing left to do.                                                                     |
+| Gray square         | Stopped.                                                                                           |
+| Red square          | Failed or disconnected.                                                                            |
+
+On any other icon, an unread reply shows as a small blue dot. A number on the
+row counts what waits for you under **Needs you**.
+[Waiting for someone else](agents.md#waiting-for-someone-else) says when an
+idle thread shows the gray dashed ring.
+
 ## Searching threads
 
 The box at the top of the sidebar searches thread titles and what was said

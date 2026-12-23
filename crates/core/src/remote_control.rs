@@ -388,7 +388,7 @@ pub(crate) const PHONE_THREAD_FIELDS: [&str; 25] = [
 fn sidebar_pending(thread: &Value) -> bool {
     thread["draft"].as_str().is_some_and(|s| !s.is_empty())
         || thread["queuePaused"] == true
-        || ["sleep", "nudge", "persistent"]
+        || ["sleep", "nudge", "persistent", "waitingFor"]
             .iter()
             .any(|key| !thread[*key].is_null())
 }
@@ -399,6 +399,12 @@ fn phone_indicator(thread: &Value) -> Option<Value> {
     let mut fields = serde_json::Map::new();
     let sleep = &thread["sleep"];
     let persistent = &thread["persistent"];
+    let open_task = thread["nudge"]["task"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    let waiting = (thread["status"] == "idle" && !open_task)
+        .then(|| thread["waitingFor"].as_object())
+        .flatten();
     for (key, show) in [
         ("pending", sleep["pending"] == true),
         ("tick", sleep["tick"] == true),
@@ -411,12 +417,9 @@ fn phone_indicator(thread: &Value) -> Option<Value> {
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty()),
         ),
-        (
-            "openTask",
-            thread["nudge"]["task"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()),
-        ),
+        // COMPAT(phones before `waitingFor`): they draw its ring from this
+        // field. Remove once no supported phone app lacks `waitingFor`.
+        ("openTask", open_task || waiting.is_some()),
         ("published", thread["publication"].is_object()),
         (
             "privateThread",
@@ -450,6 +453,14 @@ fn phone_indicator(thread: &Value) -> Option<Value> {
         if let Some(text) = value.as_str().filter(|s| !s.is_empty()) {
             fields.insert(key.into(), Value::String(text.chars().take(160).collect()));
         }
+    }
+    if let Some(waiting) = waiting {
+        let mut waiting = waiting.clone();
+        if let Some(text) = waiting.get("text").and_then(Value::as_str) {
+            let text = text.chars().take(160).collect();
+            waiting.insert("text".into(), Value::String(text));
+        }
+        fields.insert("waitingFor".into(), Value::Object(waiting));
     }
     (!fields.is_empty()).then_some(Value::Object(fields))
 }

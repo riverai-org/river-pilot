@@ -1430,8 +1430,21 @@ struct NoticeCard: View {
 
     private var isError: Bool { item.kind == .error }
 
+    /// `text` with the pages it names as links, underlined: on this card the
+    /// tint alone barely tells them from the words around them.
+    private static func linked(_ text: String, cut: Bool) -> AttributedString {
+        var linked = TextReference.linkingPages(in: text, cut: cut)
+        for page in linked.runs.filter({ $0.link != nil }).map(\.range) {
+            linked[page].swiftUI.underlineStyle = .single
+        }
+        return linked
+    }
+
     var body: some View {
         let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only what "Show all" opens is cut, whatever the text size: a short
+        // error may end with the command that fixes it.
+        let cut = !whole && (text.count > 420 || text.filter(\.isNewline).count >= 6)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: isError ? "exclamationmark.circle" : "info.circle")
@@ -1453,13 +1466,13 @@ struct NoticeCard: View {
             .font(.footnote)
             .foregroundStyle(isError ? Theme.Palette.error : Theme.Palette.muted)
             if !text.isEmpty {
-                Text(text)
+                Text(Self.linked(text, cut: item.textBytes != nil))
                     .font(isError ? Theme.Typeface.codeSmall : .footnote)
                     .foregroundStyle(isError ? Color.primary : Theme.Palette.muted)
-                    .lineLimit(whole ? nil : 6)
+                    .lineLimit(cut ? 6 : nil)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                if !whole, text.count > 420 || text.filter(\.isNewline).count >= 6 {
+                if cut {
                     Button("Show all") { whole = true }
                         .buttonStyle(.plain)
                         .font(.footnote.weight(.medium))

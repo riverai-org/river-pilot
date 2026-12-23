@@ -9,7 +9,7 @@ publish = false
 name = "river_pilot_core"
 
 [features]
-desktop-test = []
+desktop-test = ["river-pilot-harness/desktop-test"]
 # Hooks other crates' tests use, such as a shorter uncertain-upload grace window.
 # Never turned on by a build that ships.
 test-support = []
@@ -91,6 +91,8 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 axum = "0.8"
 ctor = { version = "1", default-features = false }
+# Reads the colour profiles that `image_metadata` writes.
+moxcms = "0.8"
 river-pilot-net = { path = "../net", features = ["test-support"] }
 river-pilot-phone-client = { path = "../phone-client", features = ["test-support"] }
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

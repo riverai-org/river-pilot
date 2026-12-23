@@ -1383,6 +1383,8 @@ function withThreadCounts(stats: Totals, threads: Thread[], needs: NeedsHuman[])
         label: reported?.label ?? thread.title,
         title: reported?.title ?? thread.title,
         status: thread.status,
+        openTask: thread.nudge?.task,
+        waitingFor: thread.waitingFor ?? undefined,
       };
     });
   return {

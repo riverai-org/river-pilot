@@ -216,6 +216,11 @@ async fn collect(
         bail!("Search output limit is too small for the workspace path");
     }
     let mut bytes = Vec::new();
+    // The file the last lines came from, and whether they are left out: its
+    // matches follow one another.
+    let own = tokio::task::spawn_blocking(crate::own_credentials::Own::on_this_computer).await?;
+    let own = std::sync::Arc::new(own);
+    let mut file = (String::new(), false);
     loop {
         bytes.clear();
         let read = (&mut reader)
@@ -238,11 +243,19 @@ async fn collect(
             Event::Context(line) => (line, false),
             Event::Begin(_) | Event::End(_) | Event::Summary(_) => continue,
         };
+        let path = line.path.decode()?;
+        if file.0 != path {
+            let (own, at) = (own.clone(), Path::new(&result.root).join(&path));
+            let held = tokio::task::spawn_blocking(move || own.holds(&at)).await?;
+            file = (path.clone(), held);
+        }
+        if file.1 {
+            continue;
+        }
         if result.results.len() == max_results {
             result.reason = Some("max_results reached; narrow the query, paths, or globs");
             break;
         }
-        let path = line.path.decode()?;
         let path = Path::new(&path)
             .strip_prefix(&result.root)
             .unwrap_or(Path::new(&path));

@@ -101,6 +101,12 @@ pub enum Request {
         after: i64,
         #[serde(default)]
         refresh: Vec<String>,
+        /// Canonical per-need digests currently held by the hub (`sync::need_digest`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        need_digests: Option<std::collections::BTreeMap<String, String>>,
+        /// Canonical digest of this host's `repo_urls` currently held by the hub.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repos_digest: Option<String>,
     },
     /// The relay call `call` (`directory`, `sync` or `turns`) with its
     /// `args`, over the link. A `turns` page of a peer's thread is answered
@@ -481,6 +487,7 @@ fn action_replay(action: &Action) -> Replay {
         | Action::PlaceWithUndo { .. }
         | Action::UndoPlacement { .. }
         | Action::SetHold { .. }
+        | Action::SetWaiting { .. }
         | Action::SetInstructions { .. }
         | Action::KillRequest { .. }
         | Action::SetUsage {} => Safe,
@@ -567,10 +574,17 @@ impl Request {
         }
         std::time::Duration::from_secs(match self {
             Self::ItemsSince { .. } | Self::ImportThread { .. } | Self::HandoffOffer { .. } => 300,
+            Self::Snapshot
+            | Self::SnapshotSince { .. }
+            | Self::Pull { bulk: true, .. }
+            | Self::TranscriptPage { .. }
+            | Self::ListWorkspaceFiles { .. } => 180,
             Self::Act {
                 action: crate::action::Action::ForkToHost { .. },
             } => 330,
-            Self::Workflow { operation, .. } if operation == "share_create" => {
+            Self::Workflow { operation, .. }
+                if matches!(operation.as_str(), "share_create" | "share_update") =>
+            {
                 SHARE_UPLOAD_PEER_DEADLINE_SECS
             }
             Self::HostRun { timeout_secs, .. } => {
@@ -782,6 +796,18 @@ impl Request {
             }
             Request::Workflow { operation, .. } if operation == "github_commits" => {
                 Some(crate::link::GITHUB_COMMITS)
+            }
+            Request::Workflow { operation, .. } if operation == "share_preview" => {
+                Some(crate::link::PEER_SHARE_PREVIEW)
+            }
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if operation == "share_update"
+                && input["host"].as_str().is_some_and(|h| !h.is_empty()) =>
+            {
+                Some(crate::link::PEER_SHARE_PREVIEW)
             }
             // Only remote-targeted share workflows (carrying a non-empty `host`) require
             // `PEER_ARTIFACT_SHARES`, matching `HOST_MODELS`, so a new window talking to an
@@ -1159,6 +1185,36 @@ impl Request {
                 crate::workflow::replay(operation).unwrap_or(Safe)
             }
             Request::Backend { method, .. } => backend_replay(method).unwrap_or(Safe),
+        }
+    }
+
+    /// Whether it says what a thread waits for, in any form a call takes.
+    fn sets_waiting(&self) -> bool {
+        match self {
+            Request::Act { action } => matches!(action, Action::SetWaiting { .. }),
+            Request::Command { run, .. } => run.sets_waiting(),
+            Request::Workflow {
+                operation, input, ..
+            } => {
+                operation == "ui"
+                    && input
+                        .as_ref()
+                        .is_some_and(|input| input["action"] == "set_waiting")
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a tool call on another computer sent this. Its answer goes into
+    /// a transcript there, by a build that may not know to leave a wait out.
+    fn asked_by_a_tool(&self) -> bool {
+        match self {
+            Request::Warp { .. } => true,
+            Request::Command { run, .. } => run.asked_by_a_tool(),
+            Request::Workflow { input, .. } => input
+                .as_ref()
+                .is_some_and(|input| input["agentRead"] == true),
+            _ => false,
         }
     }
 
@@ -2815,17 +2871,46 @@ async fn pull_for_session(
     run_test_pre_read_hook(&core.state.host, None).await;
     // Serve only this host's own `directory`, `sync`, and `turns` rows to peers;
     // never relay or serve cached `peer_turns` for a third-party host.
-    let mut reply = crate::sync::answer(core, call, args).await?;
+    let mut reply =
+        crate::sync::answer_for_peer(core, call, args.clone(), Some(withheld_before.clone()))
+            .await?;
     let (mut withheld, _) = {
         let reader = core.state.reader.lock();
         peer_withheld_threads(&reader, actor, policy)?
     };
-    withheld.extend(withheld_before);
+    withheld.extend(withheld_before.iter().cloned());
     withheld.extend(crate::store::threads_flagged_since(
         &core.state.host,
         flag_seq_before,
         |flags| policy.require_thread_flags(actor, flags).is_err(),
     ));
+    // If a thread became newly withheld while `sync::replica` ran with digest
+    // elision, re-run without digests so the peer gets a full redactable set
+    // and never retains a newly-withheld need or repo URL. Refresh `withheld`
+    // again after the retry so any thread flagged during the second read is
+    // also redacted before returning.
+    if withheld.len() > withheld_before.len()
+        && call == "sync"
+        && (reply["needsDelta"] == true || reply["reposUnchanged"] == true)
+    {
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("needDigests");
+            obj.remove("reposDigest");
+        }
+        #[cfg(test)]
+        run_test_pre_read_hook(&core.state.host, Some("digest_retry")).await;
+        reply = crate::sync::answer_for_peer(core, call, args, Some(withheld.clone())).await?;
+        let (retry_withheld, _) = {
+            let reader = core.state.reader.lock();
+            peer_withheld_threads(&reader, actor, policy)?
+        };
+        withheld.extend(retry_withheld);
+        withheld.extend(crate::store::threads_flagged_since(
+            &core.state.host,
+            flag_seq_before,
+            |flags| policy.require_thread_flags(actor, flags).is_err(),
+        ));
+    }
     if let Some(ref thread_id) = requested_turns_tid
         && withheld.contains(thread_id)
     {
@@ -3067,19 +3152,22 @@ pub async fn handle_in(
     .await
 }
 
-pub async fn handle_in_with_policy(
-    core: &Core,
+/// Not `async`: calls nest across linked computers, and a frame that only
+/// passed the call on would be on the stack at every level.
+pub fn handle_in_with_policy<'a>(
+    core: &'a Core,
     actor: Actor,
     request: Request,
-    watches: Option<&Watches>,
+    watches: Option<&'a Watches>,
     policy: CallPolicy,
-) -> Result<Value> {
+) -> impl Future<Output = Result<Value>> + Send + 'a {
     Box::pin(handle_in_with_session_policy(
         core, actor, request, watches, policy, false,
     ))
-    .await
 }
 
+/// Answers one call. Every reply to a linked computer leaves through here,
+/// so what it may not know is cut here (`waiting::for_peer`).
 pub(crate) async fn handle_in_with_session_policy(
     core: &Core,
     actor: Actor,
@@ -3088,6 +3176,64 @@ pub(crate) async fn handle_in_with_session_policy(
     policy: CallPolicy,
     shared_client: bool,
 ) -> Result<Value> {
+    let peer = matches!(actor, Actor::Peer(_)).then(|| (actor.clone(), policy.clone()));
+    anyhow::ensure!(
+        peer.is_none() || !request.sets_waiting(),
+        "set_waiting is not for a linked computer: only a thread says what it waits for"
+    );
+    let to_a_tool = request.asked_by_a_tool();
+    let mut reply = answer_in_session(core, actor, request, watches, policy, shared_client).await?;
+    if let Some((actor, policy)) = peer {
+        if to_a_tool {
+            crate::waiting::leave_out(&mut reply);
+        }
+        let may_see = |flags: &_| policy.allows_thread_flags(&actor, flags);
+        crate::waiting::for_peer(&core.state.host, may_see, &mut reply);
+    }
+    Ok(reply)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What every call on this thread is answered instead of being run.
+    pub(crate) static ANSWER: std::cell::RefCell<Option<Value>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `run_in_session`, boxed in a frame of its own: calls nest across linked
+/// computers, and a frame that is being polled must not hold a copy of this
+/// large future, or a deep chain of them overflows the stack.
+#[inline(never)]
+fn answer_in_session<'a>(
+    core: &'a Core,
+    actor: Actor,
+    request: Request,
+    watches: Option<&'a Watches>,
+    policy: CallPolicy,
+    shared_client: bool,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+    Box::pin(run_in_session(
+        core,
+        actor,
+        request,
+        watches,
+        policy,
+        shared_client,
+    ))
+}
+
+async fn run_in_session(
+    core: &Core,
+    actor: Actor,
+    request: Request,
+    watches: Option<&Watches>,
+    policy: CallPolicy,
+    shared_client: bool,
+) -> Result<Value> {
+    #[cfg(test)]
+    if let Some(answer) = ANSWER.with(|answer| answer.borrow().clone()) {
+        return Ok(answer);
+    }
     let (command, request) = match request {
         Request::Command { command, run } => {
             let Request::Act { action } = run.as_ref() else {
@@ -3451,7 +3597,21 @@ pub(crate) async fn handle_in_with_session_policy(
             generation,
             after,
             refresh,
-        } => snapshot_since(core, &actor, &policy, generation, after, refresh).await,
+            need_digests,
+            repos_digest,
+        } => {
+            snapshot_since(
+                core,
+                &actor,
+                &policy,
+                generation,
+                after,
+                refresh,
+                need_digests,
+                repos_digest,
+            )
+            .await
+        }
         Request::Pull { call, args, .. } => {
             pull_for_session(core, &actor, &policy, &call, args).await
         }
@@ -3731,7 +3891,7 @@ pub(crate) async fn handle_in_with_session_policy(
                         {
                             policy.require_thread_flags(&actor, &owner_thread.flags)?;
                         }
-                    } else if operation == "share_revoke" {
+                    } else if matches!(operation.as_str(), "share_revoke" | "share_update") {
                         let reader = core.state.reader.lock();
                         if let Ok(Some(share)) =
                             crate::artifact_shares::get_share(&reader, id_arg.trim())
@@ -3747,7 +3907,7 @@ pub(crate) async fn handle_in_with_session_policy(
                         require_peer_thread_allowed(core, &actor, &policy, id_arg)?;
                     }
                 }
-                if operation == "share_create"
+                if matches!(operation.as_str(), "share_preview" | "share_create")
                     && matches!(input["targetKind"].as_str(), Some("brief" | "plan"))
                     && let Some(tref) = input["targetRef"]
                         .as_str()
@@ -4009,6 +4169,13 @@ pub(crate) async fn handle_in_with_session_policy(
                         // threads, PRs, journal entries, nested Needs-you PRs, and scrubs
                         // `parent`/`reportsTo`/`forkedFrom` on root and nested thread objects.
                         filter_value_by_withheld_threads(&mut reply, &withheld);
+                        // Here too, before the backstop below refuses a reply
+                        // that names a withheld thread.
+                        crate::waiting::for_peer(
+                            &core.state.host,
+                            |flags| policy.allows_thread_flags(&actor, flags),
+                            &mut reply,
+                        );
                         // Defense-in-depth for `pr_index`: filter any PR row whose URL/ID is
                         // owned by a withheld thread, refuse if `nextCursor` points to a withheld
                         // PR URL, and ensure `filtered: true` is set so peers never treat a
@@ -5300,6 +5467,10 @@ const ITEMS_PAGE_MAX: usize = 4 << 20;
 /// The most threads a `SnapshotSince` may name in `refresh`.
 pub const SINCE_REFRESH: usize = 2048;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SnapshotSince fields plus session context"
+)]
 async fn snapshot_since(
     core: &Core,
     requester: &Actor,
@@ -5307,6 +5478,8 @@ async fn snapshot_since(
     generation: String,
     after: i64,
     refresh: Vec<String>,
+    need_digests: Option<std::collections::BTreeMap<String, String>>,
+    repos_digest: Option<String>,
 ) -> Result<Value> {
     let core = core.clone();
     let requester = requester.clone();
@@ -5405,7 +5578,42 @@ async fn snapshot_since(
                 });
             }
         }
-        Ok(json!({
+        let mut needs_delta = false;
+        let mut needs_removed: Vec<String> = Vec::new();
+        if let Some(client_digests) = need_digests.as_ref() {
+            let owned_needs: Vec<Value> = needs
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry["ownerHost"].as_str() == Some(state.host.as_str()))
+                .collect();
+            let mut live_ids = std::collections::HashSet::with_capacity(owned_needs.len());
+            let mut changed = Vec::new();
+            for entry in owned_needs {
+                let id = entry["id"].as_str().unwrap_or_default().to_owned();
+                let digest = crate::sync::need_digest(&entry);
+                live_ids.insert(id.clone());
+                if client_digests.get(&id).map(String::as_str) != Some(digest.as_str()) {
+                    changed.push(entry);
+                }
+            }
+            needs_removed = client_digests
+                .keys()
+                .filter(|id| !live_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            needs = Value::Array(changed);
+            needs_delta = true;
+        }
+        let repos_unchanged = repos_digest.as_deref().is_some_and(|client_digest| {
+            crate::sync::repos_digest(
+                repo_urls
+                    .iter()
+                    .map(|(thread, url)| (thread.as_str(), url.as_str())),
+            ) == client_digest
+        });
+        let mut reply = json!({
             "partial": true,
             "threadCount": since.count,
             "threads": since.threads,
@@ -5419,7 +5627,7 @@ async fn snapshot_since(
             "needsHuman": needs,
             // Only a hub's catch-up asks for this (`link::SNAPSHOT_SINCE`); a
             // peer takes the threads this daemon owns.
-            "repoUrls": repo_urls,
+            "repoUrls": if repos_unchanged { json!({}) } else { json!(repo_urls) },
             "warps": reader
                 .warps()?
                 .into_iter()
@@ -5429,7 +5637,17 @@ async fn snapshot_since(
             "changeGeneration": generation,
             "changeThrough": since.through,
             "emitSeq": emit_seq,
-        }))
+        });
+        if needs_delta {
+            reply["needsDelta"] = json!(true);
+            if !needs_removed.is_empty() {
+                reply["needsRemoved"] = json!(needs_removed);
+            }
+        }
+        if repos_unchanged {
+            reply["reposUnchanged"] = json!(true);
+        }
+        Ok(reply)
     })
     .await
     .context("joining a snapshot since a cursor")?
@@ -5925,7 +6143,7 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("sign_in_code_begin", &["account"]),
     ("sign_in_code_finish", &["account", "code"]),
     ("sign_in_relay_fail", &["account", "state", "error"]),
-    ("sign_in_cancel", &["account"]),
+    ("sign_in_cancel", &["account", "state"]),
     ("sign_in_sign_out", &["account"]),
     ("provider_limits", &["chatgpt"]),
     ("provider_billing", &[]),
@@ -6594,14 +6812,16 @@ async fn backend_method(
             Ok(json!({}))
         }
         "sign_in_code_begin" => {
-            let session = state.sign_ins.get(account(&params)?)?;
-            Ok(json!(session.begin_code().await?))
+            let presets = crate::provider::presets();
+            Ok(json!(
+                crate::oauth::begin_code(core, presets, account(&params)?).await?
+            ))
         }
         "sign_in_code_finish" => {
             let code = params["code"]
                 .as_str()
                 .context("sign_in_code_finish takes the code the sign-in page showed")?;
-            state.sign_ins.get(account(&params)?)?.finish_code(code)?;
+            state.sign_ins.finish_code(account(&params)?, code)?;
             Ok(json!({}))
         }
         "sign_in_relay_fail" => {
@@ -6618,7 +6838,8 @@ async fn backend_method(
             Ok(json!({}))
         }
         "sign_in_cancel" => {
-            state.sign_ins.get(account(&params)?)?.cancel();
+            let attempt = params["state"].as_str();
+            state.sign_ins.cancel(account(&params)?, attempt)?;
             Ok(json!({}))
         }
         "sign_in_sign_out" => {

@@ -100,6 +100,24 @@ struct ThreadChatFeatureTests {
         #expect(WarpActivity(rows: rows, selected: nested.key).requests == 4)
     }
 
+    @Test func aThreadWithWorkLeftSaysWhatItWaitsFor() throws {
+        let captain = RiverPilotThread(id: "captain", title: "Release captain")
+        for (waiting, label) in [
+            (#"{"prs":[35880]}"#, "Waiting to merge PR #35880"),
+            (#"{"prs":[7,41]}"#, "Waiting to merge PR #7, #41"),
+            (#"{"text":"the signed contract"}"#, "Waiting for the signed contract"),
+            (#"{"thread":"captain"}"#, "Waiting on Release captain"),
+            (#"{"thread":"unknown"}"#, "Waiting"),
+            ("{}", "Waiting"),
+        ] {
+            var thread = RiverPilotThread(id: "t", title: "Build")
+            thread.indicator = try JSONDecoder().decode(ThreadIndicator.self, from: Data(#"{"openTask":true,"waitingFor":\#(waiting)}"#.utf8))
+            let status = ThreadIndicators(thread: thread, row: nil, snapshot: Snapshot(threads: [thread, captain]), silent: false)
+            #expect(status.label == label)
+            #expect(status.mark.shape == .dashedRing)
+        }
+    }
+
     @Test func headerAndRowSeparateWorkingFromTheRequestBadge() throws {
         var thread = RiverPilotThread(id: "t", title: "Build", status: .running)
         let item = Item(id: "a", threadId: "t", kind: .approval, text: "", state: .pending)

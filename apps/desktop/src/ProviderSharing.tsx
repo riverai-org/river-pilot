@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { darkInLight, offerColours } from './HowItWorks';
 import { useSignIn } from './ChatgptControls';
-import { openWebUrl, safeWebUrl } from './openLink';
+import { PageLink } from './PageLink';
 import { report } from './report';
 import { refreshSharing, setSharing, useProviderSharing } from './sharingOffers';
 import { SettingsGroup } from './settingsSearch';
@@ -16,26 +16,6 @@ import type { ProviderPreset, SharingOffer } from './types';
 
 const CHANGED = 'This changed since it was shown. Read it again before you choose.';
 export const NOT_SAVED = 'Your choice was not saved. Try again.';
-
-/** A link that opens `url` in the browser, showing its address or `label`. */
-export function PageLink({ url, label }: { url: string; label?: string }) {
-  const safe = safeWebUrl(url);
-  const text = label ?? url.replace(/^https:\/\//, '');
-  if (!safe) return <span>{text}</span>;
-  return (
-    <a
-      href={safe}
-      rel="noopener noreferrer"
-      title={safe}
-      onClick={(event) => {
-        event.preventDefault();
-        void openWebUrl(safe).catch(() => {});
-      }}
-    >
-      {text}
-    </a>
-  );
-}
 
 /** The provider's disclosure, with its policy. */
 function Disclosure({ offer }: { offer: SharingOffer }) {

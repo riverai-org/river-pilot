@@ -206,7 +206,13 @@ fn ui_tool_schema_lists_every_agent_action() {
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    for expected in ["open_document", "set_placement", "set_hold", "set_title"] {
+    for expected in [
+        "open_document",
+        "set_placement",
+        "set_hold",
+        "set_waiting",
+        "set_title",
+    ] {
         assert!(
             variants.iter().any(|v| v == expected),
             "{expected} missing from {schema}"
@@ -719,6 +725,7 @@ fn tier(action: &Action) -> Tier {
         | Action::SetReportsTo { .. } => Tier::ForUser,
         Action::SelectThread { .. }
         | Action::SetScratchpad { .. }
+        | Action::SetWaiting { .. }
         | Action::OpenDocument { .. }
         | Action::MoveThread { .. }
         | Action::MoveWarp { .. }
@@ -769,6 +776,7 @@ fn acting_on_another_thread_follows_one_table_of_authority() {
         json!({"action":"place_with_undo","id":"t","from":"active","placement":"backlog","token":"a"}),
         json!({"action":"undo_placement","id":"t","token":"a"}),
         json!({"action":"set_hold","id":"t","hold":"waiting"}),
+        json!({"action":"set_waiting","id":"t","waiting_for":"a reply"}),
         json!({"action":"set_reports_to","id":"t","thread":"c"}),
         json!({"action":"set_persistent","id":"t","persistent":null}),
         json!({"action":"dismiss_alert","id":"t","item":"i"}),

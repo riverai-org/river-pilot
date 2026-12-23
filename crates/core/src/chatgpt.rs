@@ -278,6 +278,7 @@ impl Session {
                     .as_ref()
                     .is_some_and(|credentials| !credentials.requires_reauth),
             requires_reauth,
+            appeal_url: None,
             email: inner.credentials.as_ref().and_then(|c| c.email.clone()),
             plan: inner.credentials.as_ref().and_then(|c| c.plan.clone()),
             pending: inner.pending.is_some(),
@@ -292,6 +293,7 @@ impl Session {
             awaiting_code: false,
             unavailable: None,
             can_retry: requires_reauth,
+            attempt_error: None,
             signed_in_by: None,
         }
     }
@@ -1283,6 +1285,7 @@ impl Session {
             generation: inner.generation,
             signed_in,
             requires_reauth,
+            blocked: false,
             account_id,
         }
     }

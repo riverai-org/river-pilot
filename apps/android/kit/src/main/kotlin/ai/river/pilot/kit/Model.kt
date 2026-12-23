@@ -73,6 +73,8 @@ data class RetryState(
     val maxAttempts: Int,
     val retryAt: String,
     val reason: String,
+    /** Set while the model service is unavailable or cannot be reached. */
+    val unreachableSince: String? = null,
 )
 
 /** Workspace setup, or a fork's history copy, still in progress. */
@@ -91,6 +93,14 @@ data class ThreadPersistence(
 @Serializable
 data class ThreadRole(val kind: String, val author: String? = null)
 
+/** What an idle thread still waits for: another thread, its own words, or open pull requests. */
+@Serializable
+data class WaitingFor(
+    val thread: String? = null,
+    val text: String? = null,
+    val prs: List<Long> = emptyList(),
+)
+
 /** Optional display metadata, shared by owner snapshots, live events and compact sidebar rows. */
 @Serializable
 data class ThreadIndicator(
@@ -101,7 +111,9 @@ data class ThreadIndicator(
     val cooldown: Boolean = false,
     val queuePaused: Boolean = false,
     val hasDraft: Boolean = false,
+    /** Also set beside [waitingFor], for apps from before it. */
     val openTask: Boolean = false,
+    val waitingFor: WaitingFor? = null,
     val acknowledged: Boolean = false,
     val conversation: Boolean = false,
     val published: Boolean = false,
@@ -847,6 +859,14 @@ data class Snapshot(
                 ?: return@mapNotNull null
             caller to ThreadWait(title, targets.size - 1)
         }.toMap()
+    }
+
+    /** The thread [thread] waits on: the one it named while idle, else those it sent requests. */
+    fun waitOf(thread: RiverPilotThread): ThreadWait? {
+        if (thread.status != ThreadStatus.Idle) return waitingOn[thread.id]
+        val named = thread.indicator?.waitingFor?.thread ?: return null
+        val title = threadById(named)?.title ?: sidebarById(named)?.title
+        return title?.takeIf { it.isNotBlank() }?.let { ThreadWait(it, 0) }
     }
 
     /** The numeric badge counts open questions and approvals. Alerts affect the shape instead. */

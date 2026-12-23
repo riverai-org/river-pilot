@@ -378,6 +378,13 @@ pub const DEFINITIONS: &[Definition] = &[
         schema: schema::<ReadActivity>,
     },
     Definition {
+        name: READ_PROVIDERS,
+        operation: READ_PROVIDERS,
+        description: "Read what the user's model providers allow them on this computer. view=limits: for each signed-in provider that reports usage limits, the percentage left in each window and when it resets; windows is empty when it sets no limit and null when it could not be read. view=models: the IDs of the models the user can use, and any provider that listed none, with why.",
+        class: Class::Read,
+        schema: schema::<crate::provider_limits::agent::ReadProviders>,
+    },
+    Definition {
         name: "create_plan",
         operation: "create_plan",
         description: "Create a reviewable Markdown implementation plan only when the user explicitly asks for a plan; load the plan skill first. Do not call this merely to make an execution checklist, even for complex or delegated work. Opens the plan in the Plans pane. Creating a plan enters plan modification mode: follow-up feedback revises this plan until the user clicks Build or clearly asks to begin implementation. Agreement alone is not permission to start.",
@@ -506,7 +513,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition {
         name: STATE,
         operation: STATE,
-        description: "What the user sees in the sidebar, as data: every non-retired thread (children included, with parent) with its warp, placement, status, activeTurn, unread, role (reviewer, with its author), branch and head, pending question or approval, queued and running-tool counts, attached PRs, openTask (what an idle thread left open: a held request, a ready PR with checks pending or failed, an in-progress plan task), sleep (until, reminder, and whether the reminder resumes the thread), and last message excerpt; each warp with counts by status; unwarped top-level threads; the alert counts the bell shows; and de-duplicated needsHuman items (PR approvals, idle failed PRs, questions, approvals, and declared decisions). filter narrows by warp (warp id or name), placement, status, unread, or needsHuman. Prefer this over warp list plus per-thread read_thread for triage; use read_thread for depth on one thread.",
+        description: "What the user sees in the sidebar, as data: every non-retired thread (children included, with parent) with its warp, placement, status, activeTurn, unread, role (reviewer, with its author), branch and head, pending question or approval, queued and running-tool counts, attached PRs, openTask (what an idle thread left open: a held request, a ready PR with checks pending or failed, an in-progress plan task), waiting (true on an idle thread whose work left only someone else can move, such as a PR held for a go), sleep (until, reminder, and whether the reminder resumes the thread), and last message excerpt; each warp with counts by status; unwarped top-level threads; the alert counts the bell shows; and de-duplicated needsHuman items (PR approvals, idle failed PRs, questions, approvals, and declared decisions). filter narrows by warp (warp id or name), placement, status, unread, or needsHuman. Prefer this over warp list plus per-thread read_thread for triage; use read_thread for depth on one thread.",
         class: Class::Read,
         schema: schema::<crate::state::StateQuery>,
     },
@@ -660,7 +667,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition {
         name: "ui",
         operation: "ui",
-        description: "Drive the River Pilot UI for this thread: open a document in the workspace pane, change mode, placement, hold, or title. Retiring yourself schedules retirement after your final reply; finish delegated work first. A delegated child also waits for parent acceptance. New requests, Stop, or a failed turn cancel pending retirement. Input is one action object.",
+        description: "Drive the River Pilot UI for this thread: open a document in the workspace pane, change mode, placement, hold, or title. When you end a turn with work left that only someone else can move, set_waiting keeps the thread from looking finished: set thread or waiting_for, not both; neither clears it. It never wakes you, and ends by itself, so set it again if you still wait. Leave it out for what already shows: an open attached PR, a request you sent, a running tool, a sleep, a question to the user. Retiring yourself schedules retirement after your final reply; finish delegated work first. A delegated child also waits for parent acceptance. New requests, Stop, or a failed turn cancel pending retirement. Input is one action object.",
         class: Class::Ui,
         schema: schema::<crate::action::AgentAction>,
     },
@@ -783,6 +790,9 @@ pub fn optional_skills(config: &crate::config::Config) -> Vec<String> {
 
 /// Offered only to a thread the user marked as acting for them.
 pub const STATE: &str = "state";
+
+/// What an agent reads instead of taking an account's session to ask.
+pub const READ_PROVIDERS: &str = river_pilot_harness::own_credentials::INSTEAD;
 
 /// Tools for an ordinary thread. `daily` is offered only while Daily is on, `state` only to a thread that
 /// acts for the user, and `web_search` only while this host has its key or the

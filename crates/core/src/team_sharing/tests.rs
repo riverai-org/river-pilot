@@ -79,6 +79,7 @@ fn config_defaults_roundtrip_strict_and_disjoint_from_internal_team_toml() -> Re
         iroh_enabled: Some(false),
         hosted_directory_enabled: false,
         require_approval: true,
+        ..Default::default()
     };
     assert!(!disabled.iroh_active(true));
     assert!(
@@ -99,18 +100,41 @@ fn config_defaults_roundtrip_strict_and_disjoint_from_internal_team_toml() -> Re
 
     let saved = TeamSharingConfig {
         iroh_enabled: Some(false),
-        hosted_directory_enabled: true,
+        hosted_directory_enabled: false,
         require_approval: false,
+        ..Default::default()
     };
     saved.save(&cfg_path)?;
     let raw = fs_err::read_to_string(dir.path().join(CONFIG_FILE))?;
     assert!(raw.contains("irohEnabled = false"), "{raw}");
-    assert!(raw.contains("hostedDirectoryEnabled = true"), "{raw}");
+    assert!(raw.contains("hostedDirectoryEnabled = false"), "{raw}");
     assert!(raw.contains("requireApproval = false"), "{raw}");
     assert_eq!(TeamSharingConfig::load(&cfg_path)?, saved);
     assert_eq!(
         fs_err::read_to_string(&internal_team)?,
         "enabled = true\nrelay = \"wss://example.test\"\n"
+    );
+
+    // Pre-activation gate refuses `hostedDirectoryEnabled = true` on save,
+    // and clamps it off fail-safe on load without failing the rest of config or rewriting the file.
+    assert!(
+        TeamSharingConfig {
+            hosted_directory_enabled: true,
+            ..saved
+        }
+        .save(&cfg_path)
+        .is_err()
+    );
+    let legacy_raw = "irohEnabled = true\nhostedDirectoryEnabled = true\nrequireApproval = false\n";
+    fs_err::write(dir.path().join(CONFIG_FILE), legacy_raw)?;
+    let loaded = TeamSharingConfig::load(&cfg_path)?;
+    assert_eq!(loaded.iroh_enabled, Some(true));
+    assert!(!loaded.hosted_directory_enabled);
+    assert!(!loaded.require_approval);
+    assert!(loaded.hosted_directory_gated);
+    assert_eq!(
+        fs_err::read_to_string(dir.path().join(CONFIG_FILE))?,
+        legacy_raw
     );
 
     // deny_unknown_fields rejects unknown keys.
@@ -2765,6 +2789,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             store.save_thread(&t)?;
             let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -2866,6 +2891,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             store.save_thread(&t)?;
             let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -3029,6 +3055,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                     tick_backoff_max_minutes: None,
                     retry_after: None,
                     last_failure: None,
+                    busy_tick: None,
                 });
                 store.save_thread(&t)?;
             }
@@ -4095,6 +4122,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             store.save_thread(&t)?;
             let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -4180,6 +4208,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             store.save_thread(&t)?;
             let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -4544,6 +4573,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             store.save_thread(&t)?;
             let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -4634,6 +4664,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             store.save_thread(&rt)?;
             let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -7805,6 +7836,7 @@ async fn persistent_restart_concurrent_share_revocation_never_admits_caller_user
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         });
         store.save_thread(&t)?;
         let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -7940,6 +7972,7 @@ async fn persistent_restart_refused_external_unwinds_running_to_idle() -> Result
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         });
         store.save_thread(&t)?;
         let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -8039,6 +8072,7 @@ async fn persistent_restart_refused_external_unwinds_running_to_idle() -> Result
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         });
         store.save_thread(&t)?;
         let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -8179,6 +8213,7 @@ async fn restart_notice_submit_respects_all_holds_and_never_clears_or_admits() -
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             match hold_kind {
                 "queue_paused" => t.queue_paused = true,
@@ -8250,6 +8285,7 @@ async fn persistent_restart_without_hold_resumes_interrupted_thread() -> Result<
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         });
         store.save_thread(&t)?;
         let (orig, _) = store.enqueue_request(
@@ -8315,6 +8351,7 @@ async fn persistent_restart_without_hold_resumes_interrupted_thread() -> Result<
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         });
         store.save_thread(&t)?;
         let mut db = TeamSharingDb::open(root.path(), &store.host)?;
@@ -8498,6 +8535,7 @@ async fn refused_reservation_unwind_rearms_persistent_tick_and_preserves_delegat
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         });
         store.arm_tick(&mut t)?;
         store.save_thread(&t)?;

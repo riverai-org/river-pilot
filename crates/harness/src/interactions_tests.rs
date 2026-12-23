@@ -1630,7 +1630,7 @@ async fn a_stalled_error_body_is_bounded_by_the_idle_timeout() {
                 }
             }
             socket
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{")
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\n{")
                 .await
                 .unwrap();
             held.push(socket);
@@ -1652,7 +1652,7 @@ async fn a_stalled_error_body_is_bounded_by_the_idle_timeout() {
         .unwrap_err();
     let error = format!("{error:#}");
     assert!(
-        error.contains("HTTP 503 Service Unavailable body not received"),
+        error.contains("HTTP 500 Internal Server Error body not received"),
         "{error}"
     );
     server.abort();
@@ -2103,7 +2103,10 @@ async fn mid_stream_malformed_function_call_is_retried_with_the_error_in_the_pro
     let (completion, retries) = run_retries(&client, &request()).await;
     assert_eq!(completion.unwrap().items.len(), 3);
     assert_eq!(retries.len(), 2);
-    assert!(retries.iter().all(|retry| retry.max_attempts == 4));
+    assert_eq!(retries[0].max_attempts, 4);
+    // The 503 before any answer is an outage, waited out apart from the
+    // attempt budget.
+    assert!(retries[1].unreachable_since.is_some());
     let requests = server.requests.lock();
     let first = requests[0].1["input"].as_array().unwrap();
     for (_, body) in &requests[1..] {

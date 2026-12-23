@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
+import { fileReference } from './fileReference';
 import { fileArgs } from './hosts';
+import { isLocalAbsolutePath } from './workspace';
 
 /** An image as a data: URL, and the path it was read from on its host. */
 export interface ReadImage {
@@ -76,6 +78,32 @@ export function readImage(path: string, cwd: string, host: string | null): Promi
     .finally(() => reading.delete(key));
   reading.set(key, read);
   return read;
+}
+
+/** `src` when it is an image to show as it is, rather than a file to read. */
+export function imageUrl(src: string) {
+  return /^https?:\/\//i.test(src) || /^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/i.test(src)
+    ? src
+    : undefined;
+}
+
+/** The image `src` names in a document in `cwd` on `host`, read by `read` when it is a file. */
+export async function documentImage(
+  src: string,
+  cwd: string | undefined,
+  host: string | null,
+  read: typeof readImage = readImage,
+): Promise<ReadImage> {
+  const reference = fileReference(src);
+  if (reference) {
+    const home = reference.path.startsWith('~/') || reference.path.startsWith('~\\');
+    if (!cwd && !isLocalAbsolutePath(reference.path) && !home)
+      throw new Error(`No workspace is available to resolve ${reference.path}`);
+    return read(reference.path, cwd ?? '', host);
+  }
+  const url = imageUrl(src);
+  if (url) return { url };
+  throw new Error(`Unsupported image source: ${src}`);
 }
 
 /** Forgets every image the window holds (for tests). */

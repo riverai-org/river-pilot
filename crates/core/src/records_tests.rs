@@ -35,7 +35,7 @@ fn manifest(store: &Store, id: &str) -> Result<Value> {
     )?)?)
 }
 
-fn exchange(store: &mut Store, id: &str, n: u32) -> Result<()> {
+pub(crate) fn exchange(store: &mut Store, id: &str, n: u32) -> Result<()> {
     store.event(&json!({"threadId":id,"kind":"item","item":{"id":format!("reply-{n}"),"threadId":id,"kind":"assistant","text":format!("Reply {n}"),"state":"complete"}}))?;
     store.event(&json!({"threadId":id,"kind":"modelItem","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("Reply {n}")}]}}))?;
     Ok(())

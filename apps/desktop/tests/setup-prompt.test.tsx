@@ -266,3 +266,10 @@ it('signs in to ChatGPT with its own commands', async () => {
   await act(async () => button('Sign in to ChatGPT').click());
   expect(account.act).toHaveBeenCalledWith('begin');
 });
+
+it('says that an account is blocked, not that it waits for a sign-in', async () => {
+  await mount({ blocked: [{ label: 'Hosted', appealUrl: 'https://svc.example/appeal' }] });
+  expect(container.textContent).toContain('Your Hosted account is blocked.');
+  expect(container.textContent).not.toContain('for a sign-in');
+  expect(container.querySelector('a')?.href).toBe('https://svc.example/appeal');
+});

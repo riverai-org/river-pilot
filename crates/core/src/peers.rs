@@ -82,6 +82,11 @@ pub trait Session: Send + Sync {
     fn woke(&self) -> Option<Duration> {
         None
     }
+    /// Wall-clock sleep duration detected by this link since the last
+    /// completed catch-up (non-consuming). `None` for a link the peer opened.
+    fn slept(&self) -> Option<Duration> {
+        None
+    }
     /// Whether the far end is a shared daemon this end reaches one way.
     fn is_shared(&self) -> bool {
         false
@@ -178,6 +183,10 @@ impl Session for Link {
         Link::woke(self)
     }
 
+    fn slept(&self) -> Option<Duration> {
+        Link::slept(self)
+    }
+
     fn is_shared(&self) -> bool {
         Link::is_remote_shared(self)
     }
@@ -200,6 +209,24 @@ pub struct Peer {
     /// live updates that arrived between continuation pages.
     live_needs_seq: std::sync::atomic::AtomicU64,
     live_repos_seq: std::sync::atomic::AtomicU64,
+    /// Set once `needs_human` / `repo_urls` holds a reconciled snapshot from
+    /// this peer (even if empty), so subsequent reconnects can send content
+    /// digests instead of re-downloading unchanged lists.
+    has_needs: std::sync::atomic::AtomicBool,
+    has_repos: std::sync::atomic::AtomicBool,
+    /// The remote daemon's `instance` id as of the last completed full sync or
+    /// boot, so a brief `Data` reconnect to the same running daemon can stay
+    /// incremental (`full: false, checkNeeds: true`).
+    full_synced_instance: Mutex<Option<String>>,
+    /// When this peer transitioned out of `synced = true`, on both monotonic
+    /// and wall clocks (the monotonic clock pauses during macOS sleep).
+    disconnected_at: Mutex<Option<(tokio::time::Instant, Wall)>>,
+    /// Clock baseline recorded when `synced` flipped to `true`, so
+    /// `mark_disconnected` can measure wall-minus-monotonic sleep elapsed while
+    /// synced even if connections closed with EOF before a ping tick ran.
+    synced_at: Mutex<Option<(tokio::time::Instant, Wall)>>,
+    /// Wall-minus-monotonic sleep measured when transitioning out of `synced`.
+    slept_while_synced: Mutex<Duration>,
     /// Set once this end has the peer's threads and their items.
     pub synced: std::sync::atomic::AtomicBool,
     /// The remote daemon's `emitSeq` sampled before the last applied snapshot,
@@ -296,6 +323,11 @@ pub struct Held {
 
 const RETRY_MIN: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Longest `Data` outage treated as a brief reconnect that can stay
+/// incremental (`full: false, checkNeeds: true`) when the cursor and remote
+/// daemon instance are still valid.
+pub(crate) const BRIEF_RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 
 /// A thread's catch-up slower than this is logged even when incremental.
 const SLOW_CATCH_UP: Duration = Duration::from_secs(1);
@@ -491,6 +523,12 @@ impl Peer {
             repo_urls: Mutex::new(json!({})),
             live_needs_seq: std::sync::atomic::AtomicU64::new(0),
             live_repos_seq: std::sync::atomic::AtomicU64::new(0),
+            has_needs: std::sync::atomic::AtomicBool::new(false),
+            has_repos: std::sync::atomic::AtomicBool::new(false),
+            full_synced_instance: Mutex::new(None),
+            disconnected_at: Mutex::new(None),
+            synced_at: Mutex::new(None),
+            slept_while_synced: Mutex::new(Duration::ZERO),
             synced: std::sync::atomic::AtomicBool::new(false),
             snapshot_emit_seq: std::sync::atomic::AtomicU64::new(0),
             snapshot_open_items: std::sync::atomic::AtomicBool::new(false),
@@ -612,6 +650,112 @@ impl Peer {
         if let Some((_, wall)) = &mut self.retry.lock().since {
             *wall -= slept;
         }
+        if let Some((_, wall)) = &mut *self.disconnected_at.lock() {
+            *wall -= slept;
+        }
+        if let Some((_, wall)) = &mut *self.synced_at.lock() {
+            *wall -= slept;
+        }
+    }
+
+    /// Marks this peer unsynced and records the disconnect start time once so
+    /// repeated `data_down` notifications or retries preserve how long the
+    /// link has actually been down, along with any sleep elapsed while synced.
+    pub(crate) fn mark_disconnected(&self) {
+        if self
+            .synced
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let slept = self
+                .synced_at
+                .lock()
+                .map(|(monotonic, wall)| wall_since(wall).saturating_sub(monotonic.elapsed()))
+                .unwrap_or_default();
+            let mut slot = self.disconnected_at.lock();
+            if slot.is_none() {
+                *slot = Some((tokio::time::Instant::now(), wall_now()));
+                *self.slept_while_synced.lock() = slept;
+            }
+        }
+    }
+
+    fn mark_synced_clocks(&self) {
+        *self.disconnected_at.lock() = None;
+        *self.slept_while_synced.lock() = Duration::ZERO;
+        *self.synced_at.lock() = Some((tokio::time::Instant::now(), wall_now()));
+    }
+
+    /// Atomically snapshots `(live_needs_seq, optional per-need digest map)`
+    /// under `needs_human`'s lock so a live event landing before the reply
+    /// always bumps `live_needs_seq` past the returned sequence.
+    fn snapshot_need_digests(&self) -> (u64, Option<std::collections::BTreeMap<String, String>>) {
+        let guard = self.needs_human.lock();
+        let seq = self
+            .live_needs_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !self.has_needs.load(std::sync::atomic::Ordering::Acquire) {
+            return (seq, None);
+        }
+        let mut map = std::collections::BTreeMap::new();
+        if let Some(items) = guard.as_array() {
+            for item in items {
+                if let Some(id) = item["id"].as_str() {
+                    map.insert(id.to_owned(), crate::sync::need_digest(item));
+                }
+            }
+        }
+        (seq, Some(map))
+    }
+
+    /// Atomically snapshots `(live_repos_seq, optional repos digest)` under
+    /// `repo_urls`'s lock.
+    fn snapshot_repos_digest(&self) -> (u64, Option<String>) {
+        let guard = self.repo_urls.lock();
+        let seq = self
+            .live_repos_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !self.has_repos.load(std::sync::atomic::Ordering::Acquire) {
+            return (seq, None);
+        }
+        let digest = guard.as_object().map(|map| {
+            crate::sync::repos_digest(
+                map.iter()
+                    .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?))),
+            )
+        });
+        (seq, digest)
+    }
+
+    /// Whether a reconnect to this peer can stay incremental (`full: false,
+    /// checkNeeds: true`) instead of resending all small tables and scanning
+    /// all flagged threads.
+    fn is_brief_reconnect(&self) -> bool {
+        if !self.runs(link::wire::SYNC_DIGESTS)
+            || !self.has_needs.load(std::sync::atomic::Ordering::Acquire)
+            || !self.has_repos.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let instance = self.session.instance();
+        if instance.is_empty()
+            || self.full_synced_instance.lock().as_deref() != Some(instance.as_str())
+        {
+            return false;
+        }
+        let slept = self
+            .session
+            .slept()
+            .unwrap_or_default()
+            .max(*self.slept_while_synced.lock());
+        self.disconnected_at
+            .lock()
+            .is_some_and(|(monotonic, wall)| {
+                monotonic
+                    .elapsed()
+                    .max(wall_since(wall))
+                    .saturating_add(slept)
+                    <= BRIEF_RECONNECT_WINDOW
+            })
     }
 
     #[cfg(test)]
@@ -1272,7 +1416,10 @@ pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value>
         if !peer.session.connected() {
             bail!("{}{} is offline", link::LINK_ERROR, peer.name);
         }
-        if !peer.runs(link::PEER_ARTIFACT_SHARES) {
+        if !peer.runs(link::PEER_ARTIFACT_SHARES)
+            || (matches!(operation.as_str(), "share_preview" | "share_update")
+                && !peer.runs(link::PEER_SHARE_PREVIEW))
+        {
             bail!(
                 "{} does not support remote artifact sharing yet; update River Pilot there",
                 peer.name
@@ -2083,6 +2230,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PHONE_QUEUE_AFTER_TURN,
     link::PULL,
     link::wire::PEER_TAIL,
+    link::wire::SYNC_DIGESTS,
     link::wire::THREAD_HANDOFF,
     link::wire::THREAD_FLAGS,
     link::HOST_RUN,
@@ -2103,6 +2251,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PHONE_PAIR_OFFER,
     link::PHONE_PAIR_REISSUE,
     link::PEER_ARTIFACT_SHARES,
+    link::PEER_SHARE_PREVIEW,
     link::TEAM_SHARING_HUMAN_APPROVAL,
     link::TEAM_SHARING_MANAGEMENT,
     link::TEAM_SHARING_PEERS,
@@ -2930,8 +3079,7 @@ impl Sink {
                 peer.begin_selection();
             }
             if data_down {
-                peer.synced
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                peer.mark_disconnected();
             }
             if control_came_up {
                 control_opened(&self.core, peer, !data_down);
@@ -3020,6 +3168,36 @@ fn filter_peer_needs(store: &crate::store::Store, host: &str, payload: &Value) -
     Value::Array(theirs)
 }
 
+fn merge_needs_delta(current: &Value, changed: &[Value], removed: &[String]) -> Value {
+    let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
+    let changed_ids: HashSet<&str> = changed
+        .iter()
+        .filter_map(|need| need["id"].as_str())
+        .collect();
+    let mut merged: Vec<Value> = current
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|need| {
+            need["id"]
+                .as_str()
+                .is_none_or(|id| !removed_set.contains(id) && !changed_ids.contains(id))
+        })
+        .cloned()
+        .collect();
+    merged.extend(changed.iter().cloned());
+    merged.sort_by(|a, b| {
+        fn key(v: &Value) -> (&str, &str) {
+            (
+                v["since"].as_str().unwrap_or_default(),
+                v["id"].as_str().unwrap_or_default(),
+            )
+        }
+        key(a).cmp(&key(b))
+    });
+    Value::Array(merged)
+}
+
 fn apply_peer_needs(
     core: &Core,
     host: &str,
@@ -3037,12 +3215,59 @@ fn apply_peer_needs(
                 peer.live_needs_seq
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 *guard = theirs;
+                peer.has_needs
+                    .store(true, std::sync::atomic::Ordering::Release);
             } else if expected_seq.is_none_or(|seq| {
                 peer.live_needs_seq
                     .load(std::sync::atomic::Ordering::Acquire)
                     == seq
             }) {
                 *guard = theirs;
+                peer.has_needs
+                    .store(true, std::sync::atomic::Ordering::Release);
+            } else {
+                return Ok(());
+            }
+        }
+        reader.listed_needs(None)?
+    };
+    crate::needs_human::relayed(core);
+    core.emit_from(
+        host,
+        "river-pilot-needs-human",
+        merged_needs(core, json!(own)),
+    )
+}
+
+fn apply_peer_needs_delta(
+    core: &Core,
+    host: &str,
+    changed: &[Value],
+    removed: &[String],
+    expected_seq: Option<u64>,
+) -> Result<()> {
+    if changed.is_empty() && removed.is_empty() {
+        if let Some(peer) = core.state.peers.get(host) {
+            peer.has_needs
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        return Ok(());
+    }
+    crate::needs_human::reconcile(core)?;
+    let own = {
+        let reader = core.state.reader.lock();
+        let theirs = filter_peer_needs(&reader, host, &Value::Array(changed.to_vec()));
+        let theirs = theirs.as_array().cloned().unwrap_or_default();
+        if let Some(peer) = core.state.peers.get(host) {
+            let mut guard = peer.needs_human.lock();
+            if expected_seq.is_none_or(|seq| {
+                peer.live_needs_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == seq
+            }) {
+                *guard = merge_needs_delta(&guard, &theirs, removed);
+                peer.has_needs
+                    .store(true, std::sync::atomic::Ordering::Release);
             } else {
                 return Ok(());
             }
@@ -3070,12 +3295,16 @@ fn apply_peer_repo_urls(
             peer.live_repos_seq
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             *guard = payload.clone();
+            peer.has_repos
+                .store(true, std::sync::atomic::Ordering::Release);
         } else if expected_seq.is_none_or(|seq| {
             peer.live_repos_seq
                 .load(std::sync::atomic::Ordering::Acquire)
                 == seq
         }) {
             *guard = payload.clone();
+            peer.has_repos
+                .store(true, std::sync::atomic::Ordering::Release);
         } else {
             return Ok(());
         }
@@ -3656,8 +3885,7 @@ fn start_sync(core: &Core, peer: Arc<Peer>) {
         let mut held = peer.held.lock();
         held.clear();
         peer.thread_item_fences.lock().clear();
-        peer.synced
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        peer.mark_disconnected();
         peer.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
@@ -3953,17 +4181,28 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
         }
         (store.peer_cursor(host)?, store.unconfirmed(host)?)
     };
+    let mut since_call_seqs: Option<(u64, u64)> = None;
     let since = match cursor {
         Some((generation, after, stored_flags))
             if peer.runs(link::SNAPSHOT_SINCE)
                 && refresh.len() <= crate::session::SINCE_REFRESH
                 && stored_flags.as_deref() == Some(&flags_digest) =>
         {
+            let (need_digests, repos_digest) = if peer.runs(link::wire::SYNC_DIGESTS) {
+                let (nseq, nd) = peer.snapshot_need_digests();
+                let (rseq, rd) = peer.snapshot_repos_digest();
+                since_call_seqs = Some((nseq, rseq));
+                (nd, rd)
+            } else {
+                (None, None)
+            };
             let reply = peer
                 .call(Request::SnapshotSince {
                     generation,
                     after,
                     refresh,
+                    need_digests,
+                    repos_digest,
                 })
                 .await?;
             (reply["rebase"] != true).then_some(reply)
@@ -4018,9 +4257,45 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
     }
     let catch_up = if through { Vec::new() } else { catch_up };
     let snap_fence = snapshot["emitSeq"].as_u64();
-    *peer.needs_human.lock() =
-        filter_peer_needs(&core.state.store.lock(), host, &snapshot["needsHuman"]);
-    *peer.repo_urls.lock() = snapshot["repoUrls"].clone();
+    let needs_delta_removed: Vec<String> = snapshot["needsRemoved"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let snap_needs_delta = snapshot["needsDelta"] == true;
+    let snap_repos_unchanged = snapshot["reposUnchanged"] == true;
+    {
+        let theirs = filter_peer_needs(&core.state.store.lock(), host, &snapshot["needsHuman"]);
+        let mut guard = peer.needs_human.lock();
+        if snap_needs_delta {
+            if since_call_seqs.is_none_or(|(seq, _)| {
+                peer.live_needs_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == seq
+            }) {
+                let changed = theirs.as_array().cloned().unwrap_or_default();
+                *guard = merge_needs_delta(&guard, &changed, &needs_delta_removed);
+                peer.has_needs
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            *guard = theirs;
+            peer.has_needs
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    if snap_repos_unchanged {
+        peer.has_repos
+            .store(true, std::sync::atomic::Ordering::Release);
+    } else {
+        *peer.repo_urls.lock() = snapshot["repoUrls"].clone();
+        peer.has_repos
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     let threads = catch_up.len();
     let mut items = 0usize;
     let mut thread_fences: HashMap<String, u64> = HashMap::new();
@@ -4191,6 +4466,7 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
                 );
                 peer.synced
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                peer.mark_synced_clocks();
                 peer.retry.lock().reset();
                 flipped = true;
                 break;
@@ -4276,6 +4552,7 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
             apply_peer
                 .synced
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            apply_peer.mark_synced_clocks();
             apply_peer.retry.lock().reset();
             false
         })
@@ -4298,13 +4575,29 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
     let warps = core.state.store.lock().warps()?;
     core.emit_from(host, "river-pilot-warps", json!(warps))?;
     core.emit_from(host, "river-pilot-peer-synced", json!({"host": host}))?;
-    receive(
-        core,
-        host,
-        "river-pilot-needs-human",
-        &snapshot["needsHuman"],
-    )?;
-    receive(core, host, "river-pilot-repo-urls", &snapshot["repoUrls"])?;
+    if snap_needs_delta {
+        let changed = snapshot["needsHuman"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        apply_peer_needs_delta(
+            core,
+            host,
+            &changed,
+            &needs_delta_removed,
+            since_call_seqs.map(|(n, _)| n),
+        )?;
+    } else {
+        receive(
+            core,
+            host,
+            "river-pilot-needs-human",
+            &snapshot["needsHuman"],
+        )?;
+    }
+    if !snap_repos_unchanged {
+        receive(core, host, "river-pilot-repo-urls", &snapshot["repoUrls"])?;
+    }
     emit_hosts(core);
     crate::linked_sign_in::linked(core, peer);
     info!(%host, threads, items, ms = started.elapsed().as_millis(), "peer synced");
@@ -4665,7 +4958,7 @@ pub(crate) struct Tailed {
 /// whole of the small tables, the needs and the repository URLs: the
 /// first pass after the link comes up.
 pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Result<Tailed> {
-    tail_pass_with_limit(core, peer, full, TAIL_CALLS).await
+    tail_pass_with_options(core, peer, full, false, TAIL_CALLS).await
 }
 
 #[cfg(test)]
@@ -4675,18 +4968,21 @@ pub(crate) async fn tail_pass_with_cap(
     full: bool,
     max_calls: usize,
 ) -> Result<Tailed> {
-    tail_pass_with_limit(core, peer, full, max_calls).await
+    tail_pass_with_options(core, peer, full, false, max_calls).await
 }
 
-async fn tail_pass_with_limit(
+async fn tail_pass_with_options(
     core: &Core,
     peer: &Arc<Peer>,
     full: bool,
+    check_needs: bool,
     max_calls: usize,
 ) -> Result<Tailed> {
     let host = peer.host.clone();
     let mut tailed = Tailed::default();
     let mut full = full;
+    let mut check_needs = check_needs;
+    let mut use_digests = peer.runs(link::wire::SYNC_DIGESTS);
     let flags_digest = flag_capability_digest(peer);
     let mut cursor_advanced = false;
     loop {
@@ -4713,6 +5009,11 @@ async fn tail_pass_with_limit(
             Some((generation, seq, _)) => Some((generation, seq)),
             None => None,
         };
+        // Any unconfirmed copies escalate a brief reconnect back to a full pass
+        // so those threads are refreshed from the owner.
+        if check_needs && !unconfirmed.is_empty() {
+            full = true;
+        }
         // Copies something other than the owner's log wrote (an event, a
         // build before this one) are read again at link-up: by id, or, when
         // there are too many to name, with every thread.
@@ -4725,34 +5026,48 @@ async fn tail_pass_with_limit(
             boot(core, peer, &mut tailed, &flags_digest, max_calls).await?;
             cursor_advanced = true;
             full = false;
+            check_needs = false;
             continue;
         };
         let mut extra_ids: Vec<String> = Vec::new();
-        let call_seqs = (
-            peer.live_needs_seq
-                .load(std::sync::atomic::Ordering::Acquire),
-            peer.live_repos_seq
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-        let reply = tail_call(
-            core,
-            peer,
-            &mut tailed,
-            max_calls,
-            !cursor_advanced,
-            json!({
-                "replica": true,
-                "generation": generation,
-                "after": after,
-                "full": full,
-                "refresh": refresh,
-                "limitBytes": TAIL_PAGE,
-                "pagedExtra": true,
-                "pagedFlagged": true,
-                "inheritedInvalidation": true,
-            }),
-        )
-        .await?;
+        let wants_needs = full || check_needs;
+        let (call_seqs, need_digests, repos_digest) = if wants_needs && use_digests {
+            let (nseq, nd) = peer.snapshot_need_digests();
+            let (rseq, rd) = peer.snapshot_repos_digest();
+            ((nseq, rseq), nd, rd)
+        } else {
+            (
+                (
+                    peer.live_needs_seq
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    peer.live_repos_seq
+                        .load(std::sync::atomic::Ordering::Acquire),
+                ),
+                None,
+                None,
+            )
+        };
+        let mut args = json!({
+            "replica": true,
+            "generation": generation,
+            "after": after,
+            "full": full,
+            "refresh": refresh,
+            "limitBytes": TAIL_PAGE,
+            "pagedExtra": true,
+            "pagedFlagged": true,
+            "inheritedInvalidation": true,
+        });
+        if check_needs && !full {
+            args["checkNeeds"] = json!(true);
+        }
+        if let Some(digests) = need_digests {
+            args["needDigests"] = json!(digests);
+        }
+        if let Some(digest) = repos_digest {
+            args["reposDigest"] = json!(digest);
+        }
+        let reply = tail_call(core, peer, &mut tailed, max_calls, !cursor_advanced, args).await?;
         if reply["rebase"] == true {
             info!(%host, "the peer no longer serves this cursor; taking its threads again");
             core.state
@@ -4762,7 +5077,27 @@ async fn tail_pass_with_limit(
                 .execute("DELETE FROM peer_cursors WHERE host=?1", [&host])?;
             continue;
         }
+        // Control and Data connections can transiently hit different daemon
+        // builds during an upgrade/rollback: if Control advertised
+        // `sync_digests` but the Data peer ignored `checkNeeds` (returning
+        // neither needs nor repos reconciliation), retry the same cursor with
+        // `full: true` and without digests before applying or advancing it.
+        let needs_ack = reply["needs"] == true || reply["needsDelta"] == true;
+        let repos_ack =
+            reply["reposUnchanged"] == true || reply["repos"] == true || reply["needs"] == true;
+        let dissolved_ack = reply["warps"] == true || reply["dissolved"] == true;
+        if check_needs && !full && (!needs_ack || !repos_ack || !dissolved_ack) {
+            info!(
+                %host,
+                "data connection did not acknowledge checkNeeds; retrying this pass with full: true"
+            );
+            full = true;
+            check_needs = false;
+            use_digests = false;
+            continue;
+        }
         full = false;
+        check_needs = false;
         let mut through = reply["through"]
             .as_i64()
             .context("a replica reply names no cursor")?;
@@ -4770,7 +5105,11 @@ async fn tail_pass_with_limit(
             .as_str()
             .context("a replica reply names no generation")?
             .to_owned();
-        let live_seqs = (reply["needs"] == true).then_some(call_seqs);
+        let live_seqs = (reply["needs"] == true
+            || reply["needsDelta"] == true
+            || reply["repos"] == true
+            || reply["reposUnchanged"] == true)
+            .then_some(call_seqs);
         apply_tail(core, &host, reply.clone(), &mut tailed, live_seqs).await?;
         if let Some(remaining) = reply["extraRemaining"].as_array() {
             extra_ids = remaining
@@ -5382,8 +5721,28 @@ fn apply_tail_blocking(
         if let Some(merged) = merged {
             core.emit_from(host, "river-pilot-warps", json!(merged))?;
         }
+    } else if reply["dissolved"] == true {
+        let dissolved: Vec<&str> = of("dissolved").map(|(id, _)| id).collect();
+        if !dissolved.is_empty() {
+            replica::apply(core, host, crate::warps::DISSOLVED_WARPS, &json!(dissolved))?;
+        }
     }
-    if reply["needs"] == true {
+    if reply["needsDelta"] == true {
+        let changed: Vec<Value> = of("need")
+            .filter(|(_, row)| row.is_object())
+            .map(|(_, row)| row.clone())
+            .collect();
+        let removed: Vec<String> = reply["needsRemoved"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        apply_peer_needs_delta(core, host, &changed, &removed, live_seqs.map(|(n, _)| n))?;
+    } else if reply["needs"] == true {
         let needs: Vec<Value> = of("need")
             .filter(|(_, row)| row.is_object())
             .map(|(_, row)| row.clone())
@@ -5395,6 +5754,13 @@ fn apply_tail_blocking(
             false,
             live_seqs.map(|(n, _)| n),
         )?;
+    }
+    if reply["reposUnchanged"] == true {
+        if let Some(peer) = core.state.peers.get(host) {
+            peer.has_repos
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    } else if reply["repos"] == true || reply["needs"] == true {
         let repos: serde_json::Map<String, Value> = of("repo")
             .filter(|(_, row)| !row.is_null())
             .map(|(id, row)| (id.to_owned(), row.clone()))
@@ -5647,7 +6013,8 @@ pub(crate) async fn tail_sync(core: &Core, peer: &Arc<Peer>, generation: u64) ->
             store.replica_copied(host)?;
         }
     }
-    let tailed = tail_pass(core, peer, true).await?;
+    let brief = peer.is_brief_reconnect();
+    let tailed = tail_pass_with_options(core, peer, !brief, brief, TAIL_CALLS).await?;
     if !through {
         // A running item's text is rewritten in place without a log entry: a
         // copy that ran while the link was down is read again, whole or not.
@@ -5742,6 +6109,13 @@ pub(crate) async fn tail_sync(core: &Core, peer: &Arc<Peer>, generation: u64) ->
                 .store(fence.unwrap_or(0), std::sync::atomic::Ordering::Release);
             peer.synced
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            peer.mark_synced_clocks();
+            if !brief || tailed.booted {
+                let instance = peer.session.instance();
+                if !instance.is_empty() {
+                    *peer.full_synced_instance.lock() = Some(instance);
+                }
+            }
             peer.retry.lock().reset();
             true
         })

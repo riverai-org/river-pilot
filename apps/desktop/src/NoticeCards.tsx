@@ -1,5 +1,6 @@
 import { act } from './api';
-import { PageLink, SharingReview, SignInAgain } from './ProviderSharing';
+import { PageLink } from './PageLink';
+import { SharingReview, SignInAgain } from './ProviderSharing';
 import { ContinueWithWalletCta } from './ProviderWallet';
 import { useProviderSharing } from './sharingOffers';
 import type { Config, NeedsYouNotice } from './types';

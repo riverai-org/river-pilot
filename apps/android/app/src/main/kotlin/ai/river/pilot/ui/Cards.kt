@@ -6,6 +6,7 @@ import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.AnswerLink
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.MarkdownParser
 import ai.river.pilot.kit.MessageAge
 import ai.river.pilot.kit.Question
 import ai.river.pilot.kit.QuestionDrafts
@@ -58,7 +59,13 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -317,7 +324,46 @@ internal fun TextMessage(
             }
 }
 
-/** Keep diagnostics available on request without inserting their raw contents into the conversation. */
+/**
+ * What the computer said of a failure, since only that says what to do about it: enough to read at
+ * once, and the rest on request. When `text` is only the start of it, [readAll] asks for the rest.
+ */
+@Composable
+internal fun HostError(text: String, opened: Boolean = false, readAll: (() -> Unit)? = null) {
+    var whole by rememberSaveable(text) { mutableStateOf(opened) }
+    var overflows by remember(text) { mutableStateOf(false) }
+    val link = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline))
+    val openWeb = LocalMarkdownLinks.current.openWeb
+    val shown =
+        remember(text, readAll != null, link, openWeb) {
+            buildAnnotatedString {
+                append(text)
+                for (page in MarkdownParser.httpsPages(text)) {
+                    // An address that runs to where the text is cut may be another page's.
+                    if (readAll != null && text.drop(page.last + 1).none(Char::isWhitespace)) continue
+                    addLink(LinkAnnotation.Url(text.substring(page), link, openWeb), page.first, page.last + 1)
+                }
+                if (readAll != null) append('…')
+            }
+        }
+    SelectionContainer {
+        Text(
+            shown,
+            Modifier.testTag("host-error"),
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            maxLines = if (whole) Int.MAX_VALUE else HOST_ERROR_LINES,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { if (!whole) overflows = it.hasVisualOverflow },
+        )
+    }
+    if (readAll != null || overflows && !whole) {
+        TextButton(onClick = readAll ?: { whole = true }) { Text(stringResource(R.string.work_show_all)) }
+    }
+}
+
+private const val HOST_ERROR_LINES = 8
+
+/** A turn that stopped with an error: what the computer said, in full once asked for, and a way to copy it. */
 @Composable
 internal fun TranscriptError(item: Item, readFullText: suspend () -> String) {
     val context = LocalContext.current
@@ -326,33 +372,35 @@ internal fun TranscriptError(item: Item, readFullText: suspend () -> String) {
     val copyMessage = LocalCopyMessage.current
     val actionsLabel = stringResource(R.string.transcript_error_actions)
     var menu by remember(item.id) { mutableStateOf(false) }
-    var copying by remember(item.id) { mutableStateOf(false) }
-    var failed by remember(item.id) { mutableStateOf(false) }
-    fun copy() {
+    var reading by remember(item.id) { mutableStateOf(false) }
+    var note by remember(item.id) { mutableStateOf<Int?>(null) }
+    var full by remember(item.id) { mutableStateOf<String?>(null) }
+    fun read(started: Int, failed: Int, use: (String) -> Unit) {
         menu = false
-        if (copying) return
-        copying = true
-        failed = false
+        if (reading) return
+        reading = true
+        note = started
         scope.launch {
             try {
-                val text = if (item.textBytes == null) item.text else readFullText()
-                copyMessage(context, copyLabel, text)
+                use(full ?: if (item.textBytes == null) item.text else readFullText())
+                note = null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                failed = true
+                note = failed
             } finally {
-                copying = false
+                reading = false
             }
         }
     }
-    Column {
+    fun copy() = read(R.string.transcript_copying_error, R.string.transcript_copy_error_failed) { copyMessage(context, copyLabel, it) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Box {
             Row(
                 Modifier.testTag("error-${item.id}")
-                    .combinedClickable(enabled = !copying, onClickLabel = actionsLabel, onLongClickLabel = actionsLabel,
+                    .combinedClickable(enabled = !reading, onClickLabel = actionsLabel, onLongClickLabel = actionsLabel,
                         onLongClick = { menu = true }, onClick = { menu = true })
-                    .semantics { if (!copying) customActions = listOf(CustomAccessibilityAction(copyLabel) { copy(); true }) },
+                    .semantics { if (!reading) customActions = listOf(CustomAccessibilityAction(copyLabel) { copy(); true }) },
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -363,10 +411,10 @@ internal fun TranscriptError(item: Item, readFullText: suspend () -> String) {
                 PilotMenuItem(ThreadGlyph.Copy, copyLabel, onClick = ::copy)
             }
         }
-        if (copying || failed) {
-            Note(stringResource(if (copying) R.string.transcript_copying_error else R.string.transcript_copy_error_failed),
-                Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        }
+        val text = (full ?: item.text).trim()
+        val readAll = { read(R.string.work_loading, R.string.transcript_load_error_failed) { full = it } }
+        if (text.isNotEmpty()) HostError(text, opened = full != null, readAll.takeIf { full == null && item.textBytes != null })
+        note?.let { Note(stringResource(it), Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     }
 }
 

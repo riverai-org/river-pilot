@@ -37,7 +37,8 @@ persistent coordinator for one warp ([Chief of Staff](chief-of-staff.md)).
 **Persist** in a thread's context menu, `/persist` in a message, or the
 `persist` tool makes a thread persistent: it never idles. Events are the hot
 path — a user message, an answer, or a peer event starts a turn at once. The
-tick is the safety net: when the thread goes idle it arms a deadline
+tick is the safety net: when the thread goes idle, waits on its child threads,
+or waits on running tools, it arms a deadline
 (`persistent.tickSecs`, 60 minutes by default), an event wake clears it, and
 if nothing woke the thread for the whole interval, plus a fixed delay of up to
 10 minutes taken from a hash of the host and thread ids, River Pilot starts a turn
@@ -48,7 +49,12 @@ with a tick prompt. Consecutive zero-tool, silent safety-net ticks
 `persistent.tickSecs`. Any human message, peer event, watch digest, dated
 reminder, or answered question wakes the thread immediately and resets the
 interval; a tick that calls a tool or replies also resets it to
-`persistent.tickSecs`.
+`persistent.tickSecs`. A tick that comes while a turn waits on running tools
+joins that turn rather than starting another, and any work in the turn
+restarts the interval. A delegating or tool-waiting thread keeps its
+deadline in `persistent.busyTick`, so it never shows as sleeping.
+Open child threads, open requests, and Needs-you questions do not hold a tick
+back.
 `sleep_thread` still works and takes precedence; its reminder arrives as a
 request that starts a turn instead of a sidebar alert.
 
@@ -105,8 +111,8 @@ minutes of a thread's last notice send it no new one; an unread notice is
 replaced, and a thread that was mid-turn always gets one so its turn resumes. A caller whose requests the restart interrupted gets
 one coalesced failure event listing them instead of one per request. Idle on
 a persistent thread never alerts or marks the thread unread; `notify_user`
-still does. The sidebar shows an armed thread as a lighthouse with a sweeping
-beam (still under reduced motion), and a paused one as a dark lighthouse.
+still does. The sidebar shows an armed thread as a gray dashed ring, and a
+paused one as a gray square.
 
 ## Open tasks and nudges
 
@@ -133,8 +139,8 @@ task** when either holds:
   for it. A child sharing its non-retired parent's workspace leaves that
   signal with the parent; the child's own PRs and plans still count.
 
-The open task is one line, `nudge.task` on the thread, the sidebar's
-hollow-dot glyph ("Idle with open task · PR #41: checks pending"), and
+The open task is one line, `nudge.task` on the thread, the sidebar's orange
+dashed ring ("Idle with open task · PR #41: checks pending"), and
 `openTask` in the `state` tool. It names the active requests from thread
 callers first (`request from <caller> (<id>): <first 200 chars>`), then the
 PR or plan task.
@@ -171,6 +177,52 @@ or tools, queued requests, unread peer events, unanswered questions, and
 unfinished delegated work still block acceptance. Repeating `warp finish`
 on a finished child leaves it unchanged.
 
+### Waiting for someone else
+
+An open task is work River Pilot brings the thread back to. A thread can also
+have work left that only someone else can move, such as a pull request with
+passed checks that waits for another thread's go. Nothing is wrong and nothing
+should wake it, but it is not finished either. Its icon is then a gray dashed
+ring instead of the gray circle, and the tooltip says what it waits for. This
+is `waitingFor` on the thread:
+
+- `thread`: another thread it named ("Waiting on Release captain");
+- `text`: anyone or anything else, in its own words ("Waiting for the signed
+  contract");
+- `prs`: the open pull requests it drives, whatever their checks say ("Waiting
+  to merge PR #41"). A pull request a subthread attached counts for
+  its parent too.
+
+The first of these that is set is shown. A thread says the first two with the
+`ui` tool's `set_waiting` before it ends its turn. River Pilot can't work this
+out by itself: a turn that ends idle completes the user's request, and an
+interim answer ("wait, you are next") completes another thread's request the
+same way a final one does. It never guesses from the text.
+
+A wait ends by itself. One for a thread ends when that thread sends anything
+but a progress note or a `watch` digest, and shortly after it retires for good
+or is deleted. One in words ends with the thread's next turn. Both end with a
+new request. A pull request ends it by merging or closing, which River Pilot
+sees within about a minute.
+
+A linked computer that may not see some thread here, such as a private one on a
+computer without private threads, is told only that a thread waits: its icon is
+the same and the tooltip says "Waiting". That holds for every thread here, and
+still after the hidden one is deleted.
+
+**Parked work stays quiet.** A draft pull request does not count: marking it a
+draft says it isn't ready to merge, and nothing will happen to it by itself.
+Neither does anything on a thread with a hold, which also ends a wait it named.
+
+No tool's answer carries `waitingFor`, whichever computer the tool runs on: an answer stands in the calling thread's
+transcript, which someone who may not see the thread it names can read. The
+`state` tool says `waiting: true` and not for what.
+
+`waitingFor` is only shown. It never nudges or wakes a thread, never holds a
+request open, and never decides whether a reminder resumes one; only the open
+task does those. When a thread has both, the open task is drawn. An undismissed
+alert's orange diamond comes before either.
+
 ### Sleeping and reminders
 
 A `sleep_thread` deadline is an explicit wait, so sleeping is never nudged
@@ -203,6 +255,14 @@ and cross-host reads like a plan, but no tasks, approval or Build.
 The **Briefs** view lists every brief in a sortable table, and the plan list
 leaves them out. A `brief:<id>` link in a message shows as a chip that opens
 the brief, as `plan:<id>` does for a plan.
+
+**Download** in a brief's toolbar, its row in the list, or its right-click menu
+saves it as a PDF, or as the Markdown or HTML it was written in. The PDF holds
+the brief's images and works without River Pilot. Links to web pages and within
+the brief still work; links to local files and threads become plain text. A
+note stands in for an image that can't be read, for a video, and for an image
+on the web, which River Pilot never loads. Location and camera details are
+removed from photos.
 
 ## Delegating plans
 

@@ -349,7 +349,7 @@ import {
   saveFocus,
   type SidebarFocus,
 } from './sidebarFocus';
-import { threadWaitLabel } from './ThreadWaits';
+import { threadWaitLabel, waitingForLabel } from './ThreadWaits';
 import { DestinationNav, DestinationPage } from './DestinationPage';
 import { CONVERSATION_MIN, layoutMode, useLayoutMode, useSheets } from './layoutMode';
 import {
@@ -6416,6 +6416,7 @@ export function App() {
           presets={presets}
           needed={setupNeeded}
           waiting={setupAnswer?.waiting ?? []}
+          blocked={setupAnswer?.blocked}
           chatgpt={chatgpt}
           chatgptOffered={chatgptOffered}
           setUp={setUpWelcome}
@@ -6613,35 +6614,37 @@ export function App() {
       {commandPalette && (
         <WithSnapshot store={snapshotStore}>
           {(snap) => (
-            <CommandPalette
-              config={config}
-              threads={snap.threads}
-              thread={thread}
-              fileThread={
-                paletteSeed?.threadId
-                  ? snapshotStore.threadById(snap).get(paletteSeed.threadId)
-                  : undefined
-              }
-              split={!!split}
-              needs={activeNeeds}
-              select={(id) => {
-                const target = snapshotStore.threadById(stateRef.current).get(id);
-                if (target?.warp) setWarpCollapsed(target.warp, false);
-                select(id);
-              }}
-              openSettings={(target) => setSettings(target ?? 'general')}
-              refreshThread={refreshThread}
-              refreshAll={refreshAll}
-              devDebug={devDebug}
-              openNextMessageDebug={() => setDebugPanel(true)}
-              toggleInlineTabStatus={toggleInlineTabStatus}
-              initialQuery={paletteSeed?.query}
-              initialScope={paletteSeed?.scope}
-              close={() => {
-                setCommandPalette(false);
-                setPaletteSeed(undefined);
-              }}
-            />
+            <ThreadTitles.Provider value={titles}>
+              <CommandPalette
+                config={config}
+                threads={snap.threads}
+                thread={thread}
+                fileThread={
+                  paletteSeed?.threadId
+                    ? snapshotStore.threadById(snap).get(paletteSeed.threadId)
+                    : undefined
+                }
+                split={!!split}
+                needs={activeNeeds}
+                select={(id) => {
+                  const target = snapshotStore.threadById(stateRef.current).get(id);
+                  if (target?.warp) setWarpCollapsed(target.warp, false);
+                  select(id);
+                }}
+                openSettings={(target) => setSettings(target ?? 'general')}
+                refreshThread={refreshThread}
+                refreshAll={refreshAll}
+                devDebug={devDebug}
+                openNextMessageDebug={() => setDebugPanel(true)}
+                toggleInlineTabStatus={toggleInlineTabStatus}
+                initialQuery={paletteSeed?.query}
+                initialScope={paletteSeed?.scope}
+                close={() => {
+                  setCommandPalette(false);
+                  setPaletteSeed(undefined);
+                }}
+              />
+            </ThreadTitles.Provider>
           )}
         </WithSnapshot>
       )}
@@ -7015,7 +7018,9 @@ const SidebarThread = memo(function SidebarThread({
                 ? waitLabel
                 : t.status === 'idle' && t.queuePaused && inboxPending
                   ? `paused · ${inboxPending} waiting`
-                  : t.status;
+                  : t.status === 'idle' && waitingOn && !t.nudge?.task
+                    ? waitingOn
+                    : t.status;
   const totalNeeds = needs + hiddenSubthreadNeeds;
   const needsLabel =
     totalNeeds > 0
@@ -8183,7 +8188,11 @@ const SidebarThreads = memo(function SidebarThreads({
                     working={counts.working}
                     ready={counts.ready}
                     blocked={counts.blocked}
-                    waitingOn={requests?.length ? threadWaitLabel(requests, titles) : undefined}
+                    waitingOn={
+                      t.status !== 'idle' && requests?.length
+                        ? threadWaitLabel(requests, titles)
+                        : waitingForLabel(t, titles)
+                    }
                     inboxPending={state.inboxPending?.[t.id] ?? 0}
                     alerts={state.alerts[t.id] ?? 0}
                     unread={shownUnread(t, viewedId, markedUnread)}

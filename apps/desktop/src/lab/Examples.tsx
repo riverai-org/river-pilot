@@ -10,6 +10,7 @@ import { PlanTasks } from '../PlanTasks';
 import { PrMergeState } from '../PrMergeState';
 import { RetryStatus } from '../RetryStatus';
 import { ThreadIndicator } from '../ThreadIndicator';
+import { waitingForLabel } from '../ThreadWaits';
 import { useThreadTooltips } from '../ThreadTooltip';
 import { report } from '../report';
 import type { PlanTask, Snapshot } from '../types';
@@ -32,6 +33,7 @@ function Indicators() {
             persistent={thread.persistent}
             queuePaused={thread.queuePaused}
             nudge={thread.nudge}
+            waitingOn={waitingForLabel(thread, {})}
             draft={thread.draft}
           />
           {thread.title}

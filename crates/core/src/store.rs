@@ -1329,7 +1329,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY, thread_id TEXT REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifact_revisions(id TEXT REFERENCES artifacts(id), revision INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,revision));
-            CREATE TABLE IF NOT EXISTS artifact_shares(id TEXT PRIMARY KEY, host TEXT NOT NULL, thread_id TEXT, provider TEXT NOT NULL, source_key TEXT NOT NULL, target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, canonical_path TEXT, resolution_cwd TEXT, title TEXT NOT NULL, remote_id TEXT, url TEXT NOT NULL DEFAULT '', audience_kind TEXT NOT NULL, audience_label TEXT NOT NULL DEFAULT '', audience_json TEXT NOT NULL DEFAULT '[]', live_sync INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, revoked_at_ms INTEGER, revoke_generation INTEGER NOT NULL DEFAULT 0, upload_in_flight INTEGER NOT NULL DEFAULT 0, audience_change_in_flight INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, upload_uncertain INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS artifact_shares(id TEXT PRIMARY KEY, host TEXT NOT NULL, thread_id TEXT, provider TEXT NOT NULL, source_key TEXT NOT NULL, target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, canonical_path TEXT, resolution_cwd TEXT, title TEXT NOT NULL, remote_id TEXT, url TEXT NOT NULL DEFAULT '', audience_kind TEXT NOT NULL, audience_label TEXT NOT NULL DEFAULT '', audience_json TEXT NOT NULL DEFAULT '[]', live_sync INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, revoked_at_ms INTEGER, revoke_generation INTEGER NOT NULL DEFAULT 0, upload_in_flight INTEGER NOT NULL DEFAULT 0, audience_change_in_flight INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, upload_uncertain INTEGER NOT NULL DEFAULT 0, confirmed_paths TEXT NOT NULL DEFAULT '[]', edit_waits INTEGER NOT NULL DEFAULT 0);
             -- Local-only, non-secret per-provider share state (owner bindings, remote IDs,
             -- revision watermarks) carried through snapshot/restore with artifact_shares;
             -- never store OAuth tokens, API keys, or other credentials here (`log::LOCAL`).
@@ -1426,8 +1426,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS events_kind_thread ON events(json_extract(body,'$.kind'),thread_id);
             CREATE INDEX IF NOT EXISTS thread_sleep_deadline ON threads(json_extract(body,'$.sleep.until')) WHERE json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.status')='idle';
             CREATE INDEX IF NOT EXISTS threads_sleep_until ON threads(json_extract(body,'$.sleep.until')) WHERE json_extract(body,'$.sleep.until') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS threads_busy_tick ON threads(json_extract(body,'$.persistent.busyTick')) WHERE json_extract(body,'$.persistent.busyTick') IS NOT NULL;
             CREATE INDEX IF NOT EXISTS threads_reminder_until ON threads(json_extract(body,'$.reminder.until')) WHERE json_extract(body,'$.reminder.until') IS NOT NULL;
             CREATE INDEX IF NOT EXISTS threads_nudge_due ON threads(json_extract(body,'$.nudge.due')) WHERE json_extract(body,'$.nudge.due') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS threads_waiting_for ON threads(json_extract(body,'$.waitingFor.thread')) WHERE json_extract(body,'$.waitingFor.thread') IS NOT NULL;
             CREATE INDEX IF NOT EXISTS threads_deleted ON threads(id) WHERE json_extract(body,'$.deleted')=1;
             CREATE INDEX IF NOT EXISTS threads_unread ON threads(id) WHERE json_extract(body,'$.unread')=1 AND json_extract(body,'$.placement')!='retired';
             CREATE INDEX IF NOT EXISTS threads_flagged ON threads(id) WHERE json_type(body,'$.flags')='array' AND json_array_length(body,'$.flags')>0;
@@ -2019,6 +2021,8 @@ impl Store {
             ("upload_in_flight", "INTEGER NOT NULL DEFAULT 0"),
             ("audience_change_in_flight", "INTEGER NOT NULL DEFAULT 0"),
             ("upload_uncertain", "INTEGER NOT NULL DEFAULT 0"),
+            ("confirmed_paths", "TEXT NOT NULL DEFAULT '[]'"),
+            ("edit_waits", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !existing.contains(col) {
                 conn.execute_batch(&format!(
@@ -2064,9 +2068,28 @@ impl Store {
         .collect::<Result<_>>()
     }
 
+    /// The flags `flagged_deletions` holds for threads with no row. One that
+    /// was unflagged before it went counts too: the table does not say which.
+    fn read_removed_flags(
+        &self,
+    ) -> Result<std::collections::BTreeSet<std::collections::BTreeSet<String>>> {
+        self.conn
+            .prepare_cached(
+                "SELECT DISTINCT flags FROM flagged_deletions
+                 WHERE host=?1 AND NOT EXISTS(SELECT 1 FROM threads WHERE id=thread_id)",
+            )?
+            .query_map([&self.host], |row| row.get::<_, String>(0))?
+            .map(|flags| {
+                Ok(serde_json::from_str(&flags?)
+                    .unwrap_or_else(|_| ["__unreadable_flag__".to_owned()].into()))
+            })
+            .collect()
+    }
+
     pub(crate) fn reload_flagged_threads_cache(&self) -> Result<()> {
         let flagged = self.read_flagged_threads_for_cache()?;
-        replace_host_flagged_threads(&self.host, flagged);
+        let removed = self.read_removed_flags()?;
+        replace_host_flagged_threads(&self.host, flagged, removed);
         Ok(())
     }
 
@@ -4426,6 +4449,7 @@ impl Store {
             allowed: Vec::new(),
             persistent: None,
             nudge: None,
+            waiting_for: None,
             host: self.host.clone(),
             moved_to: None,
             lease: 0,
@@ -4707,6 +4731,7 @@ impl Store {
         thread.draft.clear();
         thread.document.clear();
         thread.scratchpad.clear();
+        thread.waiting_for = None;
         let body = serde_json::to_string(&thread)?;
         let flagged = !thread.flags.is_empty();
         let has_shares =
@@ -4971,7 +4996,10 @@ impl Store {
             thread.reminder = None;
             thread.persistent = None;
             thread.nudge = None;
+            thread.waiting_for = None;
             thread.allowed.clear();
+        } else if patch.get("placement").is_some() || patch.get("hold").is_some() {
+            self.settle_waiting(&mut thread)?;
         }
         let suspend_question = reversible && old.status == Status::Waiting;
         if thread.placement == Placement::Retired
@@ -5093,6 +5121,7 @@ impl Store {
                 if child.placement == Placement::Retired {
                     child.sleep = None;
                     child.nudge = None;
+                    child.waiting_for = None;
                     if reversible {
                         child.persistent = None;
                         child.reminder = None;
@@ -6005,14 +6034,13 @@ impl Store {
                     && before.sleep.as_ref().is_some_and(|sleep| sleep.pending);
                 if completion == Status::Idle
                     && !sleeping
-                    && event["status"] == "idle"
+                    && turn_ended
                     && before
                         .persistent
                         .as_ref()
                         .is_some_and(|persistent| persistent.failures == 0)
                 {
-                    let active = self.requests(id, RequestState::Active)?;
-                    quiet_tick = self.quiet_tick_turn(id, &active)?;
+                    quiet_tick = self.quiet_current_tick(&before)?;
                 }
                 if sleeping {
                     self.complete(id, completion, Some("sleeping"), callers)?;
@@ -6045,9 +6073,22 @@ impl Store {
         if event["kind"] == "compacting" {
             thread.compacting = serde_json::from_value(event["compacting"].clone())?;
         }
+        let previous_status = thread.status;
         if event["kind"] == "tools" {
-            thread.running_tools = serde_json::from_value(event["running"].clone())?;
+            let was_waiting = thread.waiting_on_tools;
+            let ran = std::mem::replace(
+                &mut thread.running_tools,
+                serde_json::from_value(event["running"].clone())?,
+            );
             thread.waiting_on_tools = event["waiting"].as_bool().unwrap_or(false);
+            let changed = ran != thread.running_tools;
+            self.tick_on_tools(&mut thread, was_waiting, changed)?;
+        }
+        if let Some(item) = event
+            .get("item")
+            .filter(|_| event["kind"] == "item" || event["kind"] == "notification")
+        {
+            self.rearm_tick_on_reply(&mut thread, item)?;
         }
         if let Some(status) = event.get("status") {
             if status != "running" || event["turn"] == true {
@@ -6133,6 +6174,7 @@ impl Store {
         }
         if event["turn"] == true {
             thread.active_turn = true;
+            thread.end_worded_wait();
         }
         if event.get("status").is_some() && thread.sleep.is_some() {
             let pending = thread.sleep.as_ref().is_some_and(|sleep| sleep.pending);
@@ -6151,6 +6193,14 @@ impl Store {
                 thread.sleep = None;
             }
         }
+        // A busy thread's tick counts from when it came to delegate or wait.
+        if event.get("status").is_some()
+            && thread.status != previous_status
+            && let Some(persistent) = &mut thread.persistent
+        {
+            persistent.busy_tick = None;
+            self.arm_tick_already_waiting(&mut thread)?;
+        }
         if event["kind"] == "item"
             && matches!(
                 event["item"]["kind"].as_str(),
@@ -6164,6 +6214,7 @@ impl Store {
         if event.get("status").is_some() {
             self.arm_tick(&mut thread)?;
             self.arm_nudge(&mut thread, open_task);
+            self.settle_waiting(&mut thread)?;
         }
         let mut retire = None;
         if event.get("status").is_some() && thread.retire_on_idle && !thread.status.busy() {
@@ -6268,14 +6319,37 @@ impl Store {
             && event["item"]["role"] == "user"
             && let Some(message_id) = event["item"]["id"].as_str()
         {
-            if conn.execute("UPDATE requests SET body=json_set(body,'$.state','active','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='queued'", params![message_id,id,seq])? > 0 {
-                thread.request_id = Some(message_id.to_owned());
+            // A tick that joins a turn under way (`action::send` left the
+            // turn's request current) asks nothing of it: its request settles
+            // now, and the turn's request keeps its input and replies.
+            let joining_tick = thread.status.busy()
+                && thread.status != Status::Delegating
+                && thread.request_id.as_deref() != Some(message_id)
+                && conn
+                    .query_row(
+                        "SELECT body FROM queued_messages WHERE id=?1 AND thread_id=?2",
+                        params![message_id, id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .map(|body| serde_json::from_str::<crate::queue::QueuedMessage>(&body))
+                    .transpose()?
+                    .is_some_and(|message| {
+                        crate::action::is_silent_fold_tick(&message, &message.attachments)
+                    });
+            if joining_tick {
+                conn.execute("UPDATE requests SET body=json_set(body,'$.state','completed','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='queued'", params![message_id,id,seq])?;
+            } else {
+                if conn.execute("UPDATE requests SET body=json_set(body,'$.state','active','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='queued'", params![message_id,id,seq])? > 0 {
+                    thread.request_id = Some(message_id.to_owned());
+                    thread.waiting_for = None;
+                }
+                conn.execute(
+                    "UPDATE requests SET body=json_remove(json_set(body,'$.inputId',?3),'$.notificationId','$.completionReplyId') WHERE id=?1 AND thread_id=?2",
+                    params![thread.request_id, id, message_id],
+                )?;
+                thread.peer_only = false;
             }
-            conn.execute(
-                "UPDATE requests SET body=json_remove(json_set(body,'$.inputId',?3),'$.notificationId','$.completionReplyId') WHERE id=?1 AND thread_id=?2",
-                params![thread.request_id, id, message_id],
-            )?;
-            thread.peer_only = false;
             if thread.delegated() {
                 thread.delegation = Some(crate::model::Delegation::Working);
             }
@@ -6568,11 +6642,27 @@ type FlaggedThreadsMap = HashMap<(String, String), std::collections::BTreeSet<St
 static FLAGGED_THREADS: std::sync::LazyLock<parking_lot::RwLock<FlaggedThreadsMap>> =
     std::sync::LazyLock::new(Default::default);
 
+type RemovedFlagsMap =
+    HashMap<String, std::collections::BTreeSet<std::collections::BTreeSet<String>>>;
+
+/// By host, the flags of threads whose row is gone. What named one can
+/// outlast it for any time, such as a wait in the copy of a thread whose
+/// computer is offline, so it counts as hidden for good (`hides_a_thread`),
+/// as a deleted thread that keeps its row does. Read from `flagged_deletions`,
+/// which the transaction that removes the row writes, dated `NEVER_PRUNED`.
+/// Locked after `FLAGGED_THREADS`.
+static REMOVED_FLAGS: std::sync::LazyLock<parking_lot::RwLock<RemovedFlagsMap>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Both maps change under one lock, so a thread that moves from one to the
+/// other is never in neither.
 pub(crate) fn replace_host_flagged_threads(
     host: &str,
     entries: Vec<(String, std::collections::BTreeSet<String>)>,
+    removed: std::collections::BTreeSet<std::collections::BTreeSet<String>>,
 ) {
     let mut map = FLAGGED_THREADS.write();
+    REMOVED_FLAGS.write().insert(host.to_owned(), removed);
     map.retain(|(entry_host, _), _| entry_host != host);
     for (id, flags) in entries {
         if !flags.is_empty() {
@@ -6855,6 +6945,14 @@ pub(crate) fn install_privacy_epoch_triggers(
     Ok(())
 }
 
+/// The date of a removed thread's mark in `flagged_deletions`: the last second
+/// of the year 9999. What names the thread can outlast it for any time, so the
+/// mark must stay. Every build's start prunes only rows dated before the last
+/// day and reads the date for nothing else, so each leaves this one alone, an
+/// earlier build after a rollback too. It fits any integer, float or calendar
+/// type, with room to add to it.
+const NEVER_PRUNED: i64 = 253_402_300_799;
+
 /// Inserts a SQLite-native tombstone row inside the same transaction or savepoint as a hard
 /// thread deletion so it commits or rolls back atomically with the delete (no in-memory tokens,
 /// thread-locals, or extra locks).
@@ -6875,11 +6973,15 @@ pub(crate) fn record_flagged_deletion_conn(
     if !has_table {
         return Ok(());
     }
-    let flags_json = serde_json::to_string(flags)?;
-    let now = chrono::Utc::now().timestamp();
+    let mark = rusqlite::params![host, thread_id, serde_json::to_string(flags)?, NEVER_PRUNED];
+    // A copy can be dropped, come back and be dropped again: one mark is enough.
+    conn.execute(
+        "DELETE FROM flagged_deletions WHERE host=?1 AND thread_id=?2 AND flags=?3 AND at=?4",
+        mark,
+    )?;
     conn.execute(
         "INSERT INTO flagged_deletions(host, thread_id, flags, at) VALUES(?1, ?2, ?3, ?4)",
-        rusqlite::params![host, thread_id, flags_json, now],
+        mark,
     )?;
     Ok(())
 }
@@ -7066,17 +7168,36 @@ impl Store {
     }
 }
 
+/// Thread `thread_id`'s row is gone: its flags move to `REMOVED_FLAGS`.
 pub(crate) fn clear_flagged_thread(host: &str, thread_id: &str) {
-    FLAGGED_THREADS
-        .write()
-        .remove(&(host.to_owned(), thread_id.to_owned()));
+    let mut flagged = FLAGGED_THREADS.write();
+    if let Some(flags) = flagged.remove(&(host.to_owned(), thread_id.to_owned())) {
+        REMOVED_FLAGS
+            .write()
+            .entry(host.to_owned())
+            .or_default()
+            .insert(flags);
+    }
 }
 
+/// Whether this host holds, or held, a thread with flags.
 pub(crate) fn host_has_flagged_threads(host: &str) -> bool {
-    FLAGGED_THREADS
-        .read()
-        .keys()
-        .any(|(entry_host, _)| entry_host == host)
+    hides_a_thread(host, |_| false)
+}
+
+/// Whether this host holds, or held, a thread whose flags `may_see` refuses.
+pub(crate) fn hides_a_thread(
+    host: &str,
+    may_see: impl Fn(&std::collections::BTreeSet<String>) -> bool,
+) -> bool {
+    let flagged = FLAGGED_THREADS.read();
+    flagged
+        .iter()
+        .any(|((entry_host, _), flags)| entry_host == host && !may_see(flags))
+        || REMOVED_FLAGS
+            .read()
+            .get(host)
+            .is_some_and(|removed| removed.iter().any(|flags| !may_see(flags)))
 }
 
 pub(crate) fn cached_thread_flags(

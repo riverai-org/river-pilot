@@ -14,8 +14,10 @@ A persistent thread is never idle. Events are the hot path: a user message,
 an answer, or a peer event wakes it at once and clears the armed tick. The
 tick is the safety net: when nothing woke the thread for the whole interval,
 plus a fixed per-thread delay of up to 10 minutes that keeps threads from
-ticking together, River Pilot starts a turn with a tick prompt. Each idle re-arms
-the tick. Consecutive silent ticks with no tool calls double the interval up
+ticking together, River Pilot starts a turn with a tick prompt. It comes even
+while child threads or tools are still running; during a running tool it joins
+that turn. Each idle, wait on child threads, or wait on tools re-arms the
+tick. Consecutive silent ticks with no tool calls double the interval up
 to `tick_backoff_max_minutes` (default 480; 0 turns backoff off), resetting
 immediately to `tick_minutes` on any event, human message, tool call, or
 reply.

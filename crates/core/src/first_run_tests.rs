@@ -59,6 +59,8 @@ pub(crate) struct Service {
     codes: HashMap<String, (String, String)>,
     pub(crate) issued: u32,
     pub(crate) refresh_tokens: Vec<String>,
+    /// The page a refused token request links to (`error_uri`), while set.
+    pub(crate) refusal_page: Option<&'static str>,
     token_forms: Vec<HashMap<String, String>>,
     /// Every request, as `METHOD path`.
     pub(crate) hits: Vec<String>,
@@ -106,6 +108,8 @@ pub(crate) struct Service {
     /// While set, the answer to this method on the search path, settled as the
     /// request arrives, waits for this.
     pub(crate) hold_search: Option<(Method, Arc<tokio::sync::Notify>)>,
+    /// While set, every answer of a Responses model waits for this.
+    pub(crate) hold_inference: Option<Arc<tokio::sync::Notify>>,
     /// The account the service takes the session's to be, as data sharing
     /// names it (`account`).
     pub(crate) sharing_subject: String,
@@ -171,10 +175,13 @@ async fn serve(
         let service = shared.lock();
         let searches = service.search_path.as_deref() == Some(uri.path());
         let hold = service.hold_search.clone();
-        hold.filter(|(held, _)| searches && *held == method)
+        let search = hold.filter(|(held, _)| searches && *held == method);
+        let model = service.responses_path == uri.path();
+        let inference = service.hold_inference.clone().filter(|_| model);
+        search.map(|(_, hold)| hold).or(inference)
     };
     let response = respond(State(shared), method, uri, headers, body).await;
-    if let Some((_, hold)) = hold {
+    if let Some(hold) = hold {
         hold.notified().await;
     }
     response
@@ -226,7 +233,10 @@ async fn respond(
         service.token_forms.push(form.clone());
         let refused = (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "invalid_grant"})),
+            Json(match service.refusal_page {
+                Some(page) => json!({"error": "invalid_grant", "error_uri": page}),
+                None => json!({"error": "invalid_grant"}),
+            }),
         )
             .into_response();
         match form.get("grant_type").map(String::as_str) {

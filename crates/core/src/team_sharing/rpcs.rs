@@ -253,8 +253,18 @@ fn spawn_target_sync(c: &Core, tk: ShareTargetKind, tid: String) {
     }
     let core = c.clone();
     tokio::spawn(async move {
-        if let Err(err) = sync_target_pending(&core, tk, &tid).await {
-            tracing::warn!(error = %format!("{err:#}"), "background team directory sync deferred");
+        match sync_target_pending(&core, tk, &tid).await {
+            Ok(true) => {
+                for dir in directories().into_iter().filter(|d| d.is_available(&core)) {
+                    if let Err(err) = dir.sync_now(&core).await {
+                        tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "post-publish team directory reconcile deferred");
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "background team directory sync deferred");
+            }
         }
     });
 }
@@ -505,8 +515,14 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
             }))
         }
         "team.directory.sync" => {
+            let t_cfg = c.state.config.lock().team_sharing;
             ensure!(
-                c.state.config.lock().team_sharing.hosted_directory_enabled,
+                !t_cfg.hosted_directory_gated,
+                "{}",
+                super::HOSTED_DIRECTORY_UNAVAILABLE_MSG
+            );
+            ensure!(
+                t_cfg.hosted_directory_enabled,
                 "Hosted team directory is turned off"
             );
             let pass1_err = flush_pending_directory_mutations(c).await.err();

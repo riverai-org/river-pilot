@@ -60,13 +60,14 @@ fn print_report(dirs: &Dirs, as_json: bool) -> Result<()> {
     let provider_ready = !config.providers.is_empty();
     let workspace_ready = !config.default_workspace.is_empty();
     let github = github_status(&dirs.root);
+    let daemon = river_pilot_core::instance::daemon_command();
     let report = json!({
         "profile": profile(dirs),
         "steps": [
-            step("modelProvider", provider_ready, if provider_ready { "A model provider is configured." } else { "Run `river-pilot-daemon onboard provider openai --key-stdin`, or add Anthropic/OpenRouter instead." }),
+            step("modelProvider", provider_ready, &if provider_ready { "A model provider is configured.".to_owned() } else { add_a_provider() }),
             step("github", github["ok"].as_bool().unwrap_or(false), github["next"].as_str().unwrap_or("Optional: skip for now, or install GitHub CLI (`gh`) and run `gh auth login` later for GitHub PR tools.")),
-            step("workspace", workspace_ready, if workspace_ready { "A default working folder is configured." } else { "Run `river-pilot-daemon onboard workspace /path/to/projects`." }),
-            step("firstThread", workspace_ready && provider_ready, if workspace_ready && provider_ready { "Start River Pilot and send the welcome thread a small task, or run `river-pilot-daemon cli thread new ...` against the demo profile." } else { "Finish model provider and workspace first." }),
+            step("workspace", workspace_ready, &if workspace_ready { "A default working folder is configured.".to_owned() } else { format!("Run `{daemon} onboard workspace /path/to/projects`.") }),
+            step("firstThread", workspace_ready && provider_ready, &if workspace_ready && provider_ready { format!("Start River Pilot and send the welcome thread a small task, or run `{daemon} cli thread new ...` against the demo profile.") } else { "Finish model provider and workspace first.".to_owned() }),
         ],
         "github": github,
     });
@@ -93,6 +94,21 @@ fn print_report(dirs: &Dirs, as_json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How to set up a first provider: an account to sign in to, where this
+/// build has one, or a key.
+fn add_a_provider() -> String {
+    let daemon = river_pilot_core::instance::daemon_command();
+    let key = format!(
+        "`{daemon} onboard provider openai --key-stdin`, or add Anthropic/OpenRouter instead."
+    );
+    match river_pilot_core::provider::first_sign_in() {
+        Some(account) => format!(
+            "Run `{daemon} sign-in code {account}` to sign in with an account. To use your own key, run {key}"
+        ),
+        None => format!("Run {key}"),
+    }
 }
 
 fn step(id: &str, ok: bool, next: &str) -> Value {
@@ -285,6 +301,21 @@ fn set_workspace(dirs: &Dirs, path: &Path, as_json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_first_provider_can_be_an_account_or_a_key() {
+        let next = add_a_provider();
+        assert!(
+            next.contains("onboard provider openai --key-stdin"),
+            "{next}"
+        );
+        let account = river_pilot_core::provider::first_sign_in();
+        assert_eq!(
+            account.is_some_and(|account| next.contains(&format!("sign-in code {account}`"))),
+            account.is_some(),
+            "{next}"
+        );
+    }
 
     #[test]
     fn github_status_loads_sandboxed_checkouts_and_refuses_shared_gh_wrapper() -> Result<()> {

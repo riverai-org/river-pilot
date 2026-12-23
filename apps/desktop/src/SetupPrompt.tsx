@@ -1,5 +1,6 @@
 import { createContext, useEffect, useRef, useState } from 'react';
 import {
+  AccountBlocked,
   useDesktopVendorSignIns,
   useSignIn,
   vendorOf,
@@ -84,6 +85,7 @@ export function SetupPrompt({
   presets,
   needed,
   waiting,
+  blocked,
   chatgpt,
   chatgptOffered,
   setUp,
@@ -99,6 +101,7 @@ export function SetupPrompt({
   needed: boolean;
   /** The sign-ins configured providers wait for, by name. */
   waiting: readonly string[];
+  blocked?: Availability['blocked'];
   /** The ChatGPT account, whose sign-in has its own commands. */
   chatgpt: ChatgptAccount;
   chatgptOffered: boolean;
@@ -167,6 +170,9 @@ export function SetupPrompt({
               ` ${waiting.join(', ')} ${waiting.length > 1 ? 'wait' : 'waits'} for a sign-in.`}{' '}
             Sign in, or add a provider of your own.
           </p>
+          {blocked?.map((account) => (
+            <AccountBlocked key={account.label} {...account} />
+          ))}
           <div className="setup-choices">
             {offered.map((preset) => (
               <div key={preset.id} className="setup-choice">

@@ -2,11 +2,19 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
+import { message } from '@tauri-apps/plugin-dialog';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { workflow } from '../src/api';
 import { asciiJson } from '../src/attachments';
 import { BriefBar } from '../src/BriefBar';
-import { briefFile, briefFileName, briefSlug, downloadBrief } from '../src/briefDownload';
+import {
+  briefDownloads,
+  briefFile,
+  briefFileName,
+  briefSlug,
+  downloadBrief,
+  downloadBriefPdf,
+} from '../src/briefDownload';
 import { BriefList } from '../src/BriefList';
 import { resetBriefStateForTest } from '../src/briefState';
 import { rememberSavedPlan, resetPlanStoreForTest, type PlanIndex } from '../src/planStore';
@@ -14,6 +22,11 @@ import { hideToast, keepToast, showToast } from '../src/Toast';
 import type { Artifact, PlanSummary, Thread } from '../src/types';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({ message: vi.fn(async () => {}) }));
+vi.mock('../src/markdownParser', async () => {
+  const { parseMarkdownTree } = await import('../src/markdownTree');
+  return { parseDocumentMarkdown: async (text: string) => parseMarkdownTree(text) };
+});
 vi.mock('../src/api', () => ({
   workflow: vi.fn(async () => ({})),
   isLinkError: () => false,
@@ -398,6 +411,120 @@ describe('downloadBrief', () => {
   });
 });
 
+describe('downloadBriefPdf', () => {
+  const PDF = new Uint8Array([37, 80, 68, 70, 45]);
+  const owner = { id: 't1', title: 'Research', cwd: '/work/report' } as Thread;
+  const anchor = () => {
+    const button = document.createElement('button');
+    document.body.append(button);
+    return button;
+  };
+  /** Answers each command; `answers` overrides one with a value or a failure. */
+  const host = (answers: Record<string, unknown> = {}) =>
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const answer = {
+        read_image: { url: 'data:image/png;base64,cmF3' },
+        clean_image: (args as { url?: string })?.url,
+        brief_pdf: PDF.buffer,
+        save_file: '/saved',
+        ...answers,
+      }[command];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    });
+  const calls = (command: string) =>
+    vi.mocked(invoke).mock.calls.filter(([name]) => name === command);
+  beforeEach(() => vi.mocked(message).mockClear());
+  afterEach(() => vi.restoreAllMocks());
+
+  it('prints the brief and saves the PDF under its title', async () => {
+    host();
+    const at = anchor();
+    await downloadBriefPdf(markdownBrief(), owner, at, vi.fn());
+    const page = new TextDecoder().decode(calls('brief_pdf')[0][1] as Uint8Array);
+    expect(page).toContain('Prefill is 2× faster.');
+    const [, bytes, options] = calls('save_file')[0] as [string, Uint8Array, { headers: object }];
+    expect(bytes).toEqual(PDF);
+    expect(options.headers).toEqual({
+      'x-file-name': asciiJson('2026-12-17-lora-adapter-prefill.pdf'),
+    });
+    expect(showToast).toHaveBeenCalledWith('Making the PDF…', at);
+    expect(showToast).toHaveBeenLastCalledWith('Saved', at);
+    expect(message).not.toHaveBeenCalled();
+  });
+
+  it('reads images from the folder and the computer of the brief’s thread', async () => {
+    host();
+    const brief = markdownBrief({ text: '![chart](chart.png)', host: 'devbox' });
+    await downloadBriefPdf(brief, { ...owner, host: 'devbox' }, null, vi.fn());
+    expect(calls('read_image')[0][1]).toEqual({
+      path: 'chart.png',
+      cwd: '/work/report',
+      host: 'devbox',
+    });
+  });
+
+  it.each([
+    ['en-US', 'letter'],
+    ['de-DE', 'a4'],
+    ['zh-Hant-TW', 'a4'],
+    ['en', 'a4'],
+    // What WebKitGTK reports where no language is set.
+    ['c', 'a4'],
+  ])('prints for a reader of %s on %s paper', async (language, paper) => {
+    host();
+    vi.spyOn(navigator, 'language', 'get').mockReturnValue(language);
+    await downloadBriefPdf(markdownBrief(), owner, null, vi.fn());
+    expect(calls('brief_pdf')[0][2]).toEqual({ headers: { 'x-paper': paper } });
+  });
+
+  it('says nothing when the save dialog is cancelled', async () => {
+    host({ save_file: null });
+    await downloadBriefPdf(markdownBrief(), owner, anchor(), vi.fn());
+    expect(showToast).not.toHaveBeenCalledWith('Saved', expect.anything());
+    expect(message).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['brief_pdf', 'Try again, or download the original file instead.'],
+    ['save_file', 'Choose another folder and try again.'],
+  ])('tells the user what to do when %s fails', async (command, advice) => {
+    const error = new Error('no space left on /dev/sda1');
+    host({ [command]: error });
+    const fail = vi.fn();
+    await downloadBriefPdf(markdownBrief(), owner, anchor(), fail);
+    expect(fail).toHaveBeenCalledWith(error);
+    expect(message).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(advice), {
+      title: 'The PDF was not saved',
+      kind: 'error',
+    });
+    expect(vi.mocked(message).mock.calls[0][0]).not.toContain('/dev/sda1');
+  });
+
+  it('names the file each choice saves', () => {
+    const labels = (brief: Artifact | PlanSummary) =>
+      briefDownloads(brief, owner, null).map(({ label }) => label);
+    expect(labels(markdownBrief())).toEqual(['Download as PDF', 'Download as Markdown']);
+    expect(labels(markdownBrief({ html: HTML_BRIEF }))).toEqual([
+      'Download as PDF',
+      'Download as HTML',
+    ]);
+    // Only its summary is here, which does not say how it was written.
+    expect(labels(summaryOf(markdownBrief()))).toEqual([
+      'Download as PDF',
+      'Download original file',
+    ]);
+  });
+});
+
+/** Chooses `label` in the open menu. */
+const choose = (label: string) =>
+  act(async () =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((item) => item.textContent === label)!
+      .click(),
+  );
+
 describe('Download buttons', () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -419,14 +546,19 @@ describe('Download buttons', () => {
     vi.unstubAllGlobals();
   });
 
-  it('shows Download in the brief toolbar only when it can download', () => {
-    const onDownload = vi.fn();
+  it('shows Download in the brief toolbar only when it can download', async () => {
+    const run = vi.fn();
+    const downloads = vi.fn(() => [{ label: 'Download as PDF', run }]);
     act(() => root.render(<BriefBar brief={summaryOf(markdownBrief())} />));
     expect(container.querySelector('button[aria-label="Download"]')).toBeNull();
-    act(() => root.render(<BriefBar brief={summaryOf(markdownBrief())} onDownload={onDownload} />));
+    act(() => root.render(<BriefBar brief={summaryOf(markdownBrief())} downloads={downloads} />));
     const button = container.querySelector<HTMLButtonElement>('button[aria-label="Download"]')!;
     act(() => button.click());
-    expect(onDownload).toHaveBeenCalledWith(button);
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    expect(downloads).toHaveBeenCalledWith(button);
+    await choose('Download as PDF');
+    expect(run).toHaveBeenCalledOnce();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 
   it('downloads a brief from its row in the Briefs list', async () => {
@@ -440,16 +572,18 @@ describe('Download buttons', () => {
       operation === 'plan' ? brief : {},
     );
     vi.mocked(invoke).mockResolvedValue('/saved');
+    const open = vi.fn();
     act(() =>
-      root.render(
-        <BriefList index={index} error="" retry={() => {}} threadId="t1" open={vi.fn()} />,
-      ),
+      root.render(<BriefList index={index} error="" retry={() => {}} threadId="t1" open={open} />),
     );
     const button = container.querySelector<HTMLButtonElement>(
       'button[aria-label="Download Hourly brief"]',
     )!;
     await act(async () => button.click());
+    await choose('Download original file');
     await vi.waitFor(() => expect(invoke).toHaveBeenCalled());
+    // A click in the menu is not a click on the row.
+    expect(open).not.toHaveBeenCalled();
     expect(savedFile().header).toBe(asciiJson('2026-12-17-hourly-brief.md'));
     expect(savedFile().text).toBe(brief.text);
   });

@@ -99,6 +99,7 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
     // saved one is missing, or drop a dissolved warp from an unconfirmed request.
     val options = draftState.creation ?: initial ?: suggested?.let { NewThreadOptions(it.id) }
     var optionsRefused by remember { mutableStateOf(false) }
+    var refusal by rememberSaveable { mutableStateOf<String?>(null) }
     fun choose(next: NewThreadOptions) {
         draftState.creation = next
         failed = false
@@ -178,6 +179,7 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
                 throw cancelled
             } catch (failure: Exception) {
                 optionsRefused = failure is RelayError.HostError && options.request(draftState.requestId, draft, attached).hasOptions
+                refusal = (failure as? RelayError.HostError)?.hostMessage
                 failed = true
             } finally {
                 starting = false
@@ -186,7 +188,7 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
     }
 
     destination.NewMessageContent(
-        editor, optionsRefused,
+        editor, optionsRefused, refusal,
         silentSince = computers.silentSince,
         liveHosts = computers.liveHosts,
         onDismiss = { if (!starting) onDismiss() },
@@ -268,6 +270,7 @@ internal class NewMessageDestination(
 internal fun NewMessageDestination.NewMessageContent(
     draftState: NewMessageEditor,
     optionsRefused: Boolean,
+    refusal: String?,
     onDismiss: () -> Unit,
     cancel: () -> Unit,
     submit: () -> Unit,
@@ -470,6 +473,9 @@ internal fun NewMessageDestination.NewMessageContent(
                                     else stringResource(if (recipientId == null) R.string.conversation_start_unconfirmed else R.string.send_storage_failed),
                                     Modifier.padding(start = 12.dp, top = 4.dp).testTag("new-message-failed"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
                                 )
+                                if (failed && recipientId == null && !refusal.isNullOrBlank()) {
+                                    Column(Modifier.padding(horizontal = 12.dp)) { HostError(refusal) }
+                                }
                                 if (focusEditor) LaunchedEffect(Unit) {
                                     editor.requestFocus()
                                     focusEditor = false

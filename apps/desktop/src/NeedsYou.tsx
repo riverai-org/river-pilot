@@ -460,6 +460,8 @@ export function NeedCard({
       id: thread.id,
       label,
       status: thread.status,
+      openTask: thread.nudge?.task,
+      waitingFor: thread.waitingFor ?? undefined,
       warp: warps.find((warp) => warp.id === thread.warp) ?? null,
     };
   const subject = chip(context.subject, context.subject?.title ?? '');

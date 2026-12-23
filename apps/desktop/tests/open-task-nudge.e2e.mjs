@@ -145,6 +145,27 @@ describe('River Pilot open-task nudge', () => {
     assert.equal(await indicator(child.id).$('[data-indicator="open-task"]').isExisting(), false);
   });
 
+  it('shows an idle thread with a pull request to merge as waiting, until it merges, and never wakes it', async () => {
+    const id = randomUUID();
+    await create(id, 'Holding a merge');
+    const url = passed(63).url;
+    await setForge([passed(63)]);
+    await workflow(id, 'attach_pr', { url });
+    const ring = indicator(id).$('[data-indicator="wait"]');
+    await ring.waitForExist();
+    assert.equal(await indicator(id).getAttribute('data-shape'), 'dashed-ring');
+    assert.equal(await indicator(id).getAttribute('aria-label'), 'Waiting to merge PR #63');
+    const waiting = await threadById(id);
+    assert.equal(waiting.status, 'idle');
+    assert.equal(waiting.nudge, undefined);
+
+    await setForge([{ ...passed(63), state: 'MERGED', mergedAt: '2026-01-01T00:00:00Z' }]);
+    await workflow(id, 'refresh_prs');
+    await ring.waitForExist({ reverse: true });
+    assert.equal(await indicator(id).getAttribute('data-shape'), 'ring');
+    assert.deepEqual(await readTranscript(invoke, id), []);
+  });
+
   it('leaves a child that waits with watch_pr alone: no glyph, no nudge', async () => {
     const child = await workflow(parent, 'warp', {
       op: 'spawn',

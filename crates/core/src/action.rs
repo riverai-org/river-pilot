@@ -235,6 +235,17 @@ pub enum Action {
         id: String,
         hold: String,
     },
+    /// What thread `id` says it waits for once idle (`waiting.rs`). With
+    /// neither, it no longer waits.
+    SetWaiting {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(transform = thread_ref)]
+        thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting_for: Option<String>,
+    },
     /// The thread `id` answers to: its `notify_user` goes there as a peer
     /// event. `None` clears it.
     SetReportsTo {
@@ -411,6 +422,16 @@ pub enum AgentAction {
     SetHold {
         hold: String,
     },
+    SetWaiting {
+        /// set_waiting: the ID of the thread you wait for. Ends when it sends
+        /// you something, and with a new request.
+        #[serde(default)]
+        thread: Option<String>,
+        /// set_waiting: anyone or anything else you wait for, in a few plain
+        /// words that finish "Waiting for …". Ends with your next turn.
+        #[serde(default)]
+        waiting_for: Option<String>,
+    },
     SetTitle {
         /// Thread name, ≤40 characters; put task details in the prompt.
         #[serde(deserialize_with = "crate::tools::deserialize_title")]
@@ -424,6 +445,14 @@ impl AgentAction {
             Self::OpenDocument { document } => Action::OpenDocument { id, document },
             Self::SetPlacement { placement } => Action::SetPlacement { id, placement },
             Self::SetHold { hold } => Action::SetHold { id, hold },
+            Self::SetWaiting {
+                thread,
+                waiting_for,
+            } => Action::SetWaiting {
+                id,
+                thread,
+                waiting_for,
+            },
             Self::SetTitle { title } => Action::SetTitle { id, title },
         }
     }
@@ -630,6 +659,7 @@ impl Action {
             | Self::PlaceWithUndo { id, .. }
             | Self::UndoPlacement { id, .. }
             | Self::SetHold { id, .. }
+            | Self::SetWaiting { id, .. }
             | Self::SetReportsTo { id, .. }
             | Self::SetPersistent { id, .. }
             | Self::SetDelegate { id, .. }
@@ -703,6 +733,7 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             Action::OpenDocument { id, .. }
             | Action::SetPlacement { id, .. }
             | Action::SetHold { id, .. }
+            | Action::SetWaiting { id, .. }
             | Action::SetPersistent { id, .. }
             | Action::SetTitle { id, .. } => id == owner,
             _ => false,
@@ -757,6 +788,7 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::CloseThread { .. }
             | Action::DeleteThread { .. }
             | Action::SetHold { .. }
+            | Action::SetWaiting { .. }
             | Action::SetReportsTo { .. }
             | Action::SetPersistent { .. }
             | Action::SetDelegate { .. }
@@ -1262,6 +1294,18 @@ pub(crate) async fn dispatch_with_receipt(
             }
         }
         Action::SetHold { id, hold } => patch_thread(core, &actor, &id, json!({"hold":hold}))?,
+        Action::SetWaiting {
+            id,
+            thread,
+            waiting_for,
+        } => {
+            if let Some(on) = thread.as_deref() {
+                crate::peers::reject_shared_thread(core, on, "waiting for a thread")?;
+            }
+            let saved = state.store.lock().set_waiting(&id, thread, waiting_for)?;
+            crate::warps::emit_thread(core, &saved)?;
+            json!({"waiting": saved.waiting_for.is_some()})
+        }
         Action::SetReportsTo { id, thread } => {
             if let Some(target) = thread.as_deref() {
                 crate::peers::reject_shared_thread(
@@ -2730,14 +2774,10 @@ pub(crate) async fn send(
             stops,
             kills: epoch,
         };
-        match state.agent.admit_turn(
-            &state.root,
-            &team_cfg,
-            &mut store,
-            id,
-            Some(&message.id),
-            epochs,
-        )? {
+        match state
+            .agent
+            .admit_turn(core, &team_cfg, &mut store, id, Some(&message.id), epochs)?
+        {
             crate::agent::TurnAdmission::Admitted => {}
             crate::agent::TurnAdmission::RefusedExternal => {
                 let updated = store.thread(id)?;
@@ -2766,8 +2806,15 @@ pub(crate) async fn send(
             }
         }
         let mut thread = store.thread(id)?;
-        thread.request_id = Some(message.id.clone());
-        thread.peer_only = false;
+        // A tick that joins a turn under way leaves that turn's request
+        // current: the replies it owes stay that request's.
+        if !(thread.status.busy()
+            && thread.status != Status::Delegating
+            && is_silent_fold_tick(message, attachments))
+        {
+            thread.request_id = Some(message.id.clone());
+            thread.peer_only = false;
+        }
         store.save_thread(&thread)?;
         if thread.placement == Placement::Retired {
             bail!("Restore this thread before starting a turn");
@@ -3094,12 +3141,16 @@ fn resume_stopped(
         // enqueue recovery with `Caller::ExternalTeam` (skipping `arm_tick`).
         let carried_ext =
             interrupted && !peer_only && store.carried_external_team_caller(&id)?.is_some();
+        let hosted_owner = carried_ext
+            .then(|| crate::team_sharing::hosted_owner_check(core))
+            .flatten();
         if carried_ext
-            && !crate::team_sharing::authorize_external_team_thread_resume(
+            && !crate::team_sharing::authorize_external_team_thread_resume_for_owner(
                 &state.root,
                 &team_cfg,
                 &mut store,
                 &id,
+                hosted_owner.as_ref().map(Option::as_deref),
             )?
         {
             let updated = store.thread(&id)?;

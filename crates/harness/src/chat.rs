@@ -173,6 +173,7 @@ impl ChatClient {
         let response = sent.response;
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
+        let repeatable = self.dialect.repeatable(response.headers());
         let error_body = read_http_error(response, self.retry.idle_timeout).await;
         let message = format_http_error(
             "chat/completions",
@@ -191,7 +192,7 @@ impl ChatClient {
         }
         if let Some(error) = crate::responses::service_error(status, &text, message.clone(), after)
         {
-            return Err(error);
+            return Err(error.unavailable(status, &self.endpoint().base_url, repeatable));
         }
         let error = serde_json::from_str::<Value>(&text)
             .map(|body| body["error"].clone())
@@ -212,13 +213,10 @@ impl ChatClient {
         if quota || quota_error(&text) || matches!(status.as_u16(), 400 | 401 | 403) {
             return Err(RequestError::Terminal(message));
         }
-        Err(RequestError::from_status(
-            status,
-            &text,
-            message,
-            after,
-            &self.endpoint().base_url,
-        ))
+        Err(
+            RequestError::from_status(status, &text, message, after, &self.endpoint().base_url)
+                .unavailable(status, &self.endpoint().base_url, repeatable),
+        )
     }
 
     async fn stream_once(
@@ -326,6 +324,7 @@ impl ResponsesClient for ChatClient {
                     Some(&sink),
                     self.backoff.as_deref(),
                     self.provider_name.as_deref(),
+                    &request.model,
                     |_| self.stream_once(&body, &sink, Some(&resends)),
                 )
                 .await;

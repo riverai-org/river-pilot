@@ -403,7 +403,15 @@ async fn list_tool_with_budget(
             let hosted_now =
                 sharing_on(c) && c.state.config.lock().team_sharing.hosted_directory_enabled;
             if hosted_now {
-                let _ = sync_hosted_directory_routes(&c.state.root, &c.state.host, ns, &list).await;
+                let owner_check = dir.owner_subject(c);
+                let _ = super::iroh_transport::sync_hosted_directory_routes_for_owner(
+                    &c.state.root,
+                    &c.state.host,
+                    ns,
+                    owner_check,
+                    &list,
+                )
+                .await;
             }
             for s in list {
                 let sc_ok = sc == All

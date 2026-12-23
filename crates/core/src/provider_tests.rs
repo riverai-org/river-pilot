@@ -320,6 +320,56 @@ fn progress_keepalive_owners_reach_only_matching_owners_and_never_saved_config()
     );
 }
 
+/// A preset's `searchToolOwners` reaches those owners' models, on a provider
+/// limited to them without a listing, and never a saved configuration.
+#[test]
+fn search_tool_owners_reach_only_their_models_and_never_saved_config() {
+    let named = presets()
+        .iter()
+        .filter(|p| !p.search_tool_owners.is_empty());
+    let mut checked = 0;
+    for entry in named {
+        for provider in &entry.providers {
+            let limited = !provider.models.owned_by.is_empty()
+                && (provider.models.owned_by.iter())
+                    .all(|owner| entry.search_tool_owners.contains(owner));
+            let unlisted = provider.dialect_for("m", None).prefers_search_tool;
+            assert_eq!(unlisted, limited, "{}", provider.id);
+            assert_eq!(
+                provider.dialect_for("m", None).hosted_search,
+                provider.dialect.hosted_search
+            );
+            for owner in &entry.search_tool_owners {
+                assert!(provider.dialect_for("m", Some(owner)).prefers_search_tool);
+            }
+            assert!(
+                !provider
+                    .dialect_for("m", Some("openai"))
+                    .prefers_search_tool
+            );
+            let saved = toml::to_string(provider).unwrap();
+            assert!(!saved.contains("prefersSearchTool"), "{saved}");
+            let sent = serde_json::to_string(provider).unwrap();
+            assert!(!sent.contains("prefersSearchTool"), "{sent}");
+            if !limited {
+                continue;
+            }
+            checked += 1;
+            // One an earlier build saved, then without its limit, whose
+            // models' owners only the listing knows.
+            let mut older: Provider = toml::from_str(&saved).unwrap();
+            assert!(older.dialect_for("m", None).prefers_search_tool);
+            assert!(!older.needs_preset_owner_lookup());
+            older.models.owned_by.clear();
+            assert!(!older.dialect_for("m", None).prefers_search_tool);
+            assert!(older.needs_preset_owner_lookup());
+        }
+    }
+    assert!(checked > 0);
+    let flag = serde_json::json!({"prefersSearchTool": true});
+    assert!(serde_json::from_value::<Dialect>(flag).is_err());
+}
+
 /// A preset's `preserveToolChoiceOnCompactionOwners` reaches only matching
 /// owners (or providers restricted solely to those owners), applies to
 /// providers saved before this build, and never appears in saved provider
@@ -969,4 +1019,21 @@ fn gateway_flag_stays_on_presets_and_classify_route_covers_all_paths() {
         classify_route(&custom, &routing_at("https://api.custom.example/v1")),
         RouteKind::Gateway
     );
+}
+
+/// Only a preset's own sign-in, at its own server, has its appeal page.
+#[test]
+fn an_appeal_page_belongs_to_its_preset_s_own_sign_in() {
+    let appealing: Vec<_> = presets()
+        .iter()
+        .filter(|preset| !preset.appeal_url.is_empty())
+        .collect();
+    assert!(!appealing.is_empty());
+    for preset in appealing {
+        let oauth = preset.oauth.as_ref().expect("a sign-in preset");
+        let page = appeal_page(&oauth.issuer, &oauth.client_id);
+        assert_eq!(page, Some(preset.appeal_url.as_str()));
+        assert_eq!(appeal_page(&oauth.issuer, "another-client"), None);
+        assert_eq!(appeal_page("https://svc.example", &oauth.client_id), None);
+    }
 }

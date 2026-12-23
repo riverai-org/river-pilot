@@ -18,12 +18,12 @@ use crate::{
     journal::JournalActor,
     model::{
         ApprovalRule, Delegation, Nudge, Persistence, Placement, Status, Thread, ThreadReminder,
-        ThreadSleep,
+        ThreadSleep, WaitingFor,
     },
     store::Store,
 };
 
-const UNDO_WINDOW_SECS: i64 = 300;
+pub(crate) const UNDO_WINDOW_SECS: i64 = 300;
 
 /// Older owners cannot settle suspended questions and requests. A superseded
 /// move still needs settlement, so check the deferrals, not the Undo deadline.
@@ -73,6 +73,7 @@ struct Retirement {
     reminder: Option<ThreadReminder>,
     persistent: Option<Persistence>,
     nudge: Option<Nudge>,
+    waiting_for: Option<WaitingFor>,
     allowed: Vec<ApprovalRule>,
 }
 
@@ -393,6 +394,7 @@ fn move_family(
                     reminder: t.reminder.clone(),
                     persistent: t.persistent.clone(),
                     nudge: t.nudge.clone(),
+                    waiting_for: t.waiting_for.clone(),
                     allowed: t.allowed.clone(),
                 }
             }),
@@ -585,6 +587,7 @@ impl Move {
                 t.reminder = None;
                 t.persistent = None;
                 t.nudge = None;
+                t.waiting_for = None;
                 t.allowed.clear();
                 if t.status.busy() {
                     t.status = Status::Idle;
@@ -598,6 +601,7 @@ impl Move {
                 t.reminder = t.reminder.or_else(|| r.reminder.clone());
                 t.persistent = t.persistent.or_else(|| r.persistent.clone());
                 t.nudge = t.nudge.or_else(|| r.nudge.clone());
+                t.waiting_for = t.waiting_for.or_else(|| r.waiting_for.clone());
                 for rule in &r.allowed {
                     if !t.allowed.contains(rule) {
                         t.allowed.push(*rule);
@@ -618,6 +622,7 @@ impl Move {
             t.retire_on_idle |= member.retire_on_idle && t.active_turn;
             t.placement = member.placement;
             t.position = member.position;
+            store.settle_waiting(&mut t)?;
             store.save_thread(&t)?;
             if t.placement == self.from {
                 restored.push(t);

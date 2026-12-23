@@ -15,6 +15,7 @@
     "clipboard-manager:allow-write-html",
     "dialog:allow-open",
     "dialog:allow-confirm",
+    "dialog:allow-message",
     "opener:default"
   ]
 }

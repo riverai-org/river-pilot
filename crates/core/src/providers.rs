@@ -43,6 +43,9 @@ pub enum Readiness {
     Pending,
     /// Previously signed in, but the session expired or was refused.
     RequiresReauth,
+    /// The account is blocked, so signing in again does not help; it can
+    /// appeal on this page.
+    Blocked(&'static str),
     /// A previous sign-out could not finish removing saved credentials.
     SigningOut,
 }
@@ -71,6 +74,10 @@ pub trait Account: SessionAuth {
     }
     /// What the account is called where the user signs in.
     fn label(&self) -> String;
+    /// The name `sign-in code` takes for it, if a shell can sign in to it.
+    fn shell_name(&self) -> Option<&str> {
+        None
+    }
     /// Models known not to work on this sign-in's fixed catalog. A provider
     /// that lists its own models remains authoritative for its account.
     fn excludes_fixed_model(&self, _: &str) -> bool {
@@ -169,6 +176,16 @@ impl Accounts {
         })
     }
 
+    /// What `provider`'s account is called and where it can appeal, if it is
+    /// blocked.
+    pub(crate) fn blocked(&self, provider: &Provider) -> Option<(String, &'static str)> {
+        let account = self.get(provider.account()?)?;
+        match account.readiness() {
+            Readiness::Blocked(appeal) => Some((account.label(), appeal)),
+            _ => None,
+        }
+    }
+
     /// Attempts one recovery refresh for `provider`'s account if it was
     /// loaded from disk marked as requiring reauthentication.
     pub async fn try_recover(&self, provider: &Provider, explicit: bool) {
@@ -182,6 +199,11 @@ impl Accounts {
 
     /// Refuses a provider whose account is missing or not signed in.
     pub fn require_ready(&self, provider: &Provider) -> Result<()> {
+        self.check_ready(provider, crate::instance::own_command())
+    }
+
+    /// `require_ready`, naming the command of the `daemon` this process is.
+    pub(crate) fn check_ready(&self, provider: &Provider, daemon: Option<&str>) -> Result<()> {
         let Some(name) = provider.account() else {
             return Ok(());
         };
@@ -192,23 +214,56 @@ impl Accounts {
             .get(name)
             .with_context(|| format!("No sign-in named {name:?} is available"))?;
         let label = account.label();
+        let place = sign_in_place(daemon, account.shell_name());
         match account.readiness() {
             Readiness::Ready => Ok(()),
-            Readiness::SignedOut => bail!("Sign in to {label} in Settings to use this provider"),
+            Readiness::SignedOut => bail!("Sign in to {label} {place} to use this provider"),
             Readiness::Pending => {
                 bail!("Finish signing in to {label} in your browser to use this provider")
             }
             Readiness::RequiresReauth => {
                 bail!(
-                    "Your {label} session expired. Sign in to {label} again in Settings to use this provider"
+                    "Your {label} session expired. Sign in to {label} again {place} to use this provider"
                 )
             }
+            Readiness::Blocked(appeal) => bail!(account_blocked(&label, appeal)),
             Readiness::SigningOut => {
                 bail!(
                     "{label} sign-out did not finish. Finish signing out in Settings to use this provider"
                 )
             }
         }
+    }
+}
+
+/// Where a person signs in, inside a sentence that goes on: Settings, and in
+/// a shell too where `daemon` can sign in to `account`.
+pub(crate) fn sign_in_place(daemon: Option<&str>, account: Option<&str>) -> String {
+    match daemon.zip(account) {
+        Some((daemon, account)) => {
+            format!("in Settings, or with `{daemon} sign-in code {account}`,")
+        }
+        None => "in Settings".to_owned(),
+    }
+}
+
+fn no_provider(daemon: Option<&str>) -> String {
+    let add = "No model provider is configured; add one in Settings";
+    match daemon.zip(crate::provider::first_sign_in()) {
+        Some((daemon, account)) => {
+            format!("{add}, or sign in with `{daemon} sign-in code {account}`")
+        }
+        None => add.to_owned(),
+    }
+}
+
+fn review_sharing(daemon: Option<&str>, account: &str) -> String {
+    let review = "Review data sharing before you try again";
+    match daemon {
+        Some(daemon) => {
+            format!("{review}, in Settings or with `{daemon} sign-in sharing {account}`.")
+        }
+        None => format!("{review}."),
     }
 }
 
@@ -297,6 +352,7 @@ pub(crate) struct SourceRevision {
     pub generation: u64,
     pub signed_in: bool,
     pub requires_reauth: bool,
+    pub blocked: bool,
     pub account_id: Option<String>,
 }
 
@@ -427,14 +483,16 @@ pub(crate) fn provider_credential_changed(core: &Core, provider_id: &str) -> u64
 /// `read_rev` runs under `account_epochs` so overlapping driver notifications
 /// observe the latest in-memory session state in lock order (`account_epochs`
 /// -> driver session lock, zero secret or disk I/O).
+///
+/// Returns the new epoch if it moved.
 pub(crate) fn sync_session_source(
     core: &Core,
     account: &str,
     read_rev: impl FnOnce() -> SourceRevision,
-) {
+) -> Option<u64> {
     let scope_key = session_scope_key(account);
     let notice_tag = status_notice_account_for(account);
-    let withdrew = {
+    let (epoch, withdrew) = {
         let mut entries = core.state.catalog.account_epochs.lock();
         let rev = read_rev();
         let entry = entries
@@ -443,7 +501,7 @@ pub(crate) fn sync_session_source(
         if let Some(prev) = entry.source.as_ref()
             && (rev.generation < prev.generation || *prev == rev)
         {
-            return;
+            return None;
         }
         entry.source = Some(rev);
         entry.epoch = entry.epoch.saturating_add(1);
@@ -451,11 +509,12 @@ pub(crate) fn sync_session_source(
         let mut notices = core.state.notices.lock();
         let before = notices.len();
         notices.retain(|notice| notice.account.as_deref() != Some(notice_tag.as_str()));
-        notices.len() != before
+        (entry.epoch, notices.len() != before)
     };
     if withdrew {
         crate::errors::emit_notices(core);
     }
+    Some(epoch)
 }
 
 /// Returns true if the notice was published. The account epoch and any
@@ -1986,7 +2045,7 @@ impl Catalog {
         model: &'b str,
     ) -> Result<(&'a Provider, &'b str)> {
         match config.providers.as_slice() {
-            [] => bail!("No model provider is configured; add one in Settings"),
+            [] => bail!(no_provider(crate::instance::own_command())),
             [only] => return Ok((only, model)),
             _ => {}
         }
@@ -2658,7 +2717,8 @@ pub(crate) async fn availability_within(
             let served = catalog.serves_before(config, model, asking, deadline).await;
             return json!({"available": served.filter(|served| *served)});
         }
-        refused
+        // A blocked account is told of below.
+        refused.filter(|_| catalog.accounts.blocked(provider).is_none())
     } else {
         // Bare model id across multiple providers: run unrelated healthy
         // provider listings concurrently with deduplicated one-shot account
@@ -2744,10 +2804,21 @@ pub(crate) async fn availability_within(
     };
     // Named as the model list names them: one sign-in's providers as one.
     let leads = crate::provider::group_leads(&config.providers);
+    // Signing in again does not help a blocked account, so none waits for it.
+    let blocked: BTreeMap<&str, (String, &str)> = config
+        .providers
+        .iter()
+        .filter_map(|provider| Some((provider.account()?, catalog.accounts.blocked(provider)?)))
+        .collect();
     let waiting: Vec<&str> = config
         .providers
         .iter()
-        .filter(|provider| catalog.accounts.signed_out(provider))
+        .filter(|provider| {
+            catalog.accounts.signed_out(provider)
+                && !provider
+                    .account()
+                    .is_some_and(|account| blocked.contains_key(account))
+        })
         .map(|provider| {
             leads
                 .get(provider.id.as_str())
@@ -2771,6 +2842,9 @@ pub(crate) async fn availability_within(
     } else if let Some(error) = &refused {
         reason.push_str(&format!(" {error:#}."));
     }
+    for (label, appeal) in blocked.values() {
+        reason.push_str(&format!(" {}", account_blocked(label, appeal)));
+    }
     let default = catalog
         .served_default_before(config, Asking::List, deadline)
         .await;
@@ -2780,12 +2854,19 @@ pub(crate) async fn availability_within(
             .await
             == Some(true))
     .then_some(default);
-    json!({
+    let mut answer = json!({
         "available": false,
         "reason": reason,
         "waiting": waiting,
         "default": default,
-    })
+    });
+    if !blocked.is_empty() {
+        answer["blocked"] = blocked
+            .values()
+            .map(|(label, appeal)| json!({"label": label, "appealUrl": appeal}))
+            .collect();
+    }
+    answer
 }
 
 pub async fn route(state: &State, model: &str) -> Result<Route> {
@@ -3050,8 +3131,14 @@ impl RoutedClient {
                 )
             };
         let has_policy = !header_policy.is_empty();
+        // A connection check answers in seconds, with the service's own
+        // words, rather than waiting out an outage; it can be run again.
         let retry = RetryPolicy {
-            unreachable_window: config.harness.connect_retry_window(),
+            unreachable_window: if self.probing {
+                Duration::ZERO
+            } else {
+                config.harness.connect_retry_window()
+            },
             ..RetryPolicy::default()
         };
         let raw_session = route
@@ -3374,7 +3461,7 @@ impl ResponsesClient for RoutedClient {
                                     message,
                                     url.as_deref(),
                                 );
-                                let offers_sharing = card.sharing.is_some();
+                                let sharing = card.sharing.clone();
                                 let shown = show_status_notice_for_epoch(
                                     &self.core,
                                     &scope_key,
@@ -3382,10 +3469,11 @@ impl ResponsesClient for RoutedClient {
                                     Some((&backoff, *refusal_generation)),
                                     card,
                                 );
-                                if shown && offers_sharing {
-                                    return Err(RequestError::Terminal(
-                                        "Review data sharing before you try again.".into(),
-                                    )
+                                if let Some(account) = sharing.filter(|_| shown) {
+                                    let daemon = crate::instance::own_command();
+                                    return Err(RequestError::Terminal(review_sharing(
+                                        daemon, &account,
+                                    ))
                                     .into());
                                 }
                             }
@@ -3463,6 +3551,46 @@ impl ResponsesClient for RoutedClient {
     }
 }
 
+/// What a person whose `label` account is blocked is told where only text
+/// shows, such as a turn's error. It says how to appeal, never why.
+pub(crate) fn account_blocked(label: &str, appeal: &str) -> String {
+    format!(
+        "Your {label} account is blocked. If you think this is a mistake, submit an appeal: {appeal}"
+    )
+}
+
+/// The Needs-you card of the blocked `account`, called `label`: the same one
+/// however River Pilot learned of the block, a refused request or a refused
+/// renewal, so there is never a second.
+pub(crate) fn blocked_notice(account: &str, label: &str, appeal: &str) -> crate::errors::Notice {
+    crate::errors::Notice {
+        url: Some(appeal.to_owned()),
+        url_label: Some("Submit an appeal".to_owned()),
+        account: Some(status_notice_account_for(account)),
+        ..crate::errors::Notice::new(
+            &blocked_title(label),
+            "River Pilot can’t use it. If you think this is a mistake, submit an appeal.",
+        )
+    }
+}
+
+/// Raises that card for what was learned at the account's `epoch`, unless the
+/// account changed again since.
+pub(crate) fn show_blocked(core: &Core, account: &str, epoch: u64, label: &str, appeal: &str) {
+    {
+        let entries = core.state.catalog.account_epochs.lock();
+        let entry = entries.get(&session_scope_key(account));
+        if entry.map_or(1, |entry| entry.epoch) != epoch {
+            return;
+        }
+        let mut notices = core.state.notices.lock();
+        // One that said to sign in again no longer holds.
+        notices.retain(|notice| notice.account.as_deref() != Some(account));
+        crate::errors::insert_notice_locked(&mut notices, blocked_notice(account, label, appeal));
+    }
+    crate::errors::emit_notices(core);
+}
+
 /// The Needs-you card for an account that is not ready to authorize requests:
 /// names the account, says why, and offers Open Providers. While a sign-in is
 /// already in progress (`Readiness::Pending`), no card is shown.
@@ -3474,6 +3602,7 @@ fn sign_in_notice(
 ) -> Option<crate::errors::Notice> {
     let (title, text) = match readiness {
         Readiness::Ready | Readiness::Pending => return None,
+        Readiness::Blocked(appeal) => return Some(blocked_notice(account, label, appeal)),
         Readiness::SignedOut => (
             format!("Sign in to {label}"),
             format!(
@@ -3589,12 +3718,15 @@ pub(crate) fn wire_client_with_policy(
 
 /// `request` as its provider gets it: the model id that provider serves,
 /// an effort the provider takes, and hosted web search only where the
-/// provider hosts it.
+/// provider hosts it and its preset does not prefer the `web_search` tool the
+/// request lists.
 pub(crate) fn routed_request(request: &Request, model: String, dialect: &Dialect) -> Request {
     let mut request = request.clone();
     request.model = model;
     request.effort = dialect.effort(request.effort.as_deref());
-    if !dialect.hosted_search {
+    let own_tool = dialect.prefers_search_tool
+        && river_pilot_harness::hosted_search::lists_replaced(&request.tools);
+    if !dialect.hosted_search || own_tool {
         request.web_search = None;
     }
     request
@@ -3618,6 +3750,14 @@ fn refusal_card(
         TRACE_SHARING_REQUIRED => SHARING_REQUIRED,
         other => other,
     };
+    if code == "blocked"
+        && let Some(account) = provider.account()
+        && let Some(appeal) = crate::provider::preset(&provider.preset)
+            .map(|preset| preset.appeal_url.as_str())
+            .filter(|appeal| !appeal.is_empty() && url == Some(*appeal))
+    {
+        return blocked_notice(account, name, appeal);
+    }
     let sharing = (code == SHARING_REQUIRED)
         .then(|| crate::sharing::offered_by(provider))
         .flatten();

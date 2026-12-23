@@ -141,7 +141,8 @@ impl TurnShape {
 /// (`crate::account_search`). With both, the hosted search replaces the tool
 /// for OpenAI and Claude
 /// (`river_pilot_harness::hosted_search::without_replaced`), and the other
-/// providers use the tool.
+/// providers, and models whose preset prefers it
+/// (`Dialect::prefers_search_tool`), use the tool.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SearchOffer {
     pub hosted: Option<river_pilot_harness::HostedSearch>,
@@ -1250,7 +1251,7 @@ impl Agent {
             // epochs, queue pause, AND live external-team authorization, and is
             // the sole site that counts admissions.
             let admitted = self.epochs(id);
-            match self.admit_turn(&state.root, &team_cfg, &mut store, id, None, admitted)? {
+            match self.admit_turn(core, &team_cfg, &mut store, id, None, admitted)? {
                 TurnAdmission::Admitted => (thread, epoch, admitted, self.admissions(id)),
                 TurnAdmission::Held => return Ok(Started::Done),
                 TurnAdmission::RefusedExternal => {
@@ -2121,7 +2122,7 @@ impl Agent {
     /// private), so no turn can be admitted without passing through this check.
     pub(crate) fn admit_turn(
         &self,
-        root: &std::path::Path,
+        core: &Core,
         team_cfg: &crate::team_sharing::TeamSharingConfig,
         store: &mut crate::store::Store,
         thread_id: &str,
@@ -2134,8 +2135,14 @@ impl Agent {
         {
             return Ok(TurnAdmission::Held);
         }
-        if !crate::team_sharing::authorize_external_team_turn(
-            root, team_cfg, store, thread_id, request_id,
+        let hosted_owner = crate::team_sharing::hosted_owner_check(core);
+        if !crate::team_sharing::authorize_external_team_turn_for_owner(
+            &core.state.root,
+            team_cfg,
+            store,
+            thread_id,
+            request_id,
+            hosted_owner.as_ref().map(Option::as_deref),
         )? {
             return Ok(TurnAdmission::RefusedExternal);
         }
@@ -3921,6 +3928,16 @@ impl Host for RiverPilotHost {
         )
     }
 
+    fn refusal<'a>(&'a self, name: &'a str, arguments: &'a Value) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            if name != crate::tools::SHARE_ARTIFACT {
+                return None;
+            }
+            crate::artifact_shares::agent_share_refusal(&self.core, &self.thread_id, arguments)
+                .await
+        })
+    }
+
     fn tool_unavailable(&self, name: &str) -> Option<String> {
         if let Some(reason) = tool_unavailable_reason(&self.core, name) {
             return Some(reason);
@@ -3992,12 +4009,14 @@ fn verify_external_turn_authorized(
     if session_external && !active_external {
         return Err("External team authorization was revoked".to_owned());
     }
-    match crate::team_sharing::authorize_external_team_turn(
+    let hosted_owner = crate::team_sharing::hosted_owner_check(core);
+    match crate::team_sharing::authorize_external_team_turn_for_owner(
         &core.state.root,
         &team_cfg,
         store,
         thread_id,
         None,
+        hosted_owner.as_ref().map(Option::as_deref),
     ) {
         Ok(true) => Ok(active_external),
         Ok(false) => Err("External team authorization was revoked".to_owned()),
@@ -6006,6 +6025,7 @@ pub(crate) fn mark_peer_wake(store: &crate::store::Store, id: &str) -> Result<()
     thread.active_turn = true;
     thread.count_turn();
     store.arm_nudge(&mut thread, None);
+    thread.end_worded_wait();
     store.save_thread(&thread)
 }
 
@@ -8160,6 +8180,7 @@ mod external_team_isolation_tests {
                 tick_backoff_max_minutes: None,
                 retry_after: None,
                 last_failure: None,
+                busy_tick: None,
             });
             store.save_thread(&pt)?;
             let mut db = crate::team_sharing::TeamSharingDb::open(root.path(), &store.host)?;

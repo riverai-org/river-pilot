@@ -86,6 +86,11 @@ struct FleetTests {
         #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a", status: .running, runningTools: ["c9"]), toolNames: calls) == .running(.other))
         #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a", status: .running)) == .running(nil))
         #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a", status: .running, compacting: true)) == .compacting)
+        var retry = RetryState(attempt: 3, maxAttempts: 4, retryAt: "2026-12-23T06:00:10Z", reason: "HTTP 500")
+        #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a", status: .running, retry: retry)).label == "Retrying the model")
+        retry.maxAttempts = 0
+        retry.unreachableSince = "2026-12-23T05:48:00Z"
+        #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a", status: .running, retry: retry)).label == "Model service unavailable, retrying")
         #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a", status: .running), requests: [question("q", thread: "a", kind: .approval)]) == .approving)
         #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a", status: .waiting)) == .asking)
         #expect(ThreadActivity(thread: RiverPilotThread(id: "a", title: "a"), alerts: 1) == .alert)

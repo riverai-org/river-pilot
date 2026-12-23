@@ -12428,3 +12428,210 @@ async fn hosted_core_hardening_relay_tiebreak_expired_hello_and_outbox_toggle() 
     ep_srv.shut(Close::restarting()).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn hosted_outbox_reply_rechecks_owner_session_and_freshness_mid_flush() -> Result<()> {
+    struct ScopedOwnerDir {
+        root: std::path::PathBuf,
+        owner: Arc<parking_lot::Mutex<Option<String>>>,
+    }
+    impl super::TeamDirectory for ScopedOwnerDir {
+        fn id(&self) -> &'static str {
+            "scoped-outbox-owner-test"
+        }
+        fn is_available(&self, c: &crate::app::Core) -> bool {
+            c.state.root == self.root && self.owner.lock().is_some()
+        }
+        fn owner_subject(&self, c: &crate::app::Core) -> Option<Option<String>> {
+            (c.state.root == self.root).then(|| self.owner.lock().clone())
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+    struct ScopedOwnerMod(Arc<ScopedOwnerDir>);
+    impl crate::modules::ExtensionModule for ScopedOwnerMod {
+        fn id(&self) -> &'static str {
+            "scoped-outbox-owner-test"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let owner = Arc::new(parking_lot::Mutex::new(Some("sub-a".to_owned())));
+    let dir_impl = Arc::new(ScopedOwnerDir {
+        root: tmp.path().to_path_buf(),
+        owner: owner.clone(),
+    });
+    let _ = crate::modules::register(Arc::new(ScopedOwnerMod(dir_impl)));
+
+    let tid = create_thread(&core, "Outbox Owner Recheck")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let _ = super::apply_directory_reconciliation_for_owner(
+        &core,
+        Some("sub-a"),
+        5,
+        &[super::DirectorySnapshotShare {
+            id: "srv-out-5".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: Vec::new(),
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 5,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+
+    let peer_ep = SecretKey::generate().public().to_string();
+    let caller = super::iroh_transport::ReplyCaller {
+        email: Some("bob@acme.example".into()),
+        company_domain: Some("acme.example".into()),
+        verified_org: true,
+    };
+    // 1. Matching owner & fresh policy -> authorized (`Ok(true)`).
+    assert!(
+        super::iroh_transport::reply_still_authorized_async(
+            &core,
+            &peer_ep,
+            &caller,
+            "srv-out-5",
+            &tid,
+        )
+        .await?
+    );
+    // 2. Mid-flush switch to Account B -> fails closed with transient Err!
+    *owner.lock() = Some("sub-b".into());
+    assert!(
+        super::iroh_transport::reply_still_authorized_async(
+            &core,
+            &peer_ep,
+            &caller,
+            "srv-out-5",
+            &tid,
+        )
+        .await
+        .is_err()
+    );
+    // 3. Session revoked / signed out (`Some(None)`) -> fails closed with transient Err!
+    *owner.lock() = None;
+    assert!(
+        super::iroh_transport::reply_still_authorized_async(
+            &core,
+            &peer_ep,
+            &caller,
+            "srv-out-5",
+            &tid,
+        )
+        .await
+        .is_err()
+    );
+    // 4. Owner restored, but cached policy expired (> HOSTED_POLICY_FRESHNESS_MS) -> transient Err!
+    *owner.lock() = Some("sub-a".into());
+    let stale_ms = now - super::HOSTED_POLICY_FRESHNESS_MS - 60_000;
+    TeamSharingDb::open(tmp.path(), &core.state.host)?.exec_batch_for_test(&format!(
+        "INSERT INTO team_meta(key,value) VALUES('directory_last_sync_ms','{stale_ms}') \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+    ))?;
+    assert!(
+        super::iroh_transport::reply_still_authorized_async(
+            &core,
+            &peer_ep,
+            &caller,
+            "srv-out-5",
+            &tid,
+        )
+        .await
+        .is_err()
+    );
+    // Zero-oracle while stale: unadmitted caller gets `PeerNotAdmitted`, NOT `SharingOff`!
+    let outsider = super::ExternalCallerIdentity::hosted_staff(
+        "peer-eve",
+        "eve@other.example",
+        "other.example",
+        Some("acme.example"),
+    );
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.unwrap();
+        let st = core.state.reader.lock();
+        let cfg = core.state.config.lock().team_sharing;
+        assert_eq!(
+            super::evaluate_share_access(
+                &st,
+                &db,
+                &cfg,
+                super::ShareAccessRequest {
+                    caller: &outsider,
+                    share_id: "srv-out-5",
+                    target_thread_id: &tid,
+                    mode: super::ExternalAccessMode::Read,
+                    min_share_set_version: None,
+                },
+            )?
+            .unwrap_err(),
+            super::AuthDenyReason::PeerNotAdmitted
+        );
+        // `list_grants_for_caller` must also withhold stale hosted Warp shares!
+        drop(st);
+        let warp_id = core.state.store.lock().create_warp("Stale Warp")?.id;
+        drop(db);
+        TeamSharingDb::open(tmp.path(), &core.state.host)?.upsert_share(
+            super::UpsertShareInput {
+                id: Some("srv-warp-stale".into()),
+                target_kind: ShareTargetKind::Warp,
+                target_id: warp_id,
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: Vec::new(),
+            },
+        )?;
+        let staff_bob = super::ExternalCallerIdentity::hosted_staff(
+            "peer-bob",
+            "bob@acme.example",
+            "acme.example",
+            Some("acme.example"),
+        );
+        let grants = super::ExternalTeamAuthContext
+            .list_grants_for_caller(&core, &staff_bob)?
+            .unwrap();
+        assert!(
+            grants.grants.is_empty(),
+            "stale hosted Warp and Thread shares must be withheld from list_grants_for_caller"
+        );
+        // Missing `directory_last_sync_ms` when owner is bound must fail closed even at applied_version == 0!
+        TeamSharingDb::open(tmp.path(), &core.state.host)?.exec_batch_for_test(
+            "DELETE FROM team_meta WHERE key IN ('directory_last_sync_ms','applied_version');",
+        )?;
+        assert!(
+            TeamSharingDb::open_if_exists_read_only(tmp.path())?
+                .unwrap()
+                .directory_policy_freshness_error()?
+                .is_some()
+        );
+    }
+    Ok(())
+}

@@ -54,7 +54,7 @@ import { useThreadAnswerCount } from './threadAnswers';
 import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
 import { supportsRichHtmlPreview } from './briefHtml';
 import { BriefBar, findWarpCaptain, type BriefBarDocument } from './BriefBar';
-import { downloadBrief } from './briefDownload';
+import { briefDownloads } from './briefDownload';
 import { BriefList } from './BriefList';
 import { briefArchived, briefUnread, setBriefState, useBriefState } from './briefState';
 import { PlanList } from './PlanList';
@@ -3925,9 +3925,9 @@ function RecordPaneInner({
                               ? () => referenceBrief(briefMeta)
                               : undefined
                           }
-                          onDownload={
+                          downloads={
                             briefMeta?.kind === 'brief'
-                              ? (anchor) => void downloadBrief(briefMeta, anchor, fail)
+                              ? (anchor) => briefDownloads(briefMeta, owner, anchor, fail)
                               : undefined
                           }
                           onToggleArchive={
@@ -4149,9 +4149,9 @@ function RecordPaneInner({
                             ? () => referenceBrief(briefMeta)
                             : undefined
                         }
-                        onDownload={
+                        downloads={
                           briefMeta?.kind === 'brief'
-                            ? (anchor) => void downloadBrief(briefMeta, anchor, fail)
+                            ? (anchor) => briefDownloads(briefMeta, owner, anchor, fail)
                             : undefined
                         }
                         onToggleArchive={
@@ -4527,17 +4527,24 @@ function RecordPaneInner({
                     Share
                   </button>
                 )}
-                {menuBrief && (
-                  <button
-                    role="menuitem"
-                    onClick={() => {
-                      setTabMenu(undefined);
-                      void downloadBrief(menuBrief, tabMenu.anchor, fail);
-                    }}
-                  >
-                    Download brief
-                  </button>
-                )}
+                {menuBrief &&
+                  briefDownloads(
+                    menuBrief,
+                    resolveTabOwner(menuTab, menuBrief).owner,
+                    tabMenu.anchor,
+                    fail,
+                  ).map(({ label, run }) => (
+                    <button
+                      key={label}
+                      role="menuitem"
+                      onClick={() => {
+                        setTabMenu(undefined);
+                        run();
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 {tabMenuCommands && (
                   <>
                     <button

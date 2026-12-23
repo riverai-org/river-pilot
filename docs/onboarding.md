@@ -3,7 +3,9 @@
 River Pilot's public first-run path has one status contract, exposed by
 `river-pilot-daemon onboard doctor`, and two entry points:
 
-1. **Model provider** — add at least one of OpenAI, Anthropic, or OpenRouter.
+1. **Model provider** — sign in to a hosted account (from a shell, with the
+   `sign-in code` command `onboard doctor` prints), or add at least one of
+   OpenAI, Anthropic, or OpenRouter.
    River Pilot validates the key by listing models before it saves the provider. A
    typed key is moved into the profile secret store (Keychain on macOS); the
    config file keeps only a non-secret `session:<profile-provider>` handle.
@@ -19,8 +21,8 @@ The desktop first launch is one wizard: folder → theme → model access → fi
 recent Claude Code and Codex sessions can be brought over instead. The window's own Back, in
 the title bar or on its shortcut, goes back one step. The wizard has the window to itself: the
 thread list and a nearly full disk's card wait until it is over.
-The CLI sets the same durable state with `onboard provider`, `onboard
-workspace`, and `onboard doctor`; create the first thread with
+The CLI sets the same durable state with `sign-in code`, `onboard provider`,
+`onboard workspace`, and `onboard doctor`; create the first thread with
 `river-pilot-daemon cli thread new ...` after the doctor is clean enough for your
 workflow.
 
@@ -29,7 +31,13 @@ to use. Skipping optional GitHub CLI setup leaves River Pilot usable.
 
 ## CLI quickstart
 
-Use stdin for API keys so they do not enter shell history:
+To use a hosted account, run the `sign-in code` command that `river-pilot-daemon
+onboard doctor` prints, with the daemon running. It prints a page to open on
+any device, then reads the code the page shows
+([Signing in with a code](providers.md#signing-in-with-a-code)).
+
+To use a key of your own instead, use stdin for API keys so they do not enter
+shell history:
 
 ```sh
 read -rsp 'OpenAI API key: ' OPENAI_KEY; printf '\n'

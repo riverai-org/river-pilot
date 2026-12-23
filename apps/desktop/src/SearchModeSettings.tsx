@@ -6,7 +6,7 @@ const MODES: { value: SearchMode; label: string; detail: string }[] = [
   {
     value: 'hosted',
     label: 'Provider-hosted',
-    detail: 'OpenAI and Claude models use their provider’s own web search.',
+    detail: 'OpenAI and Claude models use their provider’s own web search, where they can.',
   },
   {
     value: 'serper',

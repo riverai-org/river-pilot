@@ -728,6 +728,7 @@ impl InteractionsClient {
                 _ => String::new(),
             };
             let header_after = retry_after(response.headers());
+            let repeatable = self.dialect.repeatable(response.headers());
             let quota = self.dialect.quota_exhausted(response.headers());
             let error_body = read_http_error(response, self.retry.idle_timeout).await;
             let after = header_after.or_else(|| {
@@ -756,12 +757,13 @@ impl InteractionsClient {
                 && let Some(error) =
                     crate::responses::service_error(status, &text, message.clone(), after)
             {
-                return Err(error);
+                return Err(error.unavailable(status, &self.endpoint().base_url, repeatable));
             }
             return Err(if quota {
                 RequestError::Terminal(message)
             } else {
                 RequestError::from_status(status, &text, message, after, &self.endpoint().base_url)
+                    .unavailable(status, &self.endpoint().base_url, repeatable)
             });
         }
         let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
@@ -876,6 +878,7 @@ impl ResponsesClient for InteractionsClient {
                 Some(sink),
                 self.backoff.as_deref(),
                 self.provider_name.as_deref(),
+                &request.model,
                 |_| async move {
                     let sent = lean.get().unwrap_or(body);
                     let prior_output_error = output_error.lock().clone();

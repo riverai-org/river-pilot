@@ -7125,6 +7125,8 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                 generation: generation.clone(),
                 after: before_flag_seq,
                 refresh: vec![],
+                need_digests: None,
+                repos_digest: None,
             },
             None,
             policy.clone(),
@@ -9657,6 +9659,391 @@ fn incompatible_peer_policies() -> [(&'static str, crate::session::CallPolicy); 
     ]
 }
 
+/// Threads that wait for others a linked computer may not see, by each way a
+/// row comes to name one: `named` said so, `merging` took over the pull
+/// request of a retired subthread, `undone` was retired and brought back,
+/// `replaced` waits for a thread an import replaced, and `copied` is another
+/// host's row. With `hide`, those others are hidden once the waits exist.
+struct Waits {
+    _roots: [tempfile::TempDir; 3],
+    core: Core,
+    awaited: String,
+    moved: String,
+    waiters: Vec<String>,
+}
+
+const HIDDEN_PR: i64 = 7302;
+
+fn waits(hide: bool) -> Result<Waits> {
+    let (root, core) = self::core()?;
+    let (workspace, elsewhere) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let ids: Vec<String> = (0..8).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let [
+        awaited,
+        child,
+        moved,
+        named,
+        merging,
+        undone,
+        replaced,
+        copied,
+    ] = ids.clone().try_into().unwrap();
+    let mut other = Store::open(elsewhere.path())?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let epochs = || core.state.agent.epochs(&undone);
+    {
+        let mut store = core.state.store.lock();
+        for id in ids.iter().filter(|id| **id != copied) {
+            store.create(
+                id,
+                "Thread",
+                crate::model::Workspace {
+                    cwd: workspace.path().display().to_string(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+            crate::records_tests::exchange(&mut store, id, 1)?;
+        }
+        store.save_pr(
+            &merging,
+            json!({
+                "id": "https://github.com/org/repo/pull/7302",
+                "url": "https://github.com/org/repo/pull/7302",
+                "number": HIDDEN_PR,
+                "title": "Left open",
+                "state": "OPEN",
+                "via": child,
+            }),
+        )?;
+        store.patch(json!({"id": child, "placement": "retired"}))?;
+        store.refresh_waiting(&merging)?;
+        for id in [&named, &undone] {
+            store.set_waiting(id, Some(awaited.clone()), None)?;
+        }
+        store.set_waiting(&replaced, Some(moved.clone()), None)?;
+        other.import_thread(&store.manifest(&moved)?, "h1", "Here")?;
+        crate::records_tests::exchange(&mut other, &moved, 2)?;
+    }
+    let (active, retired) = (
+        crate::model::Placement::Active,
+        crate::model::Placement::Retired,
+    );
+    crate::placement_undo::place(&core, &undone, active, retired, &token, None, epochs())?;
+    if hide {
+        let mut store = core.state.store.lock();
+        for id in [&awaited, &child] {
+            store.set_flag(id, "private", true)?;
+        }
+        other.set_flag(&moved, crate::team_sharing::LOCAL_ONLY_FLAG, true)?;
+    }
+    crate::placement_undo::undo(&core, &undone, &token, None, epochs())?;
+    {
+        let mut store = core.state.store.lock();
+        let (outcome, _) = store.import_thread(&other.manifest(&moved)?, "h2", "There")?;
+        assert_eq!(outcome, crate::records::Import::Replaced);
+        let mut row = store.thread(&named)?;
+        row.id = copied.clone();
+        row.host = "linked-computer".into();
+        store.replica_put_thread(&row)?;
+    }
+    Ok(Waits {
+        _roots: [root, workspace, elsewhere],
+        core,
+        awaited,
+        moved,
+        waiters: vec![named, merging, undone, replaced, copied],
+    })
+}
+
+impl Waits {
+    /// Every kind of reply that carries a thread's row or a part of it, and
+    /// the live event of each waiter, as a linked computer receives them.
+    async fn sent(&self, policy: &crate::session::CallPolicy) -> Result<Vec<(String, Value)>> {
+        let workflow = |thread: &str, operation: &str, input: Value| Request::Workflow {
+            thread_id: thread.into(),
+            operation: operation.into(),
+            input: Some(input),
+        };
+        let named = &self.waiters[0];
+        let generation = crate::log::generation(&self.core.state.store.lock().conn)?;
+        let mut requests = vec![
+            Request::Snapshot,
+            Request::SnapshotSince {
+                generation,
+                after: 0,
+                refresh: Vec::new(),
+                need_digests: None,
+                repos_digest: None,
+            },
+            Request::Pull {
+                call: "sync".into(),
+                args: json!({"replica": true, "boot": ""}),
+                bulk: true,
+            },
+            Request::Act {
+                action: crate::action::Action::SetTitle {
+                    id: named.clone(),
+                    title: "Renamed".into(),
+                },
+            },
+            workflow(named, "status_activity", json!({})),
+        ];
+        for id in &self.waiters[..4] {
+            requests.push(workflow(id, "details", json!({"view": "full"})));
+        }
+        let mut sent = Vec::new();
+        for request in requests {
+            let name = format!("{request:?}");
+            let peer = Actor::Peer("remote-peer".into());
+            let reply = crate::session::handle_in_with_policy(
+                &self.core,
+                peer,
+                request,
+                None,
+                policy.clone(),
+            )
+            .await
+            .with_context(|| name.clone())?;
+            sent.push((name, reply));
+        }
+        let mut filter = crate::link::serve::PeerFlagFilter::new(self.core.state.host.clone());
+        for id in &self.waiters {
+            let store = self.core.state.store.lock();
+            let line = serde_json::to_string(&crate::session::Frame::Event {
+                event: "river-pilot-event".into(),
+                payload: crate::warps::thread_event(&store, &store.thread(id)?)?,
+                from: None,
+            })?;
+            let line = filter
+                .filter(
+                    line.into(),
+                    policy.peer_supports_thread_flags,
+                    &policy.peer_supported_flags,
+                )
+                .context("a public thread's event is sent")?;
+            sent.push((format!("event {id}"), serde_json::from_str(&line)?));
+        }
+        Ok(sent)
+    }
+}
+
+#[tokio::test]
+async fn a_computer_that_may_not_see_a_thread_here_learns_only_that_others_wait() -> Result<()> {
+    let fx = waits(true)?;
+    {
+        let store = fx.core.state.store.lock();
+        for id in &fx.waiters {
+            let waiting = store.thread(id)?.waiting_for.unwrap_or_default();
+            assert!(
+                waiting.thread.is_some() || waiting.prs == [HIDDEN_PR],
+                "this computer still knows what {id} waits for"
+            );
+        }
+    }
+    for (label, policy) in incompatible_peer_policies() {
+        for (name, sent) in fx.sent(&policy).await? {
+            let waits = waits_in(&sent);
+            assert!(!waits.is_empty(), "{label} {name} carries a wait");
+            for wait in waits {
+                assert_eq!(wait, &json!({}), "{label} {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lacking a flag hides nothing while no thread here has it.
+#[tokio::test]
+async fn a_computer_from_which_nothing_is_hidden_is_told_what_each_thread_waits_for() -> Result<()>
+{
+    let capable = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+    };
+    let private = waits(true)?;
+    let moved = private.moved.clone();
+    let local_only = crate::team_sharing::LOCAL_ONLY_FLAG;
+    private
+        .core
+        .state
+        .store
+        .lock()
+        .set_flag(&moved, local_only, false)?;
+    let mut cases = vec![(private, "capable peer", capable)];
+    for (label, policy) in incompatible_peer_policies() {
+        cases.push((waits(false)?, label, policy));
+    }
+    for (fx, label, policy) in cases {
+        let expected = [
+            json!({"thread": fx.awaited}),
+            json!({"thread": fx.moved}),
+            json!({"prs": [HIDDEN_PR]}),
+        ];
+        for (name, sent) in fx.sent(&policy).await? {
+            let waits = waits_in(&sent);
+            assert!(!waits.is_empty(), "{label} {name} carries a wait");
+            for wait in waits {
+                assert!(expected.contains(wait), "{label} {name}: {wait}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whatever an event is called, and wherever in it a wait is.
+#[tokio::test]
+async fn no_live_event_tells_a_limited_computer_what_a_thread_waits_for() -> Result<()> {
+    let fx = waits(true)?;
+    let mut filter = crate::link::serve::PeerFlagFilter::new(fx.core.state.host.clone());
+    for event in [
+        "river-pilot-event",
+        "river-pilot-needs-human",
+        "river-pilot-repo-urls",
+        "river-pilot-activity",
+        "river-pilot-open-document",
+        crate::artifact_shares::EVENT,
+        "an-event-added-later",
+    ] {
+        let line = serde_json::to_string(&crate::session::Frame::Event {
+            event: event.into(),
+            payload: json!({"rows": [
+                {"row": {"waitingFor": {"thread": fx.awaited}}},
+                {"waitingFor": {"prs": [HIDDEN_PR]}},
+            ]}),
+            from: None,
+        })?;
+        for (label, policy) in incompatible_peer_policies() {
+            let sent = filter
+                .filter(
+                    line.clone().into(),
+                    policy.peer_supports_thread_flags,
+                    &policy.peer_supported_flags,
+                )
+                .context("the event is sent")?;
+            let sent: Value = serde_json::from_str(&sent)?;
+            assert_eq!(waits_in(&sent), [&json!({}), &json!({})], "{label} {event}");
+        }
+    }
+    Ok(())
+}
+
+/// However a linked computer asks, the refusal comes before any thread is
+/// looked up, so it tells nothing of a hidden one.
+#[tokio::test]
+async fn only_a_thread_says_what_it_waits_for() -> Result<()> {
+    let fx = waits(true)?;
+    let named = fx.waiters[0].clone();
+    let before = fx.core.state.store.lock().thread(&named)?.waiting_for;
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let mut refusals = std::collections::BTreeSet::new();
+    for id in [&named, &fx.awaited, &unknown] {
+        for on in [
+            Some(&fx.awaited),
+            Some(&fx.waiters[1]),
+            Some(&unknown),
+            None,
+        ] {
+            let act = Request::Act {
+                action: crate::action::Action::SetWaiting {
+                    id: id.clone(),
+                    thread: on.cloned(),
+                    waiting_for: None,
+                },
+            };
+            let command = Request::Command {
+                command: crate::receipts::Command {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    at: chrono::Utc::now().timestamp_millis(),
+                },
+                run: Box::new(act.clone()),
+            };
+            let tool = Request::Workflow {
+                thread_id: id.clone(),
+                operation: "ui".into(),
+                input: Some(json!({"action": "set_waiting", "thread": on})),
+            };
+            for request in [act, command, tool] {
+                let peer = Actor::Peer("remote-peer".into());
+                let refused = handle(&fx.core, peer, request).await;
+                refusals.insert(refused.unwrap_err().to_string());
+            }
+        }
+    }
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(refusals.first().unwrap().contains("only a thread says"));
+    let after = fx.core.state.store.lock().thread(&named)?.waiting_for;
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// The pull request a hidden subthread left stays its parent's, and stays
+/// hidden once the subthread is deleted and its history purged.
+#[tokio::test]
+async fn a_purged_private_threads_pull_request_stays_hidden() -> Result<()> {
+    let fx = waits(true)?;
+    let merging = fx.waiters[1].clone();
+    let hidden: Vec<String> = {
+        let store = fx.core.state.store.lock();
+        let flagged = store.flagged_threads()?;
+        flagged.into_iter().map(|(id, _, _)| id).collect()
+    };
+    assert_eq!(hidden.len(), 3);
+    for id in &hidden {
+        let action = crate::action::Action::DeleteThread { id: id.clone() };
+        handle(&fx.core, Actor::User, Request::Act { action }).await?;
+    }
+    for id in &hidden {
+        assert!(crate::purge::purge(&fx.core, id, usize::MAX)?);
+    }
+    let store = fx.core.state.store.lock();
+    let row = store.thread(&merging)?;
+    assert_eq!(row.waiting_for.clone().unwrap_or_default().prs, [HIDDEN_PR]);
+    let line = serde_json::to_string(&crate::session::Frame::Event {
+        event: "river-pilot-event".into(),
+        payload: crate::warps::thread_event(&store, &row)?,
+        from: None,
+    })?;
+    for (label, policy) in incompatible_peer_policies() {
+        let sent = crate::link::serve::PeerFlagFilter::new(fx.core.state.host.clone())
+            .filter(
+                line.clone().into(),
+                policy.peer_supports_thread_flags,
+                &policy.peer_supported_flags,
+            )
+            .context("the event is sent")?;
+        assert_eq!(
+            waits_in(&serde_json::from_str(&sent)?),
+            [&json!({})],
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+/// Every `waitingFor` anywhere in `reply`.
+fn waits_in(reply: &Value) -> Vec<&Value> {
+    match reply {
+        Value::Object(map) => map
+            .iter()
+            .flat_map(|(key, value)| {
+                if key == "waitingFor" {
+                    vec![value]
+                } else {
+                    waits_in(value)
+                }
+            })
+            .collect(),
+        Value::Array(items) => items.iter().flat_map(waits_in).collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn peer_pr_index_with_since_does_not_leak_private_rows() -> Result<()> {
     let fx = PrivacyDeltaFixture::setup().await?;
@@ -11103,6 +11490,7 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
             // agent-only tools: every peer call must be refused immediately before SQLite lookup.
             "share_providers"
             | "share_list"
+            | "share_preview"
             | "share_create"
             | "share_update"
             | "share_set_live_sync"
@@ -11172,6 +11560,7 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
             | "simulator"
             | "style_warp"
             | "style_thread"
+            | crate::tools::READ_PROVIDERS
             | crate::tools::TEAM_SHARE => {
                 let err = call_peer(&fx.private_owner, op, json!({}))
                     .await
@@ -14549,5 +14938,276 @@ async fn transcript_page_lean_compat_and_tool_output_backend_route() -> Result<(
         denied.is_err(),
         "private thread tool_output must be denied to peers without flag"
     );
+    Ok(())
+}
+
+/// Regression for reviewer blocker: if thread A becomes withheld during the
+/// first digest-elided `sync::replica` read (triggering a full retry without
+/// digests) and thread B becomes withheld during that retry, `pull_for_session`
+/// must refresh `withheld` after the retry so BOTH thread A's and thread B's
+/// `need` and `repo` rows are redacted (`row == null`).
+#[tokio::test]
+async fn pull_for_session_refreshes_withheld_after_digest_retry() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core_at(root.path())?;
+    let ws = crate::model::Workspace {
+        cwd: "/work/privacy-retry".into(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let (tid_a, tid_b, tid_public) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    {
+        let mut store = core.state.store.lock();
+        store.create(&tid_a, "Thread A", ws.clone())?;
+        store.create(&tid_b, "Thread B", ws.clone())?;
+        store.create(&tid_public, "Thread Public", ws.clone())?;
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work/privacy-retry\"]', json_object('url', 'https://github.com/acme/secret-check'))",
+            [],
+        )?;
+        for (tid, label) in [(&tid_a, "A"), (&tid_b, "B"), (&tid_public, "Public")] {
+            let need_id = format!("decision:{tid}:card");
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": format!("Decision {label}"),
+                "url": format!("thread:{tid}"),
+                "threadId": tid,
+                "threadTitle": format!("Thread {label}"),
+                "since": "2026-12-23T00:00:00Z",
+                "context": format!("Context {label}"),
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tid, body.to_string()],
+            )?;
+        }
+    }
+    let generation = crate::log::generation(&core.state.reader.lock().conn)?;
+    let head = crate::log::head(&core.state.reader.lock().conn)?.0;
+    let policy = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    // Initial read to capture matching `needDigests` and `reposDigest`.
+    let baseline = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Pull {
+            call: "sync".into(),
+            args: json!({
+                "replica": true,
+                "generation": &generation,
+                "after": head,
+                "full": true,
+                "limitBytes": 60 * 1024,
+            }),
+            bulk: true,
+        },
+        None,
+        policy.clone(),
+    )
+    .await?;
+    let mut need_digests = std::collections::BTreeMap::new();
+    let mut repos = std::collections::BTreeMap::new();
+    for entry in baseline["entries"].as_array().expect("entries") {
+        match entry["tbl"].as_str() {
+            Some("need") => {
+                let row = &entry["row"];
+                need_digests.insert(
+                    row["id"].as_str().expect("id").to_owned(),
+                    crate::sync::need_digest(row),
+                );
+            }
+            Some("repo") => {
+                repos.insert(
+                    entry["key"].as_str().expect("key").to_owned(),
+                    entry["row"].as_str().expect("url").to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let repos_digest =
+        crate::sync::repos_digest(repos.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+
+    // Hook 1: flag thread A private right before the first read (triggers retry).
+    let core_a = core.clone();
+    let tid_a_hook = tid_a.clone();
+    let _guard_a = crate::session::set_test_pre_read_hook(
+        &core.state.host,
+        None,
+        Box::new(move || {
+            Box::pin(async move {
+                core_a
+                    .state
+                    .store
+                    .lock()
+                    .set_flag(&tid_a_hook, "private", true)
+                    .expect("flag thread A private");
+            })
+        }),
+    );
+    // Hook 2: flag thread B private right before the retry read (must still be redacted!).
+    let core_b = core.clone();
+    let tid_b_hook = tid_b.clone();
+    let _guard_b = crate::session::set_test_pre_read_hook(
+        &core.state.host,
+        Some("digest_retry"),
+        Box::new(move || {
+            Box::pin(async move {
+                core_b
+                    .state
+                    .store
+                    .lock()
+                    .set_flag(&tid_b_hook, "private", true)
+                    .expect("flag thread B private");
+            })
+        }),
+    );
+
+    let reply = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Pull {
+            call: "sync".into(),
+            args: json!({
+                "replica": true,
+                "generation": &generation,
+                "after": head,
+                "full": false,
+                "checkNeeds": true,
+                "needDigests": &need_digests,
+                "reposDigest": &repos_digest,
+                "limitBytes": 60 * 1024,
+            }),
+            bulk: true,
+        },
+        None,
+        policy,
+    )
+    .await?;
+
+    // Retry fell back to full needs/repos without digest elision, and EVERY
+    // row for both A and B must be redacted (null or absent), while public stays live.
+    assert!(reply.get("needsDelta").is_none());
+    assert!(reply.get("reposUnchanged").is_none());
+    let entries = reply["entries"].as_array().expect("entries");
+    for entry in entries {
+        let tid = entry["thread"].as_str().unwrap_or_default();
+        if tid == tid_a || tid == tid_b {
+            assert!(
+                entry["row"].is_null(),
+                "withheld thread {tid} leaked non-null row in {entry}"
+            );
+        }
+    }
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["tbl"] == "need" && e["thread"] == tid_public && e["row"].is_object()),
+        "public thread need must still be delivered"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["tbl"] == "repo" && e["thread"] == tid_public && e["row"].is_string()),
+        "public thread repo must still be delivered"
+    );
+    Ok(())
+}
+
+/// A tool's answer stands in the calling thread's transcript, which a
+/// computer that may not see a private subthread can read. The thread row in
+/// it leaves out the wait, which can hold that subthread's pull request, and
+/// nothing else.
+#[tokio::test]
+async fn a_tools_answer_leaves_out_what_the_thread_waits_for() -> Result<()> {
+    let fx = PrivacyDeltaFixture::setup().await?;
+    {
+        let mut store = fx.core.state.store.lock();
+        let url = "https://github.com/org/repo/pull/7302";
+        store.save_pr(
+            &fx.public_id,
+            json!({"id": url, "url": url, "number": HIDDEN_PR, "state": "OPEN",
+                "title": "Hidden", "via": fx.private_child}),
+        )?;
+        store.refresh_waiting(&fx.public_id)?;
+        let mut thread = store.thread(&fx.public_id)?;
+        let waiting = thread.waiting_for.clone().unwrap_or_default();
+        assert!(waiting.prs.contains(&HIDDEN_PR), "{waiting:?}");
+        thread.active_turn = true;
+        thread.delegate = true;
+        store.save_thread(&thread)?;
+    }
+    let call =
+        |tool, input| crate::workflow::execute_in_turn(&fx.core, &fx.public_id, tool, input, None);
+    for (tool, input) in [
+        ("ui", json!({"action": "set_title", "title": "Renamed"})),
+        ("persist", json!({"enabled": false})),
+    ] {
+        let id = &fx.public_id;
+        let mut row = crate::workflow::execute(&fx.core, id, tool, input.clone(), true).await?;
+        let answer = call(tool, input.clone()).await?;
+        // The second call saves the row once more.
+        row["rev"] = answer["rev"].clone();
+        let answer = answer.to_string();
+        assert!(!answer.contains("7302"), "{tool} {input}");
+        let wait = format!(",\"waitingFor\":{}", row["waitingFor"]);
+        assert!(wait.contains("7302"), "{tool} {input}");
+        assert_eq!(answer, row.to_string().replacen(&wait, "", 1));
+    }
+    let input = json!({"action": "set_waiting", "waiting_for": "the signed contract"});
+    assert_eq!(call("ui", input).await?, json!({"waiting": true}));
+    let details = call("details", json!({})).await?;
+    let state = call("state", json!({})).await?;
+    for (tool, answer) in [("read_thread", &details), ("state", &state)] {
+        assert!(!answer.to_string().contains("waitingFor"), "{tool}");
+    }
+    let mut listed = state["threads"].as_array().into_iter().flatten();
+    let row = listed.find(|thread| thread["id"] == fx.public_id);
+    assert_eq!(row.expect("state lists it")["waiting"], true);
+    // `read_thread` on another computer asks this one. An earlier build there
+    // passes on what it is sent, so this one leaves the wait out.
+    let capable = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+    };
+    for restricted in [false, true] {
+        let input = json!({
+            "id": fx.public_id, "view": "records",
+            "agentRead": true, "restrictedRead": restricted,
+        });
+        let sent = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.public_id.clone(),
+                operation: "details".into(),
+                input: Some(input),
+            },
+            None,
+            capable.clone(),
+        )
+        .await?;
+        assert_eq!(
+            sent["thread"]["id"], fx.public_id,
+            "restricted {restricted}"
+        );
+        assert!(
+            !sent.to_string().contains("waitingFor"),
+            "restricted {restricted}"
+        );
+    }
     Ok(())
 }

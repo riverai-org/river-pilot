@@ -33,6 +33,8 @@ import org.commonmark.node.Text
 import org.commonmark.node.ThematicBreak
 import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
+import org.nibor.autolink.LinkExtractor
+import org.nibor.autolink.LinkType
 
 /** Inline Markdown, parsed so the view only has to style it. */
 sealed interface Inline {
@@ -149,6 +151,15 @@ object MarkdownParser {
             }
         return Converter(text, references).blocks(parseDocument(text, includeBlockSpans = false))
     }
+
+    private val pageLinks = LinkExtractor.builder().linkTypes(setOf(LinkType.URL)).build()
+
+    /**
+     * The https pages plain [text] names, by where each is. An error also names files and addresses
+     * that only its computer can open, which are not among them.
+     */
+    fun httpsPages(text: String): List<IntRange> =
+        pageLinks.extractLinks(text).map { it.beginIndex until it.endIndex }.filter { text.startsWith("https://", it.first) }
 
     /** The thread ID a link destination names, when it is a `thread:<id>` link. */
     fun threadReference(destination: String): String? = threadLink.matchEntire(destination)?.groupValues?.get(1)

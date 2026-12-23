@@ -159,4 +159,16 @@ class MarkdownLinksTest {
         val lines = listing.items.map { MarkdownParser.plain((it.single() as MarkdownBlock.Paragraph).inline) }
         assertEquals(listOf("☑ Done", "◐ Working on it", "☐ Later", "[/] Escaped"), lines)
     }
+
+    @Test
+    fun plainTextLinksOnlyTheHttpsPagesItNames() {
+        val text =
+            """
+            Your Example account is blocked. Submit an appeal: https://svc.example/appeal
+            See src/main.rs:12 and http://127.0.0.1:8080/x, or thread:abc (https://svc.example/help).
+            """.trimIndent()
+        val pages = MarkdownParser.httpsPages(text).map(text::substring)
+        assertEquals(listOf("https://svc.example/appeal", "https://svc.example/help"), pages)
+        assertEquals(emptyList(), MarkdownParser.httpsPages(""))
+    }
 }

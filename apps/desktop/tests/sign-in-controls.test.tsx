@@ -143,3 +143,58 @@ it('offers no code sign-in where the server shows no code', async () => {
   await render();
   expect(buttons()).toEqual(['Sign in to Claude']);
 });
+
+it('says a blocked account is blocked and links the appeal, not that its session expired', async () => {
+  const appealUrl = 'https://svc.example/appeal';
+  native.status = {
+    ...native.status,
+    signedIn: true,
+    requiresReauth: true,
+    appealUrl,
+    error: `Your Claude account is blocked. Submit an appeal: ${appealUrl}`,
+  };
+  await render();
+  expect(container.textContent).toContain('Account blocked');
+  expect(container.textContent).not.toContain('expired');
+  const alert = container.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toBe(
+    'Your Claude account is blocked. If you think this is a mistake, submit an appeal.',
+  );
+  const link = alert.querySelector('a')!;
+  expect(link.href).toBe(appealUrl);
+  await act(async () => link.click());
+  expect(native.opened).toEqual([appealUrl]);
+  // Another account, or this one once it is unblocked, can still sign in.
+  expect(buttons()).toContain('Sign in again');
+});
+
+it('shows why a new sign-in failed beside the block, and neither while one is under way', async () => {
+  const blocked = {
+    ...native.status,
+    signedIn: true,
+    requiresReauth: true,
+    appealUrl: 'https://svc.example/appeal',
+    attemptError: 'Timed out waiting for the Claude sign-in.',
+    error: 'Timed out waiting for the Claude sign-in.',
+  };
+  native.status = blocked;
+  await render();
+  const alerts = () =>
+    [...container.querySelectorAll('[role="alert"]')].map((alert) => alert.textContent);
+  expect(alerts()).toEqual([
+    'Your Claude account is blocked. If you think this is a mistake, submit an appeal.',
+    'Couldn’t update your account. Try again.',
+  ]);
+  expect(container.textContent).toContain('Timed out waiting for the Claude sign-in.');
+  act(() => root.unmount());
+  root = createRoot(container);
+  native.status = {
+    ...blocked,
+    pending: true,
+    attemptError: undefined,
+    error: 'Your Claude account is blocked.',
+  };
+  await render();
+  expect(alerts()).toEqual([]);
+  expect(container.textContent).not.toContain('expired');
+});

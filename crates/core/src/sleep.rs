@@ -56,6 +56,11 @@ pub(crate) const DUE_REMINDERS: &str = "SELECT body FROM threads INDEXED BY thre
 /// Threads whose sleep or tick is due at `?1`, on host `?2`.
 pub(crate) const DUE_SLEEPS: &str = "SELECT body FROM threads INDEXED BY threads_sleep_until WHERE json_extract(body,'$.sleep.until') IS NOT NULL AND json_extract(body,'$.sleep.until')<=?1 AND json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND (json_extract(body,'$.status')='idle' OR (json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.status') IN ('failed','disconnected','killed') AND json_extract(body,'$.sleep.tick')=1))";
 
+/// Persistent threads whose tick is due at `?1`, on host `?2`, while they
+/// delegate or wait on running tools (`Persistence::busy_tick`), and that
+/// nothing (a Stop, a hold, setup, retirement) keeps from starting.
+pub(crate) const DUE_BUSY_TICKS: &str = "SELECT body FROM threads INDEXED BY threads_busy_tick WHERE json_extract(body,'$.persistent.busyTick') IS NOT NULL AND json_extract(body,'$.persistent.busyTick')<=?1 AND json_extract(body,'$.queuePaused') IS NOT 1 AND coalesce(json_extract(body,'$.hold'),'')='' AND json_extract(body,'$.setup') IS NULL AND json_extract(body,'$.placement')!='retired' AND json_extract(body,'$.retireOnIdle') IS NOT 1 AND json_extract(body,'$.deleted') IS NOT 1 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND (json_extract(body,'$.status')='delegating' OR (json_extract(body,'$.status')='running' AND json_extract(body,'$.waitingOnTools')=1))";
+
 /// Idle non-persistent threads whose reminder is due at `?1`, on host `?2`.
 pub(crate) const DUE_IDLE_REMINDERS: &str = "SELECT body FROM threads INDEXED BY thread_sleep_deadline WHERE json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.status')='idle' AND json_extract(body,'$.persistent') IS NULL AND json_extract(body,'$.sleep.until')<=?1 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND json_extract(body,'$.deleted') IS NOT 1";
 
@@ -219,6 +224,25 @@ pub(crate) fn quota_retry_after(
     }
     let cooldown = tick_secs.clamp(MIN_QUOTA_COOLDOWN_SECS, MAX_QUOTA_COOLDOWN_SECS);
     Some(now + chrono::Duration::seconds(cooldown as i64))
+}
+
+/// Whether `item` says something: a notification, or an assistant message
+/// with text.
+fn speaks(item: &Value) -> bool {
+    item["notification"] == true
+        || (item["kind"] == "assistant"
+            && !item["text"].as_str().unwrap_or_default().trim().is_empty())
+}
+
+/// Whether `item` is work or a wake that keeps a turn from being a quiet
+/// tick: anything but reasoning, compaction, a system notice, or an empty
+/// assistant message.
+fn breaks_quiet(item: &Value) -> bool {
+    speaks(item)
+        || !matches!(
+            item["kind"].as_str(),
+            Some("reasoning" | "compaction" | "system" | "assistant")
+        )
 }
 
 fn item_notice(item: &Value) -> Option<Notice> {
@@ -440,9 +464,11 @@ impl Store {
             quiet_ticks: 0,
             retry_after: None,
             last_failure,
+            busy_tick: None,
             ..persistent
         });
         self.arm_tick(&mut thread)?;
+        self.arm_tick_already_waiting(&mut thread)?;
         self.atomically("set_persistent", |store| {
             if thread.persistent.is_none() {
                 store.cancel_suspended_persistence(id)?;
@@ -454,9 +480,8 @@ impl Store {
 
     /// Peer events reset tick backoff but don't ask for a reply. A peer work
     /// request, unlike an event, joins the active requests checked here. A
-    /// persistent thread's reminder takes its tick's place, and is its only
-    /// scheduled wake-up while it delegates, so it may end as quietly as a
-    /// tick. The memory agent's filing and dream asks only borrow the
+    /// persistent thread's reminder takes its tick's place, so it may end as
+    /// quietly as a tick. The memory agent's filing and dream asks only borrow the
     /// reminder notice and always need an answer.
     pub(crate) fn requests_allow_silence(&self, id: &str) -> Result<bool> {
         let active = self.requests(id, RequestState::Active)?;
@@ -500,8 +525,12 @@ impl Store {
             first = first.min(row.get(1)?);
             inputs.insert(input_id);
         }
+        // A later input that is still unanswered needs a reply; one whose
+        // request has settled, as a peer's that came and went while an older
+        // request stayed open on a delegating thread, does not.
         let mut stmt = self.conn.prepare(
-            "SELECT id FROM items WHERE thread_id=?1 AND seq>?2 AND json_extract(body,'$.kind')='user'",
+            "SELECT id FROM items WHERE thread_id=?1 AND seq>?2 AND json_extract(body,'$.kind')='user'
+             AND NOT EXISTS(SELECT 1 FROM requests r WHERE r.id=items.id AND r.thread_id=?1 AND json_extract(r.body,'$.state')='completed')",
         )?;
         let mut rows = stmt.query(params![id, first])?;
         while let Some(row) = rows.next()? {
@@ -587,46 +616,218 @@ impl Store {
                 continue;
             }
             let body: String = row.get(1)?;
-            let item: Value = serde_json::from_str(&body)?;
-            if item["notification"] == true {
+            if breaks_quiet(&serde_json::from_str(&body)?) {
                 return Ok(false);
-            }
-            match item["kind"].as_str() {
-                Some("reasoning" | "compaction" | "system") => {}
-                Some("assistant") => {
-                    if !item["text"].as_str().unwrap_or_default().trim().is_empty() {
-                        return Ok(false);
-                    }
-                }
-                _ => return Ok(false),
             }
         }
         Ok(true)
     }
 
-    /// Arms the safety-net tick of an idle persistent thread with nothing
-    /// outstanding, or re-arms a failed, disconnected, or killed one with
-    /// backoff. A paused queue (Stop) and an agent-chosen `sleep_thread`
-    /// deadline take precedence.
+    /// Whether the turn's current request is a quiet safety-net tick
+    /// (`quiet_tick_turn`). Requests an earlier turn left open, as a
+    /// delegating thread's callers' are, are not the tick's.
+    pub(crate) fn quiet_current_tick(&self, thread: &Thread) -> Result<bool> {
+        let Some(current) = thread.request_id.as_deref() else {
+            return Ok(false);
+        };
+        let mut active = self.requests(&thread.id, RequestState::Active)?;
+        active.retain(|request| request.id == current);
+        self.quiet_tick_turn(&thread.id, &active)
+    }
+
+    /// A running turn's tools changed, or it came to wait only on them.
+    /// When it comes to wait, or its tools change while it waits, the model
+    /// has handled what woke it: a joined tick's silent answer counts toward
+    /// the backoff as a quiet tick turn does (`quiet_joined_tick`), and
+    /// anything else (a tick still armed means something else woke the
+    /// model, and a tool starting or finishing is work) restarts the interval
+    /// at the base; then the next tick is armed. A tool that starts or
+    /// finishes while the model works re-arms the tick from then, so the next
+    /// wait does not take a joined tick for quiet.
+    pub(crate) fn tick_on_tools(
+        &self,
+        thread: &mut Thread,
+        was_waiting: bool,
+        changed: bool,
+    ) -> Result<()> {
+        let waits = thread.waiting_on_tools && (!was_waiting || changed);
+        if thread.status != Status::Running
+            || thread.queue_paused
+            || thread.sleep.is_some()
+            || !(waits || changed)
+        {
+            return Ok(());
+        }
+        let Some(persistent) = &thread.persistent else {
+            return Ok(());
+        };
+        let quiet = waits
+            && !changed
+            && persistent.busy_tick.is_none()
+            && self.quiet_joined_tick(&thread.id)?;
+        if let Some(persistent) = &mut thread.persistent {
+            persistent.busy_tick = None;
+            persistent.quiet_ticks = if quiet {
+                persistent.quiet_ticks.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        if !waits || self.tick_ready(thread)? {
+            self.set_tick(thread)?;
+        }
+        Ok(())
+    }
+
+    /// Arms the tick of a turn that already waits on tools when something
+    /// other than its coming to wait calls for one: Persist turned on or
+    /// changed, or an approval that lets the turn run again.
+    pub(crate) fn arm_tick_already_waiting(&self, thread: &mut Thread) -> Result<()> {
+        if thread.status == Status::Running
+            && !thread.queue_paused
+            && thread.sleep.is_none()
+            && thread
+                .persistent
+                .as_ref()
+                .is_some_and(|persistent| persistent.busy_tick.is_none())
+            && self.tick_ready(thread)?
+        {
+            self.set_tick(thread)?;
+        }
+        Ok(())
+    }
+
+    /// A reply written while a running turn's tick is armed, as a
+    /// heartbeat's can be with the turn still waiting on its tools, is work:
+    /// it restarts the interval at the base.
+    pub(crate) fn rearm_tick_on_reply(&self, thread: &mut Thread, item: &Value) -> Result<()> {
+        if thread.status != Status::Running || !speaks(item) {
+            return Ok(());
+        }
+        let Some(persistent) = &mut thread.persistent else {
+            return Ok(());
+        };
+        if persistent.busy_tick.take().is_none() {
+            return Ok(());
+        }
+        persistent.quiet_ticks = 0;
+        self.arm_tick_already_waiting(thread)
+    }
+
+    /// Whether thread `id`'s latest input is a tick with no work or wake
+    /// after it (`breaks_quiet`).
+    fn quiet_joined_tick(&self, id: &str) -> Result<bool> {
+        let input: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT seq, body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='user' ORDER BY seq DESC LIMIT 1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((seq, body)) = input else {
+            return Ok(false);
+        };
+        if !matches!(
+            item_notice(&serde_json::from_str(&body)?),
+            Some(Notice::Tick { .. })
+        ) {
+            return Ok(false);
+        }
+        let mut after = self
+            .conn
+            .prepare("SELECT body FROM items WHERE thread_id=?1 AND seq>?2")?;
+        let mut rows = after.query(params![id, seq])?;
+        while let Some(row) = rows.next()? {
+            if breaks_quiet(&serde_json::from_str(&row.get::<_, String>(0)?)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether persistent `thread` is quiet enough to arm its tick: idle,
+    /// delegating, or in a turn that waits only on running tools. Open
+    /// children, open requests, Needs-you questions, and running tools do not
+    /// hold the tick back; queued work, unread peer events, and answers wake
+    /// the thread sooner, a question that holds its requests (from an
+    /// earlier build) waits for its answer, and retirement, setup, and a
+    /// hold keep it from starting. An idle child that was delegated but
+    /// never given work has nothing to tick for.
+    fn tick_ready(&self, thread: &Thread) -> Result<bool> {
+        let quiet = match thread.status {
+            Status::Idle => !thread.delegated() || thread.delegation != Some(Delegation::Working),
+            Status::Delegating => true,
+            Status::Running => thread.waiting_on_tools && !thread.running_tools.is_empty(),
+            _ => false,
+        };
+        let id = thread.id.as_str();
+        Ok(quiet
+            && thread.placement != Placement::Retired
+            && !thread.retire_on_idle
+            && thread.setup.is_none()
+            && thread.hold.is_empty()
+            && self.queued(Some(id))?.is_empty()
+            && !self.has_pending_peers(id)?
+            && !self.has_pending_answers(id)?
+            && self.pending_question(id)?.is_none())
+    }
+
+    /// Arms the safety-net tick of a quiet persistent thread (`tick_ready`),
+    /// or re-arms a failed, disconnected, or killed one with backoff. An idle
+    /// or failed thread's tick is its `sleep`; a delegating thread's is
+    /// `persistent.busy_tick`, and a turn waiting on tools arms its own
+    /// (`tick_on_tools`). A paused queue (Stop), an agent-chosen
+    /// `sleep_thread` deadline, and a tick already armed take precedence.
     pub(crate) fn arm_tick(&self, thread: &mut Thread) -> Result<()> {
         if thread.queue_paused || thread.sleep.is_some() {
             return Ok(());
         }
-        let Some(mut persistent) = thread.persistent.clone() else {
+        let Some(persistent) = &thread.persistent else {
             return Ok(());
         };
         match thread.status {
-            Status::Idle if self.sleep_ready(thread, false)? => {
-                persistent.failures = 0;
-                persistent.retry_after = None;
+            Status::Idle => {
+                // A busy tick left by a path that set the thread idle
+                // outside a status event is not an idle tick.
+                if let Some(persistent) = &mut thread.persistent {
+                    persistent.busy_tick = None;
+                }
+                if !self.tick_ready(thread)? {
+                    return Ok(());
+                }
+            }
+            Status::Delegating => {
+                if persistent.busy_tick.is_some() || !self.tick_ready(thread)? {
+                    return Ok(());
+                }
             }
             Status::Failed | Status::Disconnected | Status::Killed if thread.hold.is_empty() => {
-                persistent.failures += 1;
+                if let Some(persistent) = &mut thread.persistent {
+                    persistent.failures += 1;
+                }
             }
             _ => return Ok(()),
         }
+        self.set_tick(thread)
+    }
+
+    /// Sets `thread`'s next tick one interval (with backoff) from now, or at
+    /// a quota-exhausted failure's retry time.
+    fn set_tick(&self, thread: &mut Thread) -> Result<()> {
+        let Some(persistent) = thread.persistent.as_mut() else {
+            return Ok(());
+        };
+        let failed = matches!(
+            thread.status,
+            Status::Failed | Status::Disconnected | Status::Killed
+        );
+        if !failed {
+            persistent.failures = 0;
+            persistent.retry_after = None;
+        }
         let now = Utc::now();
-        let interval_secs = tick_interval(&persistent, self.ticks.tick_backoff_max_minutes);
+        let interval_secs = tick_interval(persistent, self.ticks.tick_backoff_max_minutes);
         let until = if thread.status == Status::Failed
             && let Some(retry_at) = persistent
                 .retry_after
@@ -641,14 +842,18 @@ impl Store {
             now + chrono::Duration::from_std(tick_delay(
                 &self.host,
                 &thread.id,
-                &persistent,
+                persistent,
                 self.ticks.tick_backoff_max_minutes,
             ))
             .context("Tick delay out of range")?
         };
-        thread.persistent = Some(persistent);
+        let until = until.to_rfc3339_opts(SecondsFormat::Millis, true);
+        if matches!(thread.status, Status::Delegating | Status::Running) {
+            persistent.busy_tick = Some(until);
+            return Ok(());
+        }
         thread.sleep = Some(ThreadSleep {
-            until: until.to_rfc3339_opts(SecondsFormat::Millis, true),
+            until,
             reminder: TICK_REMINDER.to_owned(),
             pending: false,
             tick: true,
@@ -753,6 +958,36 @@ impl Store {
                             "waking due reminder failed and backoff update also failed; skipping thread"
                         ),
                     }
+                }
+            }
+        }
+        for value in rows(&self.conn, DUE_BUSY_TICKS, [&now, &self.host])? {
+            let thread: Thread = match serde_json::from_value(value) {
+                Ok(thread) => thread,
+                Err(error) => {
+                    warn!(error = %error, "reading a thread with a due tick failed; skipping it");
+                    continue;
+                }
+            };
+            let minutes = thread.persistent.as_ref().map_or(0, |persistent| {
+                tick_interval(persistent, self.ticks.tick_backoff_max_minutes).div_ceil(60)
+            });
+            match self.enqueue_reminder(&thread.id, Notice::Tick { minutes }) {
+                Ok(message) => woke.push((self.thread(&thread.id)?, message)),
+                Err(error) => {
+                    let retry_at = (now_utc
+                        + chrono::Duration::seconds(WAKE_FAILURE_BACKOFF_MAX_SECS as i64))
+                    .to_rfc3339_opts(SecondsFormat::Millis, true);
+                    warn!(
+                        thread = %thread.id,
+                        retry_at = %retry_at,
+                        error = %format!("{error:#}"),
+                        "waking a busy thread's due tick failed; retrying later"
+                    );
+                    self.conn.execute(
+                        "UPDATE threads SET body=json_set(body,'$.persistent.busyTick',?2) WHERE id=?1 AND json_type(body,'$.persistent')='object'",
+                        params![thread.id, retry_at],
+                    )?;
                 }
             }
         }
@@ -950,6 +1185,14 @@ pub fn check_due(core: &Core) {
             &error,
         );
     }
+    if let Err(error) = crate::waiting::end_unanswerable(core) {
+        crate::errors::internal(
+            core,
+            None,
+            "Ending waits for retired threads failed",
+            &error,
+        );
+    }
     let result = (|| -> Result<()> {
         let state = &core.state;
         let (woke, ticked) = {
@@ -977,9 +1220,11 @@ pub fn check_due(core: &Core) {
         });
         for (thread, message, epochs) in ticked {
             crate::queue::emit(core, &thread.id)?;
-            if thread.status == Status::Delegating {
+            if matches!(thread.status, Status::Delegating | Status::Running) {
                 // The steer starts a turn on the delegating thread's idle
-                // session. Its delivery marks the thread Running once the
+                // session, or joins the turn that waits on running tools at
+                // its next model call, never a second turn. A delegating
+                // thread's delivery marks it Running once the
                 // gate admits that turn (`action::send`), not here: a drain
                 // holds the delivery until it ends, and a thread marked
                 // Running meanwhile would count as a running turn for heal

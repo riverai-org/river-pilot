@@ -46,6 +46,9 @@ use crate::{
     providers::{Account, Accounts},
 };
 
+mod staged;
+pub(crate) use staged::begin_code;
+
 /// `[signIns.<account>]`: an authorization server River Pilot signs in to.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -71,7 +74,8 @@ pub struct SignInConfig {
     pub redirect: Option<String>,
     /// A page of the server's that shows the authorization code, as
     /// `<code>#<state>`, for the person to copy back into River Pilot: how a host
-    /// without a browser signs in.
+    /// without a browser signs in. Without one, the page the server's own
+    /// metadata names is used (`Metadata::code_page`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_redirect: Option<String>,
     /// Further parameters the authorization request carries.
@@ -106,6 +110,7 @@ impl Endpoints {
             code_challenge_methods_supported: vec!["S256".to_owned()],
             authorization_response_iss_parameter_supported: false,
             grant_types_supported: Vec::new(),
+            code_redirect_uri: serde_json::Value::Null,
         }
     }
 }
@@ -121,6 +126,10 @@ const AUTHORIZE_PARAMETERS: [&str; 7] = [
     "code_challenge",
     "code_challenge_method",
 ];
+
+/// The parameter that names this computer to a server that tells its
+/// sessions apart by it.
+const DEVICE: &str = "device_name";
 
 /// The loopback redirect a sign-in takes when it names none.
 const DEFAULT_REDIRECT: &str = "http://127.0.0.1/auth/callback";
@@ -200,10 +209,21 @@ pub struct Status {
     pub signed_in: bool,
     pub ready: bool,
     pub requires_reauth: bool,
+    /// Where to appeal, when the account is blocked: signing in again does
+    /// not help then, though `requires_reauth` is set too, for clients from
+    /// before this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appeal_url: Option<String>,
     pub email: Option<String>,
     pub plan: Option<String>,
     pub pending: bool,
     pub error: Option<String>,
+    /// Why the newest sign-in with a code did not finish, beside the session
+    /// the account has (`staged`): whoever waits for that sign-in must not
+    /// take this session for it. With `appeal_url`, what went wrong with any
+    /// sign-in since, as `error` then no longer says how to appeal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_error: Option<String>,
     /// The account also signs in with a code copied from the server's page.
     pub code_sign_in: bool,
     /// The sign-in in progress waits for that code.
@@ -295,6 +315,14 @@ impl SignInConfig {
         Ok(url)
     }
 
+    /// What this computer is called to the sign-in's server: the name
+    /// `authorizeParameters` gives it, on every request so they agree, or
+    /// its own for a server that `takes` one.
+    fn device(&self, takes: bool) -> Option<String> {
+        let named = self.authorize_parameters.get(DEVICE).cloned();
+        named.or_else(|| takes.then(crate::remote_control::computer_name))
+    }
+
     fn label<'a>(&'a self, account: &'a str) -> &'a str {
         if self.name.is_empty() {
             account
@@ -342,9 +370,37 @@ pub struct Metadata {
     pub authorization_response_iss_parameter_supported: bool,
     #[serde(default)]
     pub grant_types_supported: Vec<String>,
+    /// The server's own page that shows the code of a sign-in with one
+    /// (`code_page`), a field of no standard. Read as any JSON, so a value
+    /// that is not a page never breaks the other sign-ins.
+    #[serde(default)]
+    code_redirect_uri: serde_json::Value,
 }
 
 impl Metadata {
+    /// The page that shows the code of a sign-in with `config`: the one it
+    /// names, or else the server's own, taken only at the issuer's origin and
+    /// under its path, so metadata cannot send a code anywhere else.
+    fn code_page(&self, config: &SignInConfig) -> Option<Url> {
+        if let Some(named) = &config.code_redirect {
+            return Url::parse(named).ok();
+        }
+        let issuer = Url::parse(&self.issuer).ok()?;
+        let page = Url::parse(self.code_redirect_uri.as_str()?).ok()?;
+        let under = page
+            .path()
+            .strip_prefix(issuer.path().trim_end_matches('/'))
+            .is_some_and(|rest| rest.starts_with('/'));
+        (secure(&page)
+            && page.origin() == issuer.origin()
+            && under
+            && page.username().is_empty()
+            && page.password().is_none()
+            && page.query().is_none()
+            && page.fragment().is_none())
+        .then_some(page)
+    }
+
     /// Whether the server exchanges a session's access token for another
     /// computer's session (RFC 8693).
     pub fn exchanges(&self) -> bool {
@@ -403,6 +459,82 @@ impl Metadata {
     }
 }
 
+/// One sign-in attempt: what its authorization request asks, and what
+/// redeeming the code it is answered with takes.
+struct Attempt {
+    config: SignInConfig,
+    metadata: Metadata,
+    redirect: String,
+    state: String,
+    verifier: String,
+    /// The person carries the code here from the server's page.
+    pasted: bool,
+    /// This computer's name, for a server that tells its sessions apart by
+    /// it. A server's own code page shows it, and the code works only with
+    /// the same name again, so it is read once.
+    device: Option<String>,
+}
+
+impl Attempt {
+    fn new(
+        config: SignInConfig,
+        metadata: Metadata,
+        redirect: Url,
+        state: String,
+        pasted: bool,
+    ) -> Self {
+        let device =
+            config.device(metadata.exchanges() || (pasted && config.code_redirect.is_none()));
+        Self {
+            config,
+            metadata,
+            redirect: redirect.into(),
+            state,
+            verifier: crate::loopback::random_secret(),
+            pasted,
+            device,
+        }
+    }
+
+    /// The page the person signs in on.
+    fn url(&self) -> Result<String> {
+        let mut url = Url::parse(&self.metadata.authorization_endpoint)?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.extend_pairs([
+                ("response_type", "code"),
+                ("client_id", self.config.client_id.as_str()),
+                ("redirect_uri", self.redirect.as_str()),
+                (
+                    "code_challenge",
+                    crate::loopback::challenge(&self.verifier).as_str(),
+                ),
+                ("code_challenge_method", "S256"),
+                ("state", self.state.as_str()),
+            ]);
+            if !self.config.scopes.is_empty() {
+                query.append_pair("scope", &self.config.scopes.join(" "));
+            }
+            query.extend_pairs(&self.config.authorize_parameters);
+            if let Some(device) = &self.device
+                && self.pasted
+                && !self.config.authorize_parameters.contains_key(DEVICE)
+            {
+                query.append_pair(DEVICE, device);
+            }
+        }
+        Ok(url.into())
+    }
+}
+
+/// How long a sign-in may wait for its answer. Kept under the
+/// no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): one
+/// left unfinished expires after 10 minutes, so a stale one cannot complete
+/// later.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long to wait before asking again about an ended session
+/// (`Session::asks_again`) that its server could not be asked about.
+const ASK_AGAIN: Duration = Duration::from_secs(3600);
 /// How long fetched metadata is used before it is fetched again.
 const METADATA_TTL: Duration = Duration::from_secs(3600);
 /// An access token this close to expiring is refreshed first.
@@ -415,30 +547,47 @@ type Notify = Arc<dyn Fn(&str, u64, bool) + Send + Sync>;
 #[derive(Clone)]
 pub struct Session(Arc<Shared>);
 
-struct Shared {
+/// What talking to an account's sign-in server takes, for its session and
+/// for a sign-in to an account not set up here yet (`staged`). It holds no
+/// credentials and writes nothing.
+struct Remote {
     account: String,
     /// The account's sign-in as configured now; `reconfigure` changes it in
     /// place, so every provider client holding the session follows. Locked
     /// only after `inner` when both are held, and changed only with `inner`
     /// held, so a snapshot of both under `inner` is consistent.
     config: Mutex<SignInConfig>,
+    /// The metadata last fetched, with when and for which issuer.
+    metadata: tokio::sync::Mutex<Option<(Instant, String, Metadata)>>,
+    client: Client,
+    #[cfg(test)]
+    test_send_user_agent: std::sync::atomic::AtomicBool,
+    /// Stands in for the preset's page (`appeal_page`) in a test's sign-in.
+    #[cfg(test)]
+    test_appeal_page: Mutex<Option<&'static str>>,
+}
+
+struct Shared {
+    remote: Remote,
     path: PathBuf,
     inner: Mutex<Inner>,
     /// Held while the session file changes.
     saving: Mutex<()>,
     /// One refresh at a time, so the providers sharing the account share it.
     refresh: Arc<tokio::sync::Mutex<()>>,
-    /// The metadata last fetched, with when and for which issuer.
-    metadata: tokio::sync::Mutex<Option<(Instant, String, Metadata)>>,
     updates: tokio::sync::watch::Sender<()>,
     notify: Mutex<Option<Notify>>,
-    client: Client,
-    login_timeout: Duration,
     refresh_wait: Duration,
     #[cfg(test)]
     gates: Mutex<std::collections::HashMap<&'static str, Arc<Gate>>>,
-    #[cfg(test)]
-    test_send_user_agent: std::sync::atomic::AtomicBool,
+}
+
+impl std::ops::Deref for Shared {
+    type Target = Remote;
+
+    fn deref(&self) -> &Remote {
+        &self.remote
+    }
 }
 
 /// A point a test holds a session's work at (`Session::gate`): `reached`
@@ -477,6 +626,8 @@ struct Inner {
     epoch: u64,
     pending: Option<Pending>,
     error: Option<String>,
+    /// When the ended session was last asked about (`asks_again`).
+    asked_again: Option<Instant>,
     /// No longer configured: its providers cannot use it.
     retired: bool,
 }
@@ -484,6 +635,64 @@ struct Inner {
 struct Pending {
     cancel: oneshot::Sender<()>,
     relay: Option<Relayed>,
+}
+
+impl Pending {
+    /// Whether it still waits for a code to be `pasted`.
+    fn awaits_code(&self) -> bool {
+        self.relay.as_ref().is_some_and(|relay| relay.pasted)
+    }
+
+    /// Hands `pending`, the attempt `state` of the sign-in `what`, relayed
+    /// or `pasted`, its answer.
+    fn deliver(
+        pending: Option<&mut Self>,
+        what: &str,
+        state: &str,
+        pasted: bool,
+        callback: Callback,
+    ) -> Result<()> {
+        let gone = || {
+            format!("This {what} is no longer waiting for an answer here. Start signing in again.")
+        };
+        let relay = pending
+            .map(|pending| &mut pending.relay)
+            .filter(|relay| relay.as_ref().is_some_and(|relay| relay.pasted == pasted))
+            .with_context(gone)?;
+        let relay = relay
+            .take_if(|relay| relay.state == state)
+            .with_context(|| {
+                if pasted {
+                    "That code is from another sign-in. Copy the code from the page this sign-in opened.".to_owned()
+                } else {
+                    gone()
+                }
+            })?;
+        relay.callback.send(callback).map_err(|_| {
+            anyhow!("The {what} ended before the answer arrived. Start signing in again.")
+        })
+    }
+}
+
+/// What the server's page showed, as the person `pasted` it: `<code>#<state>`,
+/// and the issuer after another `#` from a server that names itself there
+/// (RFC 9207). The state, and the answer.
+fn pasted_answer(pasted: &str) -> Result<(&str, Callback)> {
+    let parts: Vec<&str> = pasted.trim().split('#').collect();
+    let (code, state, iss) = match parts[..] {
+        [code, state] => (code, state, None),
+        [code, state, iss] => (code, state, Some(iss)),
+        _ => ("", "", None),
+    };
+    ensure!(
+        !code.is_empty() && !state.is_empty() && iss != Some(""),
+        "Paste the whole code the sign-in page shows, with the part after #."
+    );
+    let callback = Callback {
+        code: code.to_owned(),
+        iss: iss.map(str::to_owned),
+    };
+    Ok((state, callback))
 }
 
 /// A sign-in whose browser answer comes from elsewhere: the desktop's
@@ -522,6 +731,14 @@ struct Stored {
     expires_at: Option<u64>,
     #[serde(default)]
     requires_reauth: bool,
+    /// The session ended because its account is blocked (`appeal_page`). It
+    /// is kept only to say so: nothing asks the server about it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blocked: bool,
+    /// It ended when River Pilot could tell whether its account is blocked. One
+    /// that ended before that is asked about once more (`unexplained`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explained: bool,
     /// The linked host that signed this one in, for a session made by token
     /// exchange; a renewal keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +869,9 @@ pub struct Standing {
     /// word signs it in again, so a revocation at the server holds.
     #[serde(default)]
     pub ended: bool,
+    /// It ended because its account is blocked: `reason` says how to appeal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
     /// What became of the hand-off the asking host named, as the linked
     /// sign-ins keep it (`crate::linked_sign_in`): `processing`, `kept`,
     /// `refused` or `unknown`.
@@ -681,8 +901,9 @@ struct TokenResponse {
 
 /// Why a token request failed.
 enum TokenError {
-    /// The server refused the grant: the session is over.
-    Refused,
+    /// The server refused the grant: the session is over. `page` is the one
+    /// it links to about that, if any (RFC 6749 5.2's `error_uri`).
+    Refused { page: Option<String> },
     /// Access to the token endpoint was denied (HTTP 403): keep the saved
     /// session intact so a later attempt can succeed once the network or
     /// access changes, but do not retry this attempt.
@@ -731,8 +952,7 @@ impl Session {
             .max(credentials.as_ref().map_or(0, |saved| saved.epoch));
         let declined = declined.is_some();
         Ok(Self(Arc::new(Shared {
-            account: account.to_owned(),
-            config: Mutex::new(config),
+            remote: Remote::new(account, config)?,
             path,
             inner: Mutex::new(Inner {
                 credentials,
@@ -744,49 +964,12 @@ impl Session {
             }),
             saving: Mutex::new(()),
             refresh: Arc::new(tokio::sync::Mutex::new(())),
-            metadata: tokio::sync::Mutex::new(None),
             updates: tokio::sync::watch::channel(()).0,
             notify: Mutex::new(None),
-            client: rustls_provider::http_client()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .build()
-                .context("Create the sign-in HTTP client")?,
-            // Kept under the no-artificial-limits rule (confirmed by the
-            // maintainer, 2026-11-24): a browser sign-in left unfinished
-            // expires after 10 minutes, so a stale one cannot complete later.
-            login_timeout: Duration::from_secs(600),
             refresh_wait: Duration::from_secs(60),
             #[cfg(test)]
             gates: Mutex::default(),
-            #[cfg(test)]
-            test_send_user_agent: std::sync::atomic::AtomicBool::new(false),
         })))
-    }
-
-    fn attach_user_agent(
-        &self,
-        request: reqwest::RequestBuilder,
-        url: &str,
-    ) -> reqwest::RequestBuilder {
-        #[cfg(test)]
-        let send = crate::provider::is_preset_service_url(url)
-            || self
-                .0
-                .test_send_user_agent
-                .load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        let send = crate::provider::is_preset_service_url(url);
-        if send {
-            request.header(
-                reqwest::header::USER_AGENT,
-                river_pilot_harness::build::user_agent(),
-            )
-        } else {
-            request
-        }
     }
 
     /// Takes the account's configuration as it is now. Another server or
@@ -858,7 +1041,7 @@ impl Session {
     }
 
     fn label(&self) -> String {
-        self.config().label(&self.0.account).to_owned()
+        self.0.label()
     }
 
     /// What Settings calls the account.
@@ -867,15 +1050,75 @@ impl Session {
     }
 
     fn what(&self) -> String {
-        format!("{} sign-in", self.label())
+        self.0.what()
+    }
+
+    /// Where to appeal, if `ended` is over because its account is blocked.
+    fn appeal(&self, ended: &Stored) -> Option<&'static str> {
+        ended
+            .blocked
+            .then(|| self.0.appeal_page(&ended.issuer, &ended.client_id))
+            .flatten()
+    }
+
+    /// Whether `ended` is over since before River Pilot could tell that an
+    /// account is blocked, at a server that says so: asking once more tells.
+    fn unexplained(&self, ended: &Stored) -> bool {
+        ended.requires_reauth
+            && !ended.explained
+            && ended.refresh_token.is_some()
+            && self
+                .0
+                .appeal_page(&ended.issuer, &ended.client_id)
+                .is_some()
+    }
+
+    /// Whether to ask about an `unexplained` session now: once in a while,
+    /// until its server answers, and never while a new sign-in replaces it.
+    fn asks_again(&self, inner: &Inner) -> bool {
+        !inner.retired
+            && inner.pending.is_none()
+            && inner.asked_again.is_none_or(|at| at.elapsed() >= ASK_AGAIN)
+            && inner
+                .credentials
+                .as_ref()
+                .is_some_and(|ended| self.unexplained(ended))
+    }
+
+    /// Why `ended`, a session that is over, cannot be used.
+    fn over(&self, ended: &Stored) -> String {
+        match self.appeal(ended) {
+            Some(appeal) => crate::providers::account_blocked(&self.label(), appeal),
+            None => self.reauth(),
+        }
     }
 
     fn reauth(&self) -> String {
-        format!(
-            "Your {} session has ended. Sign in to {} again in Settings.",
-            self.label(),
-            self.label()
-        )
+        self.ended(crate::instance::own_command())
+    }
+
+    /// Says the session ended, naming the command of the `daemon` this
+    /// process is.
+    fn ended(&self, daemon: Option<&str>) -> String {
+        let (label, place) = (self.label(), self.sign_in_place(daemon));
+        let place = place.trim_end_matches(',');
+        format!("Your {label} session has ended. Sign in to {label} again {place}.")
+    }
+
+    fn signed_out(&self, daemon: Option<&str>) -> String {
+        let (label, place) = (self.label(), self.sign_in_place(daemon));
+        format!("Sign in to {label} {place} to use this provider.")
+    }
+
+    fn sign_in_place(&self, daemon: Option<&str>) -> String {
+        crate::providers::sign_in_place(daemon, Some(&self.0.account))
+    }
+
+    /// Names the page `appeal_page` gives for this session, whose test server
+    /// no preset names.
+    #[cfg(test)]
+    pub(crate) fn appeals_at(&self, page: &'static str) {
+        *self.0.test_appeal_page.lock() = Some(page);
     }
 
     pub fn set_notify(&self, notify: Notify) {
@@ -902,21 +1145,24 @@ impl Session {
 
     pub fn status(&self) -> Status {
         let inner = self.0.inner.lock();
-        let reauth = inner
+        let ended = inner
             .credentials
             .as_ref()
-            .is_some_and(|credentials| credentials.requires_reauth);
+            .filter(|credentials| credentials.requires_reauth);
+        let reauth = ended.is_some();
+        let appeal = ended.and_then(|ended| self.appeal(ended));
         Status {
             signed_in: inner.credentials.is_some(),
             ready: inner.credentials.is_some() && !reauth && inner.pending.is_none(),
             requires_reauth: reauth,
+            appeal_url: appeal.map(str::to_owned),
             email: None,
             plan: None,
             pending: inner.pending.is_some(),
             error: inner
                 .error
                 .clone()
-                .or_else(|| reauth.then(|| self.reauth()))
+                .or_else(|| ended.map(|ended| self.over(ended)))
                 .or_else(|| {
                     (!inner.unended.is_empty()).then(|| {
                         format!(
@@ -933,11 +1179,83 @@ impl Session {
                 .is_some_and(|relay| relay.pasted),
             unavailable: None,
             can_retry: false,
+            attempt_error: appeal.and_then(|_| inner.error.clone()),
             signed_in_by: inner
                 .credentials
                 .as_ref()
                 .and_then(|credentials| credentials.signed_in_by.as_ref())
                 .map(|by| by.name.clone()),
+        }
+    }
+}
+
+impl Remote {
+    fn new(account: &str, config: SignInConfig) -> Result<Self> {
+        Ok(Self {
+            account: account.to_owned(),
+            config: Mutex::new(config),
+            metadata: tokio::sync::Mutex::new(None),
+            client: rustls_provider::http_client()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .context("Create the sign-in HTTP client")?,
+            #[cfg(test)]
+            test_send_user_agent: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_appeal_page: Mutex::default(),
+        })
+    }
+
+    fn label(&self) -> String {
+        self.config.lock().label(&self.account).to_owned()
+    }
+
+    fn what(&self) -> String {
+        format!("{} sign-in", self.label())
+    }
+
+    fn appeal_page(&self, issuer: &str, client_id: &str) -> Option<&'static str> {
+        #[cfg(test)]
+        if let Some(page) = *self.test_appeal_page.lock() {
+            return Some(page);
+        }
+        crate::provider::appeal_page(issuer, client_id)
+    }
+
+    /// Where to appeal, if a refusal that links to `page` means that the
+    /// account of `issuer`'s session is blocked.
+    fn blocked_at(
+        &self,
+        issuer: &str,
+        client_id: &str,
+        page: Option<&str>,
+    ) -> Option<&'static str> {
+        self.appeal_page(issuer, client_id)
+            .filter(|appeal| page == Some(*appeal))
+    }
+
+    fn attach_user_agent(
+        &self,
+        request: reqwest::RequestBuilder,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
+        #[cfg(test)]
+        let send = crate::provider::is_preset_service_url(url)
+            || self
+                .test_send_user_agent
+                .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let send = crate::provider::is_preset_service_url(url);
+        if send {
+            request.header(
+                reqwest::header::USER_AGENT,
+                river_pilot_harness::build::user_agent(),
+            )
+        } else {
+            request
         }
     }
 
@@ -957,7 +1275,7 @@ impl Session {
             return Ok(endpoints.metadata(issuer));
         }
         let issuer = issuer.to_owned();
-        let mut cached = self.0.metadata.lock().await;
+        let mut cached = self.metadata.lock().await;
         if !fresh
             && let Some((loaded, cached_issuer, metadata)) = cached.as_ref()
             && *cached_issuer == issuer
@@ -968,7 +1286,7 @@ impl Session {
         let url = metadata_url(&issuer)?;
         let url_str = url.as_str().to_owned();
         let response = self
-            .attach_user_agent(self.0.client.get(url), &url_str)
+            .attach_user_agent(self.client.get(url), &url_str)
             .send()
             .await
             .map_err(|_| CredentialError::Unreachable {
@@ -1013,6 +1331,62 @@ impl Session {
         Ok(metadata)
     }
 
+    /// The page that shows the code (`Metadata::code_page`), or why there is
+    /// no signing in with one.
+    fn code_page(&self, config: &SignInConfig, metadata: &Metadata) -> Result<Url> {
+        metadata.code_page(config).with_context(|| {
+            format!(
+                "{} does not support signing in from a terminal yet",
+                self.label()
+            )
+        })
+    }
+
+    /// Redeems the code `callback` brought for the session it is of, once
+    /// the answer is known to come from the server `attempt` asked.
+    async fn redeem(&self, attempt: &Attempt, callback: &Callback) -> Result<Stored> {
+        let Attempt {
+            config, metadata, ..
+        } = attempt;
+        metadata.check_callback(callback.iss.as_deref())?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", callback.code.as_str()),
+            ("redirect_uri", attempt.redirect.as_str()),
+            ("client_id", config.client_id.as_str()),
+            ("code_verifier", attempt.verifier.as_str()),
+        ];
+        if config.state_in_token_request {
+            form.push(("state", attempt.state.as_str()));
+        }
+        if let Some(device) = &attempt.device {
+            form.push((DEVICE, device));
+        }
+        let tokens = self
+            .token_request(&metadata.token_endpoint, &form)
+            .await
+            .map_err(|error| match error {
+                TokenError::Refused { page }
+                    if let Some(appeal) =
+                        self.blocked_at(&config.issuer, &config.client_id, page.as_deref()) =>
+                {
+                    anyhow!(crate::providers::account_blocked(&self.label(), appeal))
+                }
+                TokenError::Refused { .. } if attempt.pasted => anyhow!(
+                    "{} did not accept the code. A code works once, and only for a few minutes. Start signing in again for a new one.",
+                    self.label()
+                ),
+                TokenError::Refused { .. } => {
+                    anyhow!("{} did not accept the sign-in. Try again.", self.label())
+                }
+                TokenError::Blocked(message) => anyhow!(message),
+                TokenError::Transient(error) => error.into(),
+            })?;
+        self.stored(&config.issuer, &config.client_id, tokens, None)
+    }
+}
+
+impl Session {
     /// Starts a sign-in whose callback this process receives, and opens
     /// the browser at it.
     pub async fn sign_in(&self, platform: &dyn crate::app::Platform) -> Result<()> {
@@ -1047,34 +1421,41 @@ impl Session {
     }
 
     /// Finishes the code sign-in in progress with what the server's page
-    /// showed: `<code>#<state>`.
+    /// showed (`pasted_answer`).
     pub fn finish_code(&self, pasted: &str) -> Result<()> {
-        let (code, state) = pasted
-            .trim()
-            .split_once('#')
-            .filter(|(code, state)| !code.is_empty() && !state.is_empty())
-            .context("Paste the whole code the sign-in page shows, with the part after #.")?;
-        self.deliver(
-            state,
-            true,
-            Callback {
-                code: code.to_owned(),
-                iss: None,
-            },
-        )
+        let (state, callback) = pasted_answer(pasted)?;
+        self.deliver(state, true, callback)
     }
 
     async fn start(&self, mode: Mode) -> Result<String> {
         let state = crate::loopback::random_secret();
         let what = self.what();
         let label = self.label();
+        // A sign-in with a code asks the server for its page first, so one
+        // it cannot make leaves an earlier attempt as it was.
+        let mut paged = None;
+        if matches!(mode, Mode::Code) {
+            let config = self.config();
+            let metadata = self.0.server(&config, &config.issuer, true).await?;
+            let page = self.0.code_page(&config, &metadata)?;
+            paged = Some((config, metadata, page));
+        }
         // The attempt is reserved, with the configuration it is for, before
-        // anything is asked of the server: a reconfiguration meanwhile ends
-        // it, and nothing it then learns is used.
+        // anything else is asked of the server: a reconfiguration meanwhile
+        // ends it, and nothing it then learns is used.
         let (generation, config, source, cancelled, redirect) = {
             let mut inner = self.0.inner.lock();
             ensure!(!inner.retired, "{what} is no longer set up");
-            ensure!(inner.pending.is_none(), "{what} is already in progress");
+            // Another try takes over from one whose code was never pasted,
+            // as when its command was stopped, and from no other: dropping
+            // that one's `Pending` ends it.
+            ensure!(
+                inner
+                    .pending
+                    .as_ref()
+                    .is_none_or(|pending| matches!(mode, Mode::Code) && pending.awaits_code()),
+                "{what} is already in progress"
+            );
             ensure!(
                 inner
                     .credentials
@@ -1103,13 +1484,15 @@ impl Session {
                     (source, relay, config.loopback_redirect(port)?)
                 }
                 Mode::Code => {
-                    let redirect = config
-                        .code_redirect
-                        .as_deref()
-                        .with_context(|| format!("{label} has no sign-in with a code"))?;
-                    let redirect = Url::parse(redirect).context("The code page is not a URL")?;
+                    let page = paged
+                        .as_ref()
+                        .filter(|(asked, ..)| *asked == config)
+                        .map(|(.., page)| page.clone())
+                        .with_context(|| {
+                            format!("The {what} changed meanwhile. Start signing in again.")
+                        })?;
                     let (source, relay) = relayed(true);
-                    (source, relay, redirect)
+                    (source, relay, page)
                 }
             };
             let (cancel, cancelled) = oneshot::channel();
@@ -1133,31 +1516,18 @@ impl Session {
             generation,
             armed: true,
         };
-        let metadata = self.server(&config, &config.issuer, false).await?;
+        let metadata = match paged {
+            Some((_, metadata, _)) => metadata,
+            None => self.0.server(&config, &config.issuer, false).await?,
+        };
         ensure!(
             self.0.inner.lock().generation == generation,
             "The {what} changed meanwhile. Start signing in again."
         );
         let path = redirect.path().to_owned();
-        let redirect = String::from(redirect);
-        let verifier = crate::loopback::random_secret();
-        let challenge = crate::loopback::challenge(&verifier);
-        let mut url = Url::parse(&metadata.authorization_endpoint)?;
-        {
-            let mut query = url.query_pairs_mut();
-            query.extend_pairs([
-                ("response_type", "code"),
-                ("client_id", config.client_id.as_str()),
-                ("redirect_uri", redirect.as_str()),
-                ("code_challenge", challenge.as_str()),
-                ("code_challenge_method", "S256"),
-                ("state", state.as_str()),
-            ]);
-            if !config.scopes.is_empty() {
-                query.append_pair("scope", &config.scopes.join(" "));
-            }
-            query.extend_pairs(&config.authorize_parameters);
-        }
+        let pasted = matches!(mode, Mode::Code);
+        let attempt = Attempt::new(config, metadata, redirect, state, pasted);
+        let url = attempt.url()?;
         let session = self.clone();
         reserved.armed = false;
         tokio::spawn(async move {
@@ -1165,42 +1535,17 @@ impl Session {
             let login = async {
                 let callback = match source {
                     CodeSource::Listener(listener) => {
-                        listener.receive(&path, &state, &what).await?
+                        listener.receive(&path, &attempt.state, &what).await?
                     }
                     CodeSource::Relay(callback) => callback.await.map_err(|_| {
                         anyhow!("The {what} relay closed before the browser answered. Try again.")
                     })?,
                 };
-                metadata.check_callback(callback.iss.as_deref())?;
-                let mut form = vec![
-                    ("grant_type", "authorization_code"),
-                    ("code", callback.code.as_str()),
-                    ("redirect_uri", redirect.as_str()),
-                    ("client_id", config.client_id.as_str()),
-                    ("code_verifier", verifier.as_str()),
-                ];
-                if config.state_in_token_request {
-                    form.push(("state", state.as_str()));
-                }
-                let device = crate::remote_control::computer_name();
-                if metadata.exchanges() {
-                    form.push(("device_name", device.as_str()));
-                }
-                let tokens = session
-                    .token_request(&metadata.token_endpoint, &form)
-                    .await
-                    .map_err(|error| match error {
-                        TokenError::Refused => {
-                            anyhow!("{} did not accept the sign-in. Try again.", session.label())
-                        }
-                        TokenError::Blocked(message) => anyhow!(message),
-                        TokenError::Transient(error) => error.into(),
-                    })?;
-                session.stored(&config.issuer, &config.client_id, tokens, None)
+                session.0.redeem(&attempt, &callback).await
             };
             let result = tokio::select! {
                 _ = cancelled => return,
-                result = tokio::time::timeout(session.0.login_timeout, login) => {
+                result = tokio::time::timeout(LOGIN_TIMEOUT, login) => {
                     result.unwrap_or_else(|_| Err(anyhow!("{what} timed out. Try again.")))
                 }
             };
@@ -1220,7 +1565,7 @@ impl Session {
                         .await
                         .map(drop);
                     if saved.is_err() && session.superseded(epoch, generation) {
-                        session.end(&config, stored).await;
+                        session.end(&attempt.config, stored).await;
                     } else if saved.is_ok() {
                         session.retry_ends().await;
                     }
@@ -1241,7 +1586,7 @@ impl Session {
             session.changed();
         });
         self.changed();
-        Ok(url.into())
+        Ok(url)
     }
 
     /// Ends the attempt `generation` that never reached the browser.
@@ -1267,42 +1612,14 @@ impl Session {
 
     /// Hands the attempt `state`, relayed or `pasted`, its answer.
     fn deliver(&self, state: &str, pasted: bool, callback: Callback) -> Result<()> {
-        let relay = {
-            let mut inner = self.0.inner.lock();
-            let waiting = inner.pending.as_mut().filter(|pending| {
-                pending
-                    .relay
-                    .as_ref()
-                    .is_some_and(|relay| relay.pasted == pasted)
-            });
-            let Some(pending) = waiting else {
-                bail!(
-                    "This {} is no longer waiting for an answer here. Start signing in again.",
-                    self.what()
-                );
-            };
-            ensure!(
-                pending
-                    .relay
-                    .as_ref()
-                    .is_some_and(|relay| relay.state == state),
-                if pasted {
-                    "That code is from another sign-in. Copy the code from the page this sign-in opened.".to_owned()
-                } else {
-                    format!(
-                        "This {} is no longer waiting for an answer here. Start signing in again.",
-                        self.what()
-                    )
-                }
-            );
-            pending.relay.take().expect("checked a pending relay")
-        };
-        relay.callback.send(callback).map_err(|_| {
-            anyhow!(
-                "The {} ended before the answer arrived. Start signing in again.",
-                self.what()
-            )
-        })
+        let mut inner = self.0.inner.lock();
+        Pending::deliver(
+            inner.pending.as_mut(),
+            &self.what(),
+            state,
+            pasted,
+            callback,
+        )
     }
 
     /// Ends the relayed attempt `state` with the desktop's failure.
@@ -1328,9 +1645,18 @@ impl Session {
     }
 
     pub fn cancel(&self) {
+        self.cancel_attempt(None);
+    }
+
+    /// Cancels the sign-in in progress: only the attempt `state`, if one is
+    /// named, while it waits for its answer.
+    fn cancel_attempt(&self, state: Option<&str>) {
         let pending = {
             let mut inner = self.0.inner.lock();
-            let pending = inner.pending.take();
+            let pending = inner.pending.take_if(|pending| {
+                let relay = pending.relay.as_ref();
+                state.is_none_or(|state| relay.is_some_and(|relay| relay.state == state))
+            });
             if pending.is_some() {
                 inner.generation += 1;
                 inner.error = None;
@@ -1371,7 +1697,7 @@ impl Session {
         self.changed();
         let mut note = None;
         if let Some(ended) = ended
-            && let Err(error) = self.revoke(&config, &ended).await
+            && let Err(error) = self.0.revoke(&config, &ended).await
         {
             warn!(account = %self.0.account, error = %format!("{error:#}"), "revoking a session at sign-out failed");
             let said = format!(
@@ -1448,6 +1774,26 @@ impl Session {
             .and_then(|credentials| credentials.sign_in_id.clone())
     }
 
+    /// Unverified `sub` claim from the currently held access token JWT, if signed in.
+    pub fn access_token_subject(&self) -> Option<String> {
+        use base64::Engine as _;
+        let inner = self.0.inner.lock();
+        let mut parts = inner.credentials.as_ref()?.access_token.split('.');
+        let (h, payload, sig, extra) = (parts.next()?, parts.next()?, parts.next()?, parts.next());
+        if extra.is_some() || h.is_empty() || payload.is_empty() || sig.is_empty() {
+            return None;
+        }
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        v["sub"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .map(str::to_owned)
+    }
+
     /// Whether the person signed out here and has not signed in since.
     #[cfg(test)]
     pub(crate) fn is_declined(&self) -> bool {
@@ -1463,13 +1809,13 @@ impl Session {
             || config.issuer.clone(),
             |credentials| credentials.issuer.clone(),
         );
-        if self.server(&config, &issuer, false).await?.exchanges() {
+        if self.0.server(&config, &issuer, false).await?.exchanges() {
             return Ok(true);
         }
         if config.endpoints.is_some() {
             return Ok(false);
         }
-        Ok(self.server(&config, &issuer, true).await?.exchanges())
+        Ok(self.0.server(&config, &issuer, true).await?.exchanges())
     }
 
     /// Exchanges this session's current access token for a new session of
@@ -1509,11 +1855,13 @@ impl Session {
         };
         let config = self.config();
         let mut metadata = self
+            .0
             .server(&config, &issuer, false)
             .await
             .map_err(map_server)?;
         if !metadata.exchanges() && config.endpoints.is_none() {
             metadata = self
+                .0
                 .server(&config, &issuer, true)
                 .await
                 .map_err(map_server)?;
@@ -1533,6 +1881,7 @@ impl Session {
             ("device_name", device),
         ];
         let response = self
+            .0
             .attach_user_agent(
                 self.0.client.post(&metadata.token_endpoint),
                 &metadata.token_endpoint,
@@ -1567,12 +1916,19 @@ impl Session {
                     html,
                 )));
             }
-            // Only the error code is read: a server's description is free
-            // text that may echo what was sent, so none of it is kept.
+            // Only the error code is read, and whether the page it links to
+            // is the one to appeal on: a server's description is free text
+            // that may echo what was sent, so none of it is kept.
             let body = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
             let error = body["error"].as_str().unwrap_or_default();
             let label = self.label();
+            let blocked = self
+                .0
+                .blocked_at(&issuer, &client_id, body["error_uri"].as_str());
             return Err(match (status.as_u16(), error) {
+                (400 | 401, "invalid_grant") if let Some(appeal) = blocked => {
+                    ExchangeError::Refused(crate::providers::account_blocked(&label, appeal))
+                }
                 // A server from before token exchange, or one that has not
                 // turned it on for this client yet.
                 (400, "unsupported_grant_type") => ExchangeError::Unsupported(format!(
@@ -1646,7 +2002,7 @@ impl Session {
             Some(token) => (token.expose(), "refresh_token"),
             None => (grant.access_token.expose(), "access_token"),
         };
-        let metadata = self.server(&config, &grant.issuer, false).await?;
+        let metadata = self.0.server(&config, &grant.issuer, false).await?;
         let Some(endpoint) = metadata.revocation_endpoint else {
             bail!(
                 "{} offers no way to end a session; it ends when it goes unused",
@@ -1654,6 +2010,7 @@ impl Session {
             );
         };
         let response = self
+            .0
             .attach_user_agent(self.0.client.post(&endpoint), &endpoint)
             .timeout(Duration::from_secs(10))
             .form(&[
@@ -1758,6 +2115,15 @@ impl Session {
                 "Signed out of {} here; sign in here, or from the other computer",
                 self.label()
             ))
+        } else if standing.ended
+            && !explicit
+            && let Some(ended) = inner
+                .credentials
+                .as_ref()
+                .filter(|ended| self.appeal(ended).is_some())
+        {
+            standing.blocked = true;
+            Some(self.over(ended))
         } else if standing.ended && !explicit {
             Some(format!(
                 "Its {} session was ended at the server; sign in there, or from here",
@@ -1825,7 +2191,7 @@ impl Session {
         if ended.issuer != config.issuer || ended.client_id != config.client_id {
             return;
         }
-        if let Err(error) = self.revoke(config, &ended).await {
+        if let Err(error) = self.0.revoke(config, &ended).await {
             if error.downcast_ref::<NoRevocation>().is_some() {
                 return;
             }
@@ -1859,7 +2225,7 @@ impl Session {
         let tried = waiting.len();
         let mut kept = 0;
         for unended in waiting {
-            if let Err(error) = self.revoke(&unended.config, &unended.credentials).await
+            if let Err(error) = self.0.revoke(&unended.config, &unended.credentials).await
                 && error.downcast_ref::<NoRevocation>().is_none()
             {
                 self.0.inner.lock().unended.push(unended);
@@ -1927,6 +2293,8 @@ impl Session {
                 .expires_in
                 .map(|seconds| now().saturating_add(seconds)),
             requires_reauth: false,
+            blocked: false,
+            explained: false,
             signed_in_by: Some(by),
             sign_in_id: Some(uuid::Uuid::new_v4().to_string()),
             epoch,
@@ -1940,6 +2308,52 @@ impl Session {
         self.checkpoint("adopt:persisted").await;
         self.changed();
         Ok(())
+    }
+
+    /// Keeps `credentials`, which `config`'s server issued to a sign-in that
+    /// had the account set up here at `epoch` (`staged`), as this session's
+    /// own, unless anything changed here since, as a sign-out does. What is
+    /// not kept is ended at the server: `credentials` then, or else the
+    /// session they replace, one the account had before it was last removed.
+    async fn install(
+        &self,
+        config: &SignInConfig,
+        epoch: Option<u64>,
+        credentials: Stored,
+    ) -> Result<()> {
+        self.checkpoint("install:entered").await;
+        let replaced = self.0.inner.lock().credentials.clone();
+        let saved = match epoch {
+            Some(epoch) => {
+                let write = Write::SignIn { accept: true };
+                self.save(epoch, None, credentials.clone(), write).await
+            }
+            None => Err(anyhow!("The {} changed meanwhile", self.what())),
+        };
+        self.changed();
+        let ended = match &saved {
+            Ok(_) => replaced.filter(|replaced| !replaced.requires_reauth),
+            Err(error) => {
+                self.note(error);
+                Some(credentials)
+            }
+        };
+        if let Some(ended) = ended {
+            self.end(config, ended).await;
+        }
+        saved.map(drop)
+    }
+
+    /// Says why a sign-in made outside this session was not kept, where the
+    /// account is signed out and nothing is under way.
+    fn note(&self, error: &anyhow::Error) {
+        {
+            let mut inner = self.0.inner.lock();
+            if inner.credentials.is_none() && inner.pending.is_none() {
+                inner.error = Some(format!("{error:#}"));
+            }
+        }
+        self.changed();
     }
 
     /// For a full reset: revokes this session's refresh token at its
@@ -1968,11 +2382,13 @@ impl Session {
         }
         self.changed();
         if let Some(ended) = ended {
-            self.revoke(&config, &ended).await?;
+            self.0.revoke(&config, &ended).await?;
         }
         Ok(())
     }
+}
 
+impl Remote {
     /// Revokes `ended`'s refresh token at the issuer that issued it, with
     /// the client it was issued to. `config` is the configuration read
     /// with it.
@@ -1989,7 +2405,7 @@ impl Session {
             return Err(NoRevocation(self.label()).into());
         };
         let response = self
-            .attach_user_agent(self.0.client.post(&endpoint), &endpoint)
+            .attach_user_agent(self.client.post(&endpoint), &endpoint)
             .timeout(Duration::from_secs(10))
             .form(&[
                 ("token", token),
@@ -2023,7 +2439,7 @@ impl Session {
             })
         };
         let response = self
-            .attach_user_agent(self.0.client.post(endpoint), endpoint)
+            .attach_user_agent(self.client.post(endpoint), endpoint)
             .form(form)
             .send()
             .await
@@ -2057,16 +2473,19 @@ impl Session {
                 html,
             )));
         }
-        let error = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|body| body["error"].as_str().map(str::to_owned));
+        let body = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+        let error = body["error"].as_str().unwrap_or_default();
         if matches!(status.as_u16(), 400 | 401)
             && matches!(
-                error.as_deref(),
-                Some("invalid_grant" | "invalid_client" | "unauthorized_client")
+                error,
+                "invalid_grant" | "invalid_client" | "unauthorized_client"
             )
         {
-            return Err(TokenError::Refused);
+            let page = body["error_uri"]
+                .as_str()
+                .filter(|_| error == "invalid_grant")
+                .map(str::to_owned);
+            return Err(TokenError::Refused { page });
         }
         Err(TokenError::Transient(CredentialError::Unavailable {
             message: format!(
@@ -2111,6 +2530,8 @@ impl Session {
                 .expires_in
                 .map(|seconds| now().saturating_add(seconds)),
             requires_reauth: false,
+            blocked: false,
+            explained: false,
             signed_in_by: previous.and_then(|previous| previous.signed_in_by.clone()),
             sign_in_id: previous.map_or_else(
                 || Some(uuid::Uuid::new_v4().to_string()),
@@ -2120,7 +2541,9 @@ impl Session {
             epoch: previous.map_or(0, |previous| previous.epoch),
         })
     }
+}
 
+impl Session {
     /// Saves `credentials` and publishes them, if the sign-in epoch is
     /// still `epoch` and, with `generation`, the attempt is still the
     /// current one: the only way the credentials are written, but for a
@@ -2251,58 +2674,74 @@ impl Session {
     /// A current access token, refreshed first when it is about to expire
     /// or is the one a provider just `rejected`.
     async fn current(&self, rejected: Option<&str>) -> Result<SessionCredentials> {
-        let (epoch, current, config) = {
-            let inner = self.0.inner.lock();
+        let (epoch, generation, current, config) = {
+            let mut inner = self.0.inner.lock();
             ensure!(
                 !inner.retired,
                 "No sign-in named {:?} is configured",
                 self.0.account
             );
-            let current = inner.credentials.clone().ok_or_else(|| {
-                anyhow!(
-                    "Sign in to {} in Settings to use this provider.",
-                    self.label()
-                )
-            })?;
-            ensure!(!current.requires_reauth, self.reauth());
-            (inner.epoch, current, self.0.config.lock().clone())
+            let current = inner
+                .credentials
+                .clone()
+                .ok_or_else(|| anyhow!(self.signed_out(crate::instance::own_command())))?;
+            let again = self.asks_again(&inner);
+            ensure!(!current.requires_reauth || again, self.over(&current));
+            if again {
+                inner.asked_again = Some(Instant::now());
+            }
+            // A sign-in begun meanwhile wins over what is learned of the
+            // ended session it replaces.
+            let generation = again.then_some(inner.generation);
+            let config = self.0.config.lock().clone();
+            (inner.epoch, generation, current, config)
         };
         let expiring = current
             .expires_at
             .is_some_and(|at| at <= now().saturating_add(EXPIRY_MARGIN));
-        if !expiring && rejected != Some(current.access_token.as_str()) {
+        if !expiring && !current.requires_reauth && rejected != Some(current.access_token.as_str())
+        {
             return Ok(current.for_request());
         }
         let Some(refresh_token) = current.refresh_token.clone() else {
-            self.require_reauth(epoch, current).await;
+            self.require_reauth(epoch, generation, current).await;
             bail!(self.reauth());
         };
         // The refresh goes to the issuer and client the session belongs
         // to, whatever is configured now.
-        let metadata = self.server(&config, &current.issuer, false).await?;
-        let device = crate::remote_control::computer_name();
+        let metadata = self.0.server(&config, &current.issuer, false).await?;
+        let device = config.device(metadata.exchanges());
         let mut form = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
             ("client_id", current.client_id.as_str()),
         ];
-        if metadata.exchanges() {
-            form.push(("device_name", device.as_str()));
+        if let Some(device) = &device {
+            form.push((DEVICE, device));
         }
         // A rotation whose answer was lost is asked again with the same
         // token: the server answers it with the same successor for a while.
-        let mut result = self.token_request(&metadata.token_endpoint, &form).await;
+        let mut result = self.0.token_request(&metadata.token_endpoint, &form).await;
         if matches!(result, Err(TokenError::Transient(_))) {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            result = self.token_request(&metadata.token_endpoint, &form).await;
+            result = self.0.token_request(&metadata.token_endpoint, &form).await;
         }
         let stored = match result {
             Ok(tokens) => {
-                self.stored(&current.issuer, &current.client_id, tokens, Some(&current))?
+                self.0
+                    .stored(&current.issuer, &current.client_id, tokens, Some(&current))?
             }
-            Err(TokenError::Refused) => {
-                self.require_reauth(epoch, current).await;
-                bail!(self.reauth());
+            Err(TokenError::Refused { page }) => {
+                let blocked =
+                    self.0
+                        .blocked_at(&current.issuer, &current.client_id, page.as_deref());
+                let ended = Stored {
+                    blocked: blocked.is_some(),
+                    ..current
+                };
+                let over = self.over(&ended);
+                self.require_reauth(epoch, generation, ended).await;
+                bail!(over);
             }
             Err(TokenError::Blocked(message)) => bail!(message),
             Err(TokenError::Transient(error)) => return Err(error.into()),
@@ -2312,8 +2751,10 @@ impl Session {
         // which the server answers the same way for a while. Signed out
         // (or set up anew) meanwhile: the session it renewed ends at the
         // server with its newest refresh token, as the sign-out could not.
-        if let Err(error) = self.save(epoch, None, stored.clone(), Write::Renewal).await {
-            if self.0.inner.lock().epoch != epoch {
+        let kept = self.save(epoch, generation, stored.clone(), Write::Renewal);
+        if let Err(error) = kept.await {
+            let generation = generation.unwrap_or_else(|| self.0.inner.lock().generation);
+            if self.superseded(epoch, generation) {
                 self.end(&config, stored).await;
             }
             return Err(error);
@@ -2323,9 +2764,12 @@ impl Session {
         Ok(request)
     }
 
-    async fn require_reauth(&self, epoch: u64, mut current: Stored) {
+    async fn require_reauth(&self, epoch: u64, generation: Option<u64>, mut current: Stored) {
         current.requires_reauth = true;
-        if let Err(error) = self.save(epoch, None, current, Write::Renewal).await {
+        let appeal = self.0.appeal_page(&current.issuer, &current.client_id);
+        current.explained = appeal.is_some();
+        let kept = self.save(epoch, generation, current, Write::Renewal);
+        if let Err(error) = kept.await {
             warn!(account = %self.0.account, error = %format!("{error:#}"), "saving that a session ended failed");
         }
         self.changed();
@@ -2398,6 +2842,8 @@ impl From<&Grant> for Stored {
                 .map(|token| token.expose().to_owned()),
             expires_at: None,
             requires_reauth: false,
+            blocked: false,
+            explained: false,
             signed_in_by: None,
             sign_in_id: None,
             epoch: 0,
@@ -2581,23 +3027,41 @@ impl Account for Session {
     }
 
     fn readiness(&self) -> crate::providers::Readiness {
-        if self.retired() {
-            return crate::providers::Readiness::SignedOut;
+        use crate::providers::Readiness;
+        let inner = self.0.inner.lock();
+        if inner.retired {
+            return Readiness::SignedOut;
         }
-        let status = self.status();
-        if status.ready {
-            crate::providers::Readiness::Ready
-        } else if status.pending {
-            crate::providers::Readiness::Pending
-        } else if status.requires_reauth {
-            crate::providers::Readiness::RequiresReauth
-        } else {
-            crate::providers::Readiness::SignedOut
+        if inner.pending.is_some() {
+            return Readiness::Pending;
+        }
+        match &inner.credentials {
+            None => Readiness::SignedOut,
+            Some(current) if !current.requires_reauth => Readiness::Ready,
+            Some(ended) => self
+                .appeal(ended)
+                .map_or(Readiness::RequiresReauth, Readiness::Blocked),
         }
     }
 
     fn label(&self) -> String {
         Session::label(self)
+    }
+
+    fn shell_name(&self) -> Option<&str> {
+        Some(&self.0.account)
+    }
+
+    // Only for a session that ended before an update: the server's answer is
+    // kept, so it is asked once.
+    fn try_recover(&self, _explicit: bool) -> futures_util::future::BoxFuture<'_, Result<bool>> {
+        Box::pin(async {
+            let again = self.asks_again(&self.0.inner.lock());
+            if again {
+                SessionAuth::credentials(self, None).await?;
+            }
+            Ok(again)
+        })
     }
 
     fn pins(&self) -> bool {
@@ -2633,10 +3097,16 @@ impl Session {
                 .credentials
                 .as_ref()
                 .is_some_and(|credentials| credentials.requires_reauth);
+        let blocked = requires_reauth
+            && inner
+                .credentials
+                .as_ref()
+                .is_some_and(|ended| self.appeal(ended).is_some());
         crate::providers::SourceRevision {
             generation: inner.epoch,
             signed_in,
             requires_reauth,
+            blocked,
             account_id: None,
         }
     }
@@ -2650,6 +3120,9 @@ pub struct SignIns {
     /// Configured accounts of a vendor sign-in this build leaves out
     /// (`left_out`), with why.
     left_out: Mutex<BTreeMap<String, String>>,
+    /// Sign-ins with a code to accounts not set up here, by account. Locked
+    /// after `sessions` when both are held.
+    staged: Mutex<BTreeMap<String, staged::Staged>>,
     notify: Mutex<Option<Notify>>,
 }
 
@@ -2660,6 +3133,7 @@ impl SignIns {
             accounts,
             sessions: Mutex::new(BTreeMap::new()),
             left_out: Mutex::new(BTreeMap::new()),
+            staged: Mutex::new(BTreeMap::new()),
             notify: Mutex::new(None),
         }
     }
@@ -2722,6 +3196,7 @@ impl SignIns {
                 if let Some(session) = sessions.get(account) {
                     if session.config() != *config || session.retired() {
                         session.reconfigure_quiet(config.clone());
+                        self.staged_at(account, session.epoch());
                         self.accounts.register(account, Arc::new(session.clone()));
                         notify_after.push(session.clone());
                     }
@@ -2732,6 +3207,7 @@ impl SignIns {
                         if let Some(notify) = self.notify.lock().clone() {
                             session.set_notify(notify);
                         }
+                        self.staged_at(account, session.epoch());
                         self.accounts.register(account, Arc::new(session.clone()));
                         sessions.insert(account.clone(), session);
                     }
@@ -2749,7 +3225,9 @@ impl SignIns {
         }
     }
 
-    /// `account`'s status, or why this build cannot sign in to it.
+    /// `account`'s status, or why this build cannot sign in to it: its
+    /// session's, or that of a sign-in with a code before it has one
+    /// (`staged`).
     pub fn status(&self, account: &str) -> Result<Status> {
         if let Some(reason) = self.left_out.lock().get(account) {
             return Ok(Status {
@@ -2757,7 +3235,17 @@ impl SignIns {
                 ..Status::default()
             });
         }
-        Ok(self.get(account)?.status())
+        match (self.get(account), self.staged_status(account)) {
+            (_, Some((status, true))) | (Err(_), Some((status, false))) => Ok(status),
+            (session, staged) => {
+                let status = session?.status();
+                let staged = staged.and_then(|(status, _)| status.error);
+                Ok(Status {
+                    attempt_error: staged.or_else(|| status.attempt_error.clone()),
+                    ..status
+                })
+            }
+        }
     }
 
     /// For a full reset (`local_history::revoke_sign_ins`): revokes every
@@ -2771,6 +3259,7 @@ impl SignIns {
     /// `sign-ins` folder, never through a link. One that fails is warned of.
     #[deny(clippy::disallowed_methods)]
     pub async fn revoke_all_for_reset(&self) {
+        self.staged.lock().clear();
         let configured: Vec<(String, Session)> = self
             .sessions
             .lock()

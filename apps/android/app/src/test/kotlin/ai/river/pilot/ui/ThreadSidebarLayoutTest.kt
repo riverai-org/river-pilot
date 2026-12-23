@@ -13,6 +13,7 @@ import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.ThreadSyncStatus
 import ai.river.pilot.kit.ThreadWait
+import ai.river.pilot.kit.WaitingFor
 import ai.river.pilot.kit.WarpSection
 import android.app.Application
 import androidx.compose.foundation.background
@@ -440,8 +441,39 @@ class ThreadSidebarLayoutTest {
             val label = sidebar[SemanticsProperties.StateDescription].substringBefore(" · ")
             assertEquals("Waiting on Build 50%" + if (more == 0) "" else " + $more more", label)
         }
+        val indicator = current.value.indicator
+        for ((waiting, label) in
+            listOf(
+                WaitingFor(prs = listOf(35880)) to "Waiting to merge PR #35880",
+                WaitingFor(prs = listOf(7, 41)) to "Waiting to merge PR #7, #41",
+                WaitingFor(text = "the signed contract") to "Waiting for the signed contract",
+                WaitingFor() to "Waiting",
+            )) {
+            compose.runOnIdle {
+                current.value =
+                    current.value.copy(
+                        status = ThreadStatus.Idle,
+                        indicator = indicator?.copy(openTask = true, waitingFor = waiting),
+                    )
+            }
+            check(label)
+        }
         compose.runOnIdle {
-            current.value = current.value.copy(status = ThreadStatus.Running)
+            waitingOn.value = ThreadWait("Build", 0)
+            current.value =
+                current.value.copy(
+                    indicator = indicator?.copy(waitingFor = WaitingFor(thread = "build"))
+                )
+        }
+        assertTrue(
+            compose
+                .onNodeWithTag("thread-review")
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.StateDescription]
+                .startsWith("Waiting on Build · ")
+        )
+        compose.runOnIdle {
+            current.value = current.value.copy(status = ThreadStatus.Running, indicator = indicator)
             live.value = false
         }
         check("Offline")

@@ -21,9 +21,10 @@ pub use crate::{
     auth::{
         AuthScheme, Authorizer, Credential, Endpoint, SentResponse, SessionAuth, SessionCredentials,
     },
-    backoff::{BusyScope, Gate, RateLimitRecord, SharedBackoff},
+    backoff::{BusyScope, Gate, Probe, RateLimitRecord, SharedBackoff, WaveKind},
 };
 use crate::{
+    clock,
     dialect::{Dialect, LateToolOutputs},
     item::{FunctionCall, Item, ReasoningSource, Role},
 };
@@ -734,8 +735,8 @@ impl Completion {
 /// `attempts` bounds retries of an answered request (HTTP 5xx, a stream
 /// that broke mid-response);
 /// `unreachable_window` bounds the monotonic time spent retrying a request
-/// the endpoint never received (DNS, connect, TLS,
-/// HTTP 408), and `rate_limit_window` the time spent waiting out rate limits
+/// the model never received (DNS, connect, TLS, HTTP 408, and a 503 that the
+/// service sent before any answer), and `rate_limit_window` the time spent waiting out rate limits
 /// and provider overload (HTTP 429 and 529). Monotonic time stops while the
 /// host sleeps. A zero `unreachable_window` retries an unanswered request
 /// like an answered one.
@@ -840,6 +841,12 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// an error instead of a silent wait.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
 
+/// The longest server deadline the threads waiting out an outage share: a
+/// day, the longest outage window a turn can have (`connectRetryMinutes` is
+/// held to it), so a longer deadline holds every turn back just as fully,
+/// and the clock's arithmetic cannot overflow.
+const MAX_SHARED_DEADLINE: Duration = Duration::from_secs(24 * 3600);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Retry {
     pub attempt: u32,
@@ -907,11 +914,16 @@ pub enum RequestError {
         message: String,
         refusal_generation: Option<u64>,
     },
-    /// The connection could not be established, or
-    /// an HTTP 408 saying the request did not arrive in time.
+    /// The connection could not be established, an HTTP 408 said the
+    /// request did not arrive in time, or the service answered 503
+    /// (`unavailable`) before any answer: the model never got the
+    /// request, so it is retried for as long as `unreachable_window`,
+    /// honouring `after`.
     Unreachable {
         message: String,
         base_url: String,
+        after: Option<Duration>,
+        unavailable: bool,
     },
     /// The service refused the account itself (`REFUSALS`): final until
     /// someone changes the account's access. `message` is the service's
@@ -1132,9 +1144,13 @@ impl RequestError {
         base_url: &str,
     ) -> Self {
         match status.as_u16() {
-            408 => Self::Unreachable {
+            // A 502 or 504 says a gateway lost or gave up on a request the
+            // model may have: it keeps the answered-retry budget below.
+            408 | 503 => Self::Unreachable {
                 message,
                 base_url: base_url.to_owned(),
+                after,
+                unavailable: status.as_u16() != 408,
             },
             404 if body.trim().is_empty() => Self::Retryable {
                 message: format!(
@@ -1172,6 +1188,8 @@ impl RequestError {
             Self::Unreachable {
                 message,
                 base_url: base_url.to_owned(),
+                after: None,
+                unavailable: false,
             }
         } else {
             // A connection was established. A timeout or reset here does not
@@ -1186,6 +1204,38 @@ impl RequestError {
                 message: format!("{message} ({detail})"),
                 after: None,
             }
+        }
+    }
+}
+
+impl RequestError {
+    /// A retryable refusal in the service error shape (`service_error`) on
+    /// a 503 says the service is unavailable, as the bare status does
+    /// (`from_status`), when the dialect says the 503 may be repeated
+    /// (`Dialect::repeatable`); one that may not keeps the answered-retry
+    /// budget, whichever way it was classified.
+    pub(crate) fn unavailable(
+        self,
+        status: reqwest::StatusCode,
+        base_url: &str,
+        repeatable: bool,
+    ) -> Self {
+        match self {
+            Self::Retryable { message, after } if status.as_u16() == 503 && repeatable => {
+                Self::Unreachable {
+                    message,
+                    base_url: base_url.to_owned(),
+                    after,
+                    unavailable: true,
+                }
+            }
+            Self::Unreachable {
+                message,
+                after,
+                unavailable: true,
+                ..
+            } if !repeatable => Self::Retryable { message, after },
+            error => error,
         }
     }
 }
@@ -1250,6 +1300,50 @@ impl std::fmt::Display for RequestError {
 
 impl std::error::Error for RequestError {}
 
+/// The header that marks a request retried because the service was
+/// unavailable or could not be reached: `outage`, or `outage-last` on the
+/// try after which the turn gives up. It carries no identifier; a service
+/// can count these to see how many apps are waiting out an outage and how
+/// many rode it out, which River Pilot itself never reports.
+pub const RETRY_HEADER: &str = "x-river-pilot-retry";
+
+/// The try being sent: its `RETRY_HEADER` value, and the probe it is when
+/// it asks for every thread whether a service that was down is back.
+struct Attempt {
+    mark: Option<&'static str>,
+    probe: Option<Arc<Probe>>,
+}
+
+tokio::task_local! {
+    static ATTEMPT: Attempt;
+}
+
+/// The `RETRY_HEADER` value for the request being sent, if it retries an
+/// outage.
+pub(crate) fn retry_mark() -> Option<&'static str> {
+    ATTEMPT.try_with(|attempt| attempt.mark).ok().flatten()
+}
+
+/// The service answered the request being sent with `status`: if it is a
+/// probe, anything but unavailable or busy means the service is back (a busy
+/// answer starts the shared wait of a rate limit instead).
+pub(crate) fn observe_answer(status: reqwest::StatusCode) {
+    if !matches!(status.as_u16(), 408 | 429 | 502..=504 | 529) {
+        let _ = ATTEMPT.try_with(|attempt| attempt.probe.as_deref().map(Probe::answered));
+    }
+}
+
+/// Ends a probe of a model when its try is done with, or dropped by a Stop.
+struct Probing<'a>(Option<(&'a SharedBackoff, Arc<Probe>)>, &'a str);
+
+impl Drop for Probing<'_> {
+    fn drop(&mut self) {
+        if let Some((backoff, probe)) = self.0.take() {
+            backoff.end_probe(self.1, &probe);
+        }
+    }
+}
+
 struct Unreachable {
     base_url: String,
     since: SystemTime,
@@ -1272,17 +1366,18 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, RequestError>>,
 {
-    with_retries_with(policy, sink, None, None, |_| attempt()).await
+    with_retries_with(policy, sink, None, None, "", |_| attempt()).await
 }
 
 /// Like [`with_retries`], coordinating backoff and pause suppression through a
-/// shared per-account [`SharedBackoff`] gate and annotating retry status
-/// updates with `provider_name`.
+/// shared per-account [`SharedBackoff`] gate, and outages of `model` through
+/// its wait there, and annotating retry status updates with `provider_name`.
 pub async fn with_retries_with<T, F, Fut>(
     policy: &RetryPolicy,
     sink: Option<&EventSink>,
     backoff: Option<&SharedBackoff>,
     provider_name: Option<&str>,
+    model: &str,
     mut attempt: F,
 ) -> Result<T>
 where
@@ -1293,14 +1388,24 @@ where
     let mut answered_failures = 0;
     let mut delay = policy.base_delay;
     let mut unreachable: Option<Unreachable> = None;
+    // Whether the next try retries an outage, for `RETRY_HEADER`.
+    let mut outage_retry = false;
+    // Whether a spent outage window already waited its one turn of the
+    // shared gate for its last try.
+    let mut last_turn_waited = false;
     let mut rate_limit: Option<RateLimit> = None;
     let mut index = 0;
     let provider = provider_name
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
+    let since = |started: Instant| clock::now().saturating_duration_since(started);
     let result = loop {
-        let generation = match backoff.map(SharedBackoff::before_attempt) {
+        let (gate, probe) = backoff.map_or((None, None), |backoff| {
+            let (gate, probe) = backoff.begin(model);
+            (Some(gate), probe)
+        });
+        let generation = match gate {
             Some(Gate::Paused {
                 message,
                 refusal_generation,
@@ -1310,18 +1415,96 @@ where
                     refusal_generation: Some(refusal_generation),
                 });
             }
+            // Without an outage window (a connection check) nothing waits:
+            // it tries at once, or fails at once inside a server's deadline.
+            Some(Gate::Wait {
+                wave: WaveKind::Down,
+                reason,
+                ..
+            }) if policy.unreachable_window.is_zero() => match backoff {
+                Some(backoff) if backoff.asked_to_wait(model) => {
+                    break Err(RequestError::Exhausted {
+                        message: reason,
+                        attempts: index,
+                        outage: None,
+                        rate_limited_for: None,
+                    });
+                }
+                _ => backoff.map_or(0, SharedBackoff::generation),
+            },
+            Some(Gate::Wait {
+                delay: gate_wait,
+                since: began,
+                wave: WaveKind::Down,
+                reason,
+            }) => {
+                // Another thread is asking whether the service is back, or the
+                // shared wait has not ended. Only the thread the gate lets
+                // through sends, so a spent window never adds a request.
+                let outage = unreachable.get_or_insert_with(|| Unreachable {
+                    base_url: String::new(),
+                    since: began,
+                    started: clock::now(),
+                    attempts: 0,
+                });
+                outage_retry = true;
+                let left = policy
+                    .unreachable_window
+                    .saturating_sub(since(outage.started));
+                let asked = backoff.is_some_and(|backoff| backoff.asked_to_wait(model));
+                if left.is_zero() && (last_turn_waited || asked) {
+                    // Out of time, and still not let through (or a server
+                    // asked everyone to wait longer): give up without
+                    // sending. A connection outage hands the thread to the
+                    // gateway probe, as a failed last try would.
+                    break Err(RequestError::Exhausted {
+                        message: reason,
+                        attempts: index,
+                        outage: backoff.and_then(|backoff| backoff.resume_url(model)).map(
+                            |base_url| Outage {
+                                base_url,
+                                since: outage.since,
+                                attempts: outage.attempts,
+                            },
+                        ),
+                        rate_limited_for: None,
+                    });
+                }
+                // Out of time: wait one more turn of the shared gate. If
+                // it then lets this thread through, that try is its last.
+                let wait = if left.is_zero() {
+                    last_turn_waited = true;
+                    gate_wait.min(MAX_BACKOFF)
+                } else {
+                    gate_wait.min(left)
+                };
+                let retry = Retry {
+                    attempt: index + 1,
+                    max_attempts: 0,
+                    delay: wait,
+                    reason,
+                    unreachable_since: Some(outage.since),
+                    rate_limited_since: None,
+                    provider: provider.clone(),
+                    busy_scope: None,
+                };
+                send_retry(sink, retry, false).await;
+                sleep_retry(wait, backoff, true).await;
+                continue;
+            }
             Some(Gate::Wait {
                 delay: gate_wait,
                 since,
-                scope,
+                wave: WaveKind::Busy(scope),
                 reason,
             }) => {
+                outage_retry = false;
                 let limit = rate_limit.get_or_insert_with(|| RateLimit {
                     since,
-                    started: Instant::now(),
+                    started: clock::now(),
                     attempts: 0,
                 });
-                let elapsed = limit.started.elapsed();
+                let elapsed = clock::now().saturating_duration_since(limit.started);
                 if elapsed >= policy.rate_limit_window {
                     break Err(RequestError::Exhausted {
                         message: reason,
@@ -1344,38 +1527,41 @@ where
                     provider: provider.clone(),
                     busy_scope: Some(scope),
                 };
-                if let Some(sink) = sink {
-                    let _ = sink
-                        .send(StreamEvent::Retry {
-                            retry: Some(retry),
-                            discard: false,
-                        })
-                        .await;
-                }
-                sleep_retry(wait, backoff).await;
+                send_retry(sink, retry, false).await;
+                sleep_retry(wait, backoff, false).await;
                 continue;
             }
             Some(Gate::Proceed { generation }) => generation,
             None => 0,
         };
         index += 1;
-        let error = match attempt(generation).await {
+        // Decided before the try is sent, so the try that says it is the
+        // last is the one after which the turn gives up.
+        let last = outage_retry
+            && unreachable
+                .as_ref()
+                .is_some_and(|outage| since(outage.started) >= policy.unreachable_window);
+        let mark = outage_retry.then_some(if last { "outage-last" } else { "outage" });
+        let probing = Probing(backoff.zip(probe.clone()), model);
+        let error = match ATTEMPT
+            .scope(Attempt { mark, probe }, attempt(generation))
+            .await
+        {
             Ok(value) => {
                 if let Some(backoff) = backoff {
                     backoff.record_success(generation);
+                    backoff.record_answer(model, generation);
                 }
                 break Ok(value);
             }
-            Err(RequestError::Unreachable { message, .. })
+            Err(RequestError::Unreachable { message, after, .. })
                 if policy.unreachable_window.is_zero() =>
             {
-                RequestError::Retryable {
-                    message,
-                    after: None,
-                }
+                RequestError::Retryable { message, after }
             }
             Err(error) => error,
         };
+        outage_retry = matches!(error, RequestError::Unreachable { .. });
         let (message, wait, retry) = match error {
             RequestError::Paused { message, .. } => {
                 let refusal_generation =
@@ -1396,23 +1582,57 @@ where
                     refusal_generation,
                 });
             }
-            RequestError::Unreachable { message, base_url } => {
+            RequestError::Unreachable {
+                message,
+                base_url,
+                after,
+                unavailable,
+            } => {
                 let outage = unreachable.get_or_insert_with(|| Unreachable {
                     base_url: String::new(),
                     since: SystemTime::now(),
-                    started: Instant::now(),
+                    started: clock::now(),
                     attempts: 0,
                 });
                 // The sign-in server and the model endpoint share one window;
                 // recovery waits for whichever is down as it ends.
                 outage.base_url = base_url;
                 outage.attempts += 1;
-                let elapsed = outage.started.elapsed();
-                if elapsed >= policy.unreachable_window {
+                let elapsed = since(outage.started);
+                let left = policy.unreachable_window.saturating_sub(elapsed);
+                // Recorded even when this thread gives up, so the others keep
+                // the server's whole deadline.
+                let shared = backoff.map(|backoff| {
+                    let after = after.map(|after| after.min(MAX_SHARED_DEADLINE));
+                    backoff.record_outage(
+                        model,
+                        generation,
+                        after,
+                        policy.base_delay,
+                        message.clone(),
+                        (!unavailable).then(|| outage.base_url.clone()),
+                    )
+                });
+                if let Some(RateLimitRecord::Paused {
+                    message,
+                    refusal_generation,
+                }) = shared
+                {
+                    break Err(RequestError::Paused {
+                        message,
+                        refusal_generation: Some(refusal_generation),
+                    });
+                }
+                // Past the last try, or asked to wait past the window: never
+                // send before a server's deadline.
+                if last || after.is_some_and(|after| after > MAX_RETRY_AFTER || after >= left) {
+                    // The gateway probe resumes a thread once the endpoint
+                    // answers at all; a service that answers 503 does
+                    // that while still down, so its thread fails plainly.
                     break Err(RequestError::Exhausted {
                         message,
                         attempts: index,
-                        outage: Some(Outage {
+                        outage: (!unavailable).then(|| Outage {
                             base_url: outage.base_url.clone(),
                             since: outage.since,
                             attempts: outage.attempts,
@@ -1420,10 +1640,14 @@ where
                         rate_limited_for: None,
                     });
                 }
-                let step = backoff_step(policy.base_delay, outage.attempts);
-                let wait = step
-                    .mul_f64(jitter())
-                    .min(policy.unreachable_window - elapsed);
+                let wait = match shared {
+                    Some(RateLimitRecord::Wait { delay, since }) => {
+                        outage.since = outage.since.min(since);
+                        delay
+                    }
+                    _ => outage_wait(policy.base_delay, outage.attempts, after),
+                }
+                .min(left);
                 let retry = Retry {
                     attempt: index + 1,
                     max_attempts: 0,
@@ -1449,17 +1673,17 @@ where
                         rate_limited_for: Some(
                             rate_limit
                                 .as_ref()
-                                .map_or(Duration::ZERO, |limit| limit.started.elapsed()),
+                                .map_or(Duration::ZERO, |limit| since(limit.started)),
                         ),
                     });
                 }
                 let limit = rate_limit.get_or_insert_with(|| RateLimit {
                     since: SystemTime::now(),
-                    started: Instant::now(),
+                    started: clock::now(),
                     attempts: 0,
                 });
                 limit.attempts += 1;
-                let elapsed = limit.started.elapsed();
+                let elapsed = since(limit.started);
                 if elapsed >= policy.rate_limit_window {
                     break Err(RequestError::Exhausted {
                         message,
@@ -1546,16 +1770,14 @@ where
             }
             error => break Err(error),
         };
+        drop(probing);
         warn!(attempt = index, ?wait, "{message}; retrying");
-        if let Some(sink) = sink {
-            let _ = sink
-                .send(StreamEvent::Retry {
-                    retry: Some(retry),
-                    discard: true,
-                })
-                .await;
-        }
-        sleep_retry(wait, backoff).await;
+        // An outage wait wakes when the shared one changes, and asks the
+        // gate again: a sibling's answer shows the service is back. Every
+        // other wait keeps its own delay.
+        let shared = retry.unreachable_since.is_some();
+        send_retry(sink, retry, true).await;
+        sleep_retry(wait, backoff, shared).await;
     };
     if let Some(sink) = sink {
         let _ = sink
@@ -1568,11 +1790,34 @@ where
     result.map_err(Into::into)
 }
 
-async fn sleep_retry(wait: Duration, backoff: Option<&SharedBackoff>) {
-    match backoff {
-        Some(backoff) => backoff.sleep_or_paused(wait).await,
-        None => tokio::time::sleep(wait).await,
+async fn send_retry(sink: Option<&EventSink>, retry: Retry, discard: bool) {
+    if let Some(sink) = sink {
+        let _ = sink
+            .send(StreamEvent::Retry {
+                retry: Some(retry),
+                discard,
+            })
+            .await;
     }
+}
+
+async fn sleep_retry(wait: Duration, backoff: Option<&SharedBackoff>, shared: bool) {
+    match backoff {
+        Some(backoff) => backoff.sleep(wait, shared).await,
+        None => clock::sleep(wait).await,
+    }
+}
+
+/// The wait before retrying an outage: exponential backoff with full
+/// jitter, so the apps an outage cut off together come back spread over the
+/// whole interval instead of at once, and at least the service's own
+/// `Retry-After`, plus a spread so those asked to come back at the same
+/// moment do not.
+pub(crate) fn outage_wait(base_delay: Duration, attempt: u32, after: Option<Duration>) -> Duration {
+    let wait = backoff_step(base_delay, attempt).mul_f64(spread());
+    after.map_or(wait, |after| {
+        wait.max(after + (after / 4).max(Duration::from_secs(1)).mul_f64(spread()))
+    })
 }
 
 /// Exponential backoff step for 1-based `attempt`, capped at [`MAX_BACKOFF`].
@@ -1615,7 +1860,8 @@ pub(crate) fn spread() -> f64 {
 }
 
 /// Whether `base_url` answers HTTP at all: any status counts, since the
-/// question is reachability, not authorization.
+/// question is reachability, not authorization, except a 502, 503 or 504,
+/// which says the service behind it is unavailable.
 pub async fn reachable(base_url: &str) -> bool {
     let Ok(http) = rustls_provider::http_client()
         .user_agent(crate::build::user_agent())
@@ -1629,7 +1875,7 @@ pub async fn reachable(base_url: &str) -> bool {
     http.get(format!("{}/models", base_url.trim_end_matches('/')))
         .send()
         .await
-        .is_ok()
+        .is_ok_and(|response| !matches!(response.status().as_u16(), 502..=504))
 }
 
 pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -2125,6 +2371,7 @@ impl HttpClient {
         }
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
+        let repeatable = self.dialect.repeatable(response.headers());
         let error_body = read_http_error(response, self.retry.idle_timeout).await;
         let message = format_http_error(
             path,
@@ -2142,7 +2389,7 @@ impl HttpClient {
             return Err(RequestError::Terminal(message));
         }
         if let Some(error) = service_error(status, &text, message.clone(), after) {
-            return Err(error);
+            return Err(error.unavailable(status, &self.endpoint().base_url, repeatable));
         }
         let error = serde_json::from_str::<Value>(&text)
             .map(|body| body["error"].clone())
@@ -2166,13 +2413,10 @@ impl HttpClient {
         {
             return Err(RequestError::Terminal(message));
         }
-        Err(RequestError::from_status(
-            status,
-            &text,
-            message,
-            after,
-            &self.endpoint().base_url,
-        ))
+        Err(
+            RequestError::from_status(status, &text, message, after, &self.endpoint().base_url)
+                .unavailable(status, &self.endpoint().base_url, repeatable),
+        )
     }
 
     async fn stream_once(
@@ -2736,6 +2980,7 @@ impl ResponsesClient for HttpClient {
                     Some(&sink),
                     self.backoff.as_deref(),
                     self.provider_name.as_deref(),
+                    &request.model,
                     |_| self.stream_once(&body, &sink, None, Some(&resends)),
                 )
                 .await;
@@ -4499,7 +4744,7 @@ mod tests {
             let (result, retries) = tokio::join!(
                 async {
                     let sink = sink;
-                    with_retries_with(&policy, Some(&sink), shared.as_ref(), None, |_| {
+                    with_retries_with(&policy, Some(&sink), shared.as_ref(), None, "m", |_| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         async {
                             Err::<(), _>(RequestError::RateLimited {
@@ -4577,20 +4822,27 @@ mod tests {
             let (large_res, large_retries) = tokio::join!(
                 async {
                     let sink = sink;
-                    with_retries_with(&policy, Some(&sink), shared_large.as_ref(), None, |_| {
-                        let first = large_calls.fetch_add(1, Ordering::SeqCst) == 0;
-                        async move {
-                            if first {
-                                Err(RequestError::RateLimited {
-                                    message: "HTTP 429".into(),
-                                    after: Some(Duration::from_secs(30)),
-                                    scope: BusyScope::Account,
-                                })
-                            } else {
-                                Ok(())
+                    with_retries_with(
+                        &policy,
+                        Some(&sink),
+                        shared_large.as_ref(),
+                        None,
+                        "m",
+                        |_| {
+                            let first = large_calls.fetch_add(1, Ordering::SeqCst) == 0;
+                            async move {
+                                if first {
+                                    Err(RequestError::RateLimited {
+                                        message: "HTTP 429".into(),
+                                        after: Some(Duration::from_secs(30)),
+                                        scope: BusyScope::Account,
+                                    })
+                                } else {
+                                    Ok(())
+                                }
                             }
-                        }
-                    })
+                        },
+                    )
                     .await
                 },
                 async move {
@@ -4734,7 +4986,11 @@ mod tests {
         };
         assert!(matches!(classify(429), RequestError::RateLimited { .. }));
         assert!(matches!(classify(529), RequestError::RateLimited { .. }));
-        assert!(matches!(classify(503), RequestError::Retryable { .. }));
+        // A 503 is an outage; a 500, 502 or 504 may have reached the model.
+        assert!(matches!(classify(503), RequestError::Unreachable { .. }));
+        for status in [500, 502, 504] {
+            assert!(matches!(classify(status), RequestError::Retryable { .. }));
+        }
         assert!(matches!(classify(404), RequestError::Terminal(_)));
     }
 
@@ -4792,6 +5048,8 @@ mod tests {
             RequestError::Unreachable {
                 message: "connect refused".into(),
                 base_url: "http://gateway/v1".into(),
+                after: None,
+                unavailable: false,
             },
             RequestError::RateLimited {
                 message: "HTTP 429".into(),
@@ -4801,6 +5059,8 @@ mod tests {
             RequestError::Unreachable {
                 message: "connect refused".into(),
                 base_url: "http://gateway/v1".into(),
+                after: None,
+                unavailable: false,
             },
         ]);
         let (sink, mut events) = mpsc::channel(100);

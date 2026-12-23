@@ -4,9 +4,11 @@ import {
   isRemoteShareHost,
   useShareProviders,
   type ShareAudienceKind,
+  type ShareImageLeftOut,
 } from './artifactShares';
 import { Actions, FileHost } from './hooks';
 import { InlineDiff } from './InlineDiff';
+import { LeftOutImages } from './ShareImages';
 import { focusElsewhereInPane } from './splitView';
 import type { Item } from './types';
 import { midDraft } from './waiting';
@@ -35,6 +37,7 @@ export type ApprovalAsk =
       existingAudienceLabel?: string;
       audienceWidens?: boolean;
       approvalNote?: string;
+      imagesLeftOut?: ShareImageLeftOut[];
     }
   | { kind: 'tool'; name: string; fields: [string, string][] }
   /** A request that names no tool. */
@@ -145,6 +148,14 @@ export function approvalAsk(item: Item): ApprovalAsk {
     const existingAudienceLabel = str(args.existingAudienceLabel);
     const audienceWidens = args.audienceWidens === true;
     const approvalNote = str(args.approvalNote);
+    const imagesLeftOut = (Array.isArray(args.imagesLeftOut) ? args.imagesLeftOut : []).flatMap(
+      (value: unknown): ShareImageLeftOut[] => {
+        const image = record(value);
+        return image
+          ? [{ name: str(image.name), alt: str(image.alt), reason: str(image.reason) }]
+          : [];
+      },
+    );
     return {
       kind: 'share',
       target: targetRef,
@@ -165,6 +176,7 @@ export function approvalAsk(item: Item): ApprovalAsk {
       ...(existingAudienceLabel ? { existingAudienceLabel } : {}),
       ...(audienceWidens ? { audienceWidens } : {}),
       ...(approvalNote ? { approvalNote } : {}),
+      ...(imagesLeftOut.length > 0 ? { imagesLeftOut } : {}),
     };
   }
   return {
@@ -390,6 +402,14 @@ function ShareApprovalDetails({
         <div>
           <dt>Size</dt>
           <dd>{ask.sizeLabel}</dd>
+        </div>
+      )}
+      {ask.imagesLeftOut && (
+        <div>
+          <dt>Images</dt>
+          <dd>
+            <LeftOutImages images={ask.imagesLeftOut} />
+          </dd>
         </div>
       )}
     </dl>

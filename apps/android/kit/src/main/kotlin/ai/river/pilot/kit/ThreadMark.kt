@@ -39,6 +39,8 @@ enum class ThreadMark(val shape: MarkShape, val tone: MarkTone) {
     Ready(MarkShape.DashedRing, MarkTone.Muted),
     Blocked(MarkShape.DashedRing, MarkTone.Warning),
     Draft(MarkShape.Ring, MarkTone.Subtle),
+    /** Idle with work left that waits on someone else (`waitingFor`). */
+    WorkLeft(MarkShape.DashedRing, MarkTone.Muted),
 }
 
 /** Highest priority descendant, including work below an otherwise finished child. */
@@ -109,7 +111,7 @@ fun RiverPilotThread.mark(
         status == ThreadStatus.Running && silent -> ThreadMark.Silent
         asleep -> ThreadMark.Sleeping
         idle && alerts > 0 -> ThreadMark.Waiting
-        idle && indicator?.openTask == true -> ThreadMark.OpenTask
+        idle && indicator?.openTask == true && indicator.waitingFor == null -> ThreadMark.OpenTask
         (idle || status == ThreadStatus.Delegating) && children == ChildWork.Blocked ->
             ThreadMark.Blocked
         (idle || status == ThreadStatus.Delegating) && children == ChildWork.Ready ->
@@ -119,6 +121,7 @@ fun RiverPilotThread.mark(
         idle && children == ChildWork.Working -> ThreadMark.Delegating
         idle && delegation == "result_ready" && indicator?.acknowledged == false ->
             ThreadMark.Review
+        idle && indicator?.waitingFor != null -> ThreadMark.WorkLeft
         idle && unread -> ThreadMark.Unread
         idle && parent == null && role?.author == null && indicator?.hasDraft == true ->
             ThreadMark.Draft

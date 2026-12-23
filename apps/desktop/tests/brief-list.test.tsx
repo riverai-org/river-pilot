@@ -232,7 +232,9 @@ it('separates Archived from [All | Unread], removes the mail read/unread icon, a
     ),
   );
   // No three-dots menu button, no mail read/unread row icon, and no "Open Brief captain" action.
-  expect(container.querySelector('button[aria-haspopup="menu"]')).toBeNull();
+  expect(
+    container.querySelector('button[aria-haspopup="menu"]:not([aria-label^="Download "])'),
+  ).toBeNull();
   expect(container.querySelector('button[aria-label*="as read"]')).toBeNull();
   expect(container.querySelector('button[aria-label*="as unread"]')).toBeNull();
   expect(container.textContent).not.toContain('Open Brief captain');

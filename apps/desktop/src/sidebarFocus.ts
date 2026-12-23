@@ -53,6 +53,7 @@ export function attention(thread: Thread, context: AttentionContext): Attention 
     thread.sleep ||
     thread.persistent ||
     thread.nudge ||
+    thread.waitingFor ||
     thread.draft ||
     thread.queuePaused ||
     thread.status === 'killed' ||

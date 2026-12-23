@@ -216,6 +216,10 @@ async function waitForGate(name, res, timeout = 30_000) {
 }
 
 let outage = null;
+// `/test/unavailable`: model turns answer `status` until `until`, as a
+// service that is down behind its gateway does; `log` keeps each turn
+// request's status and `x-river-pilot-retry` header from then on.
+const unavailable = { until: 0, status: 503, log: [] };
 
 function startOutage(seconds) {
   if (outage) return outage;
@@ -325,6 +329,32 @@ const server = createServer((req, res) => {
       res.end();
       setTimeout(() => startOutage(seconds), 0);
       return;
+    }
+    if (req.url.startsWith('/test/unavailable')) {
+      const params = new URL(req.url, 'http://localhost').searchParams;
+      if (req.method === 'POST') {
+        unavailable.until = Date.now() + Number(params.get('seconds')) * 1000;
+        unavailable.status = Number(params.get('status') ?? 503);
+        res.writeHead(204);
+        res.end();
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(unavailable.log));
+      }
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/v1/responses' && unavailable.until) {
+      const down = Date.now() < unavailable.until;
+      unavailable.log.push({
+        at: Date.now(),
+        status: down ? unavailable.status : 200,
+        retry: req.headers['x-river-pilot-retry'] ?? null,
+      });
+      if (down) {
+        res.writeHead(unavailable.status, { 'content-type': 'text/plain' });
+        res.end('upstream connect error or disconnect/reset before headers');
+        return;
+      }
     }
     if (req.method === 'GET' && req.url.startsWith('/test/burst/')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -486,7 +516,11 @@ const server = createServer((req, res) => {
         sse(res, [...events.slice(2), completed()]);
         res.end();
       } else {
-        res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '1' });
+        // Exhaustion needs an answer that keeps the fixed four tries: a 502
+        // may have reached the model. A plain 503 is waited out as an
+        // outage instead (service-outage.e2e.mjs).
+        const status = prompt === 'retry exhaustion fixture' ? 502 : 503;
+        res.writeHead(status, { 'content-type': 'application/json', 'retry-after': '1' });
         res.end(JSON.stringify({ error: { message: 'Fixture provider unavailable' } }));
       }
       return;

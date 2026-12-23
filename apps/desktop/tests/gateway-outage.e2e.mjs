@@ -53,9 +53,9 @@ describe('Model gateway outage', () => {
     await $('.retry-status').waitForDisplayed();
     assert.match(
       await $('.retry-status').getText(),
-      /Model gateway unreachable since \d\d:\d\d:\d\d/,
+      /Model service unavailable since \d\d:\d\d:\d\d · retrying/,
     );
-    assert.match(await $('.retry-status').getText(), /attempt \d+/);
+    assert.match(await $('.retry-status').getText(), /Stop to cancel or switch models/);
     assert.doesNotMatch(await $('.retry-status').getText(), / of \d/);
     const retry = (await thread(id)).retry;
     assert.ok(retry.unreachableSince);

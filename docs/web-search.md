@@ -5,7 +5,10 @@
 turn:
 
 - **Provider-hosted search**: OpenAI and Claude models use their provider's
-  own web search; the provider runs it and charges per search. Answers show
+  own web search; the provider runs it and charges per search. Claude on your
+  River Pilot plan uses the `web_search` tool below instead whenever it is
+  available, because the plan does not run Claude's own search for every
+  account. Answers show
   their sources as links. An OpenAI answer can arrive with a citation the
   provider did not turn into a link; River Pilot cannot tell which page it names,
   so it drops the marker and links the pages that turn opened. A notification,
@@ -28,9 +31,10 @@ Claude's search results are encrypted for the Anthropic organization that
 ran the search, and the API refuses to decrypt them for any other
 organization. Which organization serves a request depends on the endpoint
 and, behind a gateway, on the model, so a thread sends its earlier searches
-back as they came only to the model and endpoint that ran them. After the thread changes model or endpoint, each
-earlier search goes as text instead, with its encrypted fields left out: the
-query, each result's title and URL, and any code execution output that was not
+back as they came only to the model and endpoint that ran them. After the
+thread changes model or endpoint, or searches with the `web_search` tool below
+instead, each earlier search goes as text, with its encrypted fields left out:
+the query, each result's title and URL, and any code execution output that was not
 encrypted. Searches recorded by builds that did not note their model always go
 as text.
 

@@ -246,6 +246,16 @@ pub trait Host: Send + Sync {
         Box::pin(async move { reason })
     }
 
+    /// Why this call cannot run whatever the user would answer. Asked before every
+    /// call, and before they are asked to approve it. The model reads the reason.
+    fn refusal<'a>(
+        &'a self,
+        _name: &'a str,
+        _arguments: &'a Value,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
     /// Whether built-in tool `name` (`bash`, `search`, `read_file`, etc.) is
     /// offered to this session (`tools::available`). Defaults to `true`.
     fn allow_builtin(&self, _name: &str) -> bool {

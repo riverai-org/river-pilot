@@ -1496,6 +1496,7 @@ fn persistent_and_high_volume_threads_prioritize_open_bound_history_and_skip_wat
         tick_backoff_max_minutes: None,
         last_failure: None,
         retry_after: None,
+        busy_tick: None,
     });
     store.save_thread(&captain_thread)?;
 

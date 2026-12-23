@@ -172,7 +172,9 @@ computers. Stop is available during a running turn on a connected computer.
 - **Resume and Dismiss.** A thread that lost its connection mid-turn offers
   **Resume**, which starts the recovery turn the desktop's Resume starts. A
   thread that stopped on an error offers **Dismiss**, which clears the error
-  and leaves the thread idle.
+  and leaves the thread idle. The conversation shows what the computer said of
+  the error, with **Show all** when it is long. A start the computer refuses
+  shows its reason too.
 - **Alerts.** An alert the computer raised on a thread shows at the end of its
   conversation until you dismiss it there or on the desktop.
 

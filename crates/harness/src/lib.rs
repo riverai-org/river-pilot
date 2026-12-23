@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backoff;
 pub mod build;
 pub mod chat;
+mod clock;
 pub mod compaction;
 pub mod context;
 pub mod coordinator;
@@ -31,6 +32,9 @@ pub mod isolation;
 pub mod item;
 pub mod messages;
 pub mod ops;
+#[cfg(test)]
+mod outage_tests;
+pub mod own_credentials;
 pub mod piped;
 pub mod policy;
 mod repetition;

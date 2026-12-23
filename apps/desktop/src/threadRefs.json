@@ -131,6 +131,10 @@
     "set_unread": [
       "action.id"
     ],
+    "set_waiting": [
+      "action.id",
+      "action.thread"
+    ],
     "stop": [
       "action.id"
     ],

@@ -3,6 +3,7 @@ import { ErrorDetails } from './ErrorDetails';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openWebUrl, safeWebUrl } from './openLink';
+import { PageLink } from './PageLink';
 import { reportUnscoped } from './report';
 import type { SignInConfig } from './types';
 
@@ -10,6 +11,10 @@ export interface ChatgptStatus {
   signedIn: boolean;
   ready: boolean;
   requiresReauth: boolean;
+  /** Where to appeal, when the account is blocked; `requiresReauth` is set too. */
+  appealUrl?: string;
+  /** With `appealUrl`, what went wrong since, such as a sign-in to another account that failed. */
+  attemptError?: string;
   email: string | null;
   plan: string | null;
   pending: boolean;
@@ -30,6 +35,16 @@ type Operation = 'begin' | 'cancel' | 'sign_out' | 'retry' | 'code_begin' | 'cod
 
 const chatgptStatus = () => invoke<ChatgptStatus>('chatgpt_status');
 const chatgptRun = (operation: Operation) => invoke(`chatgpt_${operation}`);
+
+/** Says that the account is blocked and where to appeal, never why. */
+export function AccountBlocked({ label, appealUrl }: { label: string; appealUrl: string }) {
+  return (
+    <p role="alert">
+      Your {label} account is blocked. If you think this is a mistake,{' '}
+      <PageLink url={appealUrl} label="submit an appeal" />.
+    </p>
+  );
+}
 
 /**
  * The ChatGPT account, while `offered` (`useChatgptOffered`): this desktop
@@ -349,6 +364,8 @@ export function AccountControls({
         </p>
       </section>
     );
+  // The block has its own words; what else went wrong shows beside them.
+  const problem = error || (status?.appealUrl ? status.attemptError : status?.error);
   return (
     <section aria-label={`${label} account`} aria-busy={phase !== null}>
       {heading && <h3>{label}</h3>}
@@ -377,9 +394,11 @@ export function AccountControls({
                               (heading || !status.ready) && planName(status.plan),
                               status.ready
                                 ? heading && 'Account ready'
-                                : status.requiresReauth
-                                  ? 'Session expired'
-                                  : 'Account not ready',
+                                : status.appealUrl
+                                  ? 'Account blocked'
+                                  : status.requiresReauth
+                                    ? 'Session expired'
+                                    : 'Account not ready',
                             ]
                               .filter(Boolean)
                               .join(' · ')
@@ -494,16 +513,19 @@ export function AccountControls({
           </>
         )}
       </div>
-      {(error || status?.error) && (
+      {status?.appealUrl && !pending && (
+        <AccountBlocked label={label} appealUrl={status.appealUrl} />
+      )}
+      {problem && (
         <ErrorDetails
           message={
-            !error && status?.requiresReauth
+            !error && status?.requiresReauth && !status.appealUrl
               ? status.canRetry
                 ? `Your ${label} session expired. Try again or sign in again.`
                 : `Your ${label} session expired. Sign in again.`
               : 'Couldn’t update your account. Try again.'
           }
-          detail={error || status?.error || ''}
+          detail={problem}
         />
       )}
     </section>

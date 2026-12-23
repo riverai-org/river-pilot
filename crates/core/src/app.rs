@@ -176,6 +176,9 @@ impl State {
         // now, before anything locks the store, under which no program
         // starts.
         crate::remote_control::resolve_names();
+        for directory in [&install.root, &crate::config::directory()] {
+            river_pilot_harness::own_credentials::keep(directory);
+        }
         store.set_nudge_after_secs(config.nudge.after_secs())?;
         store.ticks = config.ticks.clone();
         let agent = Arc::new(Agent::with_delivery_wait(
@@ -536,17 +539,28 @@ impl Core {
                             crate::artifact_shares::notify_providers_changed(&shares_core);
                         });
                     }
-                    crate::providers::sync_session_source(&core, account, || {
+                    let changed = crate::providers::sync_session_source(&core, account, || {
                         match core.state.sign_ins.get(account) {
                             Ok(session) => session.source_revision(),
                             Err(_) => crate::providers::SourceRevision {
                                 generation: sign_in,
                                 signed_in: false,
                                 requires_reauth: false,
+                                blocked: false,
                                 account_id: None,
                             },
                         }
                     });
+                    // Only when it changed: a card put away stays away while a
+                    // later sign-in is cancelled or fails.
+                    if let Some(epoch) = changed
+                        && let Ok(session) = core.state.sign_ins.get(account)
+                        && let crate::providers::Readiness::Blocked(appeal) =
+                            crate::providers::Account::readiness(&session)
+                    {
+                        let label = session.display_name();
+                        crate::providers::show_blocked(&core, account, epoch, &label, appeal);
+                    }
                 }
                 linked.own_changed(account);
             }));

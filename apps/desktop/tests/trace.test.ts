@@ -63,6 +63,7 @@ describe('River Pilot tool summaries', () => {
     ['skill_use', 'Loading skill', 'Loaded skill'],
     ['read_thread', 'Reading', 'Read'],
     ['read_activity', 'Reading activity', 'Read activity'],
+    ['read_providers', 'Reading usage limits', 'Read usage limits'],
     ['create_plan', 'Planning', 'Planned'],
     ['delegate', 'Delegating', 'Delegated'],
     ['update_plan', 'Updating', 'Updated'],
@@ -189,6 +190,7 @@ describe('River Pilot tool summaries', () => {
     ['switch_workspace', { cwd: '/workspace/project' }, 'Switch workspace'],
     ['worktrees', {}, 'List worktrees'],
     ['read_activity', { from: 'start', to: 'end' }, 'Reading activity'],
+    ['read_providers', { view: 'models' }, 'Reading available models'],
     ['ui', { action: 'open_document', document: 'src/app.ts' }, 'Open document'],
     ['ui', { action: 'set_title', title: 'New title' }, 'Rename thread'],
   ])('summarizes %s using its structured operation', (name, argumentsValue, label) => {

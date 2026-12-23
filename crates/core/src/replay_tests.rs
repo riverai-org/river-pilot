@@ -136,7 +136,12 @@ const ADDED_SAFE: [&str; 12] = [
 
 /// Workflow operations added since every method declared its replay, which no
 /// earlier daemon answered; each only reads, so each is safe.
-const ADDED_WORKFLOW_SAFE: [&str; 3] = ["thread_answers", "share_providers", "share_list"];
+const ADDED_WORKFLOW_SAFE: [&str; 4] = [
+    "thread_answers",
+    "share_providers",
+    "share_list",
+    "share_preview",
+];
 
 /// The variant names serde knows for an enum tagged by `tag`, from the
 /// error naming them when it meets one it does not know.
@@ -189,6 +194,7 @@ fn actions() -> Vec<Action> {
         json!({"action": "place_with_undo", "id": "t", "from": "active", "placement": "backlog", "token": "u", "at": 1}),
         json!({"action": "undo_placement", "id": "t", "token": "u", "at": 2}),
         json!({"action": "set_hold", "id": "t", "hold": "waiting"}),
+        json!({"action": "set_waiting", "id": "t", "thread": "c"}),
         json!({"action": "set_reports_to", "id": "t", "thread": "c"}),
         json!({"action": "set_persistent", "id": "t", "persistent": null}),
         json!({"action": "set_delegate", "id": "t", "delegate": true}),
@@ -251,6 +257,8 @@ fn requests() -> Vec<Request> {
             generation: "g".into(),
             after: 0,
             refresh: Vec::new(),
+            need_digests: None,
+            repos_digest: None,
         },
         Request::Pull {
             call: "sync".into(),
@@ -518,9 +526,11 @@ fn every_request_replays_as_it_did_but_methods_that_only_read() {
     let mut changed = Vec::new();
     for request in &requests {
         let now = request.replay_safe();
-        // These actions postdate the baseline. Both commit with their receipt.
+        // These actions postdate the baseline. The first two commit with
+        // their receipt; the last writes the same value again.
         if let Request::Act {
-            action: Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. },
+            action:
+                Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. } | Action::SetWaiting { .. },
         } = request
         {
             assert!(now, "{request:?} must be replay-safe");
@@ -1135,4 +1145,95 @@ fn every_call_the_cli_and_the_window_send_is_declared() {
     for request in ["backend", "act", "workflow", "transcript_page"] {
         assert!(sent.contains(request), "{request} not found in {sent:?}");
     }
+}
+
+/// Every kind of call a linked computer can make, answered with a row that
+/// waits for a hidden thread. `requests` must hold one of each kind (above),
+/// so a kind added later is checked here too, and one answered past the
+/// filter (`waiting::for_peer`) fails.
+#[tokio::test]
+async fn every_kind_of_reply_to_a_linked_computer_passes_the_filter() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = crate::store::Store::open(root.path())?;
+    let id = uuid::Uuid::new_v4().to_string();
+    store.create(
+        &id,
+        "Hidden",
+        crate::model::Workspace {
+            cwd: root.path().display().to_string(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    store.set_flag(&id, "private", true)?;
+    let (core, _) = crate::nudge_tests::core(root.path(), store)?;
+    crate::session::ANSWER.with(|answer| {
+        *answer.borrow_mut() = Some(json!({"rows": [{"waitingFor": {"thread": id}}]}));
+    });
+    let mut kinds = BTreeSet::new();
+    for request in requests() {
+        let request_kind = request.name();
+        kinds.insert(request_kind);
+        let asked = format!("{request:?}");
+        let refused = matches!(
+            &request,
+            Request::Act {
+                action: Action::SetWaiting { .. }
+            }
+        );
+        let peer = crate::action::Actor::Peer("remote-peer".into());
+        let reply = crate::session::handle_in(&core, peer, request, None).await;
+        if refused {
+            assert!(reply.is_err(), "{asked}");
+        } else {
+            let expected = match request_kind {
+                "warp" => json!({"rows": [{}]}),
+                _ => json!({"rows": [{"waitingFor": {}}]}),
+            };
+            assert_eq!(reply?, expected, "{asked}");
+        }
+    }
+    crate::session::ANSWER.with(|answer| answer.borrow_mut().take());
+    assert!(kinds.len() > 20, "{kinds:?}");
+    Ok(())
+}
+
+/// A tool's answer goes into a transcript on the computer that asked, whose
+/// build may not know to leave the wait out. So this one does, even where
+/// nothing is hidden. A window there is told what the thread waits for.
+#[tokio::test]
+async fn a_tool_on_another_computer_is_not_told_what_a_thread_waits_for() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (core, _) = crate::nudge_tests::core(root.path(), crate::store::Store::open(root.path())?)?;
+    let row = json!({"rows": [{"waitingFor": {"thread": "c"}}]});
+    crate::session::ANSWER.with(|answer| *answer.borrow_mut() = Some(row.clone()));
+    let details = |input| Request::Workflow {
+        thread_id: "t".into(),
+        operation: "details".into(),
+        input: Some(input),
+    };
+    let warp = Request::Warp {
+        caller: "c".into(),
+        input: json!({}),
+    };
+    let without = json!({"rows": [{}]});
+    for (request, expected) in [
+        (warp, &without),
+        (
+            details(json!({"view": "records", "agentRead": true})),
+            &without,
+        ),
+        (details(json!({"view": "full"})), &row),
+    ] {
+        let asked = format!("{request:?}");
+        let peer = crate::action::Actor::Peer("remote-peer".into());
+        let reply = crate::session::handle_in(&core, peer, request, None).await?;
+        assert_eq!(&reply, expected, "{asked}");
+    }
+    crate::session::ANSWER.with(|answer| answer.borrow_mut().take());
+    Ok(())
 }

@@ -341,6 +341,9 @@ impl Host for TestHost {
             })
         })
     }
+    fn refusal<'a>(&'a self, _: &'a str, arguments: &'a Value) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { arguments["refuse"].as_str().map(str::to_owned) })
+    }
     fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             self.approvals.lock().push(request);
@@ -1946,6 +1949,40 @@ async fn text_turn_persists_items_and_goes_idle() {
     assert!(requests[0].tools.iter().any(|t| t["name"] == "edit_file"));
 }
 
+/// The model hears why, nothing runs, and no one is asked, also for a call that
+/// needs no approval.
+#[tokio::test]
+async fn a_call_its_host_refuses_does_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![call(
+        "record",
+        "update_record",
+        json!({"refuse": "Not like this"}),
+    )]]);
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let (tx, mut events) = mpsc::channel(256);
+    let history = History::default();
+    let handle = spawn(
+        settings(dir.path()),
+        history,
+        client.clone(),
+        host.clone(),
+        tx,
+    );
+    say(&handle, "Record it").await;
+    drain_until(&mut events, idle).await;
+    assert!(host.calls.lock().is_empty());
+    assert!(host.approvals.lock().is_empty());
+    let answered = client.requests.lock()[1].body().to_string();
+    assert!(answered.contains("Error: Not like this"), "{answered}");
+    handle.kill();
+}
+
 #[tokio::test]
 async fn empty_completions_after_tools_require_a_reply_before_idle() {
     let reasoning = serde_json::from_value(json!({
@@ -2574,6 +2611,53 @@ async fn a_reminded_empty_ending_after_an_answer_held_by_a_running_call_ends_idl
     say(&handle, "Next request").await;
     let second = drain_until(&mut events, idle).await;
     assert!(matches!(second.last(), Some(Event::Status(Status::Idle))));
+    assert_eq!(client.requests.lock().len(), 5);
+}
+
+#[tokio::test]
+async fn a_tick_that_joins_a_turn_waiting_on_a_call_leaves_its_held_answer_standing() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![
+        vec![call("merge", "validate", json!({}))],
+        vec![assistant("Yes, that's the thread.")],
+        vec![thinking("Nothing for the tick.")],
+        vec![thinking("Nothing more for the user.")],
+        vec![thinking("Still nothing to add.")],
+    ]);
+    let host = Arc::new(GatedHost {
+        release: Semaphore::new(0),
+        fail: false,
+        own_timeout: None,
+    });
+    let mut config = settings(dir.path());
+    config.grace = Duration::ZERO;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(config, History::default(), client.clone(), host.clone(), tx);
+    say(&handle, "Is this the thread you meant?").await;
+    drain_until(&mut events, |event| {
+        matches!(event, Event::WaitingOnTools(true))
+    })
+    .await;
+    handle
+        .send(Input::User {
+            id: Some("tick".into()),
+            text: "Tick: no event woke you for 60 minutes.".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: true,
+        })
+        .await
+        .unwrap();
+    release_after_requests(&client, &host, 3).await;
+    let events = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(events.last(), Some(Event::Status(Status::Idle))),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|event| matches!(event, Event::Error(_))));
+    assert!(events.iter().any(|event| matches!(event,
+        Event::Reply { item_id, .. } if item_id == "msg_Yes, that's the thread."
+    )));
     assert_eq!(client.requests.lock().len(), 5);
 }
 
@@ -3972,6 +4056,84 @@ async fn heartbeat_names_running_calls_by_tool_and_arguments() {
     );
     host.release.add_permits(1);
     drain_until(&mut events, idle).await;
+    handle.kill();
+}
+
+/// A heartbeat is no wake: the turn still waits only on its call, so its
+/// host never sees it stop waiting until the call's result arrives.
+#[tokio::test]
+async fn a_heartbeat_leaves_the_turn_waiting_on_its_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![
+        vec![call("check", "validate", json!({}))],
+        vec![thinking("Nothing yet.")],
+        vec![thinking("Still running.")],
+        vec![assistant("Validated.")],
+    ]);
+    let host = Arc::new(GatedHost {
+        release: Semaphore::new(0),
+        fail: false,
+        own_timeout: None,
+    });
+    let mut config = settings(dir.path());
+    config.grace = Duration::ZERO;
+    config.heartbeat = Duration::from_millis(50);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(config, History::default(), client.clone(), host.clone(), tx);
+    say(&handle, "validate").await;
+    drain_until(&mut events, |event| {
+        matches!(event, Event::WaitingOnTools(true))
+    })
+    .await;
+    release_after_requests(&client, &host, 3).await;
+    let events = drain_until(&mut events, idle).await;
+    let waiting: Vec<bool> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::WaitingOnTools(waiting) => Some(*waiting),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(waiting, vec![false], "{events:?}");
+    assert!(
+        events
+            .iter()
+            .position(|event| matches!(event, Event::WaitingOnTools(false)))
+            > events
+                .iter()
+                .position(|event| matches!(event, Event::ToolResult { .. }))
+    );
+    handle.kill();
+}
+
+/// A heartbeat's model call that outlasts the heartbeat interval sends no
+/// further heartbeat while it runs.
+#[tokio::test]
+async fn a_slow_heartbeat_call_sends_no_more_heartbeats_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![
+        vec![call("check", "validate", json!({}))],
+        vec![thinking("Nothing yet.")],
+        vec![thinking("Still running.")],
+        vec![assistant("Validated.")],
+    ]);
+    *client.stream_delay.lock() = Duration::from_millis(800);
+    let host = Arc::new(GatedHost {
+        release: Semaphore::new(0),
+        fail: false,
+        own_timeout: None,
+    });
+    let mut config = settings(dir.path());
+    config.grace = Duration::ZERO;
+    config.heartbeat = Duration::from_millis(100);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(config, History::default(), client.clone(), host.clone(), tx);
+    say(&handle, "validate").await;
+    wait_for_requests(&client, 3).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    host.release.add_permits(1);
+    drain_until(&mut events, idle).await;
+    assert_eq!(heartbeats_sent(&client), 1);
     handle.kill();
 }
 

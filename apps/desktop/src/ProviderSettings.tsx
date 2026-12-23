@@ -355,6 +355,7 @@ export function rowStatus(
     if (status.unavailable) return { text: 'Can’t sign in from this host', tone: 'warn' };
     if (status.pending || phase === 'begin') return { text: 'Signing in…', tone: 'quiet' };
     if (!status.signedIn) return { text: 'Not signed in', tone: 'warn' };
+    if (status.appealUrl) return { text: 'Account blocked', tone: 'warn' };
     if (status.requiresReauth) return { text: 'Sign in again', tone: 'warn' };
     if (!status.ready) return { text: 'Account not ready', tone: 'warn' };
   }
@@ -807,7 +808,12 @@ function AccountRow({
       }
       action={
         // Open, the row shows the account's own controls instead.
-        !row.open && status && !status.unavailable && !status.pending && !signedIn ? (
+        !row.open &&
+        status &&
+        !status.unavailable &&
+        !status.appealUrl &&
+        !status.pending &&
+        !signedIn ? (
           !status.signedIn || status.requiresReauth ? (
             <button
               type="button"

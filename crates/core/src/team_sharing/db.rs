@@ -28,6 +28,13 @@ pub const DB_SIDECARS: [&str; 3] = [
 const META_SHARE_SET_VERSION: &str = "share_set_version";
 const META_APPLIED_VERSION: &str = "applied_version";
 const META_HOST_ID: &str = "host_id";
+const META_DIRECTORY_OWNER: &str = "directory_owner";
+const META_DIRECTORY_LAST_SYNC_MS: &str = "directory_last_sync_ms";
+
+/// Maximum age of a reconciled hosted policy snapshot before cached hosted permissions
+/// fail closed (15 minutes — matches the coordinator's 15-minute peer attestation JWT TTL
+/// so cached permissions never outlive one attestation window when the coordinator is unreachable).
+pub const HOSTED_POLICY_FRESHNESS_MS: i64 = 15 * 60 * 1_000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS team_shares(id TEXT PRIMARY KEY,target_kind TEXT NOT NULL CHECK(target_kind IN ('thread','warp')),target_id TEXT NOT NULL,host_ids_json TEXT NOT NULL,audience_kind TEXT NOT NULL CHECK(audience_kind IN ('org','emails','peers')),permission TEXT NOT NULL CHECK(permission IN ('read','write')),writes_paused INTEGER NOT NULL DEFAULT 0 CHECK(writes_paused IN (0,1)),version INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,UNIQUE(target_kind,target_id));
@@ -239,6 +246,55 @@ fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
         "INSERT INTO team_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![key, value],
     )?;
+    Ok(())
+}
+
+// Confirmed remote state is defined strictly from server-confirmed fields
+// (`applied_version`, `remote_version`, `revoked_remote_version`, `remote_share_id`),
+// never from local intent (`ever_published`) or inbound side effects (`hosted_peer_relays`).
+fn owner_block_reason_conn(conn: &Connection, current_sub: Option<&str>) -> Result<Option<String>> {
+    if let Some(prev) = read_meta(conn, META_DIRECTORY_OWNER)?
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((current_sub != Some(prev)).then(|| {
+            "Hosted team sharing stopped: signed in with a different account. Sign back in with the original account or clear local team history.".into()
+        }));
+    }
+    let has_tbl: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='directory_share_versions')",
+        [],
+        |r| r.get(0),
+    )?;
+    let confirmed = read_meta_i64(conn, META_APPLIED_VERSION)? > 0
+        || (has_tbl
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM directory_share_versions WHERE remote_version>0 OR revoked_remote_version>0 OR remote_share_id!='')",
+                [],
+                |r| r.get(0),
+            )?);
+    Ok(confirmed.then(|| {
+        "Hosted team sharing stopped: missing account binding for synced directory state.".into()
+    }))
+}
+
+fn check_bind_owner_tx(tx: &Transaction<'_>, owner: &str, bind: bool) -> Result<()> {
+    let owner = owner.trim();
+    ensure!(
+        !owner.is_empty() && !owner.chars().any(char::is_control),
+        "Invalid team directory account subject"
+    );
+    if let Some(msg) = owner_block_reason_conn(tx, Some(owner))? {
+        anyhow::bail!("{msg}");
+    }
+    let has_owner = read_meta(tx, META_DIRECTORY_OWNER)?
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if bind && !has_owner {
+        write_meta(tx, META_DIRECTORY_OWNER, owner)?;
+    }
     Ok(())
 }
 
@@ -625,6 +681,43 @@ impl TeamSharingDb {
         Ok(self
             .conn
             .query_row("SELECT EXISTS(SELECT 1 FROM team_shares)", [], |r| r.get(0))?)
+    }
+
+    /// Returns a plain user-facing reason if hosted directory access must fail closed for
+    /// `current_sub`, or `None` when unbound-safe or owned by `current_sub`.
+    pub fn directory_owner_block_reason(
+        &self,
+        current_sub: Option<&str>,
+    ) -> Result<Option<String>> {
+        owner_block_reason_conn(&self.conn, current_sub)
+    }
+
+    /// Returns a plain user-facing reason if owner-bound cached hosted permissions are older
+    /// than [`HOSTED_POLICY_FRESHNESS_MS`] and must fail closed until refreshed via `sync_now`.
+    pub fn directory_policy_freshness_error(&self) -> Result<Option<String>> {
+        let bound = read_meta(&self.conn, META_DIRECTORY_OWNER)?
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !bound {
+            return Ok(None);
+        }
+        let last_sync = read_meta_i64(&self.conn, META_DIRECTORY_LAST_SYNC_MS)?;
+        let stale =
+            last_sync <= 0 || now_ms().saturating_sub(last_sync) > HOSTED_POLICY_FRESHNESS_MS;
+        Ok(stale.then(|| {
+            "Hosted team sharing paused: cached permissions expired. Sync with the team directory to refresh.".into()
+        }))
+    }
+
+    /// Verifies (and optionally binds) `team_meta['directory_owner']` inside `team-sharing.sqlite`.
+    pub fn check_or_bind_directory_owner(&mut self, owner: &str, bind: bool) -> Result<()> {
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            check_bind_owner_tx(&tx, owner, bind)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     fn query_shares(&self, sql: &str, args: &[&dyn ToSql]) -> Result<Vec<TeamShare>> {
@@ -1412,8 +1505,35 @@ impl TeamSharingDb {
         shares: &[DirectorySnapshotShare],
         revocations: &[DirectorySnapshotRevocation],
     ) -> Result<AppliedDirectorySnapshot> {
+        self.apply_directory_snapshot_for_owner(
+            local_host,
+            None,
+            remote_version,
+            shares,
+            revocations,
+        )
+    }
+
+    pub fn apply_directory_snapshot_for_owner(
+        &mut self,
+        local_host: &str,
+        owner: Option<&str>,
+        remote_version: i64,
+        shares: &[DirectorySnapshotShare],
+        revocations: &[DirectorySnapshotRevocation],
+    ) -> Result<AppliedDirectorySnapshot> {
         self.durable(|db| {
             let (tx, now) = (db.write_tx()?, now_ms());
+            if let Some(owner) = owner {
+                let has_hosted: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM team_shares WHERE audience_kind!='peers') OR EXISTS(SELECT 1 FROM directory_share_versions)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let bind = remote_version > 0 || !shares.is_empty() || !revocations.is_empty() || has_hosted;
+                check_bind_owner_tx(&tx, owner, bind)?;
+                write_meta(&tx, META_DIRECTORY_LAST_SYNC_MS, &now.to_string())?;
+            }
             let (mut revoked_ids, mut updated_ids, mut revoked_pending) =
                 (Vec::new(), Vec::new(), Vec::new());
             let (mut changed, mut all_applied) = (false, true);
@@ -1852,7 +1972,23 @@ impl TeamSharingDb {
         routes: &[RemoteRoute],
         now_ms: i64,
     ) -> Result<()> {
+        self.sync_hosted_directory_routes_for_owner(namespace, None, active_shares, routes, now_ms)
+    }
+
+    pub fn sync_hosted_directory_routes_for_owner(
+        &mut self,
+        namespace: &str,
+        owner_check: Option<Option<&str>>,
+        active_shares: &[(String, i64, Vec<String>)],
+        routes: &[RemoteRoute],
+        now_ms: i64,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
+        if let Some(sub) = owner_check
+            && owner_block_reason_conn(&tx, sub)?.is_some()
+        {
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM remote_routes WHERE namespace=?1 AND expires_at_ms <= ?2",
             params![namespace, now_ms],

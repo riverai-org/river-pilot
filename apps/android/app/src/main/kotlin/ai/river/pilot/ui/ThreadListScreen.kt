@@ -835,7 +835,7 @@ private fun SidebarThreadRow(
         },
         pullRequests = pullRequests[row.key].orEmpty(),
         waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
-        waitingOn = owner?.snapshot?.waitingOn?.get(row.thread.id),
+        waitingOn = owner?.snapshot?.waitOf(row.thread),
         syncing = syncing,
         onPeek = { rows.peek(row.key) },
         onNotifications = if (row.hostId in computers.pairedNames) ({ rows.notifications(row.key) }) else null,

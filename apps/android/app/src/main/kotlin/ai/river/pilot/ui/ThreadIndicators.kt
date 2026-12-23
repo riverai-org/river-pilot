@@ -99,6 +99,7 @@ internal fun RiverPilotThread.markLabel(
                         waitingOn.firstTitle,
                         waitingOn.more,
                     )
+            mark == ThreadMark.WorkLeft -> waitingForLabel(waitingOn)
             status == ThreadStatus.Idle && mark == ThreadMark.Delegating ->
                 stringResource(R.string.thread_wait_delegated)
             mark == ThreadMark.Quiet && delegation == "finished" ->
@@ -118,6 +119,23 @@ internal fun RiverPilotThread.markLabel(
             indicator?.hold?.let { stringResource(R.string.thread_hold, it) },
         )
         .joinToString(if (mark == ThreadMark.Cached) ", " else " · ")
+}
+
+@Composable
+private fun RiverPilotThread.waitingForLabel(waitingOn: ThreadWait?): String {
+    val waiting = indicator?.waitingFor
+    val said = waiting?.text
+    return when {
+        waiting?.thread != null && waitingOn != null ->
+            stringResource(R.string.thread_wait_target, waitingOn.firstTitle)
+        said != null -> stringResource(R.string.thread_wait_text, said)
+        waiting?.thread == null && waiting?.prs.orEmpty().isNotEmpty() ->
+            stringResource(
+                R.string.thread_wait_merge,
+                waiting?.prs.orEmpty().joinToString { "#$it" },
+            )
+        else -> ThreadMark.WorkLeft.localizedLabel()
+    }
 }
 
 private val persistentMarks = setOf(ThreadMark.Armed, ThreadMark.Cooldown, ThreadMark.Paused)

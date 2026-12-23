@@ -440,7 +440,7 @@ fn extract_definition_dest(slice: &str) -> Option<ExtractedDestination<'_>> {
 /// Converts a raw Markdown image destination into a local file path (matching
 /// `fileReference()` in the desktop frontend), returning `None` for remote URLs
 /// and non-file URI schemes.
-fn normalize_local_image_ref(href: &str) -> Option<String> {
+pub(crate) fn normalize_local_image_ref(href: &str) -> Option<String> {
     let href = href.trim();
     if href.is_empty() || href.starts_with('#') {
         return None;

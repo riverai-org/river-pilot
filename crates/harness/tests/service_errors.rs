@@ -51,11 +51,14 @@ async fn serve(status: StatusCode, body: Value) -> (String, Arc<AtomicUsize>) {
 }
 
 /// Two answered attempts at most, quickly, so a retried failure shows as
-/// two requests.
+/// two requests. No outage window: a 503 the service calls
+/// retryable counts against the same two attempts (`outage_tests` covers
+/// waiting one out).
 fn retry() -> RetryPolicy {
     RetryPolicy {
         attempts: 2,
         base_delay: std::time::Duration::from_millis(5),
+        unreachable_window: std::time::Duration::ZERO,
         ..RetryPolicy::default()
     }
 }

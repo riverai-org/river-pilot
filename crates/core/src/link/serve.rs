@@ -2900,7 +2900,7 @@ impl PeerFlagFilter {
         {
             return Some(line);
         }
-        let Ok(frame) = serde_json::from_str::<Frame>(&line) else {
+        let Ok(mut frame) = serde_json::from_str::<Frame>(&line) else {
             return Some(line);
         };
         let allowed_flags = |flags: &std::collections::BTreeSet<String>| {
@@ -2908,6 +2908,12 @@ impl PeerFlagFilter {
                 || (peer_supports_flags
                     && crate::link::peer_allows_flags(peer_supported_flags, flags))
         };
+        let mut line = line;
+        if let Frame::Event { payload, .. } = &mut frame
+            && crate::waiting::for_peer(&self.host, allowed_flags, payload)
+        {
+            line = serde_json::to_string(&frame).ok()?.into();
+        }
         let thread_allowed = |thread_id: &str, embedded_flags: Option<&Value>| {
             if let Some(flags_val) = embedded_flags
                 && let Some(arr) = flags_val.as_array()

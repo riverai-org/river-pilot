@@ -12,6 +12,11 @@ Binary files, NUL bytes, archives, PDFs, and raster images are rejected before
 upload (`is_unsupported_binary_or_image` in `crates/core/src/artifact_shares.rs`,
 `HttpByoShareProvider::validate_upload` in `crates/core/src/share_byo.rs`).
 
+Every destination gets the same text. In Markdown, pictures and links that lead to
+files on your computer are replaced by words, and paths that say something about
+you are sent only after you confirm them
+(`crates/core/src/share_paths.rs`, [Shared links](privacy.md#shared-links)).
+
 ## Endpoints
 
 River Pilot strips any trailing `/` from the configured base URL (`<base>`),

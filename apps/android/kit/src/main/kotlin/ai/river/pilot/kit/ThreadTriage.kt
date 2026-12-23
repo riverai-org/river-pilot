@@ -90,6 +90,8 @@ object ThreadTriage {
                 else -> "Waiting on $runningChildren subthreads"
             }
             thread.compacting == true -> "Compacting its context"
+            thread.status == ThreadStatus.Running && thread.retry?.unreachableSince != null ->
+                "Model service unavailable, retrying"
             thread.status == ThreadStatus.Running && thread.retry != null -> "Retrying the model"
             thread.status == ThreadStatus.Running -> tool?.let { ToolKind.from(it).activity } ?: "Thinking"
             thread.unread -> "Finished"

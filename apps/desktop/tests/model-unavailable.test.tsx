@@ -199,6 +199,22 @@ it('marks a model nothing serves and asks for one when sending, keeping the draf
   expect(input().value).toBe('carry on with the refactor');
 });
 
+it('says when the model’s account is blocked, and where to appeal, as it keeps the draft', async () => {
+  const appealUrl = 'https://svc.example/appeal';
+  answers['claude-opus-5-5'] = {
+    ...unserved,
+    waiting: [],
+    blocked: [{ label: 'Hosted', appealUrl }],
+  };
+  await mount('claude-opus-5-5');
+  await type('carry on with the refactor');
+  await press('Enter');
+  expect(sends()).toEqual([]);
+  expect(notice()?.textContent).toContain('Your Hosted account is blocked.');
+  expect(notice()?.textContent).not.toContain('for a sign-in');
+  expect(notice()?.querySelector('a')?.href).toBe(appealUrl);
+});
+
 it('switches to the model new threads take in one click, then sends', async () => {
   const { thread } = await mount('claude-opus-5-5');
   await type('carry on with the refactor');

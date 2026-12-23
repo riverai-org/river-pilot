@@ -21,8 +21,8 @@ use super::*;
 pub(crate) struct Mock {
     issuer: String,
     /// Codes the browser was given, with the challenge each was issued for.
-    codes: HashMap<String, (String, String)>,
-    token_requests: Vec<HashMap<String, String>>,
+    pub(crate) codes: HashMap<String, (String, String)>,
+    pub(crate) token_requests: Vec<HashMap<String, String>>,
     issued: u32,
     /// Refresh tokens still valid.
     refresh_tokens: Vec<String>,
@@ -61,6 +61,11 @@ pub(crate) struct Mock {
     auth_code_error: Option<(StatusCode, &'static str, &'static str)>,
     /// Override token_exchange responses with raw `(status, content_type, body)`.
     exchange_raw_error: Option<(StatusCode, &'static str, &'static str)>,
+    /// What the metadata names as the server's own code page; a server from
+    /// before it names none.
+    pub(crate) code_page: Option<Value>,
+    /// Holds each code's redemption until notified.
+    pub(crate) hold_code: Option<Arc<tokio::sync::Notify>>,
 }
 
 fn record_user_agent(mock: &mut Mock, endpoint: &'static str, headers: &HeaderMap) {
@@ -93,7 +98,7 @@ async fn metadata(State(shared): State<Shared>, headers: HeaderMap) -> Response 
             .into_response();
     }
     let base = mock.issuer.trim_end_matches("/tenant").to_owned();
-    Json(json!({
+    let mut metadata = json!({
         "issuer": mock.issuer,
         "authorization_endpoint": format!("{base}/authorize"),
         "token_endpoint": format!("{base}/token"),
@@ -106,8 +111,11 @@ async fn metadata(State(shared): State<Shared>, headers: HeaderMap) -> Response 
         } else {
             json!(["authorization_code", "refresh_token"])
         },
-    }))
-    .into_response()
+    });
+    if let Some(page) = &mock.code_page {
+        metadata["code_redirect_uri"] = page.clone();
+    }
+    Json(metadata).into_response()
 }
 
 fn tokens(mock: &mut Mock) -> Value {
@@ -131,9 +139,11 @@ async fn token(
         let mut mock = shared.lock();
         record_user_agent(&mut mock, "token", &headers);
         mock.token_requests.push(form.clone());
-        mock.hold
-            .clone()
-            .filter(|_| form.get("grant_type").map(String::as_str) == Some("refresh_token"))
+        match form.get("grant_type").map(String::as_str) {
+            Some("refresh_token") => mock.hold.clone(),
+            Some("authorization_code") => mock.hold_code.clone(),
+            _ => None,
+        }
     };
     if let Some(hold) = hold {
         hold.notified().await;
@@ -367,7 +377,7 @@ fn named(server: &Server) -> SignInConfig {
 
 /// Plays the server's code page: approves `url`'s request and returns what
 /// the page shows, `<code>#<state>`.
-fn shown_code(server: &Server, url: &Url) -> String {
+pub(crate) fn shown_code(server: &Server, url: &Url) -> String {
     let code = crate::loopback::random_secret();
     server.mock.lock().codes.insert(
         code.clone(),
@@ -379,7 +389,14 @@ fn shown_code(server: &Server, url: &Url) -> String {
     format!("{code}#{}", parameter(url, "state"))
 }
 
-fn parameter(url: &Url, name: &str) -> String {
+/// Turns on `server`'s own code page, as its metadata names it.
+pub(crate) fn open_code_page(server: &Server) -> String {
+    let page = format!("{}/oauth/code", server.issuer);
+    server.mock.lock().code_page = Some(json!(page));
+    page
+}
+
+pub(crate) fn parameter(url: &Url, name: &str) -> String {
     url.query_pairs()
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.into_owned())
@@ -620,6 +637,57 @@ async fn refresh_rotates_once_for_every_provider_and_retries_a_lost_answer() {
     );
 }
 
+/// A session its server ended, and the provider that uses it.
+async fn ended(root: &TempDir) -> (Session, Accounts, crate::provider::Provider) {
+    let server = server().await;
+    let session = signed_in(&server, root).await;
+    server.mock.lock().refuse = true;
+    session.credentials(Some("access-1")).await.unwrap_err();
+    let accounts = Accounts::default();
+    accounts.register("test", Arc::new(session.clone()));
+    let provider = crate::provider::Provider::new(
+        "p",
+        crate::provider::Api::Chat,
+        "https://models.example/v1",
+        Credential::Session("test".into()),
+    );
+    (session, accounts, provider)
+}
+
+#[tokio::test]
+async fn an_ended_session_tells_a_desktop_only_of_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, accounts, provider) = ended(&root).await;
+    assert_eq!(
+        session.credentials(None).await.unwrap_err().to_string(),
+        "Your Test Service session has ended. Sign in to Test Service again in Settings."
+    );
+    assert_eq!(
+        accounts.require_ready(&provider).unwrap_err().to_string(),
+        "Your Test Service session expired. Sign in to Test Service again in Settings to use this provider"
+    );
+}
+
+#[tokio::test]
+async fn an_ended_session_tells_a_server_what_to_run() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, accounts, provider) = ended(&root).await;
+    let daemon = Some("river-pilot-daemon");
+    assert_eq!(
+        session.ended(daemon),
+        "Your Test Service session has ended. Sign in to Test Service again in Settings, or with `river-pilot-daemon sign-in code test`."
+    );
+    assert_eq!(
+        session.signed_out(daemon),
+        "Sign in to Test Service in Settings, or with `river-pilot-daemon sign-in code test`, to use this provider."
+    );
+    let refused = accounts.check_ready(&provider, daemon).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Your Test Service session expired. Sign in to Test Service again in Settings, or with `river-pilot-daemon sign-in code test`, to use this provider"
+    );
+}
+
 #[tokio::test]
 async fn a_refused_refresh_ends_the_session_and_an_outage_does_not() {
     let server = server().await;
@@ -643,6 +711,319 @@ async fn a_refused_refresh_ends_the_session_and_an_outage_does_not() {
     approve(&server, &url, Some(&server.issuer)).await;
     settled(&session).await;
     assert!(session.status().ready);
+}
+
+/// How many renewals `server` was asked for.
+fn renewals(server: &Server) -> usize {
+    requests_of(server, "refresh_token").len()
+}
+
+const APPEAL: &str = "https://svc.example/appeal";
+/// What a server that blocked the account answers, with more than a person may
+/// be told.
+const BLOCKED: &str = r#"{"error":"invalid_grant","error_uri":"https://svc.example/appeal","error_description":"Matched rule 7."}"#;
+const BLOCKED_TEXT: &str = "Your Test Service account is blocked. If you think this is a mistake, submit an appeal: https://svc.example/appeal";
+
+fn refuse_renewals(server: &Server, status: u16, body: &'static str) {
+    server.mock.lock().refresh_error = Some((
+        StatusCode::from_u16(status).unwrap(),
+        "application/json",
+        body,
+    ));
+}
+
+/// A renewal refused because the account is blocked says so, and how to
+/// appeal, wherever the session's state is read. It is not asked for again,
+/// here or after a restart, and a new sign-in replaces it.
+#[tokio::test]
+async fn a_renewal_refused_for_a_blocked_account_says_so_and_how_to_appeal() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    session.appeals_at(APPEAL);
+    refuse_renewals(&server, 400, BLOCKED);
+    let error = session.credentials(Some("access-1")).await.unwrap_err();
+    assert_eq!(format!("{error:#}"), BLOCKED_TEXT);
+    // Final, so the turn that asked is not retried.
+    assert!(error.downcast_ref::<CredentialError>().is_none());
+    assert_eq!(renewals(&server), 1);
+
+    let blocked = |session: &Session| {
+        let status = session.status();
+        assert!(status.requires_reauth && !status.ready, "{status:?}");
+        assert_eq!(status.appeal_url.as_deref(), Some(APPEAL));
+        assert_eq!(status.error.as_deref(), Some(BLOCKED_TEXT));
+        assert_eq!(status.attempt_error, None);
+        assert_eq!(
+            Account::readiness(session),
+            crate::providers::Readiness::Blocked(APPEAL)
+        );
+    };
+    blocked(&session);
+    let reopened = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    reopened.appeals_at(APPEAL);
+    blocked(&reopened);
+    for session in [&session, &reopened] {
+        let error = session.credentials(None).await.unwrap_err();
+        assert_eq!(format!("{error:#}"), BLOCKED_TEXT);
+    }
+    assert_eq!(renewals(&server), 1, "nothing asks again");
+
+    // A new sign-in that fails says why, beside the block.
+    server.mock.lock().auth_code_error =
+        Some((StatusCode::SERVICE_UNAVAILABLE, "application/json", "{}"));
+    let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+    let status = session.status();
+    assert!(
+        status.pending && status.attempt_error.is_none(),
+        "{status:?}"
+    );
+    approve(&server, &url, Some(&server.issuer)).await;
+    settled(&session).await;
+    let status = session.status();
+    assert_eq!(status.appeal_url.as_deref(), Some(APPEAL));
+    let failure = status.attempt_error.expect("the failed sign-in is kept");
+    assert!(failure.contains("HTTP 503"), "{failure}");
+    assert_eq!(status.error, Some(failure));
+    server.mock.lock().auth_code_error = None;
+
+    server.mock.lock().refresh_error = None;
+    let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+    approve(&server, &url, Some(&server.issuer)).await;
+    settled(&session).await;
+    let status = session.status();
+    assert!(status.ready && status.appeal_url.is_none(), "{status:?}");
+}
+
+/// Signing in with a code to a blocked account says so, and nothing about a
+/// blocked account names the command to sign in with on a server.
+#[tokio::test]
+async fn a_server_is_not_told_to_sign_in_to_a_blocked_account() {
+    let server = server().await;
+    open_code_page(&server);
+    server.mock.lock().auth_code_error =
+        Some((StatusCode::BAD_REQUEST, "application/json", BLOCKED));
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    session.appeals_at(APPEAL);
+    let url = Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    session.finish_code(&shown_code(&server, &url)).unwrap();
+    settled(&session).await;
+    assert_eq!(session.status().error.as_deref(), Some(BLOCKED_TEXT));
+
+    let root = tempfile::tempdir().unwrap();
+    let (session, accounts, provider) = ended(&root).await;
+    session.appeals_at(APPEAL);
+    let mut inner = session.0.inner.lock();
+    inner.credentials.as_mut().unwrap().blocked = true;
+    drop(inner);
+    let refused = accounts.check_ready(&provider, Some("river-pilot-daemon"));
+    assert_eq!(refused.unwrap_err().to_string(), BLOCKED_TEXT);
+}
+
+/// A session that ended before River Pilot could tell a block from the rest is
+/// asked about once, where the sign-in's preset names an appeal page, and the
+/// answer is kept over a restart.
+#[tokio::test]
+async fn a_session_that_ended_before_an_update_is_asked_about_once() {
+    for (appeals, body, asked, blocked) in [
+        (true, BLOCKED, 1, true),
+        (true, r#"{"error":"invalid_grant"}"#, 1, false),
+        (false, BLOCKED, 0, false),
+    ] {
+        let server = server().await;
+        let root = tempfile::tempdir().unwrap();
+        let session = signed_in(&server, &root).await;
+        refuse_renewals(&server, 400, r#"{"error":"invalid_grant"}"#);
+        session.credentials(Some("access-1")).await.unwrap_err();
+        // With no appeal page named yet, it is saved as an older version did.
+        let saved = fs_err::read_to_string(root.path().join("sign-ins/test.json")).unwrap();
+        assert!(!saved.contains("explained"), "{saved}");
+        refuse_renewals(&server, 400, body);
+        let before = renewals(&server);
+        for _ in 0..2 {
+            let reopened = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+            if appeals {
+                reopened.appeals_at(APPEAL);
+            }
+            for _ in 0..2 {
+                let _ = Account::try_recover(&reopened, false).await;
+            }
+            let status = reopened.status();
+            assert!(status.requires_reauth && !status.ready, "{status:?}");
+            assert_eq!(status.appeal_url.is_some(), blocked, "{body}");
+            assert_eq!(renewals(&server), before + asked, "{body}");
+        }
+    }
+}
+
+/// While the server cannot say, an ended session is asked about once in a
+/// while, not on every turn, and stays as it is.
+#[tokio::test]
+async fn an_outage_does_not_ask_about_an_ended_session_on_every_turn() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    refuse_renewals(&server, 400, r#"{"error":"invalid_grant"}"#);
+    session.credentials(Some("access-1")).await.unwrap_err();
+    session.appeals_at(APPEAL);
+    refuse_renewals(&server, 503, "{}");
+    let before = renewals(&server);
+    assert!(Account::try_recover(&session, false).await.is_err());
+    // One question, asked again once as any renewal is.
+    assert_eq!(renewals(&server), before + 2);
+    refuse_renewals(&server, 400, BLOCKED);
+    assert!(!Account::try_recover(&session, false).await.unwrap());
+    session.credentials(None).await.unwrap_err();
+    assert_eq!(renewals(&server), before + 2);
+    assert_eq!(session.status().appeal_url, None);
+    // Later it is asked again, and the answer is kept.
+    session.0.inner.lock().asked_again = Instant::now().checked_sub(ASK_AGAIN);
+    assert!(Account::try_recover(&session, false).await.is_err());
+    assert_eq!(session.status().appeal_url.as_deref(), Some(APPEAL));
+}
+
+/// A sign-in begun while the server is asked about the ended session goes on:
+/// neither answer touches it, and a session the server renewed is ended there.
+#[tokio::test]
+async fn a_sign_in_wins_over_what_is_learned_of_the_session_it_replaces() {
+    for renewed in [true, false] {
+        let server = server().await;
+        let root = tempfile::tempdir().unwrap();
+        let session = signed_in(&server, &root).await;
+        refuse_renewals(&server, 400, r#"{"error":"invalid_grant"}"#);
+        session.credentials(Some("access-1")).await.unwrap_err();
+        session.appeals_at(APPEAL);
+        if renewed {
+            server.mock.lock().refresh_error = None;
+        } else {
+            refuse_renewals(&server, 400, BLOCKED);
+        }
+        let hold = Arc::new(tokio::sync::Notify::new());
+        server.mock.lock().hold = Some(hold.clone());
+        let before = renewals(&server);
+        let asking = session.clone();
+        let asking = tokio::spawn(async move { Account::try_recover(&asking, false).await });
+        until_done("the question", || renewals(&server) > before).await;
+        session.begin_relayed(43117).await.unwrap();
+        hold.notify_one();
+        assert!(asking.await.unwrap().is_err());
+        let status = session.status();
+        assert!(status.pending && !status.ready, "{status:?}");
+        session.cancel();
+        let status = session.status();
+        assert!(status.requires_reauth, "{status:?}");
+        assert_eq!(status.appeal_url, None);
+        let ended = server.mock.lock().revoked.len();
+        assert_eq!(ended, usize::from(renewed));
+    }
+}
+
+/// Every other refusal reads as an ended session: from a server that names no
+/// page, another page or none it can, for another reason, and from one no
+/// preset gives an appeal page for.
+#[tokio::test]
+async fn only_a_refused_grant_that_links_the_appeal_page_means_blocked() {
+    for (appeals, status, body) in [
+        (true, 400, r#"{"error":"invalid_grant"}"#),
+        (
+            true,
+            400,
+            r#"{"error":"invalid_grant","error_uri":"https://svc.example/help"}"#,
+        ),
+        (
+            true,
+            400,
+            r#"{"error":"invalid_grant","error_uri":"https://svc.example/appeal/other"}"#,
+        ),
+        (true, 400, r#"{"error":"invalid_grant","error_uri":7}"#),
+        (
+            true,
+            401,
+            r#"{"error":"invalid_client","error_uri":"https://svc.example/appeal"}"#,
+        ),
+        (false, 400, BLOCKED),
+    ] {
+        let server = server().await;
+        let root = tempfile::tempdir().unwrap();
+        let session = signed_in(&server, &root).await;
+        if appeals {
+            session.appeals_at(APPEAL);
+        }
+        refuse_renewals(&server, status, body);
+        let error = session.credentials(Some("access-1")).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Your Test Service session has ended. Sign in to Test Service again in Settings.",
+            "{body}"
+        );
+        let status = session.status();
+        assert!(status.requires_reauth, "{body}");
+        assert_eq!(status.appeal_url, None, "{body}");
+        assert_eq!(
+            Account::readiness(&session),
+            crate::providers::Readiness::RequiresReauth,
+            "{body}"
+        );
+        let status = serde_json::to_value(status).unwrap();
+        assert!(status.get("appealUrl").is_none(), "{status}");
+        let saved = fs_err::read_to_string(root.path().join("sign-ins/test.json")).unwrap();
+        assert!(!saved.contains("blocked"), "{body}");
+    }
+    // An outage says nothing about the account, whatever it links to.
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    session.appeals_at(APPEAL);
+    refuse_renewals(&server, 503, BLOCKED);
+    let error = session.credentials(Some("access-1")).await.unwrap_err();
+    assert!(
+        error.downcast_ref::<CredentialError>().is_some(),
+        "{error:#}"
+    );
+    assert!(session.status().ready);
+}
+
+/// A linked computer whose account is blocked says so to the one that asks,
+/// which cannot sign another in with a blocked account either. A computer
+/// from before says nothing of a block.
+#[tokio::test]
+async fn linked_computers_say_that_the_account_is_blocked() {
+    let server = server().await;
+    server.mock.lock().exchanges = true;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    session.appeals_at(APPEAL);
+
+    server.mock.lock().exchange_raw_error =
+        Some((StatusCode::BAD_REQUEST, "application/json", BLOCKED));
+    match session.exchange("vm").await {
+        Err(ExchangeError::Refused(message)) => assert_eq!(message, BLOCKED_TEXT),
+        _ => panic!("a blocked account signed another computer in"),
+    }
+
+    let standing = |explicit| {
+        session
+            .standing(
+                "laptop-host",
+                None,
+                &server.issuer,
+                "river-pilot-test",
+                explicit,
+            )
+            .unwrap()
+    };
+    refuse_renewals(&server, 400, BLOCKED);
+    session.credentials(Some("access-1")).await.unwrap_err();
+    let blocked = standing(false);
+    assert!(blocked.blocked && blocked.ended && !blocked.wanted);
+    assert_eq!(blocked.reason.as_deref(), Some(BLOCKED_TEXT));
+    // The person's word still signs it in, as with any ended session.
+    assert!(standing(true).wanted);
+
+    let older: Standing =
+        serde_json::from_value(json!({"signedIn": false, "wanted": false, "ended": true})).unwrap();
+    assert!(older.ended && !older.blocked);
 }
 
 /// Offline, the turn waiting on a renewal is retried until the sign-in
@@ -1370,6 +1751,311 @@ async fn a_code_sign_in_takes_the_code_the_page_shows() {
     );
     #[cfg(not(unix))]
     assert!(saved.is_file());
+}
+
+/// A server's own code page is taken only where the issuer keeps it.
+#[test]
+fn a_code_page_must_lie_at_the_issuer() {
+    let page = |issuer: &str, page: Value| {
+        let mut metadata = Endpoints::default().metadata(issuer);
+        metadata.code_redirect_uri = page;
+        metadata.code_page(&config(issuer)).map(String::from)
+    };
+    let issuer = "https://auth.example/tenant";
+    for taken in [
+        "https://auth.example/tenant/oauth/code",
+        "https://auth.example/tenant/code",
+        "https://auth.example:443/tenant/code",
+    ] {
+        assert!(page(issuer, json!(taken)).is_some(), "{taken}");
+    }
+    for refused in [
+        json!("https://auth.example/tenant-other/code"),
+        json!("https://auth.example/tenant/../code"),
+        json!("https://auth.example/tenant/%2e%2e/code"),
+        json!("https://auth.example/code"),
+        json!("https://auth.example/tenant"),
+        json!("https://other.example/tenant/code"),
+        json!("https://auth.example.other.example/tenant/code"),
+        json!("https://auth.example:8443/tenant/code"),
+        json!("http://auth.example/tenant/code"),
+        json!("https://user@auth.example/tenant/code"),
+        json!("https://user:word@auth.example/tenant/code"),
+        json!("https://auth.example/tenant/code?next=1"),
+        json!("https://auth.example/tenant/code#part"),
+        json!("/tenant/code"),
+        json!(""),
+        json!(["https://auth.example/tenant/code"]),
+        json!({"uri": "https://auth.example/tenant/code"}),
+        json!(7),
+        json!(true),
+        Value::Null,
+    ] {
+        assert_eq!(page(issuer, refused.clone()), None, "{refused}");
+    }
+    // Plain http only on this machine, as the issuer is, for a test server.
+    let local = "http://127.0.0.1:9/tenant";
+    assert!(page(local, json!("http://127.0.0.1:9/tenant/code")).is_some());
+    assert_eq!(
+        page("http://auth.example", json!("http://auth.example/code")),
+        None
+    );
+    // An issuer with no path holds every page at its origin.
+    assert!(page("https://auth.example", json!("https://auth.example/code")).is_some());
+}
+
+#[test]
+fn a_pasted_answer_has_two_or_three_parts() {
+    let (state, callback) = pasted_answer("  a-code#a-state \n").unwrap();
+    assert_eq!(
+        (state, callback.code.as_str(), callback.iss),
+        ("a-state", "a-code", None)
+    );
+    let (state, callback) = pasted_answer("a-code#a-state#https://auth.example").unwrap();
+    assert_eq!((state, callback.code.as_str()), ("a-state", "a-code"));
+    assert_eq!(callback.iss.as_deref(), Some("https://auth.example"));
+    for malformed in [
+        "",
+        "#",
+        "##",
+        "a-code",
+        "a-code#",
+        "#a-state",
+        "a-code##https://auth.example",
+        "#a-state#https://auth.example",
+        "a-code#a-state#",
+        "a-code#a-state#https://auth.example#",
+        "a-code#a-state#https://auth.example#more",
+    ] {
+        let error = pasted_answer(malformed).unwrap_err().to_string();
+        assert_eq!(
+            error, "Paste the whole code the sign-in page shows, with the part after #.",
+            "{malformed:?}"
+        );
+    }
+}
+
+/// An account set up here signs in with its server's own code page: the
+/// page names the computer, the code is redeemed under the same name, and
+/// the answer names its issuer.
+#[tokio::test]
+async fn a_code_sign_in_uses_the_page_the_servers_metadata_names() {
+    let server = server().await;
+    let page = open_code_page(&server);
+    server.mock.lock().iss_supported = true;
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    // The window offers only a page the sign-in itself names, as before.
+    assert!(!session.status().code_sign_in);
+    let url = Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    assert_eq!(parameter(&url, "redirect_uri"), page);
+    let device = parameter(&url, "device_name");
+    assert_eq!(device, crate::remote_control::computer_name());
+    let state = parameter(&url, "state");
+    assert!((32..=128).contains(&state.len()), "{}", state.len());
+    assert!(
+        state
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+    );
+    let shown = format!("{}#{}", shown_code(&server, &url), server.issuer);
+    session.finish_code(&shown).unwrap();
+    settled(&session).await;
+    assert!(session.status().ready, "{:?}", session.status());
+    let redeemed = server.mock.lock().token_requests[0].clone();
+    assert_eq!(redeemed["redirect_uri"], page);
+    assert_eq!(redeemed["device_name"], device);
+}
+
+/// A server that never had the page, or turned it off, or names one that is
+/// not its own, is said not to support it, and an attempt under way stays.
+#[tokio::test]
+async fn a_server_without_a_code_page_leaves_an_earlier_attempt_alone() {
+    let server = server().await;
+    open_code_page(&server);
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    let url = Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    for page in [
+        None,
+        Some(json!("https://elsewhere.example/oauth/code")),
+        Some(json!({"uri": 1})),
+    ] {
+        server.mock.lock().code_page = page;
+        let error = session.begin_code().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Test Service does not support signing in from a terminal yet"
+        );
+        assert!(session.status().awaiting_code);
+    }
+    // Unreachable is not unsupported, and leaves it alone too.
+    server.mock.lock().metadata_error = Some((StatusCode::SERVICE_UNAVAILABLE, "text/plain", ""));
+    let error = session.begin_code().await.unwrap_err().to_string();
+    assert!(error.contains("not taking sign-ins right now"), "{error}");
+    session.finish_code(&shown_code(&server, &url)).unwrap();
+    settled(&session).await;
+    assert!(session.status().ready);
+}
+
+/// Another try takes over from one that waits for a code, as when its
+/// command was stopped, but not from a browser's, a relayed one, or one
+/// whose code was pasted.
+#[tokio::test]
+async fn a_code_sign_in_replaces_only_one_that_waits_for_its_code() {
+    let server = server().await;
+    open_code_page(&server);
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    for mode in [Mode::Loopback, Mode::Relay(1234)] {
+        session.start(mode).await.unwrap();
+        let error = session.begin_code().await.unwrap_err().to_string();
+        assert_eq!(error, "Test Service sign-in is already in progress");
+        assert!(session.status().pending && !session.status().awaiting_code);
+        session.cancel();
+    }
+    let first = Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    let second = Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    assert_ne!(parameter(&first, "state"), parameter(&second, "state"));
+    // A browser sign-in takes over from none.
+    assert!(session.start(Mode::Loopback).await.is_err());
+    let error = session
+        .finish_code(&shown_code(&server, &first))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("another sign-in"), "{error}");
+    let hold = Arc::new(tokio::sync::Notify::new());
+    server.mock.lock().hold_code = Some(hold.clone());
+    session.finish_code(&shown_code(&server, &second)).unwrap();
+    assert!(session.begin_code().await.is_err());
+    hold.notify_one();
+    settled(&session).await;
+    assert!(session.status().ready, "{:?}", session.status());
+}
+
+/// A sign-in server that sends its person to another's sign-in page never
+/// gets the code that page shows: the code names the server it is from.
+#[tokio::test]
+async fn a_code_from_another_issuer_never_reaches_this_one() {
+    let honest = server().await;
+    open_code_page(&honest);
+    let other = server().await;
+    open_code_page(&other);
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "other", config(&other.issuer)).unwrap();
+    let url = Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    let shown = format!("{}#{}", shown_code(&honest, &url), honest.issuer);
+    session.finish_code(&shown).unwrap();
+    settled(&session).await;
+    let status = session.status();
+    assert!(!status.signed_in);
+    assert_eq!(
+        status.error.as_deref(),
+        Some("The sign-in answer came from another issuer. Try again.")
+    );
+    assert!(other.mock.lock().token_requests.is_empty());
+    assert!(honest.mock.lock().token_requests.is_empty());
+}
+
+/// The desktop's own sign-ins ask exactly what they did, whatever the
+/// server's metadata says of a code page.
+#[tokio::test]
+async fn a_browser_sign_in_asks_what_it_did_before_code_pages() {
+    for exchanges in [false, true] {
+        // The server's own page, none, and three that are no page.
+        for page in ["its own", "null", "\"on\"", "[1]", "{}"] {
+            let server = server().await;
+            open_code_page(&server);
+            {
+                let mut mock = server.mock.lock();
+                mock.exchanges = exchanges;
+                if page != "its own" {
+                    mock.code_page = serde_json::from_str(page).unwrap();
+                }
+            }
+            let root = tempfile::tempdir().unwrap();
+            let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+            let relayed = Url::parse(&session.begin_relayed(4321).await.unwrap()).unwrap();
+            session.cancel();
+            let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+            for url in [&relayed, &url] {
+                let asked: Vec<String> = url
+                    .query_pairs()
+                    .map(|(name, _)| name.into_owned())
+                    .collect();
+                assert_eq!(
+                    asked,
+                    [
+                        "response_type",
+                        "client_id",
+                        "redirect_uri",
+                        "code_challenge",
+                        "code_challenge_method",
+                        "state"
+                    ]
+                );
+            }
+            assert_eq!(approve(&server, &url, None).await, 200);
+            settled(&session).await;
+            assert!(session.status().ready, "{:?}", session.status());
+            let redeemed = server.mock.lock().token_requests[0].clone();
+            let mut named: Vec<&str> = redeemed.keys().map(String::as_str).collect();
+            named.sort_unstable();
+            let mut before = vec![
+                "client_id",
+                "code",
+                "code_verifier",
+                "grant_type",
+                "redirect_uri",
+            ];
+            if exchanges {
+                before.insert(3, "device_name");
+            }
+            assert_eq!(named, before);
+        }
+    }
+}
+
+/// A name `authorizeParameters` gives this computer still loads, and goes on
+/// every request in place of its own, so a server that compares them agrees.
+#[tokio::test]
+async fn a_configured_device_name_is_the_one_every_request_sends() {
+    let server = server().await;
+    open_code_page(&server);
+    for (mode, exchanges) in [
+        (Mode::Code, true),
+        (Mode::Code, false),
+        (Mode::Loopback, true),
+    ] {
+        server.mock.lock().exchanges = exchanges;
+        server.mock.lock().token_requests.clear();
+        let root = tempfile::tempdir().unwrap();
+        let mut named = config(&server.issuer);
+        named
+            .authorize_parameters
+            .insert("device_name".into(), "rack 7".into());
+        named.validate("test").unwrap();
+        let session = Session::open(root.path(), "test", named).unwrap();
+        let url = Url::parse(&session.start(mode).await.unwrap()).unwrap();
+        let names: Vec<String> = url
+            .query_pairs()
+            .filter(|(name, _)| name == "device_name")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        assert_eq!(names, ["rack 7"]);
+        if matches!(mode, Mode::Code) {
+            session.finish_code(&shown_code(&server, &url)).unwrap();
+        } else {
+            assert_eq!(approve(&server, &url, None).await, 200);
+        }
+        settled(&session).await;
+        assert!(session.status().ready, "{:?}", session.status());
+        let current = session.credentials(None).await.unwrap().access_token;
+        session.credentials(Some(&current)).await.unwrap();
+        let sent = server.mock.lock().token_requests.clone();
+        assert_eq!(sent.len(), 2, "the code, and a renewal");
+        assert!(sent.iter().all(|form| form["device_name"] == "rack 7"));
+    }
 }
 
 #[tokio::test]
@@ -2221,6 +2907,8 @@ fn unended(server: &Server, refresh: &str) -> Stored {
         refresh_token: Some(refresh.into()),
         expires_at: None,
         requires_reauth: false,
+        blocked: false,
+        explained: false,
         signed_in_by: None,
         sign_in_id: None,
         epoch: 0,

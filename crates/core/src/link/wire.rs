@@ -226,6 +226,13 @@ pub const PULL: &str = "pull";
 /// where either end lacks it keeps the broadcast and the snapshots.
 pub const PEER_TAIL: &str = "peer_tail";
 
+/// A daemon capability: `sync::replica` accepts `checkNeeds`, `needDigests`,
+/// and `reposDigest`, and `SnapshotSince` accepts `needDigests` and
+/// `reposDigest`, so reconnects can skip resending unchanged needs (and their
+/// embedded PR payloads) and repository URLs, and brief `Data` reconnects can
+/// stay incremental (`full: false, checkNeeds: true`).
+pub const SYNC_DIGESTS: &str = "sync_digests";
+
 /// A daemon capability: it runs `delete_thread`, deleting a retired thread
 /// for good.
 pub const DELETE_THREAD: &str = "delete_thread";
@@ -611,10 +618,15 @@ pub const PHONE_PAIR_REISSUE: &str = "phone_pair_reissue";
 /// A daemon capability: a directly linked personal peer may run the
 /// peer-callable artifact-sharing workflows (`share_providers`, `share_list`,
 /// `share_create` for new shares only, and `share_revoke`) for visible owned
-/// threads on this daemon. Withheld from shared-daemon links; `share_update`,
+/// threads on this daemon. Withheld from shared-daemon links;
 /// `share_set_live_sync`, `share_byo`, `share_forget_removed_provider`, and
 /// `share_artifact` remain local-only on the owning computer.
 pub const PEER_ARTIFACT_SHARES: &str = "peer_artifact_shares";
+
+/// A daemon capability: a peer that may share an artifact here
+/// (`PEER_ARTIFACT_SHARES`) may also ask what the link would leave out
+/// (`share_preview`) and update a link in place (`share_update`). Withheld from shared-daemon links.
+pub const PEER_SHARE_PREVIEW: &str = "peer_share_preview";
 
 /// A daemon capability: supports core team sharing (`crate::team_sharing`).
 /// Withheld from `shared-daemon.toml` links and clients; older peers without
@@ -637,7 +649,7 @@ pub const TEAM_SHARING_PEERS: &str = "team_sharing_peers";
 
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 13] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 14] = [
     ATTACHMENT_SLICE,
     HOST_RUN,
     ROOT_WARP_MOVES,
@@ -647,6 +659,7 @@ pub const PEER_ONLY_CAPABILITIES: [&str; 13] = [
     PHONE_PAIR_OFFER,
     PHONE_PAIR_REISSUE,
     PEER_ARTIFACT_SHARES,
+    PEER_SHARE_PREVIEW,
     TEAM_SHARING,
     TEAM_SHARING_HUMAN_APPROVAL,
     TEAM_SHARING_MANAGEMENT,

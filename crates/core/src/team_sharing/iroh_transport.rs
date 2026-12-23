@@ -1827,10 +1827,21 @@ pub(crate) fn hosted_share_root_route(s: &DirectoryShare, ns: &str, exp: i64) ->
 type PeerGrantWatermark = HashMap<(PathBuf, String), i64>;
 static PEER_GRANT_APPLIED: LazyLock<Mutex<PeerGrantWatermark>> = LazyLock::new(Default::default);
 
+#[cfg(test)]
 pub(crate) async fn sync_hosted_directory_routes(
     root: &Path,
     host: &str,
     namespace: String,
+    shares: &[DirectoryShare],
+) -> Result<()> {
+    sync_hosted_directory_routes_for_owner(root, host, namespace, None, shares).await
+}
+
+pub(crate) async fn sync_hosted_directory_routes_for_owner(
+    root: &Path,
+    host: &str,
+    namespace: String,
+    owner_check: Option<Option<String>>,
     shares: &[DirectoryShare],
 ) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
@@ -1844,7 +1855,13 @@ pub(crate) async fn sync_hosted_directory_routes(
         routes.push(hosted_share_root_route(s, &namespace, exp));
     }
     with_team_db_mut(root, host, move |db| {
-        db.sync_hosted_directory_routes(&namespace, &active_shares, &routes, now)
+        db.sync_hosted_directory_routes_for_owner(
+            &namespace,
+            owner_check.as_ref().map(Option::as_deref),
+            &active_shares,
+            &routes,
+            now,
+        )
     })
     .await
 }
@@ -2038,10 +2055,10 @@ pub(crate) fn enqueue_settled_external_replies(root: &Path, settled: &[SettledEn
 }
 
 #[derive(Clone, Default)]
-struct ReplyCaller {
-    email: Option<String>,
-    company_domain: Option<String>,
-    verified_org: bool,
+pub(super) struct ReplyCaller {
+    pub(super) email: Option<String>,
+    pub(super) company_domain: Option<String>,
+    pub(super) verified_org: bool,
 }
 
 impl ReplyCaller {
@@ -2086,7 +2103,7 @@ fn parse_outbox_payload(raw: &str) -> Option<OutboxPayload> {
     })
 }
 
-async fn reply_still_authorized_async(
+pub(super) async fn reply_still_authorized_async(
     c: &Core,
     peer_id: &str,
     caller: &ReplyCaller,
@@ -2108,16 +2125,29 @@ async fn reply_still_authorized_async(
         if !sharing_enabled(&core) {
             return Ok(false);
         }
-        if caller.is_hosted() && !cfg.hosted_directory_enabled {
-            bail!("Hosted directory temporarily disabled");
-        }
-        if !caller.is_hosted() && !is_known_peer_in_memory(&core.state.root, &core.state.host, &ep)
-        {
-            return Ok(false);
-        }
+        let is_hosted = caller.is_hosted();
         let Some(db) = TeamSharingDb::open_if_exists_read_only(&core.state.root)? else {
             return Ok(false);
         };
+        if is_hosted {
+            if !cfg.hosted_directory_enabled {
+                bail!("Hosted directory temporarily disabled");
+            }
+            if let Some(sub) = super::hosted_owner_check(&core) {
+                if sub.is_none() {
+                    bail!("Hosted directory session unavailable");
+                }
+                if let Some(msg) = db.directory_owner_block_reason(sub.as_deref())? {
+                    bail!("{msg}");
+                }
+            }
+            if let Some(msg) = db.directory_policy_freshness_error()? {
+                bail!("{msg}");
+            }
+        }
+        if !is_hosted && !is_known_peer_in_memory(&core.state.root, &core.state.host, &ep) {
+            return Ok(false);
+        }
         let ext_caller = ExternalCallerIdentity {
             peer_id,
             email: caller.email,
@@ -2132,7 +2162,15 @@ async fn reply_still_authorized_async(
             mode: ExternalAccessMode::Read,
             min_share_set_version: None,
         };
-        Ok(evaluate_share_access(&st, &db, &cfg, req)?.is_ok())
+        match evaluate_share_access(&st, &db, &cfg, req)? {
+            Ok(_) => Ok(true),
+            Err(super::AuthDenyReason::SharingOff)
+                if is_hosted && cfg.iroh_enabled != Some(false) =>
+            {
+                bail!("Hosted directory policy expired")
+            }
+            Err(_) => Ok(false),
+        }
     })
     .await
     .context("joining reply authorization re-check")?
@@ -2171,12 +2209,14 @@ async fn finish_outbox_entry(
     .context("joining outbox entry update")?
 }
 
+type FlushAttCache = Option<(Option<Option<String>>, Option<String>)>;
+
 async fn deliver_hosted_outbox_entry(
     c: &Core,
     transport: &IrohTeamTransport,
     hosted_on: bool,
     local_ep: Option<EndpointId>,
-    flush_att: &mut Option<Option<String>>,
+    flush_att: &mut FlushAttCache,
     peer_id: &str,
     msg: OutboxPayload,
 ) -> DeliverOutcome {
@@ -2186,16 +2226,26 @@ async fn deliver_hosted_outbox_entry(
     if !hosted_on {
         return DeliverOutcome::TransientError;
     }
+    let cur_owner = super::hosted_owner_check(c);
+    if matches!(cur_owner, Some(None)) {
+        *flush_att = None;
+        return DeliverOutcome::TransientError;
+    }
     let Ok(target_ep) = peer_id.parse::<EndpointId>() else {
         return DeliverOutcome::PermanentReject;
     };
-    if flush_att.is_none() {
-        *flush_att = Some(match local_ep {
+    if flush_att.as_ref().is_none_or(|(o, _)| o != &cur_owner) {
+        let minted = match local_ep {
             Some(ep) => mint_hosted_attestation(c, ep).await,
             None => None,
-        });
+        };
+        if super::hosted_owner_check(c) != cur_owner {
+            *flush_att = None;
+            return DeliverOutcome::TransientError;
+        }
+        *flush_att = Some((cur_owner, minted));
     }
-    let Some(att) = flush_att.as_ref().and_then(|o| o.clone()) else {
+    let Some(att) = flush_att.as_ref().and_then(|(_, o)| o.clone()) else {
         return DeliverOutcome::TransientError;
     };
     let relays = super::iroh_protocol::filter_trusted_hosted_relays(
@@ -2284,7 +2334,7 @@ pub async fn flush_reply_outbox_with(c: &Core, transport: &IrohTeamTransport) ->
 
     let (mut delivered, mut finish_err) = (0, None);
     // Mint local hosted attestation at most once per flush across all hosted due entries.
-    let mut flush_att: Option<Option<String>> = None;
+    let mut flush_att: FlushAttCache = None;
     for entry in due {
         let hosted_on = c.state.config.lock().team_sharing.hosted_directory_enabled;
         let outcome = match (

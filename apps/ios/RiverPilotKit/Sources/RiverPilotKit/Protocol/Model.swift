@@ -19,11 +19,20 @@ public struct RetryState: Codable, Hashable, Sendable {
     public var maxAttempts: Int
     public var retryAt: String
     public var reason: String
+    /// Set while the model service is unavailable or cannot be reached.
+    public var unreachableSince: String?
 }
 
 public struct ThreadRole: Codable, Hashable, Sendable {
     public var kind: String
     public var author: String?
+}
+
+/// What an idle thread still waits for: another thread, its own words, or
+/// its open pull requests.
+public struct WaitingFor: Codable, Hashable, Sendable {
+    public var thread, text: String?
+    public var prs: [Int]?
 }
 
 /// Child rows include `conversation` and deliveries include `acknowledged`
@@ -32,6 +41,8 @@ public struct ThreadIndicator: Codable, Hashable, Sendable {
     public var sleepUntil, reminderAt, hold: String?
     public var pending, tick, persistent, cooldown, queuePaused: Bool?
     public var hasDraft, openTask, acknowledged, conversation, published, privateThread: Bool?
+    /// Comes with `openTask`, for apps from before this field.
+    public var waitingFor: WaitingFor?
 }
 
 public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {

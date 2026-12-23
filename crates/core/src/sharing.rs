@@ -44,6 +44,10 @@ use crate::{
 pub struct Sharing {
     pub accounts: Vec<String>,
     pub offers: Vec<Offer>,
+    /// The signed-in accounts whose service gave no answer just now, rather
+    /// than one that offers nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<String>,
 }
 
 /// One signed-in account's data sharing, as the service answered it. The
@@ -329,12 +333,20 @@ pub(crate) async fn offers_in(core: &Core, presets: &[Preset]) -> Sharing {
     )
     .await;
     let asked = asked_accounts(&core.state.root);
-    let offers = read
-        .into_iter()
-        .flatten()
-        .map(|offer| answered(core.state.sharing.newest(offer), &asked))
-        .collect();
-    Sharing { accounts, offers }
+    let mut offers = Vec::new();
+    let mut unreachable = Vec::new();
+    for (source, read) in sources.iter().zip(read) {
+        match read {
+            Ok(Some(offer)) => offers.push(answered(core.state.sharing.newest(offer), &asked)),
+            Ok(None) => {}
+            Err(Unanswered) => unreachable.push(source.account.to_owned()),
+        }
+    }
+    Sharing {
+        accounts,
+        offers,
+        unreachable,
+    }
 }
 
 /// What the user was shown and answers: the account's sign-in here, and
@@ -413,7 +425,7 @@ pub(crate) async fn set_in(
         // again.
         let offer = match offer(source, &text) {
             Some(offer) => Some(offer),
-            None => read(core, source).await,
+            None => read(core, source).await.ok().flatten(),
         };
         return Ok(json!({"offer": offer.map(newest), "changed": false}));
     }
@@ -422,7 +434,7 @@ pub(crate) async fn set_in(
     if status.is_client_error() && status != StatusCode::UNAUTHORIZED {
         let current = match offer(source, &text) {
             Some(offer) => Some(offer),
-            None => read(core, source).await,
+            None => read(core, source).await.ok().flatten(),
         };
         if let Some(offer) = current.map(newest)
             && (offer.version != shown.version
@@ -518,19 +530,26 @@ async fn request(
     .await
 }
 
-/// `source`'s data sharing as its service holds it now; none when it cannot
-/// say, or the account was signed in again meanwhile.
-async fn read(core: &Core, source: &Source<'_>) -> Option<Offer> {
+/// The service could not be reached, or failed to answer.
+struct Unanswered;
+
+/// `source`'s data sharing as its service holds it now; none when it offers
+/// none, or the account was signed in again meanwhile.
+async fn read(core: &Core, source: &Source<'_>) -> Result<Option<Offer>, Unanswered> {
     match request(source, Method::GET, None).await {
-        Ok(_) if epoch_of(core, source.account) != source.sign_in => None,
-        Ok((status, text)) if status.is_success() => offer(source, &text),
+        Ok(_) if epoch_of(core, source.account) != source.sign_in => Ok(None),
+        Ok((status, text)) if status.is_success() => Ok(offer(source, &text)),
         Ok((status, _)) => {
             debug!(account = source.account, %status, "the service offers no data sharing");
-            None
+            if status.is_server_error() {
+                Err(Unanswered)
+            } else {
+                Ok(None)
+            }
         }
         Err(error) => {
             debug!(account = source.account, error = %format!("{error:#}"), "reading data sharing failed");
-            None
+            Err(Unanswered)
         }
     }
 }

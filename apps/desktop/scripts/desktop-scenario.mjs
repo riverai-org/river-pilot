@@ -290,6 +290,10 @@ if (legacyMove) {
   env.RIVER_PILOT_TEST_LEGACY_STORE = '1';
   env.RIVER_PILOT_TEST_LEGACY_GATE = join(root, 'legacy-copy.release');
 }
+// Twenty minutes of a service outage in four seconds: the daemon's retry
+// clock runs 300 times faster for this spec.
+if (process.env.RIVER_PILOT_TEST_SPEC.endsWith('/service-outage.e2e.mjs'))
+  env.RIVER_PILOT_TEST_CLOCK_SCALE = '300';
 if (process.env.RIVER_PILOT_TEST_SPEC.endsWith('/startup.e2e.mjs')) {
   env.RIVER_PILOT_TEST_STARTUP_GATE = join(root, 'startup.release');
 }

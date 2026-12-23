@@ -207,6 +207,25 @@ The daemon keeps the old folder locked while it runs, so a River Pilot from befo
 the daemon cannot open it; that holds when the old database has been removed
 from it too.
 
+### Signing in on a host with no window
+
+`river-pilot-daemon sign-in code <account>`, run on the host while its daemon
+runs, signs that daemon in to a hosted account: it prints a page to open on any
+device, reads the code the page shows, and then asks what the service asks to
+share, if anything. `river-pilot-daemon onboard doctor` prints the command with
+the account this build has, while nothing is set up. `sign-in status`, `sign-in
+sharing` and `sign-in sign-out` take the same account name
+([Signing in with a code](providers.md#signing-in-with-a-code)). The command
+only calls the running daemon, which finishes the sign-in by itself once it
+has the code.
+
+A daemon `install.sh` or `river-pilot daemon install` put there is on no
+`PATH`: it is at `~/.local/share/river-pilot/daemon/current/river-pilot-daemon`,
+or under `daemon/current` in another data directory. Commands it tells you to
+run about a provider, in the doctor, a sign-in or a thread's error, name it by
+that path. Any other copy goes by its bare name, and the desktop app's own
+errors name only Settings.
+
 ## Daemon as a systemd service
 
 On Linux x86_64 or aarch64 with systemd, the daemon installs and updates

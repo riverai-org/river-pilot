@@ -11,9 +11,9 @@ import {
   shareHostMode,
   SHARES_CHANGED_EVENT,
   subscribeShareProviderChanges,
-  updateArtifactShare,
   type ArtifactShare,
   type ShareProviderInfo,
+  updateArtifactShare,
 } from '../src/artifactShares';
 import { BriefBar } from '../src/BriefBar';
 import FileEditor from '../src/FileEditor';
@@ -2135,11 +2135,8 @@ describe('Remote personal-peer artifact sharing', () => {
     expect(buttonByText(dialog, 'Retry sync')).toBeUndefined();
     expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
 
-    // Direct helper guard rejects remote update/live-sync without issuing RPCs.
+    // Direct helper guard rejects remote live-sync without issuing RPCs.
     const callsBefore = mocks.workflow.mock.calls.length;
-    await expect(updateArtifactShare(changedSnapshot)).rejects.toThrow(
-      'Ask the agent on remote-box to update this link.',
-    );
     await expect(setArtifactShareLiveSync(changedSnapshot, true)).rejects.toThrow(
       'Ask the agent on remote-box to change live sync for this link.',
     );
@@ -2780,6 +2777,62 @@ describe('Remote personal-peer artifact sharing', () => {
       expect(container.textContent).not.toContain(`Revoking ${mode} Secret`);
       expect(container.innerHTML).not.toContain('board@example.com');
     }
+  });
+
+  it('keeps a withdrawn remote share evicted when an in-flight share_update settles late', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const share = makeShare({
+      id: 'share-late-update',
+      host: 'host-remote',
+      threadId: 'thread-late-update',
+      targetKind: 'brief',
+      targetRef: 'brief-late-update',
+      title: 'Late Update Secret',
+    });
+    const reply = deferred<{ share: ArtifactShare }>();
+    let blockedList: ReturnType<typeof deferred<{ shares: ArtifactShare[] }>> | null = null;
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        if (!input?.host) return { shares: [] };
+        return blockedList ? blockedList.promise : { shares: [share] };
+      }
+      return op === 'share_update' ? reply.promise : {};
+    });
+    await renderWithCaps(
+      <div>
+        <ActiveSharesSettings fail={vi.fn()} />
+      </div>,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+    expect(container.textContent).toContain('Late Update Secret');
+
+    const update = updateArtifactShare(share);
+    blockedList = deferred<{ shares: ArtifactShare[] }>();
+    await act(async () => {
+      emitEvent('river-pilot-event', { kind: 'threadDeleted', threadId: share.threadId });
+    });
+    await act(async () => {
+      reply.resolve({ share });
+      await update;
+    });
+    // A view that has no answer of its own yet falls back to what is cached.
+    await renderWithCaps(
+      <div>
+        <ActiveSharesSettings fail={vi.fn()} />
+        <ShareTrigger
+          host="host-remote"
+          threadId="thread-late-update"
+          targetKind="brief"
+          targetRef="brief-late-update"
+          title="Report"
+        />
+      </div>,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!;
+    expect(trigger.title).toBe('Share brief link');
+    expect(container.textContent).not.toContain('Late Update Secret');
   });
 
   it('clears cached remote shares on river-pilot-resync while views stay mounted under delayed or failing refreshes', async () => {

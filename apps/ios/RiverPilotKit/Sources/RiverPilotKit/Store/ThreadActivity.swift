@@ -13,6 +13,7 @@ public enum ThreadActivity: Hashable, Sendable {
     case running(ToolKind?)
     case compacting
     case retrying
+    case unavailable
     case waitingOnSubthreads(Int)
     case failed
     case disconnected
@@ -39,8 +40,8 @@ public enum ThreadActivity: Hashable, Sendable {
             case .running:
                 if thread.compacting == true {
                     self = .compacting
-                } else if thread.retry != nil {
-                    self = .retrying
+                } else if let retry = thread.retry {
+                    self = retry.unreachableSince == nil ? .retrying : .unavailable
                 } else {
                     self = .running(thread.runningTools?.last.map { ToolKind(toolNames[$0] ?? $0) })
                 }
@@ -68,6 +69,7 @@ public enum ThreadActivity: Hashable, Sendable {
         case .running(let kind): kind?.label ?? "Thinking"
         case .compacting: "Compacting its context"
         case .retrying: "Retrying the model"
+        case .unavailable: "Model service unavailable, retrying"
         case .waitingOnSubthreads(let count):
             switch count {
             case 0: "Waiting on its subthreads"

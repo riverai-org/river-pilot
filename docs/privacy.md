@@ -38,6 +38,11 @@ it, its name and platform, the model, system and app version it reports,
 how and from what address it last connected, the public address it reports
 for itself, and when it paired and was last active.
 
+A server has no Settings window. There,
+`river-pilot-daemon sign-in sharing <account> on` shows what a provider you sign
+in to asks to share, in its own words, and lets you choose. Use `off` instead of
+`on` to turn sharing off.
+
 The [OpenRouter preset](providers.md#openrouter) includes River Pilot’s name,
 public repository URL and app categories on requests to OpenRouter so it can
 count them in its public app rankings. These headers identify the app, not you
@@ -110,6 +115,40 @@ already sent. Requests through a ChatGPT sign-in count toward its usage.
 The window itself loads nothing from the internet and contacts no
 analytics host: its content security policy allows only the app's own
 files and its connection to the app.
+
+## Shared links
+
+**Share** sends one brief, plan or file to the place you choose, such as a
+GitHub gist. It happens only when you ask, or when you allow an agent's request.
+With **Live sync** on, later edits are sent too. Documents of private and
+restricted threads are never sent.
+
+**Pictures and links.** In a brief, a plan or a Markdown file, a picture stored on
+your computer becomes its description, and a link to one of your files becomes
+its words. The Share box lists these pictures. Other formats, such as HTML, are
+sent as they are.
+
+**Places on your computers.** Before anything is sent, River Pilot reads the exact
+text and title and looks for paths that say something about you or your
+computers. The Share box lists each one, and nothing is sent until you confirm.
+An agent cannot confirm a new one for you: its request is refused before you are
+asked. If a later edit to a live link names a new one, that edit waits until you
+confirm it. The computer that holds the document checks this, whichever computer
+you share from.
+
+| Listed | Not listed |
+| --- | --- |
+| A home folder: `/home/ann/notes`, `/Users/ann`, `C:\Users\ann`, `~/notes` | A folder every computer has: `/etc/fstab`, `/usr/bin/git`, `/opt/tool`, `C:\Windows` |
+| Your user name, or the name of this computer or a linked one: `/srv/ann/x`, `build-mac:/etc/hosts` | The same folders without a name: `/srv/x`, `/var/log/syslog` |
+| A disk or a shared folder: `/Volumes/Backup/x`, `/mnt/data`, `D:\work`, `\\server\share` | A web address: `https://example.com/home/ann` |
+| A `file:` address: `file:///etc/hosts` | `file://` as a word |
+
+This finds paths left in by accident. It does not look for one that someone hid
+on purpose, for example inside a script.
+
+If you go back to a version of River Pilot from before this check, links you made
+stay as they are, and an edit that was waiting is not sent. The next edit to a
+document with **Live sync** on is then sent as it is, with its paths.
 
 ## Phones
 

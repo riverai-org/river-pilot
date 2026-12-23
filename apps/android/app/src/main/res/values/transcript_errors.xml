@@ -4,4 +4,5 @@
     <string name="transcript_copy_error">Copy the error</string>
     <string name="transcript_copying_error">Copying the full error…</string>
     <string name="transcript_copy_error_failed">Couldn’t copy the full error. Try again.</string>
+    <string name="transcript_load_error_failed">Couldn’t load the full error. Try again.</string>
 </resources>

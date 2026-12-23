@@ -110,6 +110,25 @@ public enum TextReference: Hashable, Sendable {
         return found
     }
 
+    /// Plain `text` with the https pages it names as links, and nothing else:
+    /// an error also names files and addresses that only its computer can open.
+    /// Where `text` is `cut`, an address that runs to its end may be another
+    /// page's, and stays text.
+    public static func linkingPages(in text: String, cut: Bool = false) -> AttributedString {
+        var linked = AttributedString()
+        var rest = text.startIndex
+        for (range, reference) in scan(text) {
+            guard let url = reference.url, url.scheme == "https" else { continue }
+            if cut, !text[range.upperBound...].contains(where: \.isWhitespace) { continue }
+            linked += AttributedString(text[rest..<range.lowerBound])
+            var page = AttributedString(text[range])
+            page.link = url
+            linked += page
+            rest = range.upperBound
+        }
+        return linked + AttributedString(text[rest...])
+    }
+
     /// A file path, with the line it names as `path:12`, `path:12:3` or `path#L12`.
     public static func file(_ raw: String) -> (path: String, line: Int?)? {
         guard !raw.isEmpty, !raw.contains("://"), !raw.hasPrefix("mailto:"), !raw.contains(where: \.isWhitespace) else { return nil }

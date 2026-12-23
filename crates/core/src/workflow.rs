@@ -81,6 +81,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     (crate::tools::REMEMBER, Replay::Unsafe),
     (crate::tools::FORGET, Replay::Unsafe),
     (crate::web_search::TOOL, Replay::Unsafe),
+    (crate::tools::READ_PROVIDERS, Replay::Unsafe),
     // Boots, installs, taps and types on a device: never run twice.
     (crate::tools::SIMULATOR, Replay::Unsafe),
     (crate::tools::STYLE_WARP, Replay::Unsafe),
@@ -145,6 +146,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("refresh_prs", Replay::Unsafe),
     ("share_providers", Replay::Safe),
     ("share_list", Replay::Safe),
+    ("share_preview", Replay::Safe),
     ("share_create", Replay::Unsafe),
     ("share_update", Replay::Unsafe),
     ("share_set_live_sync", Replay::Unsafe),
@@ -279,6 +281,7 @@ const AGENT_OPERATIONS: &[&str] = &[
     "merge_pr",
     "create_worktree",
     crate::web_search::TOOL,
+    crate::tools::READ_PROVIDERS,
     crate::tools::SHARE_ARTIFACT,
     crate::tools::TEAM_SHARE,
 ];
@@ -619,7 +622,11 @@ pub async fn execute_in_turn(
                 crate::memory::forget_for(core, id, input_id, args)
             }
         }
-        _ => execute(core, id, operation, input, true).await,
+        _ => {
+            let mut answer = execute(core, id, operation, input, true).await?;
+            crate::waiting::leave_out(&mut answer);
+            Ok(answer)
+        }
     }
 }
 
@@ -3384,16 +3391,20 @@ async fn execute_inner(
             if let Some(owner) = saved["threadId"].as_str().filter(|owner| *owner != id) {
                 core.emit("river-pilot-changed", owner)?;
             }
+            let threads = state.store.lock().pr_threads(required(&saved, "id")?)?;
+            crate::waiting::refresh(core, &threads)?;
             saved
         }
         "detach_pr" => {
             let url = required(&input, "url")?;
             crate::pr::parse_url(url)?;
-            let (detached, owner) = {
+            let (detached, owner, threads) = {
                 let mut store = state.store.lock();
+                let threads = store.pr_threads(url)?;
                 let detached = store.with_journal_actor(actor, |store| store.detach_pr(id, url))?;
-                (detached, store.pr_owner(id)?)
+                (detached, store.pr_owner(id)?, threads)
             };
+            crate::waiting::refresh(core, &threads)?;
             if owner != id {
                 core.emit("river-pilot-changed", &owner)?;
             }
@@ -3587,6 +3598,7 @@ async fn execute_inner(
         }
         "share_providers"
         | "share_list"
+        | "share_preview"
         | "share_create"
         | "share_update"
         | "share_set_live_sync"
@@ -3606,6 +3618,16 @@ async fn execute_inner(
             )
             .await?
         }
+        // An agent's own turn only: a linked computer or a shared client is told
+        // nothing of this computer's accounts.
+        crate::tools::READ_PROVIDERS => {
+            if !agent {
+                bail!("{operation} is a tool for this computer's own agents");
+            }
+            let request =
+                serde_json::from_value(input).context("Invalid read_providers request")?;
+            crate::provider_limits::agent::read(core, crate::provider::presets(), request).await?
+        }
         crate::tools::TEAM_SHARE => {
             if shared_client || peer_policy.is_some() {
                 bail!("team_share is not available to peers or shared-daemon clients");
@@ -3617,6 +3639,7 @@ async fn execute_inner(
     if ![
         "details",
         crate::tools::STATE,
+        crate::tools::READ_PROVIDERS,
         "export_artifact",
         "plan",
         "plans",
@@ -3644,6 +3667,7 @@ async fn execute_inner(
         "resolved_decisions",
         "share_providers",
         "share_list",
+        "share_preview",
         "share_create",
         "share_update",
         "share_set_live_sync",
@@ -6628,7 +6652,8 @@ pub(crate) fn record_pr(core: &Core, caller: &str, pr: Value) -> Result<()> {
             state.agent.wake_recipients(core, &driver)?;
         }
     }
-    Ok(())
+    let threads = state.store.lock().pr_threads(required(&pr, "id")?)?;
+    crate::waiting::refresh(core, &threads)
 }
 
 /// A click on Refresh must not reuse a snapshot from before the click.

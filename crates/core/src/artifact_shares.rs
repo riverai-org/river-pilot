@@ -32,6 +32,7 @@ use crate::{
     app::{Core, WeakCore},
     model::Thread,
     session::CallPolicy,
+    share_paths::{LocalImage, Names},
     store::Store,
 };
 
@@ -61,14 +62,19 @@ pub(crate) fn is_share_workflow_op(operation: &str) -> bool {
 /// Whether `operation` may be forwarded from a directly linked personal peer
 /// to the owning computer (`link::PEER_ARTIFACT_SHARES`).
 ///
-/// Peer ops never run preflight against an existing share: `share_create` creates
-/// new shares only, and `share_update`, `share_set_live_sync`, `share_byo`,
-/// `share_forget_removed_provider`, and `share_artifact` remain strictly local
-/// to the owning computer.
+/// A peer's preflight never ends an existing share: `share_preview` only reads,
+/// `share_create` creates new shares only, and a refused `share_update` changes
+/// nothing. `share_set_live_sync`, `share_byo`, `share_forget_removed_provider`,
+/// and `share_artifact` remain strictly local to the owning computer.
 pub(crate) fn is_peer_share_workflow_op(operation: &str) -> bool {
     matches!(
         operation,
-        "share_providers" | "share_list" | "share_create" | "share_revoke"
+        "share_providers"
+            | "share_list"
+            | "share_preview"
+            | "share_create"
+            | "share_update"
+            | "share_revoke"
     )
 }
 
@@ -694,6 +700,11 @@ pub struct ShareRecord {
     pub audience_change_in_flight: bool,
     pub updated_at: String,
     pub upload_uncertain: bool,
+    /// Paths the user has seen and lets this link name ([`Names::paths_in`]).
+    pub confirmed_paths: BTreeSet<String>,
+    /// The edit `sha256` names is not in the link: it waits for the user. An
+    /// earlier version finds that hash equal, so it does not upload the edit.
+    pub edit_waits: bool,
 }
 
 /// One audience choice advertised by a [`ShareProvider`] in `share_providers`.
@@ -853,10 +864,29 @@ pub struct PreflightArtifact {
     pub title: String,
     pub filename: String,
     pub content_type: String,
+    /// What a link holds: a Markdown document without its local files.
     pub bytes: Vec<u8>,
+    /// Hash of the artifact as it is here, which tells whether it changed. An
+    /// earlier version compares the same, so a rollback uploads nothing by itself.
     pub sha256: String,
+    /// Hash of `bytes`.
+    upload_sha256: String,
+    /// What the title and `bytes` say about this user's computers.
+    local_paths: BTreeSet<String>,
     pub start_watermark: PrivacyWatermark,
+    /// Pictures from this computer that `bytes` describes instead of showing.
+    images_left_out: Vec<LocalImage>,
     file_stamp: Option<FileStabilityStamp>,
+}
+
+impl PreflightArtifact {
+    /// What names the artifact in its share's source key.
+    fn identity(&self) -> String {
+        match &self.canonical_path {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => self.target_ref.clone(),
+        }
+    }
 }
 
 struct ActiveWatcher {
@@ -3070,6 +3100,18 @@ fn preflight_share_blocking(
     }
 
     let sha256 = hex::encode(Sha256::digest(&bytes));
+    let names = Names::of(core);
+    let (bytes, images_left_out) = match std::str::from_utf8(&bytes) {
+        Ok(text) if content_type.starts_with("text/markdown") => {
+            let (text, images) = names.without_local_files(text);
+            (text.into_bytes(), images)
+        }
+        _ => (bytes, Vec::new()),
+    };
+    let upload_sha256 = hex::encode(Sha256::digest(&bytes));
+    // The exact text about to be sent, so nothing is added after this.
+    let mut local_paths = names.paths_in(&String::from_utf8_lossy(&bytes));
+    local_paths.extend(names.paths_in(&title));
 
     // Phase 4 (short reader lock): re-verify owning thread(s) and full privacy watermark right
     // before returning bytes.
@@ -3113,6 +3155,9 @@ fn preflight_share_blocking(
         bytes,
         sha256,
         start_watermark,
+        images_left_out,
+        upload_sha256,
+        local_paths,
         file_stamp,
     })
 }
@@ -3180,13 +3225,16 @@ fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
         audience_change_in_flight: audience_change_in_flight_int != 0,
         updated_at: row.get(23)?,
         upload_uncertain: row.get::<_, i64>(24)? != 0,
+        confirmed_paths: serde_json::from_str(&row.get::<_, String>(25)?).unwrap_or_default(),
+        edit_waits: row.get::<_, i64>(26)? != 0,
     })
 }
 
 const SELECT_COLUMNS: &str = "id, host, thread_id, provider, source_key, target_kind, target_ref, \
     canonical_path, resolution_cwd, title, remote_id, url, audience_kind, audience_label, \
     audience_json, live_sync, revision, sha256, state, revoked_at_ms, revoke_generation, \
-    upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain";
+    upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain, confirmed_paths, \
+    edit_waits";
 
 pub(crate) fn get_share(store: &Store, id: &str) -> Result<Option<ShareRecord>> {
     let sql = format!("SELECT {SELECT_COLUMNS} FROM artifact_shares WHERE id=?1");
@@ -3221,8 +3269,9 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             id, host, thread_id, provider, source_key, target_kind, target_ref,
             canonical_path, resolution_cwd, title, remote_id, url, audience_kind,
             audience_label, audience_json, live_sync, revision, sha256, state,
-            revoked_at_ms, revoke_generation, upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+            revoked_at_ms, revoke_generation, upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain,
+            confirmed_paths
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
          ON CONFLICT(id) DO UPDATE SET
             host=excluded.host,
             thread_id=excluded.thread_id,
@@ -3247,7 +3296,9 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             upload_in_flight=excluded.upload_in_flight,
             audience_change_in_flight=excluded.audience_change_in_flight,
             updated_at=max(artifact_shares.updated_at, excluded.updated_at),
-            upload_uncertain=max(artifact_shares.upload_uncertain, excluded.upload_uncertain)",
+            upload_uncertain=max(artifact_shares.upload_uncertain, excluded.upload_uncertain),
+            confirmed_paths=excluded.confirmed_paths,
+            edit_waits=0",
         params![
             record.id,
             record.host,
@@ -3274,6 +3325,7 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             i64::from(record.audience_change_in_flight),
             record.updated_at,
             i64::from(record.upload_uncertain),
+            serde_json::to_string(&record.confirmed_paths)?,
         ],
     )?;
     Ok(())
@@ -3422,6 +3474,7 @@ fn to_share_view(
             .lock()
             .get(&record.id)
             .cloned()
+            .or_else(|| record.edit_waits.then(|| EDIT_WAITS_REASON.to_owned()))
     } else {
         None
     };
@@ -4692,6 +4745,8 @@ pub fn start(core: &Core) {
 // Live-sync manager (file watcher + brief/plan revision hook)
 // ---------------------------------------------------------------------------
 
+const EDIT_WAITS_REASON: &str =
+    "An edit names a place on your computers. Check it before it goes into this link";
 const WATCHER_UNAVAILABLE_REASON: &str = "File watcher unavailable; click Retry sync";
 
 /// Attempts to start the OS file watcher for a live-synced file share. On
@@ -4983,6 +5038,8 @@ fn persist_late_upload_revoke_conn(
         audience_change_in_flight: false,
         updated_at: updated_at.to_owned(),
         upload_uncertain: true,
+        confirmed_paths: base.confirmed_paths.clone(),
+        edit_waits: false,
     };
     upsert_share_conn(&store.conn, &tombstone)?;
     crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -5587,11 +5644,24 @@ async fn sync_live_share_attempt(
         return Ok(false);
     };
 
-    if preflight.sha256 == row.sha256 {
+    if preflight.sha256 == row.sha256 && !row.edit_waits {
         core.state.shares.cancel_live_sync_retry(share_id);
         if core.state.shares.clear_provider_live_sync_paused(share_id) {
             emit_changed(core, row.thread_id.as_deref(), share_id);
         }
+        return Ok(false);
+    }
+    if !unconfirmed(&preflight, &[&row.confirmed_paths]).is_empty() {
+        core.state.store.lock().with_durable_commit(|store| {
+            store.conn.execute(
+                "UPDATE artifact_shares SET sha256 = ?2, edit_waits = 1
+                 WHERE id = ?1 AND state = 'active' AND live_sync = 1",
+                params![share_id, preflight.sha256],
+            )?;
+            Ok(())
+        })?;
+        core.state.shares.cancel_live_sync_retry(share_id);
+        emit_changed(core, row.thread_id.as_deref(), share_id);
         return Ok(false);
     }
 
@@ -5693,7 +5763,7 @@ async fn sync_live_share_attempt(
         filename: preflight.filename.clone(),
         content_type: preflight.content_type.clone(),
         bytes: preflight.bytes,
-        sha256: preflight.sha256.clone(),
+        sha256: preflight.upload_sha256.clone(),
         audience_kind: row.audience_kind,
         audience_emails: row.audience_emails.clone(),
         live_sync: row.live_sync,
@@ -5708,6 +5778,7 @@ async fn sync_live_share_attempt(
     let task_core = core.clone();
     let task_share_id = share_id.to_owned();
     let task_sha256 = preflight.sha256;
+    let task_paths = preflight.local_paths;
     let start_watermark = preflight.start_watermark;
     core.runtime().spawn(async move {
         let _serial_guard = serial_guard;
@@ -5804,6 +5875,8 @@ async fn sync_live_share_attempt(
                                  audience_label = ?4,
                                  revision = ?5,
                                  sha256 = ?6,
+                                 confirmed_paths = ?9,
+                                 edit_waits = 0,
                                  upload_in_flight = 0,
                                  audience_change_in_flight = 0,
                                  upload_uncertain = CASE WHEN ?8 != 0 THEN upload_uncertain ELSE 0 END,
@@ -5818,6 +5891,7 @@ async fn sync_live_share_attempt(
                                 task_sha256,
                                 updated_at,
                                 i64::from(had_prior_uncertain),
+                                serde_json::to_string(&task_paths)?,
                             ],
                         )?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -6270,7 +6344,7 @@ pub(crate) async fn share_list_workflow(
                             })
                             .map(|serialized| hex::encode(Sha256::digest(&serialized.bytes))),
                     };
-                    current.is_some_and(|hash| hash != row.sha256)
+                    row.edit_waits || current.is_some_and(|hash| hash != row.sha256)
                 } else {
                     false
                 };
@@ -6367,36 +6441,30 @@ async fn preliminary_source_key(
     compute_source_key(&core.state.host, target_kind, &identity)
 }
 
-/// Creates (or updates in place by source key) a share after running full preflight.
-/// Preserves `existing.thread_id` when updating an active share from another thread.
-pub(crate) async fn share_create_workflow(
-    core: &Core,
-    workflow_thread_id: &str,
-    input: &Value,
-    caller: ShareCaller<'_>,
-) -> Result<Value> {
-    ensure!(
-        !is_history_deletion_fenced(core),
-        "Sharing is unavailable while local history deletion or reset is in progress"
-    );
+/// The artifact a share request names, and where `caller` may look for it.
+struct ShareTarget<'a> {
+    kind: ShareTargetKind,
+    target_ref: &'a str,
+    thread_id: Option<&'a str>,
+    cwd: Option<&'a str>,
+}
 
-    let provider_id = input.get("provider").and_then(Value::as_str);
+fn share_target<'a>(
+    workflow_thread_id: &'a str,
+    input: &'a Value,
+    caller: ShareCaller<'a>,
+) -> Result<ShareTarget<'a>> {
     let target_kind_raw = input
         .get("targetKind")
         .and_then(Value::as_str)
         .context("targetKind is required")?;
-    let target_kind = ShareTargetKind::parse(target_kind_raw)?;
+    let kind = ShareTargetKind::parse(target_kind_raw)?;
     let target_ref = input
         .get("targetRef")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("targetRef is required")?;
-    let title = input.get("title").and_then(Value::as_str);
-    let live_sync = input
-        .get("liveSync")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let (thread_id, cwd) = match caller {
         ShareCaller::Agent { caller_thread_id } => {
             if let Some(requested_tid) = input
@@ -6438,7 +6506,149 @@ pub(crate) async fn share_create_workflow(
             input.get("cwd").and_then(Value::as_str),
         ),
     };
+    Ok(ShareTarget {
+        kind,
+        target_ref,
+        thread_id,
+        cwd,
+    })
+}
 
+/// The paths the user confirmed in this request, as they were listed.
+fn confirmed_paths(input: &Value) -> Result<BTreeSet<String>> {
+    match input.get("confirmedPaths") {
+        None | Some(Value::Null) => Ok(BTreeSet::new()),
+        Some(paths) => serde_json::from_value(paths.clone()).context("Invalid confirmedPaths"),
+    }
+}
+
+/// The paths the user already let the link of `row` name, unless it is about to
+/// reach people it did not reach then.
+fn known_paths(row: &ShareRecord, to: ShareAudienceKind, emails: &[String]) -> BTreeSet<String> {
+    if audience_widens(row.audience_kind, &row.audience_emails, to, emails) {
+        return BTreeSet::new();
+    }
+    row.confirmed_paths.clone()
+}
+
+/// The paths in the text about to be sent that are in none of `confirmed`.
+fn unconfirmed<'a>(
+    preflight: &'a PreflightArtifact,
+    confirmed: &[&BTreeSet<String>],
+) -> Vec<&'a str> {
+    let is_new = |path: &&String| !confirmed.iter().any(|known| known.contains(*path));
+    let paths = preflight.local_paths.iter().filter(is_new);
+    paths.map(String::as_str).collect()
+}
+
+/// Fails unless the user has seen every path in the text about to be sent. The
+/// computer that holds the document checks this, whoever asks.
+fn ensure_paths_confirmed(
+    preflight: &PreflightArtifact,
+    confirmed: &[&BTreeSet<String>],
+    caller: ShareCaller<'_>,
+) -> Result<()> {
+    let new = unconfirmed(preflight, confirmed).join(", ");
+    ensure!(
+        new.is_empty(),
+        "{}",
+        match caller {
+            ShareCaller::Agent { .. } => format!(
+                "This document names places on the user’s computers: {new}. Take them out, or ask \
+                 the user to share it themselves with Share, which lets them decide about each."
+            ),
+            _ => format!(
+                "This document names places on your computers that you haven’t confirmed: {new}. \
+                 Open Share again to check them. If it doesn’t list them, update River Pilot."
+            ),
+        }
+    );
+    Ok(())
+}
+
+/// The pictures a share through `provider` leaves out, for the user to see
+/// before they publish.
+fn images_left_out_view(preflight: &PreflightArtifact, provider: &dyn ShareProvider) -> Value {
+    let reason = format!("{} links can’t include images yet.", provider.label());
+    preflight
+        .images_left_out
+        .iter()
+        .map(|image| json!({ "name": image.name, "alt": image.alt, "reason": reason }))
+        .collect()
+}
+
+/// Reads what a new share would leave out, without uploading anything. Runs
+/// the same preflight as [`share_create_workflow`], so it answers only about
+/// an artifact `caller` may share.
+async fn share_preview_workflow(
+    core: &Core,
+    workflow_thread_id: &str,
+    input: &Value,
+    caller: ShareCaller<'_>,
+) -> Result<Value> {
+    ensure!(
+        !is_history_deletion_fenced(core),
+        "Sharing is unavailable while local history deletion or reset is in progress"
+    );
+    let target = share_target(workflow_thread_id, input, caller)?;
+    let provider = find_provider(core, input.get("provider").and_then(Value::as_str))?;
+    let preflight = preflight_share_classified(
+        core,
+        caller,
+        target.thread_id,
+        target.kind,
+        target.target_ref,
+        target.cwd,
+        input.get("title").and_then(Value::as_str),
+        None,
+    )
+    .await
+    .map_err(PreflightError::into_anyhow)?;
+    // A new link asks about every path, also when this document has a link the
+    // window does not know of, since the new one can reach more people.
+    let link = match input.get("shareId").and_then(Value::as_str) {
+        Some(id) => Some(load_share_for_caller(core, id, caller).await?),
+        None => None,
+    };
+    let source = compute_source_key(&core.state.host, target.kind, &preflight.identity());
+    let known = link
+        .filter(|row| {
+            let is_its_own = row.provider == provider.id() && row.source_key == source;
+            is_its_own && row.state == ShareState::Active
+        })
+        .map(|row| row.confirmed_paths)
+        .unwrap_or_default();
+    Ok(json!({
+        "leftOut": images_left_out_view(&preflight, provider.as_ref()),
+        "paths": preflight.local_paths.difference(&known).collect::<Vec<_>>(),
+    }))
+}
+
+/// Creates (or updates in place by source key) a share after running full preflight.
+/// Preserves `existing.thread_id` when updating an active share from another thread.
+pub(crate) async fn share_create_workflow(
+    core: &Core,
+    workflow_thread_id: &str,
+    input: &Value,
+    caller: ShareCaller<'_>,
+) -> Result<Value> {
+    ensure!(
+        !is_history_deletion_fenced(core),
+        "Sharing is unavailable while local history deletion or reset is in progress"
+    );
+
+    let provider_id = input.get("provider").and_then(Value::as_str);
+    let ShareTarget {
+        kind: target_kind,
+        target_ref,
+        thread_id,
+        cwd,
+    } = share_target(workflow_thread_id, input, caller)?;
+    let title = input.get("title").and_then(Value::as_str);
+    let live_sync = input
+        .get("liveSync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let byo_gens = core.state.shares.byo.snapshot_generations();
     let provider = find_provider(core, provider_id)?;
     let byo_gen = byo_gens.get(provider.id()).copied().unwrap_or(0);
@@ -6502,7 +6712,11 @@ pub(crate) async fn share_create_workflow(
     } else {
         None
     };
-
+    let confirmed = match caller {
+        // An agent wrote this request, so it confirms nothing.
+        ShareCaller::Agent { .. } => BTreeSet::new(),
+        _ => confirmed_paths(input)?,
+    };
     match provider.status(core).await {
         ShareProviderStatus::Ready => {}
         ShareProviderStatus::SignInRequired { label, .. } => {
@@ -6599,6 +6813,8 @@ pub(crate) async fn share_create_workflow(
                         {
                             bail!("Agents may only update shares belonging to the current thread");
                         }
+                        let known = known_paths(&row, audience_kind, &audience_emails);
+                        ensure_paths_confirmed(&preflight, &[&confirmed, &known], caller)?;
                         let preserved_tid = row
                             .thread_id
                             .clone()
@@ -6637,6 +6853,7 @@ pub(crate) async fn share_create_workflow(
                         ))
                     }
                     None => {
+                        ensure_paths_confirmed(&preflight, &[&confirmed], caller)?;
                         let new_id = Uuid::new_v4().to_string();
                         let upload_started_at_ms = monotonic_now_ms();
                         let now_str = format_utc_ms(upload_started_at_ms);
@@ -6666,6 +6883,8 @@ pub(crate) async fn share_create_workflow(
                             audience_change_in_flight: false,
                             updated_at: now_str,
                             upload_uncertain: true,
+                            confirmed_paths: preflight.local_paths.clone(),
+                            edit_waits: false,
                         };
                         upsert_share_conn(&store.conn, &intent)?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -6698,7 +6917,7 @@ pub(crate) async fn share_create_workflow(
         filename: preflight.filename.clone(),
         content_type: preflight.content_type.clone(),
         bytes: preflight.bytes,
-        sha256: preflight.sha256.clone(),
+        sha256: preflight.upload_sha256.clone(),
         audience_kind,
         audience_emails: audience_emails.clone(),
         live_sync,
@@ -6717,6 +6936,7 @@ pub(crate) async fn share_create_workflow(
     let preflight_res_cwd = preflight.resolution_cwd;
     let preflight_title = preflight.title;
     let preflight_sha256 = preflight.sha256;
+    let preflight_paths = preflight.local_paths;
     let start_watermark = preflight.start_watermark;
     core.runtime().spawn(async move {
         let _prelim_guard = prelim_guard;
@@ -6782,6 +7002,8 @@ pub(crate) async fn share_create_workflow(
                 audience_change_in_flight: false,
                 updated_at: updated_at.clone(),
                 upload_uncertain: had_prior_uncertain,
+                confirmed_paths: preflight_paths,
+                edit_waits: false,
             };
 
             let became_blocked = {
@@ -6931,14 +7153,18 @@ pub(crate) async fn share_update_workflow(
     {
         Ok(p) => p,
         Err(err) => {
-            if err.is_security_or_privacy() && mark_active_share_pending_revoke(core, &row.id)? {
+            // What a peer may not send, its user may still have shared here.
+            if err.is_security_or_privacy()
+                && !matches!(caller, ShareCaller::Peer { .. })
+                && mark_active_share_pending_revoke(core, &row.id)?
+            {
                 spawn_pending_revoke_worker(core, row.id);
             }
             return Err(err.into_anyhow());
         }
     };
 
-    if preflight.sha256 == row.sha256 {
+    if preflight.sha256 == row.sha256 && !row.edit_waits {
         core.state.shares.cancel_live_sync_retry(&row.id);
         let cleared = core.state.shares.clear_live_sync_paused(&row.id);
         let rearmed_change = if row.live_sync
@@ -6955,6 +7181,11 @@ pub(crate) async fn share_update_workflow(
         }
         return Ok(json!({ "share": to_share_view(core, &providers(core), row, false) }));
     }
+    ensure_paths_confirmed(
+        &preflight,
+        &[&confirmed_paths(input)?, &row.confirmed_paths],
+        caller,
+    )?;
 
     let provider = find_provider(core, Some(&row.provider))?;
     match provider.status(core).await {
@@ -7032,7 +7263,7 @@ pub(crate) async fn share_update_workflow(
         filename: preflight.filename.clone(),
         content_type: preflight.content_type.clone(),
         bytes: preflight.bytes,
-        sha256: preflight.sha256.clone(),
+        sha256: preflight.upload_sha256.clone(),
         audience_kind: row.audience_kind,
         audience_emails: row.audience_emails.clone(),
         live_sync: row.live_sync,
@@ -7045,6 +7276,7 @@ pub(crate) async fn share_update_workflow(
     let task_core = core.clone();
     let task_id = id.to_owned();
     let task_sha256 = preflight.sha256;
+    let task_paths = preflight.local_paths;
     let start_watermark = preflight.start_watermark;
     core.runtime().spawn(async move {
         let _serial_guard = serial_guard;
@@ -7127,9 +7359,11 @@ pub(crate) async fn share_update_workflow(
                                  audience_label = ?4,
                                  revision = ?5,
                                  sha256 = ?6,
+                                 edit_waits = 0,
                                  upload_in_flight = 0,
                                  audience_change_in_flight = 0,
                                  upload_uncertain = CASE WHEN ?8 != 0 THEN upload_uncertain ELSE 0 END,
+                                 confirmed_paths = ?9,
                                  updated_at = max(updated_at, ?7)
                              WHERE id = ?1",
                             params![
@@ -7141,6 +7375,7 @@ pub(crate) async fn share_update_workflow(
                                 task_sha256,
                                 updated_at,
                                 i64::from(had_prior_uncertain),
+                                serde_json::to_string(&task_paths)?,
                             ],
                         )?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -7276,7 +7511,8 @@ pub(crate) async fn share_set_live_sync_workflow(
     }
 
     emit_changed(core, updated.thread_id.as_deref(), &updated.id);
-    Ok(json!({ "share": to_share_view(core, &providers(core), updated, false) }))
+    let waits = updated.edit_waits;
+    Ok(json!({ "share": to_share_view(core, &providers(core), updated, waits) }))
 }
 
 /// Revokes a share (persisting durable `pending_revoke` + `revoked_at_ms` +
@@ -7310,6 +7546,46 @@ pub(crate) async fn share_revoke_workflow(
     // while the durable pending_revoke worker continues uninterrupted).
     let updated = load_share_for_caller(core, id, caller).await?;
     Ok(json!({ "share": to_share_view(core, &providers(core), updated, false) }))
+}
+
+/// Why an agent's `share_artifact` call cannot run whatever the user answers,
+/// so they are not asked.
+pub(crate) async fn agent_share_refusal(
+    core: &Core,
+    thread_id: &str,
+    arguments: &Value,
+) -> Option<String> {
+    let args = serde_json::from_value::<ShareArtifactArgs>(arguments.clone()).ok()?;
+    let (ShareToolOp::Publish, Some(kind), Some(target)) =
+        (args.op, args.target_kind, args.target_ref.as_deref())
+    else {
+        return None;
+    };
+    let provider = find_provider(core, args.provider.as_deref()).ok()?;
+    let caller = ShareCaller::Agent {
+        caller_thread_id: thread_id,
+    };
+    let title = args.title.as_deref();
+    let thread = Some(thread_id);
+    let preflight =
+        preflight_share_classified(core, caller, thread, kind, target, None, title, None)
+            .await
+            .ok()?;
+    let known = {
+        let source = compute_source_key(&core.state.host, kind, &preflight.identity());
+        let reader = core.state.reader.lock();
+        find_active_by_source(&reader, provider.id(), &source).ok()?
+    };
+    let audience = args
+        .audience_kind
+        .unwrap_or_else(|| provider.default_audience_kind());
+    let emails = normalize_emails(args.audience_emails).unwrap_or_default();
+    let known = known
+        .filter(|row| row.thread_id.as_deref() == Some(thread_id))
+        .map(|row| known_paths(&row, audience, &emails))
+        .unwrap_or_default();
+    let refused = ensure_paths_confirmed(&preflight, &[&known], caller);
+    refused.err().map(|error| error.to_string())
 }
 
 /// Enriches a `share_artifact(op="publish")` agent approval payload using the
@@ -7401,6 +7677,10 @@ pub(crate) async fn enrich_approval_arguments(
         .await
     {
         out.insert("sizeBytes".into(), json!(preflight.bytes.len()));
+        if let Some(ref provider) = resolved_provider {
+            let left_out = images_left_out_view(&preflight, provider.as_ref());
+            out.insert("imagesLeftOut".into(), left_out);
+        }
         if let Some(ref canon) = preflight.canonical_path {
             out.insert(
                 "canonicalPath".into(),
@@ -7716,6 +7996,7 @@ pub(crate) fn execute_workflow<'a>(
             "share_list" => {
                 share_list_workflow(core, thread_id, &input, caller, snapshot_withheld).await
             }
+            "share_preview" => share_preview_workflow(core, thread_id, &input, caller).await,
             "share_create" => share_create_workflow(core, thread_id, &input, caller).await,
             "share_update" => share_update_workflow(core, &input, caller).await,
             "share_set_live_sync" => share_set_live_sync_workflow(core, &input, caller).await,

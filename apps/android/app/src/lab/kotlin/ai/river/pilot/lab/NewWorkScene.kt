@@ -159,6 +159,7 @@ private fun DraftScene(example: NewWorkExample) {
             failed = refused,
         ),
         optionsRefused = refused,
+        refusal = "This computer has no folder ~/projects/atlas.".takeIf { refused },
         onDismiss = close,
         cancel = close,
         submit = {

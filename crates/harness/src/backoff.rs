@@ -6,13 +6,23 @@
 //! per-pod limits, and suppresses hammering while a provider reports its
 //! inference service is paused.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Notify, time::Instant};
 
-use crate::responses::{MAX_BACKOFF, backoff_step, jitter, spread};
+use crate::{
+    clock,
+    responses::{MAX_BACKOFF, backoff_step, jitter, outage_wait, spread},
+};
 
 /// Default cooldown during which sibling callers fail fast after a service
 /// reports inference is paused (`service_paused`).
@@ -24,13 +34,55 @@ pub const DEFAULT_PROBE_PACE: Duration = Duration::from_millis(250);
 
 /// Whether a transient busy / rate-limit refusal is scoped to this account or
 /// to the provider service / network.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BusyScope {
     /// Per-account concurrency or request-rate limit.
+    #[default]
     Account,
     /// Per-pod, upstream pool, or service-level busy capacity.
     Service,
+}
+
+/// How long a thread waiting on another's probe of a service that is down
+/// sleeps before it looks again; the probe's outcome wakes it sooner.
+pub const OUTAGE_PROBE_HOLD: Duration = Duration::from_secs(20);
+
+/// The one request asking whether a service that was down is back. The
+/// other threads wait until it is answered, fails, or is dropped.
+#[derive(Debug)]
+pub struct Probe {
+    answered: AtomicBool,
+    wake: Arc<Notify>,
+    /// The generation it went out at: its answer says nothing about a
+    /// failure recorded after it.
+    generation: u64,
+}
+
+impl Probe {
+    /// Answered, and no failure recorded since it went out.
+    fn recovered(&self, down: &Wave) -> bool {
+        self.answered.load(Ordering::Acquire) && self.generation >= down.generation
+    }
+}
+
+impl Probe {
+    /// The service answered the probe with anything but unavailable: it is
+    /// back, whatever the answer says.
+    pub(crate) fn answered(&self) {
+        self.answered.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+}
+
+/// What a shared wait is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveKind {
+    /// The service is busy or rate limits this account.
+    Busy(BusyScope),
+    /// The service is unavailable or cannot be reached: one caller at a time
+    /// probes it, the rest wait.
+    Down,
 }
 
 /// Decision returned by [`SharedBackoff::before_attempt`] before a caller
@@ -45,7 +97,7 @@ pub enum Gate {
     Wait {
         delay: Duration,
         since: SystemTime,
-        scope: BusyScope,
+        wave: WaveKind,
         reason: String,
     },
     /// Another caller recently observed `service_paused`; fail fast without
@@ -71,78 +123,109 @@ pub enum RateLimitRecord {
     },
 }
 
-#[derive(Debug)]
+/// One shared wait: the account's while it is busy or rate limited, or a
+/// model's while it is down.
+#[derive(Debug, Default)]
+struct Wave {
+    until: Option<Instant>,
+    /// Busy only: spacing between the callers that come out of the wait.
+    pace_until: Option<Instant>,
+    since: Option<SystemTime>,
+    last_at: Option<Instant>,
+    streak: u32,
+    reason: String,
+    /// Down only: the request asking whether the model is back.
+    probe: Option<Arc<Probe>>,
+    /// Down only: the generation of its latest failure; an answer to an
+    /// attempt sent before it says nothing about now.
+    generation: u64,
+    /// The latest deadline a server's `Retry-After` set.
+    asked_until: Option<Instant>,
+    /// Down only: the endpoint the latest failure could not connect to, which
+    /// the gateway probe watches for a thread that gives up; `None` when the
+    /// service answered (a 503).
+    resume: Option<String>,
+}
+
+impl Wave {
+    /// Whether no failure arrived for at least `MAX_BACKOFF` after the wait
+    /// and its pacing elapsed (for instance, after a stopped or failed turn
+    /// with no subsequent `2xx`), and no probe is out.
+    fn stale(&self, now: Instant) -> bool {
+        if self.probe.is_some()
+            || self.until.is_some_and(|until| until > now)
+            || self.pace_until.is_some_and(|until| until > now)
+        {
+            return false;
+        }
+        let reference = self
+            .until
+            .into_iter()
+            .chain(self.pace_until)
+            .chain(self.last_at)
+            .max();
+        reference.is_some_and(|at| now.saturating_duration_since(at) >= MAX_BACKOFF)
+    }
+
+    fn asked(&self, now: Instant) -> bool {
+        self.asked_until.is_some_and(|until| until > now)
+    }
+
+    /// The gate for a caller arriving while this wait holds, if it does.
+    fn wait(&self, now: Instant, kind: WaveKind, pace: Duration) -> Option<Gate> {
+        let since = self.since.unwrap_or_else(SystemTime::now);
+        let reason = self.reason.clone();
+        if let Some(until) = self.until.filter(|until| *until > now) {
+            let remaining = until.saturating_duration_since(now);
+            let stagger = (remaining / 4).max(pace).min(Duration::from_secs(2));
+            return Some(Gate::Wait {
+                delay: remaining + stagger.mul_f64(spread()),
+                since,
+                wave: kind,
+                reason,
+            });
+        }
+        if let Some(until) = self.pace_until.filter(|until| *until > now) {
+            return Some(Gate::Wait {
+                delay: until.saturating_duration_since(now) + pace.mul_f64(spread()),
+                since,
+                wave: kind,
+                reason,
+            });
+        }
+        None
+    }
+}
+
+#[derive(Debug, Default)]
 struct State {
     generation: u64,
+    /// The generation of the latest rate limit, pause or refusal: a success
+    /// from an attempt older than it is stale.
+    reset_generation: u64,
     /// Monotonically incremented when a pause or terminal refusal notice is
     /// observed (`record_paused`, `record_refusal`).
     refusal_generation: u64,
     /// Highest `refusal_generation` cleared by a non-stale `record_success`.
     recovered_generation: u64,
-    busy_until: Option<Instant>,
-    pace_until: Option<Instant>,
-    busy_since: Option<SystemTime>,
-    last_busy_at: Option<Instant>,
-    busy_streak: u32,
+    busy: Wave,
     busy_scope: BusyScope,
-    busy_reason: String,
+    /// Each model that is down, by name: one model's outage holds back no
+    /// other model on the account.
+    down: HashMap<String, Wave>,
     paused_until: Option<Instant>,
     paused_message: Option<String>,
     paused_generation: u64,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            refusal_generation: 0,
-            recovered_generation: 0,
-            busy_until: None,
-            pace_until: None,
-            busy_since: None,
-            last_busy_at: None,
-            busy_streak: 0,
-            busy_scope: BusyScope::Account,
-            busy_reason: String::new(),
-            paused_until: None,
-            paused_message: None,
-            paused_generation: 0,
-        }
-    }
-}
-
-impl State {
-    /// Decays stale busy state if no busy refusal arrived for at least
-    /// `MAX_BACKOFF` after `busy_until` and `pace_until` elapsed (for instance,
-    /// after a stopped or failed turn with no subsequent `2xx`).
-    fn decay_stale_busy(&mut self, now: Instant) {
-        if self.busy_until.is_some_and(|until| until > now)
-            || self.pace_until.is_some_and(|until| until > now)
-        {
-            return;
-        }
-        let reference = self
-            .busy_until
-            .into_iter()
-            .chain(self.pace_until)
-            .chain(self.last_busy_at)
-            .max();
-        if reference.is_some_and(|at| now.saturating_duration_since(at) >= MAX_BACKOFF) {
-            self.busy_until = None;
-            self.pace_until = None;
-            self.busy_since = None;
-            self.last_busy_at = None;
-            self.busy_streak = 0;
-            self.busy_reason.clear();
-        }
-    }
-}
-
 /// Coordinates rate-limit backoff and pause suppression for one provider
-/// account (or standalone provider) across all concurrent threads.
+/// account (or standalone provider) across all concurrent threads, and the
+/// outages of its models.
 pub struct SharedBackoff {
     state: Mutex<State>,
     paused_notify: Notify,
+    /// Wakes the threads waiting on an outage when its wait changes.
+    wake: Arc<Notify>,
     pause_cooldown: Duration,
     probe_pace: Duration,
 }
@@ -162,6 +245,7 @@ impl SharedBackoff {
         Self {
             state: Mutex::new(State::default()),
             paused_notify: Notify::new(),
+            wake: Arc::default(),
             pause_cooldown,
             probe_pace,
         }
@@ -170,56 +254,90 @@ impl SharedBackoff {
     /// Checks whether this account is currently paused or backed off before a
     /// caller sends an HTTP request.
     pub fn before_attempt(&self) -> Gate {
-        let now = Instant::now();
+        let now = clock::now();
         let mut state = self.state.lock();
+        match self.gate(&mut state, now) {
+            Some(gate) => gate,
+            None => self.proceed(&mut state, now),
+        }
+    }
+
+    /// `before_attempt` for a request to `model`: it also waits while that
+    /// model is down, and returns the probe the caller becomes when it is
+    /// the one to ask whether the model is back.
+    pub(crate) fn begin(&self, model: &str) -> (Gate, Option<Arc<Probe>>) {
+        let now = clock::now();
+        let mut state = self.state.lock();
+        if let Some(gate) = self.gate(&mut state, now) {
+            return (gate, None);
+        }
+        let generation = state.generation;
+        let mut probe = None;
+        if let Some(down) = state.down.get_mut(model) {
+            if let Some(gate) = down.wait(now, WaveKind::Down, self.probe_pace) {
+                return (gate, None);
+            }
+            match &down.probe {
+                Some(out) if out.recovered(down) => {}
+                Some(out) if !out.answered.load(Ordering::Acquire) => {
+                    return (
+                        Gate::Wait {
+                            delay: OUTAGE_PROBE_HOLD,
+                            since: down.since.unwrap_or_else(SystemTime::now),
+                            wave: WaveKind::Down,
+                            reason: down.reason.clone(),
+                        },
+                        None,
+                    );
+                }
+                // Answered, but a failure since stands: ask again.
+                Some(_) | None if !down.stale(now) => {
+                    let made = Arc::new(Probe {
+                        answered: AtomicBool::new(false),
+                        wake: self.wake.clone(),
+                        generation,
+                    });
+                    down.probe = Some(made.clone());
+                    probe = Some(made);
+                }
+                Some(_) | None => {}
+            }
+            if probe.is_none() {
+                // Answered, or stale: the model is back.
+                state.down.remove(model);
+            }
+        }
+        (self.proceed(&mut state, now), probe)
+    }
+
+    /// The account's pause and busy waits.
+    fn gate(&self, state: &mut State, now: Instant) -> Option<Gate> {
         if let Some(until) = state.paused_until {
             if until > now {
-                return Gate::Paused {
+                return Some(Gate::Paused {
                     message: state.paused_message.clone().unwrap_or_default(),
                     refusal_generation: state.paused_generation,
-                };
+                });
             }
             state.paused_until = None;
             state.paused_message = None;
             state.paused_generation = 0;
         }
-        state.decay_stale_busy(now);
-        if let Some(until) = state.busy_until {
-            if until > now {
-                let remaining = until.saturating_duration_since(now);
-                let stagger_span = (remaining / 4)
-                    .max(self.probe_pace)
-                    .min(Duration::from_secs(2));
-                let stagger = stagger_span.mul_f64(spread());
-                let since = state.busy_since.unwrap_or_else(SystemTime::now);
-                return Gate::Wait {
-                    delay: remaining + stagger,
-                    since,
-                    scope: state.busy_scope,
-                    reason: state.busy_reason.clone(),
-                };
-            }
-            state.busy_until = None;
+        if state.busy.stale(now) {
+            state.busy = Wave::default();
         }
-        if let Some(until) = state.pace_until {
-            if until > now {
-                let remaining = until.saturating_duration_since(now);
-                let stagger = self.probe_pace.mul_f64(spread());
-                let since = state.busy_since.unwrap_or_else(SystemTime::now);
-                return Gate::Wait {
-                    delay: remaining + stagger,
-                    since,
-                    scope: state.busy_scope,
-                    reason: state.busy_reason.clone(),
-                };
-            }
-            state.pace_until = None;
-        }
-        // When emerging from an active busy period, pace subsequent sibling
-        // callers briefly so one probe checks the server first instead of all
-        // queued threads firing in the same millisecond.
-        if state.busy_since.is_some() && !self.probe_pace.is_zero() {
-            state.pace_until = Some(now + self.probe_pace);
+        state
+            .busy
+            .wait(now, WaveKind::Busy(state.busy_scope), self.probe_pace)
+    }
+
+    /// A caller proceeds. When emerging from an active busy period, pace its
+    /// siblings briefly so one probe checks the server first instead of all
+    /// queued threads firing in the same millisecond; a caller that goes on
+    /// to wait does not.
+    fn proceed(&self, state: &mut State, now: Instant) -> Gate {
+        if state.busy.since.is_some() && !self.probe_pace.is_zero() {
+            state.busy.pace_until = Some(now + self.probe_pace);
         }
         Gate::Proceed {
             generation: state.generation,
@@ -234,8 +352,8 @@ impl SharedBackoff {
     /// never clear a pause.
     ///
     /// Simultaneous refusals from the same wave (`attempt_generation !=
-    /// state.generation` while `busy_until` is still in the future) share the
-    /// active backoff wave instead of multiplying the streak.
+    /// state.generation` while the wait still holds) share the active backoff
+    /// wave instead of multiplying the streak.
     pub fn record_rate_limit(
         &self,
         attempt_generation: u64,
@@ -244,52 +362,43 @@ impl SharedBackoff {
         scope: BusyScope,
         reason: String,
     ) -> RateLimitRecord {
-        let now = Instant::now();
+        let now = clock::now();
         let mut state = self.state.lock();
-        if let Some(until) = state.paused_until {
-            if until > now {
-                return RateLimitRecord::Paused {
-                    message: state.paused_message.clone().unwrap_or_default(),
-                    refusal_generation: state.paused_generation,
-                };
-            }
-            state.paused_until = None;
-            state.paused_message = None;
-            state.paused_generation = 0;
+        if let Some(paused) = self.paused(&mut state, now) {
+            return paused;
         }
-        state.decay_stale_busy(now);
-
+        if state.busy.stale(now) {
+            state.busy = Wave::default();
+        }
         let same_wave = state.generation != attempt_generation
-            && state.busy_until.is_some_and(|until| until > now);
+            && state.busy.until.is_some_and(|until| until > now);
         if !same_wave {
             state.generation = state.generation.wrapping_add(1);
-            state.busy_streak = state.busy_streak.saturating_add(1);
+            state.reset_generation = state.generation;
+            state.busy.streak = state.busy.streak.saturating_add(1);
         }
-        let since = *state.busy_since.get_or_insert_with(SystemTime::now);
-        state.last_busy_at = Some(now);
-        let streak = state.busy_streak.max(1);
-        let exp_step = backoff_step(base_delay, streak);
+        state.busy_scope = scope;
+        let busy = &mut state.busy;
+        let since = *busy.since.get_or_insert_with(SystemTime::now);
+        busy.last_at = Some(now);
+        busy.pace_until = None;
+        busy.reason = reason;
+        let exp_step = backoff_step(base_delay, busy.streak.max(1));
         let exp_floor = exp_step.mul_f64(0.5);
         let floor = match after {
-            Some(after) => exp_floor.max(after).max(self.probe_pace),
+            Some(after) => {
+                busy.asked_until = busy.asked_until.max(Some(now + after));
+                exp_floor.max(after).max(self.probe_pace)
+            }
             None => exp_floor,
         };
-        let target = now + floor;
-        state.busy_until = Some(
-            state
-                .busy_until
-                .map_or(target, |existing| existing.max(target)),
-        );
-        state.pace_until = None;
-        state.busy_scope = scope;
-        state.busy_reason = reason;
-
-        let shared_remaining = state
-            .busy_until
-            .expect("busy_until just set")
-            .saturating_duration_since(now);
+        let until = busy
+            .until
+            .map_or(now + floor, |until| until.max(now + floor));
+        busy.until = Some(until);
+        let shared_remaining = until.saturating_duration_since(now);
         let exp_wait = shared_remaining.max(exp_step.mul_f64(jitter()));
-        let wait = match after {
+        let delay = match after {
             Some(after) => {
                 let base = shared_remaining.max(after);
                 let spread_cap = (base / 4).max(self.probe_pace.min(Duration::from_secs(1)));
@@ -302,7 +411,138 @@ impl SharedBackoff {
             }
             None => exp_wait,
         };
-        RateLimitRecord::Wait { delay: wait, since }
+        RateLimitRecord::Wait { delay, since }
+    }
+
+    /// Records that `model` is unavailable or cannot be reached, and returns
+    /// this caller's wait: exponential backoff with full jitter, at least any
+    /// `Retry-After`. Every caller for the model waits out the same window,
+    /// so one request at a time asks whether it is back.
+    pub fn record_outage(
+        &self,
+        model: &str,
+        attempt_generation: u64,
+        after: Option<Duration>,
+        base_delay: Duration,
+        reason: String,
+        resume: Option<String>,
+    ) -> RateLimitRecord {
+        let now = clock::now();
+        let mut state = self.state.lock();
+        if let Some(paused) = self.paused(&mut state, now) {
+            return paused;
+        }
+        let generation = state.generation;
+        let down = state.down.entry(model.to_owned()).or_default();
+        if down.stale(now) {
+            *down = Wave::default();
+        }
+        let same_wave =
+            generation != attempt_generation && down.until.is_some_and(|until| until > now);
+        if !same_wave {
+            down.streak = down.streak.saturating_add(1);
+        }
+        let since = *down.since.get_or_insert_with(SystemTime::now);
+        down.last_at = Some(now);
+        // A probe in flight stays the probe: only its own request ends it
+        // (`end_probe`), not another's failure arriving late.
+        down.reason = reason;
+        down.resume = resume;
+        if let Some(after) = after {
+            down.asked_until = down.asked_until.max(Some(now + after));
+        }
+        let target = now + outage_wait(base_delay, down.streak.max(1), after);
+        let until = down.until.map_or(target, |until| until.max(target));
+        down.until = Some(until);
+        if !same_wave {
+            state.generation = state.generation.wrapping_add(1);
+            let generation = state.generation;
+            if let Some(down) = state.down.get_mut(model) {
+                down.generation = generation;
+            }
+        }
+        drop(state);
+        self.wake.notify_waiters();
+        RateLimitRecord::Wait {
+            delay: until.saturating_duration_since(now),
+            since,
+        }
+    }
+
+    /// The pause a record must not replace, clearing one that has ended.
+    fn paused(&self, state: &mut State, now: Instant) -> Option<RateLimitRecord> {
+        if let Some(until) = state.paused_until {
+            if until > now {
+                return Some(RateLimitRecord::Paused {
+                    message: state.paused_message.clone().unwrap_or_default(),
+                    refusal_generation: state.paused_generation,
+                });
+            }
+            state.paused_until = None;
+            state.paused_message = None;
+            state.paused_generation = 0;
+        }
+        None
+    }
+
+    /// The current generation, for a caller that tries without waiting for
+    /// the gate (its outage window is spent).
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.lock().generation
+    }
+
+    /// Ends `probe` of `model` once its request is done or dropped:
+    /// answered, the outage is over; otherwise another caller probes next.
+    pub(crate) fn end_probe(&self, model: &str, probe: &Arc<Probe>) {
+        let mut state = self.state.lock();
+        let Some(down) = state.down.get_mut(model).filter(|down| {
+            down.probe
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, probe))
+        }) else {
+            return;
+        };
+        if probe.recovered(down) {
+            state.down.remove(model);
+        } else {
+            // Still down as far as anyone knows, or a failure recorded since
+            // the probe went out stands: the next caller probes.
+            down.probe = None;
+            down.last_at = Some(clock::now());
+        }
+        drop(state);
+        self.wake.notify_waiters();
+    }
+
+    /// `model` answered an attempt of `attempt_generation`: unless the
+    /// attempt predates its latest failure, it is back.
+    pub(crate) fn record_answer(&self, model: &str, attempt_generation: u64) {
+        let mut state = self.state.lock();
+        if state
+            .down
+            .get(model)
+            .is_some_and(|down| attempt_generation >= down.generation)
+        {
+            state.down.remove(model);
+            drop(state);
+            self.wake.notify_waiters();
+        }
+    }
+
+    /// Whether a server's `Retry-After` still holds back every caller for
+    /// `model`.
+    pub(crate) fn asked_to_wait(&self, model: &str) -> bool {
+        let now = clock::now();
+        let state = self.state.lock();
+        state.busy.asked(now) || state.down.get(model).is_some_and(|down| down.asked(now))
+    }
+
+    /// The endpoint the gateway probe should watch for a thread that gives up
+    /// on `model`'s outage without sending: set when the latest failure could
+    /// not connect, `None` when the service answered.
+    pub(crate) fn resume_url(&self, model: &str) -> Option<String> {
+        let state = self.state.lock();
+        state.down.get(model).and_then(|down| down.resume.clone())
     }
 
     /// Records that inference is paused (`service_paused`), starting the shared
@@ -310,17 +550,13 @@ impl SharedBackoff {
     /// they exit immediately without sending another request. Returns the
     /// recorded `refusal_generation`.
     pub fn record_paused(&self, message: String) -> u64 {
-        let now = Instant::now();
+        let now = clock::now();
         let refusal_generation = {
             let mut state = self.state.lock();
             state.generation = state.generation.wrapping_add(1);
+            state.reset_generation = state.generation;
             state.refusal_generation = state.refusal_generation.wrapping_add(1);
-            state.busy_until = None;
-            state.pace_until = None;
-            state.busy_since = None;
-            state.last_busy_at = None;
-            state.busy_streak = 0;
-            state.busy_reason.clear();
+            state.busy = Wave::default();
             state.paused_until = Some(now + self.pause_cooldown);
             state.paused_message = Some(message);
             state.paused_generation = state.refusal_generation;
@@ -336,6 +572,7 @@ impl SharedBackoff {
     pub fn record_refusal(&self) -> u64 {
         let mut state = self.state.lock();
         state.generation = state.generation.wrapping_add(1);
+        state.reset_generation = state.generation;
         state.refusal_generation = state.refusal_generation.wrapping_add(1);
         state.refusal_generation
     }
@@ -345,16 +582,11 @@ impl SharedBackoff {
     /// before a newer refusal or pause arrived.
     pub fn record_success(&self, attempt_generation: u64) {
         let mut state = self.state.lock();
-        if state.generation != attempt_generation {
+        if attempt_generation < state.reset_generation {
             return;
         }
         state.recovered_generation = state.refusal_generation;
-        state.busy_until = None;
-        state.pace_until = None;
-        state.busy_since = None;
-        state.last_busy_at = None;
-        state.busy_streak = 0;
-        state.busy_reason.clear();
+        state.busy = Wave::default();
         state.paused_until = None;
         state.paused_message = None;
         state.paused_generation = 0;
@@ -381,15 +613,19 @@ impl SharedBackoff {
     /// backoff window (used by background polls such as usage-limit meters to
     /// avoid burning request budget while the account is throttled).
     pub fn is_busy(&self) -> bool {
-        let now = Instant::now();
+        let now = clock::now();
         let state = self.state.lock();
-        state.busy_until.is_some_and(|until| until > now)
-            || state.pace_until.is_some_and(|until| until > now)
+        let held = |wave: &Wave| {
+            wave.until.is_some_and(|until| until > now)
+                || wave.pace_until.is_some_and(|until| until > now)
+                || wave.probe.is_some()
+        };
+        held(&state.busy) || state.down.values().any(held)
     }
 
     /// Whether this account is currently inside a shared pause cooldown.
     pub fn is_paused(&self) -> bool {
-        let now = Instant::now();
+        let now = clock::now();
         self.state
             .lock()
             .paused_until
@@ -399,16 +635,28 @@ impl SharedBackoff {
     /// Sleeps for `wait`, returning early if another caller records a service
     /// pause while this task is waiting.
     pub async fn sleep_or_paused(&self, wait: Duration) {
+        self.sleep(wait, false).await;
+    }
+
+    /// `sleep_or_paused`, also returning early when a probe of a service
+    /// that was down ends or a shared wait changes: for a caller waiting on
+    /// the shared gate, which it asks again on waking.
+    pub(crate) async fn sleep(&self, wait: Duration, shared: bool) {
         let notified = self.paused_notify.notified();
-        tokio::pin!(notified);
+        let woken = self.wake.notified();
+        tokio::pin!(notified, woken);
         notified.as_mut().enable();
+        if shared {
+            woken.as_mut().enable();
+        }
         if self.is_paused() {
             return;
         }
         tokio::select! {
             biased;
             () = notified => {}
-            () = tokio::time::sleep(wait) => {}
+            () = woken, if shared => {}
+            () = clock::sleep(wait) => {}
         }
     }
 }
@@ -545,5 +793,81 @@ mod tests {
             none_delays[7] > Duration::from_secs(30) && none_delays[7] <= MAX_BACKOFF,
             "{none_delays:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_keeps_a_rate_limits_retry_after() {
+        let shared = SharedBackoff::new();
+        let RateLimitRecord::Wait { .. } = shared.record_rate_limit(
+            0,
+            Some(Duration::from_secs(60)),
+            Duration::from_millis(500),
+            BusyScope::Account,
+            "HTTP 429".into(),
+        ) else {
+            panic!("expected Wait");
+        };
+        let _ = shared.record_outage(
+            "m",
+            0,
+            None,
+            Duration::from_millis(500),
+            "HTTP 503".into(),
+            None,
+        );
+        // The model's short outage wait does not lift the account's minute.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let (Gate::Wait { delay, wave, .. }, _) = shared.begin("m") else {
+            panic!("expected Wait");
+        };
+        assert_eq!(wave, WaveKind::Busy(BusyScope::Account));
+        assert!(delay >= Duration::from_secs(54), "{delay:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_on_an_outage_keeps_no_rate_limit_alive() {
+        let shared = SharedBackoff::new();
+        let base = Duration::from_millis(500);
+        let _ = shared.record_rate_limit(
+            0,
+            Some(Duration::from_secs(5)),
+            base,
+            BusyScope::Account,
+            "HTTP 429".into(),
+        );
+        tokio::time::advance(Duration::from_secs(6)).await;
+        // The model goes down for a long while; its waiters ask the gate
+        // again and again without sending.
+        let _ = shared.record_outage(
+            "m",
+            shared.generation(),
+            Some(Duration::from_secs(600)),
+            base,
+            "HTTP 503".into(),
+            None,
+        );
+        for _ in 0..200 {
+            let (gate, _) = shared.begin("m");
+            assert!(
+                matches!(
+                    gate,
+                    Gate::Wait {
+                        wave: WaveKind::Down,
+                        ..
+                    }
+                ),
+                "{gate:?}"
+            );
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        // The old rate limit has long ended for everyone.
+        assert!(matches!(shared.begin("other").0, Gate::Proceed { .. }));
+        assert!(matches!(
+            shared.begin("m").0,
+            Gate::Wait {
+                wave: WaveKind::Down,
+                ..
+            }
+        ));
     }
 }

@@ -65,6 +65,7 @@ export const config = {
         './tests/persistent-restart.e2e.mjs',
         './tests/answer-chip.e2e.mjs',
         './tests/gateway-outage.e2e.mjs',
+        './tests/service-outage.e2e.mjs',
         './tests/open-task-nudge.e2e.mjs',
         './tests/peer-rows.e2e.mjs',
         './tests/pr-lineage.e2e.mjs',
@@ -144,6 +145,7 @@ export const config = {
         './tests/legacy-move.e2e.mjs',
         './tests/notification-click.e2e.mjs',
         './tests/artifact-share.e2e.mjs',
+        './tests/brief-pdf.e2e.mjs',
       ],
   maxInstances: 1,
   services: [

@@ -38,6 +38,7 @@ import { copyRichSelection } from './richCopy';
 import { ChatFontSize, ChatTextDirection, firstStrongDirection } from './chatTypography';
 import { MermaidDiagram } from './MermaidDiagram';
 import { fencedSource, Tex } from './MarkdownMath';
+import { highlightedCode } from './highlightedCode';
 import { streamingMarkdown } from './streamingMarkdown';
 import type { PrContext } from './githubRepositories';
 import { remarkPrLinks } from './prLinks';
@@ -282,45 +283,20 @@ const HighlightedCode = memo(function HighlightedCode({
   }>();
   useEffect(() => {
     let active = true;
-    void Promise.all([
-      import('@codemirror/language'),
-      import('@codemirror/language-data'),
-      import('@lezer/highlight'),
-      import('./syntaxHighlighting'),
-    ])
-      .then(
-        async ([
-          { LanguageDescription },
-          { languages },
-          { highlightCode },
-          { syntaxHighlighter },
-        ]) => {
-          const support = await LanguageDescription.matchLanguageName(
-            languages,
-            language,
-            false,
-          )?.load();
-          if (!active || !support) return;
-          const content: ReactNode[] = [];
-          highlightCode(
-            text,
-            support.language.parser.parse(text),
-            syntaxHighlighter,
-            (value, className) =>
-              content.push(
-                className ? (
-                  <span key={content.length} className={className}>
-                    {value}
-                  </span>
-                ) : (
-                  value
-                ),
-              ),
-            () => content.push('\n'),
-          );
-          setResult({ text, language, content });
-        },
-      )
+    void highlightedCode(text, language)
+      .then((runs) => {
+        if (!active || !runs) return;
+        const content = runs.map((run, index) =>
+          run.className ? (
+            <span key={index} className={run.className}>
+              {run.text}
+            </span>
+          ) : (
+            run.text
+          ),
+        );
+        setResult({ text, language, content });
+      })
       .catch((error: unknown) => {
         if (active)
           setResult({ text, language, error: `Could not highlight ${language}: ${String(error)}` });

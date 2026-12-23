@@ -7,7 +7,7 @@ public struct ThreadMark: Hashable, Sendable {
     public enum Tone: Sendable { case text, unread, needsYou, error, muted, subtle }
     public enum State: Sendable {
         case running, waiting, delegating, unread, idle, stopped, failed, disconnected, cached
-        case armed, cooldown, paused, silent, sleeping, openTask, blocked, ready, review, draft
+        case armed, cooldown, paused, silent, sleeping, openTask, blocked, ready, review, draft, workLeft
     }
 
     public let state: State
@@ -20,7 +20,7 @@ public struct ThreadMark: Hashable, Sendable {
         case .unread: .dot
         case .idle, .draft, .cached: .ring
         case .failed, .disconnected, .stopped, .paused: .square
-        case .delegating, .armed, .cooldown, .silent, .sleeping, .openTask, .blocked, .ready, .review: .dashedRing
+        case .delegating, .armed, .cooldown, .silent, .sleeping, .openTask, .blocked, .ready, .review, .workLeft: .dashedRing
         }
     }
 
@@ -31,7 +31,7 @@ public struct ThreadMark: Hashable, Sendable {
         case .unread: .unread
         case .failed, .disconnected: .error
         case .idle, .draft, .paused, .stopped, .cached: .subtle
-        case .delegating, .armed, .cooldown, .sleeping, .ready, .review: .muted
+        case .delegating, .armed, .cooldown, .sleeping, .ready, .review, .workLeft: .muted
         }
     }
 
@@ -67,7 +67,7 @@ public struct ThreadMark: Hashable, Sendable {
             state = .sleeping
         } else if idle && alerts > 0 {
             state = .waiting
-        } else if idle && flag?.openTask == true {
+        } else if idle && flag?.openTask == true && flag?.waitingFor == nil {
             state = .openTask
         } else if parent && children == .blocked {
             state = .blocked
@@ -80,6 +80,8 @@ public struct ThreadMark: Hashable, Sendable {
             state = .delegating
         } else if idle && thread.delegation == "result_ready" && flag?.acknowledged == false {
             state = .review
+        } else if idle && flag?.waitingFor != nil {
+            state = .workLeft
         } else if idle && !unread && thread.parent == nil && thread.role?.author == nil && flag?.hasDraft == true {
             state = .draft
         } else {

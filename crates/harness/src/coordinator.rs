@@ -796,6 +796,9 @@ struct Loop {
     last_activity: Instant,
     /// Heartbeats sent since the last real activity; each doubles the wait.
     heartbeats: u32,
+    /// The model call under way answers a heartbeat: the turn still waits
+    /// only on its tools, so its host sees no wake.
+    heartbeat_call: bool,
     waiting_on_tools: bool,
     /// Pre-turn snapshot for a `fold_if_silent` tick turn so a strictly
     /// zero-effect tick can be folded back off the tail of history.
@@ -1089,6 +1092,7 @@ pub fn spawn(
             awaiting: None,
             last_activity: Instant::now(),
             heartbeats: 0,
+            heartbeat_call: false,
             waiting_on_tools: false,
             silent_tick: None,
         };
@@ -1466,14 +1470,17 @@ impl Loop {
 
     async fn run(&mut self, inputs: &mut mpsc::Receiver<Input>) -> Result<()> {
         loop {
-            let waiting_on_tools = matches!(self.phase, Phase::Turn)
+            let waiting_on_tools = (matches!(self.phase, Phase::Turn)
+                || (self.heartbeat_call && self.sampling()))
                 && !self.running.is_empty()
                 && self.awaiting.is_none();
             if waiting_on_tools != self.waiting_on_tools {
                 self.waiting_on_tools = waiting_on_tools;
                 self.emit(Event::WaitingOnTools(waiting_on_tools)).await;
             }
-            let heartbeat_due = waiting_on_tools.then(|| {
+            // A heartbeat's own model call keeps the turn waiting, but sends
+            // no further heartbeat while it runs.
+            let heartbeat_due = (waiting_on_tools && !self.sampling()).then(|| {
                 let due = self.last_activity + self.heartbeat_wait();
                 let bounded = self
                     .running
@@ -1721,6 +1728,7 @@ impl Loop {
                     .await?;
                     self.heartbeats = self.heartbeats.saturating_add(1);
                     self.call_model().await?;
+                    self.heartbeat_call = self.sampling();
                 }
                 _ = async {
                     match release_due {
@@ -1821,15 +1829,20 @@ impl Loop {
         if !can_arm_silent_tick {
             self.silent_tick = None;
         }
-        self.retried_after_compaction = false;
-        self.retried_empty_completion = false;
-        self.stalled_truncations = 0;
-        self.paused_continuations = 0;
-        self.reminded_reviews.clear();
-        self.reply_sent = false;
-        self.held_answer = None;
-        self.reply_noted = false;
-        self.turn.quiet.store(0, Ordering::SeqCst);
+        // A tick that joins a turn under way asks nothing of it: the turn
+        // keeps its input and the reply it owes or holds.
+        let joins_turn = fold_if_silent && self.in_turn();
+        if !joins_turn {
+            self.retried_after_compaction = false;
+            self.retried_empty_completion = false;
+            self.stalled_truncations = 0;
+            self.paused_continuations = 0;
+            self.reminded_reviews.clear();
+            self.reply_sent = false;
+            self.held_answer = None;
+            self.reply_noted = false;
+            self.turn.quiet.store(0, Ordering::SeqCst);
+        }
         let mut body = text;
         for skill in &skills {
             match self.executor.read_skill(&skill.path).await {
@@ -1929,14 +1942,16 @@ impl Loop {
             });
         }
         self.append(item).await?;
-        self.input_id = id.clone();
-        self.touch();
+        if !joins_turn {
+            self.input_id = id.clone();
+            self.touch();
+        }
         self.begin_turn().await;
         if let Some(id) = id {
             self.emit(Event::Accepted(id)).await;
         }
         if let Phase::Sampling(run) = &mut self.phase {
-            run.answers_current_request = false;
+            run.answers_current_request &= joins_turn;
             self.wake = true;
         } else {
             self.retried_without_images = false;
@@ -2199,6 +2214,7 @@ impl Loop {
         if !matches!(self.phase, Phase::Turn) {
             return Ok(());
         }
+        self.heartbeat_call = false;
         self.wake = false;
         self.awaiting = None;
         if let Err(error) = self.refresh_context().await {
@@ -2955,6 +2971,32 @@ impl Loop {
                                     };
                                 };
                                 if let Some(reason) = host.tool_unavailable_async(&name).await {
+                                    return Outcome {
+                                        output: format!("Error: {reason}"),
+                                        is_error: true,
+                                        ..Outcome::default()
+                                    };
+                                }
+                                let own = if crate::own_credentials::may_open(&operation) {
+                                    let (cwd, operation) = (cwd.clone(), operation.clone());
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::own_credentials::refusal(&cwd, &operation)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|error| {
+                                        Some(format!("the call could not be checked: {error}"))
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(reason) = own {
+                                    return Outcome {
+                                        output: format!("Error: {reason}"),
+                                        is_error: true,
+                                        ..Outcome::default()
+                                    };
+                                }
+                                if let Some(reason) = host.refusal(&name, &arguments).await {
                                     return Outcome {
                                         output: format!("Error: {reason}"),
                                         is_error: true,

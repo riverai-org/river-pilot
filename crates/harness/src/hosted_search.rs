@@ -215,9 +215,15 @@ pub fn is_visible_hosted_tool(other: &Value) -> bool {
 }
 
 /// The function tool a provider-hosted search replaces: River Pilot's own
-/// `web_search` (Serper). A session can list both; OpenAI and Claude then
-/// get only the hosted search, and other providers only the function.
+/// `web_search`. A session can list both; OpenAI and Claude then get only
+/// the hosted search, and other providers, and those whose dialect prefers
+/// it (`Dialect::prefers_search_tool`), only the function.
 pub const REPLACED_TOOL: &str = "web_search";
+
+/// Whether `tools` lists the function the hosted search replaces.
+pub fn lists_replaced(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| tool["name"] == REPLACED_TOOL)
+}
 
 /// `tools` without the function the hosted search replaces.
 pub fn without_replaced(tools: &[Value]) -> Vec<Value> {

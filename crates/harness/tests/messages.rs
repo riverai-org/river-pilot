@@ -1627,7 +1627,8 @@ async fn server_tool_blocks_are_kept_and_replayed_byte_for_byte_for_both_search_
 }
 
 /// A thread searches on one model, then continues on another model, on
-/// another endpoint, or from records written before origins were stamped.
+/// another endpoint, from records written before origins were stamped, or
+/// with River Pilot's own search tool in place of the hosted search.
 /// Search results are encrypted for the organization that ran them, and the
 /// gateway reaches a different organization per model family, so none of
 /// these requests may carry a server block: each block goes as text in its
@@ -1702,6 +1703,7 @@ async fn search_results_go_as_text_to_another_model_or_endpoint() {
             .for_each(|block| encrypted_values(block, &mut ciphertexts));
         assert!(!ciphertexts.is_empty(), "{version}");
 
+        let own_tool = "River Pilot's own tool";
         for (case, input, model, endpoint) in [
             ("another model", &history, "claude-opus-5-5", base.as_str()),
             (
@@ -1722,12 +1724,19 @@ async fn search_results_go_as_text_to_another_model_or_endpoint() {
                 "claude-opus-5-5",
                 base.as_str(),
             ),
+            (own_tool, &history, model, base.as_str()),
         ] {
-            let switched = Request {
+            let mut switched = Request {
                 model: model.into(),
                 input: input.clone(),
                 ..request.clone()
             };
+            if case == own_tool {
+                switched.web_search = None;
+                switched.tools = vec![json!({
+                    "type": "function", "name": "web_search", "parameters": {"type": "object"},
+                })];
+            }
             let body = river_pilot_harness::messages::body_at(&switched, endpoint).unwrap();
             let sent = body.to_string();
             assert!(

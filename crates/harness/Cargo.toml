@@ -13,6 +13,9 @@ name = "river_pilot_harness"
 # tool commands run in its own cgroup. Enabled by dev-dependencies alone, so
 # no production build has it.
 testing = []
+# The desktop scenarios' faster retry clock (`clock`). Never turned on by a
+# build that ships.
+desktop-test = []
 
 [dependencies]
 anyhow = "1"

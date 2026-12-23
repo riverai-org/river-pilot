@@ -43,6 +43,12 @@ pub struct Dialect {
     /// one, whose dialect refuses a key it does not know.
     #[serde(skip)]
     pub chat_cache_key: bool,
+    /// The header a service marks a 503 it may be sent again after with.
+    /// When set, a 503 without it keeps the answered-retry budget rather than
+    /// being waited out as an outage (`repeatable`). Unset, every 503 before
+    /// an answer is. Set by the preset, never saved, as `chat_cache_key` is.
+    #[serde(skip)]
+    pub repeatable_header: Option<String>,
     /// Chat with structured reasoning replay and unified reasoning effort.
     /// Set by the preset only for requests to its own endpoint.
     #[serde(skip)]
@@ -113,6 +119,15 @@ pub struct Dialect {
     /// rejects unknown keys.
     #[serde(skip)]
     pub inline_developer_as_user: bool,
+    /// Keep River Pilot's own `web_search` function in place of the hosted
+    /// search while a request lists both, for a service that does not run the
+    /// hosted one for every account.
+    ///
+    /// Never read from or written to a provider's configuration: the preset
+    /// that made the provider sets it (`Provider::dialect_for` in
+    /// river-pilot-core), as it does `inline_developer_as_user`.
+    #[serde(skip)]
+    pub prefers_search_tool: bool,
 }
 
 /// Where a late tool result goes.
@@ -127,6 +142,15 @@ pub enum LateToolOutputs {
 }
 
 impl Dialect {
+    /// Whether a 503 with `headers` may be waited out as an outage: unless
+    /// this dialect names the header its service marks such a 503 with
+    /// (`repeatable_header`), and the 503 lacks it.
+    pub fn repeatable(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        self.repeatable_header
+            .as_deref()
+            .is_none_or(|name| headers.contains_key(name))
+    }
+
     /// Every flag a Responses server may read turned on, with the reasoning
     /// scope reasoning had before scopes were recorded: what fixtures and
     /// tests send to a server that takes everything.

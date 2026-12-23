@@ -256,7 +256,6 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
             )?;
             crate::store::sync_flag_schema_version_conn(conn)
         })?;
-        crate::store::clear_flagged_thread(&store.host, id);
     }
     info!(
         thread = %id,

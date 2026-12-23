@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { AccountBlocked } from './ChatgptControls';
 import { PictureThumbnail } from './PictureThumbnail';
 import { flushSync } from 'react-dom';
 import { launchCommitted, useLaunchCommitted } from './compose';
@@ -4061,6 +4062,9 @@ function UnavailableModel({
           ` ${waiting.join(', ')} ${waiting.length > 1 ? 'wait' : 'waits'} for a sign-in.`}{' '}
         Your message is kept.
       </p>
+      {availability.blocked?.map((account) => (
+        <AccountBlocked key={account.label} {...account} />
+      ))}
       <div className="model-unavailable-actions">
         {replacement && (
           <button

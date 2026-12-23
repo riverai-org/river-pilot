@@ -1891,6 +1891,72 @@ it('offers Try again inside an expanded ChatGPT row when session refresh failed'
   expect(expired.act).toHaveBeenCalledWith('retry');
 });
 
+it('says that the account is blocked, and why another sign-in failed, when adding it', async () => {
+  const chatgpt = {
+    id: 'chatgpt',
+    name: 'ChatGPT',
+    preset: 'chatgpt',
+    api: 'responses' as const,
+    baseUrl: 'https://chatgpt.example/v1',
+    credential: 'session:chatgpt',
+  };
+  host.presets = [
+    ...PRESETS,
+    preset('chatgpt', 'sign-in', 10, { name: 'ChatGPT', signIn: 'chatgpt', providers: [chatgpt] }),
+  ];
+  const blocked = chatgptAccount({
+    signedIn: true,
+    ready: false,
+    requiresReauth: true,
+    appealUrl: 'https://svc.example/appeal',
+    attemptError: 'The sign-in timed out.',
+    email: null,
+    plan: null,
+    pending: false,
+    error: 'The sign-in timed out.',
+  });
+  const providers = own([]);
+  await show({ providers }, { chatgpt: blocked });
+  await openSheet();
+  await choose('ChatGPT');
+  await show({ providers: [...providers, chatgpt] }, { chatgpt: blocked });
+  expect(sheet()!.textContent).toContain('Your ChatGPT account is blocked.');
+  expect(sheet()!.textContent).toContain('The sign-in timed out.');
+  // Nothing has gone wrong since: only the block shows.
+  const only = chatgptAccount({ ...blocked.status!, attemptError: undefined, error: 'Blocked.' });
+  await show({ providers: [...providers, chatgpt] }, { chatgpt: only });
+  expect(sheet()!.textContent).toContain('Your ChatGPT account is blocked.');
+  expect(sheet()!.textContent).not.toContain('Couldn’t sign in');
+});
+
+it('marks a blocked account’s row blocked, with no sign-in offered beside it', async () => {
+  const chatgpt = {
+    id: 'chatgpt',
+    name: 'ChatGPT',
+    preset: 'chatgpt',
+    api: 'responses' as const,
+    baseUrl: 'https://chatgpt.example/v1',
+    credential: 'session:chatgpt',
+  };
+  host.presets = [
+    ...PRESETS,
+    preset('chatgpt', 'sign-in', 10, { name: 'ChatGPT', signIn: 'chatgpt', providers: [chatgpt] }),
+  ];
+  const blocked = chatgptAccount({
+    signedIn: true,
+    ready: false,
+    requiresReauth: true,
+    appealUrl: 'https://svc.example/appeal',
+    email: null,
+    plan: null,
+    pending: false,
+    error: 'Your ChatGPT account is blocked.',
+  });
+  await show({ providers: [chatgpt] }, { chatgpt: blocked });
+  expect(status('chatgpt')).toBe('Account blocked');
+  expect(row('chatgpt').textContent).not.toContain('Sign in');
+});
+
 it('offers Finish sign-out before signing in when adding ChatGPT after a failed sign-out', async () => {
   const chatgpt = {
     id: 'chatgpt',

@@ -14,6 +14,8 @@
     )
 )]
 mod app;
+#[doc(hidden)]
+pub mod brief_pdf;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod browser;
@@ -40,11 +42,8 @@ mod media_protocol;
 mod notification_fixture;
 #[cfg(target_os = "macos")]
 mod notifications;
-#[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod page_preview;
-#[cfg(not(target_os = "macos"))]
-mod page_preview;
 #[cfg(target_os = "linux")]
 mod pinch;
 mod platform;

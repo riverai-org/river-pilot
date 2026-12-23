@@ -441,6 +441,15 @@ function subject(
         object: '',
         detail: [str(a.from), str(a.to)].filter(Boolean).join(' – '),
       };
+    case 'read_providers':
+      return {
+        verb:
+          a.view === 'models'
+            ? tense('Reading available models', 'Read available models')
+            : tense('Reading usage limits', 'Read usage limits'),
+        object: '',
+        detail: '',
+      };
     case 'create_worktree':
       return {
         verb: 'Create worktree',
@@ -456,11 +465,17 @@ function subject(
         open_document: 'Open document',
         set_placement: 'Move thread',
         set_hold: 'Change hold',
+        set_waiting: 'Set what it waits for',
         set_title: 'Rename thread',
       };
       return {
         verb: labels[str(a.action)] || 'Adjust UI',
-        object: str(a.title) || basename(str(a.document)) || str(a.placement) || str(a.hold),
+        object:
+          str(a.title) ||
+          basename(str(a.document)) ||
+          str(a.placement) ||
+          str(a.hold) ||
+          str(a.waiting_for),
         detail: str(a.document),
       };
     }

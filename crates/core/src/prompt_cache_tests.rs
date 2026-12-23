@@ -148,6 +148,11 @@ fn rows() -> Vec<Row> {
         hosted_search: true,
         ..Dialect::default()
     };
+    let preferring_the_tool = Dialect {
+        hosted_search: true,
+        prefers_search_tool: true,
+        ..Dialect::default()
+    };
     let keyed_chat = Dialect {
         chat_cache_key: true,
         ..Dialect::default()
@@ -223,9 +228,19 @@ fn rows() -> Vec<Row> {
         },
         Row {
             name: "Messages",
-            routes: &["anthropic/anthropic", "gateway/gateway-messages"],
+            routes: &["anthropic/anthropic"],
             api: Api::Messages,
             shape: searching,
+            seat: false,
+            models: &["claude-opus-5-5"],
+            system: SystemPrompt::SystemBlock,
+            cache_key: CacheKey::Absent,
+        },
+        Row {
+            name: "Messages, searching with River Pilot's own tool",
+            routes: &["gateway/gateway-messages"],
+            api: Api::Messages,
+            shape: preferring_the_tool,
             seat: false,
             models: &["claude-opus-5-5"],
             system: SystemPrompt::SystemBlock,
@@ -309,9 +324,11 @@ fn shape(dialect: &Dialect) -> Dialect {
         quota_header: _,
         betas: _,
         usage_refusals: _,
+        repeatable_header: _,
         progress_keepalives: _,
         preserve_tool_choice_on_compaction,
         inline_developer_as_user,
+        prefers_search_tool,
     } = dialect.clone();
     Dialect {
         reasoning_text,
@@ -325,6 +342,7 @@ fn shape(dialect: &Dialect) -> Dialect {
         hosted_search,
         preserve_tool_choice_on_compaction,
         inline_developer_as_user,
+        prefers_search_tool,
         ..Dialect::default()
     }
 }
@@ -463,16 +481,26 @@ impl ResponsesClient for Model {
 
 /// A tool whose output is a short log, or with `full` a long one: longer
 /// than a tool result may be, so the loop saves it and sends a bounded copy.
+/// It lists River Pilot's web search too, which no reply calls.
 struct Logs;
 
 impl river_pilot_harness::Host for Logs {
     fn specs(&self) -> Vec<Spec> {
-        vec![Spec {
-            name: "read_log".into(),
-            description: "Read the build log.".into(),
-            parameters: json!({"type":"object","properties":{"full":{"type":"boolean"}}}),
-            class: river_pilot_harness::Class::Read,
-        }]
+        vec![
+            Spec {
+                name: "read_log".into(),
+                description: "Read the build log.".into(),
+                parameters: json!({"type":"object","properties":{"full":{"type":"boolean"}}}),
+                class: river_pilot_harness::Class::Read,
+            },
+            // A session can list this beside the hosted search it asks for.
+            Spec {
+                name: crate::web_search::TOOL.into(),
+                description: "Search the web.".into(),
+                parameters: json!({"type":"object","properties":{"query":{"type":"string"}}}),
+                class: river_pilot_harness::Class::Read,
+            },
+        ]
     }
 
     fn call<'a>(
@@ -1147,6 +1175,21 @@ fn check_usage(api: Api, usage: &Usage, what: &str) {
     }
 }
 
+/// Whether `body` offers the provider's hosted web search, and whether it
+/// lists River Pilot's own `web_search` function.
+fn searches(body: &Value) -> (bool, bool) {
+    let tools = body["tools"].as_array().unwrap();
+    let hosted = |tool: &Value| {
+        let kind = tool["type"].as_str();
+        kind.is_some_and(|kind| kind.starts_with("web_search"))
+    };
+    let own = |tool: &Value| {
+        let name = tool.get("name").unwrap_or(&tool["function"]["name"]);
+        name == crate::web_search::TOOL && !hosted(tool)
+    };
+    (tools.iter().any(hosted), tools.iter().any(own))
+}
+
 fn check(
     row: &Row,
     seen: &[Seen],
@@ -1156,9 +1199,11 @@ fn check(
     what: &str,
 ) {
     let mut previous: Option<Cut> = None;
+    let hosted = row.shape.hosted_search && !row.shape.prefers_search_tool;
     for (index, request) in seen.iter().enumerate() {
         let what = format!("{what}, request {}", index + 1);
         let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(searches(&body), (hosted, !hosted), "{what}: hosted, own");
 
         // Prefix: this request repeats the one before it, byte for byte,
         // and adds only at its end. The head holds the system prompt (or

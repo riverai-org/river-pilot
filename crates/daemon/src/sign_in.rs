@@ -2,16 +2,17 @@
 //! host no River Pilot window reaches. `code` signs in with the code the sign-in
 //! server's page shows, which any browser on any device can open: the page
 //! is printed, the code is pasted back, and the daemon finishes the sign-in
-//! as Settings does. Every command is a call Settings makes, sent over the
-//! control socket.
+//! as Settings does; then the data-sharing question the account's service
+//! asks, if any, is asked here in the service's own words. Every command is a
+//! call Settings makes, sent over the control socket.
 
 use std::{
-    io::{BufRead, Write},
+    io::{BufRead, IsTerminal, Write},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
-use clap::Subcommand;
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::{Dirs, control};
@@ -23,7 +24,12 @@ const SETTLE: Duration = Duration::from_secs(60);
 
 pub const ABOUT: &str = "Signs this host's daemon in to a provider's account, as Settings → Providers does in a window on this host.
 
-`code <account>` prints the sign-in page, which opens on any device, and reads the code that page shows from stdin. Only accounts whose sign-in server shows a code to copy support it.";
+`code <account>` prints the sign-in page, which opens on any device, and reads the code that page shows from stdin. An account a preset signs in to needs no setup first; `onboard doctor` names the one to start with. Only accounts whose sign-in server shows a code to copy support it. If the account's service asks to share data, the question comes next.
+
+`sharing <account>` shows what the service asks to share and your answer. `sharing <account> on` shows it and asks you to choose, in a terminal; `sharing <account> off` turns it off at once.";
+
+/// What the window says of words that changed (`ProviderSharing.tsx`).
+const CHANGED: &str = "This changed since it was shown. Read it again before you choose.";
 
 #[derive(Debug, clap::Args)]
 pub struct SignInArgs {
@@ -37,115 +43,178 @@ enum SignInCommand {
     Status { account: String },
     /// Signs in with the code the sign-in page shows.
     Code { account: String },
+    /// Shows the data sharing an account's service offers, and your answer;
+    /// `on` asks for it again, in a terminal, and `off` turns it off at once.
+    Sharing {
+        account: String,
+        answer: Option<Answer>,
+    },
     /// Signs out, and asks the sign-in server to end the session.
     SignOut { account: String },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Answer {
+    On,
+    Off,
+}
+
 pub fn run(dirs: &Dirs, args: SignInArgs) -> Result<()> {
-    let daemon = Daemon { dirs };
-    match args.command {
-        SignInCommand::Status { account } => {
-            println!("{}", describe(&account, &daemon.status(&account)?));
-            Ok(())
-        }
-        SignInCommand::Code { account } => {
-            let status = daemon.status(&account)?;
-            if let Some(reason) = status["unavailable"].as_str() {
-                bail!("{reason}");
-            }
-            if status["ready"] == true {
-                println!("{}", describe(&account, &status));
-                return Ok(());
-            }
-            if status["codeSignIn"] != true {
-                bail!(
-                    "{account} has no sign-in with a code; sign in from a River Pilot window on this host"
-                );
-            }
-            if let Some(notice) = daemon.notice(&account) {
-                eprintln!("{notice}\n");
-            }
-            let page = daemon.call("sign_in_code_begin", &account, json!({}))?;
-            let page = page
-                .as_str()
-                .context("the daemon returned no sign-in page")?;
-            eprintln!("Open this page on any device and sign in:\n\n  {page}\n");
-            eprint!("Then paste the code the page shows, and press Enter: ");
-            std::io::stderr().flush()?;
-            let code = read_line(&mut std::io::stdin().lock());
-            let code = match code {
-                Ok(code) if !code.is_empty() => code,
-                result => {
-                    let _ = daemon.call("sign_in_cancel", &account, json!({}));
-                    result?;
-                    bail!("no code was pasted; the sign-in was canceled");
-                }
-            };
-            if let Err(error) = daemon.call("sign_in_code_finish", &account, json!({"code": code}))
-            {
-                let _ = daemon.call("sign_in_cancel", &account, json!({}));
-                return Err(error);
-            }
-            let status = daemon.settled(&account)?;
-            println!("{}", describe(&account, &status));
-            if status["ready"] != true {
-                bail!(
-                    "{}",
-                    status["error"]
-                        .as_str()
-                        .unwrap_or("the sign-in did not finish; try again")
-                );
-            }
-            Ok(())
-        }
-        SignInCommand::SignOut { account } => {
-            daemon.call("sign_in_sign_out", &account, json!({}))?;
-            println!("{}", describe(&account, &daemon.status(&account)?));
-            Ok(())
-        }
-    }
+    let call = |method: &str, params: Value| {
+        let call = json!({"request": "backend", "method": method, "params": params});
+        control::session_call(dirs, call, method, WAIT)
+    };
+    let mut console = Console {
+        interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        input: &mut std::io::stdin().lock(),
+        prompts: &mut std::io::stderr(),
+        results: &mut std::io::stdout(),
+    };
+    Daemon { call: &call }.run(&mut console, args.command)
+}
+
+/// Where a command reads answers and writes: what it asks and explains goes
+/// to `prompts`, what it found to `results`.
+struct Console<'a> {
+    /// A person is at both `input` and `prompts`.
+    interactive: bool,
+    input: &'a mut dyn BufRead,
+    prompts: &'a mut dyn Write,
+    results: &'a mut dyn Write,
 }
 
 struct Daemon<'a> {
-    dirs: &'a Dirs,
+    /// Makes one backend call, by its method and parameters.
+    call: &'a dyn Fn(&str, Value) -> Result<Value>,
 }
 
 impl Daemon<'_> {
-    fn call(&self, method: &str, account: &str, mut params: Value) -> Result<Value> {
+    fn run(&self, console: &mut Console<'_>, command: SignInCommand) -> Result<()> {
+        match command {
+            SignInCommand::Status { account } => {
+                let line = match self.status(&account) {
+                    // Not set up here yet, though a preset signs in to it.
+                    Err(error)
+                        if error.is::<control::Refused>()
+                            && self
+                                .preset(&account)
+                                .is_some_and(|preset| preset["oauth"].is_object()) =>
+                    {
+                        let command = typed("code", &account);
+                        format!("{account}: not signed in. To sign in, run `{command}`.")
+                    }
+                    status => describe(&account, &status?),
+                };
+                Ok(writeln!(console.results, "{line}")?)
+            }
+            SignInCommand::Code { account } => {
+                // An account not set up here has no status yet: starting the
+                // sign-in says what is wrong, if anything is.
+                let status = self.status(&account).unwrap_or_default();
+                if let Some(reason) = status["unavailable"].as_str() {
+                    bail!("{reason}");
+                }
+                let status = if status["ready"] == true {
+                    status
+                } else {
+                    self.sign_in(console, &account)?
+                };
+                writeln!(console.results, "{}", describe(&account, &status))?;
+                self.ask_sharing(console, &account)
+            }
+            SignInCommand::Sharing { account, answer } => self.sharing(console, &account, answer),
+            SignInCommand::SignOut { account } => {
+                self.account_call("sign_in_sign_out", &account, json!({}))?;
+                let status = self.status(&account)?;
+                writeln!(console.results, "{}", describe(&account, &status))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn account_call(&self, method: &str, account: &str, mut params: Value) -> Result<Value> {
         params["account"] = json!(account);
-        control::session_call(
-            self.dirs,
-            json!({"request": "backend", "method": method, "params": params}),
-            method,
-            WAIT,
-        )
+        self.call(method, params)
+    }
+
+    /// Makes one backend call. What the daemon refuses may quote a service.
+    fn call(&self, method: &str, params: Value) -> Result<Value> {
+        (self.call)(method, params).map_err(|error| match error.downcast() {
+            Ok(control::Refused(said)) => control::Refused(printable(&said)).into(),
+            Err(error) => error,
+        })
     }
 
     fn status(&self, account: &str) -> Result<Value> {
-        self.call("sign_in_status", account, json!({}))
+        self.account_call("sign_in_status", account, json!({}))
     }
 
-    /// What the preset that adds `account`'s sign-in says to know first.
-    fn notice(&self, account: &str) -> Option<String> {
-        let presets = control::session_call(
-            self.dirs,
-            json!({"request": "backend", "method": "provider_presets", "params": {}}),
-            "provider_presets",
-            WAIT,
-        )
-        .ok()?;
-        let preset = presets
+    /// The preset that adds `account`'s sign-in.
+    fn preset(&self, account: &str) -> Option<Value> {
+        let presets = self.call("provider_presets", json!({})).ok()?;
+        presets
             .as_array()?
             .iter()
-            .find(|preset| preset["signIn"] == account)?;
-        let mut notice = preset["notice"].as_str().unwrap_or_default().to_owned();
-        if let Some(url) = preset["noticeUrl"].as_str() {
-            notice = format!("{notice} {url}").trim().to_owned();
+            .find(|preset| preset["signIn"] == account)
+            .cloned()
+    }
+
+    /// Signs in to `account` with the code its sign-in page shows; its
+    /// status then.
+    fn sign_in(&self, console: &mut Console<'_>, account: &str) -> Result<Value> {
+        let preset = self.preset(account).unwrap_or_default();
+        let name = preset["name"].as_str().unwrap_or(account);
+        if let Some(notice) = notice(&preset) {
+            writeln!(console.prompts, "{notice}\n")?;
         }
-        if preset["experimental"] == true {
-            notice = format!("Experimental. {notice}").trim().to_owned();
+        let page = self.account_call("sign_in_code_begin", account, json!({}))?;
+        let page = page
+            .as_str()
+            .context("the daemon returned no sign-in page")?;
+        // This attempt alone: another shell may have started one since. A
+        // daemon an update has not restarted yet takes no `state`, and
+        // refuses it. It keeps one attempt until that ends, so this is it.
+        // Remove the second call once no such daemon is supported.
+        let cancel = || {
+            let named = json!({"state": attempt(page)});
+            match self.account_call("sign_in_cancel", account, named) {
+                Err(error) if error.is::<control::Refused>() => {
+                    self.account_call("sign_in_cancel", account, json!({}))
+                }
+                answered => answered,
+            }
+        };
+        write!(
+            console.prompts,
+            "To sign in to {name}, open this page on any device, such as your phone or laptop:\n\n  {page}\n\n\
+             When you have signed in, the page shows a code. Copy it, paste it here and press Enter.\n\
+             Paste it only into this terminal, and never send it to anyone.\n\n\
+             Code: "
+        )?;
+        console.prompts.flush()?;
+        let code = match read_line(console.input) {
+            Ok(Some(code)) if !code.is_empty() => code,
+            read => {
+                let _ = cancel();
+                read?;
+                bail!("No code was pasted, so the sign-in was cancelled. Nothing was changed.");
+            }
+        };
+        if let Err(error) = self.account_call("sign_in_code_finish", account, json!({"code": code}))
+        {
+            let _ = cancel();
+            return Err(error);
         }
-        (!notice.is_empty()).then_some(notice)
+        let status = self.settled(account)?;
+        // The account may be ready with a session it had before.
+        let failed = text(&status["attemptError"]);
+        ensure!(failed.is_empty(), "{failed}");
+        if status["ready"] != true {
+            let error = text(&status["error"]);
+            ensure!(!error.is_empty(), "The sign-in did not finish. Try again.");
+            bail!("{error}");
+        }
+        Ok(status)
     }
 
     /// The status once the sign-in in progress has ended.
@@ -157,20 +226,245 @@ impl Daemon<'_> {
                 return Ok(status);
             }
             if started.elapsed() > SETTLE {
-                bail!("the sign-in is still finishing; check it with `sign-in status {account}`");
+                bail!(
+                    "The sign-in is still finishing. Check it with `{}`.",
+                    typed("status", account)
+                );
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+
+    /// The data sharing `account`'s service offers, or that is on. An error
+    /// when the service did not answer.
+    fn read_sharing(&self, account: &str) -> Result<Option<Value>> {
+        let read = self.call("provider_sharing", json!({}))?;
+        let unreachable = read["unreachable"].as_array();
+        ensure!(
+            unreachable.is_none_or(|accounts| !accounts.contains(&json!(account))),
+            "Could not reach {account} to read its data sharing. Try again later with `{}`.",
+            typed("sharing", account)
+        );
+        let mut offers = read["offers"].as_array().into_iter().flatten();
+        let offer = offers.find(|offer| {
+            offer["account"] == account && (offer["offered"] == true || offer["enabled"] == true)
+        });
+        Ok(offer.cloned())
+    }
+
+    /// Asks a person at a terminal the question `account`'s service has no
+    /// answer to yet, and says where sharing stands while it is off.
+    fn ask_sharing(&self, console: &mut Console<'_>, account: &str) -> Result<()> {
+        let mut offer = match self.read_sharing(account) {
+            Ok(Some(offer)) if offer["enabled"] != true => offer,
+            Ok(_) => return Ok(()),
+            // The sign-in stands: only the question waits.
+            Err(error) => return Ok(writeln!(console.prompts, "{error}")?),
+        };
+        if console.interactive && offer["asked"] != true {
+            self.ask(console, account, &mut offer)?;
+        }
+        Ok(writeln!(console.prompts, "\n{}", state(&offer, account))?)
+    }
+
+    /// Asks `offer`'s question until it is answered, and again when its
+    /// words changed meanwhile. Input that ends sends nothing.
+    fn ask(&self, console: &mut Console<'_>, account: &str, offer: &mut Value) -> Result<()> {
+        loop {
+            write!(
+                console.prompts,
+                "\n{}\nYou can change this any time with `{}`.\n\n  1. Share\n  2. Do not share\n\n",
+                words(offer),
+                typed("sharing", account)
+            )?;
+            let enabled = loop {
+                write!(console.prompts, "Type 1 or 2, and press Enter: ")?;
+                console.prompts.flush()?;
+                match read_line(console.input)?.as_deref() {
+                    Some("1") => break true,
+                    Some("2") => break false,
+                    Some(_) => {}
+                    None => return Ok(()),
+                }
+            };
+            if !self.answer(account, offer, enabled)? || offer["offered"] != true {
+                return Ok(());
+            }
+            writeln!(console.prompts, "\n{CHANGED}")?;
+        }
+    }
+
+    /// Sends the answer to `offer` as it was shown; `offer` is then what the
+    /// service holds. Whether that is another state than the one shown, and
+    /// the answer was not taken.
+    fn answer(&self, account: &str, offer: &mut Value, enabled: bool) -> Result<bool> {
+        let mut params = json!({"enabled": enabled});
+        for name in ["signIn", "version", "epoch", "subject"] {
+            if let Some(shown) = offer.get(name) {
+                params[name] = shown.clone();
+            }
+        }
+        let mut answer = self
+            .account_call("provider_sharing_set", account, params)
+            .with_context(|| {
+                format!(
+                    "Your choice was not saved. Try again with `{}`",
+                    typed("sharing", account)
+                )
+            })?;
+        if answer["offer"].is_object() {
+            *offer = answer["offer"].take();
+        } else {
+            offer["enabled"] = json!(enabled);
+            offer["asked"] = json!(true);
+        }
+        Ok(answer["changed"] == true)
+    }
+
+    /// `sign-in sharing`: shows the words and the answer, asks for it again,
+    /// or turns sharing off.
+    fn sharing(
+        &self,
+        console: &mut Console<'_>,
+        account: &str,
+        answer: Option<Answer>,
+    ) -> Result<()> {
+        let ready = match self.status(account) {
+            Ok(status) if status["appealUrl"].is_string() => bail!(describe(account, &status)),
+            Ok(status) => status["ready"] == true,
+            Err(error) if error.is::<control::Refused>() => false,
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            ready,
+            "{account} is not signed in here. Sign in first with `{}`.",
+            typed("code", account)
+        );
+        let Some(mut offer) = self.read_sharing(account)? else {
+            let nothing = format!("{account} offers no data sharing now.");
+            ensure!(answer.is_none(), nothing);
+            return Ok(writeln!(console.results, "{nothing}")?);
+        };
+        match answer {
+            Some(Answer::On) if offer["enabled"] == true => {}
+            // The command alone is no yes: that takes a person who was shown
+            // the words, each time.
+            Some(Answer::On) => {
+                ensure!(
+                    console.interactive,
+                    "Sharing was not turned on. Run `{} on` in a terminal, where you can read what is shared and then choose.",
+                    typed("sharing", account)
+                );
+                self.ask(console, account, &mut offer)?;
+                writeln!(console.prompts)?;
+            }
+            Some(Answer::Off) => {
+                writeln!(console.results, "{}", words(&offer))?;
+                // Turning it off takes no second reading: what the service
+                // holds now is turned off too.
+                ensure!(
+                    !self.answer(account, &mut offer, false)?
+                        || !self.answer(account, &mut offer, false)?,
+                    "Sharing was not turned off: it changed again meanwhile. Run `{} off` again.",
+                    typed("sharing", account)
+                );
+            }
+            None => writeln!(console.results, "{}", words(&offer))?,
+        }
+        Ok(writeln!(console.results, "{}", state(&offer, account))?)
+    }
 }
 
-/// One line from `input`, trimmed.
-fn read_line(input: &mut impl BufRead) -> Result<String> {
+/// `sign-in <what> <account>`, as a person runs it here.
+fn typed(what: &str, account: &str) -> String {
+    let daemon = river_pilot_core::instance::daemon_command();
+    format!("{daemon} sign-in {what} {account}")
+}
+
+/// Where `account`'s sharing stands, and how to change it.
+fn state(offer: &Value, account: &str) -> String {
+    let (name, command) = (text(&offer["name"]), typed("sharing", account));
+    if offer["enabled"] == true {
+        format!("Sharing with {name} is on. To turn it off, run `{command} off`.")
+    } else if offer["offered"] != true {
+        format!("{name} no longer asks to share data, so it is off.")
+    } else if offer["required"] == true {
+        format!(
+            "Sharing with {name} is off. Models that need it stay unavailable until you share. To share, run `{command} on`."
+        )
+    } else if offer["asked"] == true {
+        format!("Sharing with {name} is off. To turn it on, run `{command} on`.")
+    } else {
+        format!(
+            "{name} asks to share data. You have not answered, so it is off. Read it with `{command}`, and answer with `{command} on` or `{command} off`."
+        )
+    }
+}
+
+/// `offer` as its service words it: whose it is, its title, disclosure and
+/// policy, as Settings → Privacy shows them, and whether the plan needs it,
+/// as setup says it.
+fn words(offer: &Value) -> String {
+    let name = text(&offer["name"]);
+    let mut words = format!("Data sharing with {name}");
+    let email = text(&offer["email"]);
+    if !email.is_empty() {
+        words += &format!(" · {email}");
+    }
+    words += "\n\n";
+    words += &match text(&offer["title"]) {
+        title if offer["offered"] == true => title,
+        _ => format!("Share data with {name}"),
+    };
+    words += "\n";
+    for part in ["disclosure", "policyUrl"] {
+        let part = text(&offer[part]);
+        if !part.is_empty() {
+            words += &format!("\n{part}\n");
+        }
+    }
+    if offer["required"] == true {
+        words += &format!("\nYour plan with {name} requires data sharing.\n");
+    }
+    words
+}
+
+fn text(value: &Value) -> String {
+    printable(value.as_str().unwrap_or_default())
+}
+
+/// A service's text as a terminal may show it: no control character but a
+/// line's end, so it cannot move over what else is there.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|character| *character == '\n' || !character.is_control())
+        .collect()
+}
+
+/// The attempt a sign-in `page` is of: its request's `state`.
+fn attempt(page: &str) -> Option<String> {
+    let page = url::Url::parse(page).ok()?;
+    let mut query = page.query_pairs();
+    query.find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+}
+
+/// What `preset` says to know first.
+fn notice(preset: &Value) -> Option<String> {
+    let mut notice = preset["notice"].as_str().unwrap_or_default().to_owned();
+    if let Some(url) = preset["noticeUrl"].as_str() {
+        notice = format!("{notice} {url}").trim().to_owned();
+    }
+    if preset["experimental"] == true {
+        notice = format!("Experimental. {notice}").trim().to_owned();
+    }
+    (!notice.is_empty()).then_some(notice)
+}
+
+/// One line from `input`, trimmed; none at its end.
+fn read_line(input: &mut dyn BufRead) -> Result<Option<String>> {
     let mut line = String::new();
-    input
-        .read_line(&mut line)
-        .context("reading the code from stdin")?;
-    Ok(line.trim().to_owned())
+    let read = input.read_line(&mut line).context("reading from stdin")?;
+    Ok((read > 0).then(|| line.trim().to_owned()))
 }
 
 /// An account's status as one line: what Settings shows for it.
@@ -179,9 +473,19 @@ fn describe(account: &str, status: &Value) -> String {
     if let Some(reason) = status["unavailable"].as_str() {
         return format!("{account}: {reason}");
     }
+    if status["appealUrl"].is_string() && status["pending"] != true {
+        let blocked = format!(
+            "{account}: account blocked, appeal at {}",
+            text(&status["appealUrl"])
+        );
+        return match text(&status["attemptError"]) {
+            failure if failure.is_empty() => blocked,
+            failure => format!("{blocked} ({failure})"),
+        };
+    }
     let state = if status["ready"] == true {
         "signed in"
-    } else if status["requiresReauth"] == true {
+    } else if status["requiresReauth"] == true && status["appealUrl"].is_null() {
         "needs signing in again"
     } else if status["pending"] == true {
         "sign-in pending"
@@ -190,15 +494,40 @@ fn describe(account: &str, status: &Value) -> String {
     } else {
         "signed out"
     };
-    match status["error"].as_str() {
-        Some(error) => format!("{account}: {state} ({error})"),
-        None => format!("{account}: {state}"),
+    match text(&status["error"]) {
+        error if error.is_empty() => format!("{account}: {state}"),
+        error => format!("{account}: {state} ({error})"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_account_is_not_said_to_need_signing_in_again() {
+        let mut status = serde_json::json!({
+            "signedIn": true,
+            "ready": false,
+            "requiresReauth": true,
+            "appealUrl": "https://svc.example/appeal",
+            "error": "Submit an appeal: https://svc.example/appeal",
+        });
+        assert_eq!(
+            describe("svc", &status),
+            "svc: account blocked, appeal at https://svc.example/appeal"
+        );
+        status["pending"] = true.into();
+        assert!(describe("svc", &status).starts_with("svc: sign-in pending"));
+        status["pending"] = false.into();
+        status["attemptError"] = "Timed out.".into();
+        assert_eq!(
+            describe("svc", &status),
+            "svc: account blocked, appeal at https://svc.example/appeal (Timed out.)"
+        );
+        status.as_object_mut().unwrap().remove("appealUrl");
+        assert!(describe("svc", &status).starts_with("svc: needs signing in again"));
+    }
 
     #[test]
     fn a_sign_in_the_build_leaves_out_says_so() {
@@ -235,8 +564,698 @@ mod tests {
     #[test]
     fn a_pasted_code_is_one_trimmed_line() {
         let mut input = std::io::Cursor::new(b"  abc#def \nrest\n".to_vec());
-        assert_eq!(read_line(&mut input).unwrap(), "abc#def");
+        assert_eq!(read_line(&mut input).unwrap().as_deref(), Some("abc#def"));
         let mut empty = std::io::Cursor::new(Vec::new());
-        assert_eq!(read_line(&mut empty).unwrap(), "");
+        assert_eq!(read_line(&mut empty).unwrap(), None);
+    }
+
+    use std::cell::RefCell;
+
+    use crate::control::Refused;
+
+    /// A daemon that answers each call with the next answer kept for its
+    /// method, the last one again and again, and notes what it was asked.
+    #[derive(Default)]
+    struct Script {
+        answers: RefCell<Vec<(&'static str, Result<Value, &'static str>)>>,
+        asked: RefCell<Vec<(String, Value)>>,
+    }
+
+    impl Script {
+        fn new(answers: Vec<(&'static str, Result<Value, &'static str>)>) -> Self {
+            Self {
+                answers: RefCell::new(answers),
+                asked: RefCell::default(),
+            }
+        }
+
+        fn answer(&self, method: &str, params: Value) -> Result<Value> {
+            self.asked.borrow_mut().push((method.to_owned(), params));
+            let mut answers = self.answers.borrow_mut();
+            let next = answers
+                .iter()
+                .position(|(name, _)| *name == method)
+                .unwrap_or_else(|| panic!("{method} was not expected"));
+            let last = answers.iter().filter(|(name, _)| *name == method).count() == 1;
+            let answer = if last {
+                answers[next].1.clone()
+            } else {
+                answers.remove(next).1
+            };
+            answer.map_err(|error| Refused(error.to_owned()).into())
+        }
+
+        /// What each call of `method` was given.
+        fn calls(&self, method: &str) -> Vec<Value> {
+            let asked = self.asked.borrow();
+            asked
+                .iter()
+                .filter(|(name, _)| name == method)
+                .map(|(_, params)| params.clone())
+                .collect()
+        }
+
+        /// Runs `command` with `input` typed: how it ended, and what it wrote
+        /// to stderr and to stdout.
+        fn run(
+            &self,
+            command: SignInCommand,
+            input: &str,
+            interactive: bool,
+        ) -> (Result<()>, String, String) {
+            let (mut prompts, mut results) = (Vec::new(), Vec::new());
+            let mut console = Console {
+                interactive,
+                input: &mut std::io::Cursor::new(input.as_bytes().to_vec()),
+                prompts: &mut prompts,
+                results: &mut results,
+            };
+            let call = |method: &str, params: Value| self.answer(method, params);
+            let result = Daemon { call: &call }.run(&mut console, command);
+            let text = |bytes| String::from_utf8(bytes).unwrap();
+            (result, text(prompts), text(results))
+        }
+    }
+
+    fn code() -> SignInCommand {
+        SignInCommand::Code {
+            account: "hosted".into(),
+        }
+    }
+
+    fn sharing(answer: Option<Answer>) -> SignInCommand {
+        SignInCommand::Sharing {
+            account: "hosted".into(),
+            answer,
+        }
+    }
+
+    fn offer(changes: Value) -> Value {
+        let mut offer = json!({
+            "account": "hosted",
+            "name": "Hosted",
+            "signIn": 3,
+            "epoch": "e-1",
+            "subject": "s-1",
+            "offered": true,
+            "required": false,
+            "enabled": false,
+            "asked": false,
+            "version": 4,
+            "revision": 0,
+            "title": "Share what you send",
+            "disclosure": "What the service says it keeps.",
+            "policyUrl": "https://policy.example/sharing",
+        });
+        for (name, value) in changes.as_object().unwrap() {
+            offer[name] = value.clone();
+        }
+        offer
+    }
+
+    fn offers(changes: Value) -> Result<Value, &'static str> {
+        Ok(json!({"accounts": ["hosted"], "offers": [offer(changes)]}))
+    }
+
+    const NOT_SET_UP: &str = "No sign-in named \"hosted\" is configured";
+    const PAGE: &str = "https://auth.example/authorize?state=abc";
+
+    /// A host with nothing set up that signs in, then answers `rest`.
+    fn fresh(rest: Vec<(&'static str, Result<Value, &'static str>)>) -> Script {
+        let mut answers = vec![
+            ("sign_in_status", Err(NOT_SET_UP)),
+            ("sign_in_status", Ok(json!({"pending": true}))),
+            (
+                "sign_in_status",
+                Ok(json!({"ready": true, "signedIn": true})),
+            ),
+            (
+                "provider_presets",
+                Ok(json!([{"id": "hosted", "name": "Hosted", "signIn": "hosted", "oauth": {}}])),
+            ),
+            ("sign_in_code_begin", Ok(json!(PAGE))),
+            ("sign_in_code_finish", Ok(json!({}))),
+        ];
+        answers.extend(rest);
+        Script::new(answers)
+    }
+
+    /// A host signed in already, whose service answers `sharing`.
+    fn signed_in(
+        sharing: Result<Value, &'static str>,
+        rest: Vec<(&'static str, Result<Value, &'static str>)>,
+    ) -> Script {
+        let mut answers = vec![
+            (
+                "sign_in_status",
+                Ok(json!({"ready": true, "signedIn": true})),
+            ),
+            ("provider_sharing", sharing),
+        ];
+        answers.extend(rest);
+        Script::new(answers)
+    }
+
+    const NOTHING_OFFERED: &str = r#"{"accounts": ["hosted"], "offers": []}"#;
+
+    fn nothing_offered() -> Result<Value, &'static str> {
+        Ok(serde_json::from_str(NOTHING_OFFERED).unwrap())
+    }
+
+    #[test]
+    fn a_host_with_nothing_set_up_signs_in_with_a_pasted_code() {
+        let script = fresh(vec![("provider_sharing", nothing_offered())]);
+        let (result, prompts, results) =
+            script.run(code(), " abc#def#https://auth.example \n", true);
+        result.unwrap();
+        assert!(prompts.contains("To sign in to Hosted"), "{prompts}");
+        assert!(prompts.contains(PAGE), "{prompts}");
+        assert!(prompts.contains("only into this terminal"), "{prompts}");
+        assert!(!prompts.contains("abc#def"), "{prompts}");
+        assert_eq!(results, "hosted: signed in\n");
+        assert_eq!(
+            script.calls("sign_in_code_finish"),
+            [json!({"account": "hosted", "code": "abc#def#https://auth.example"})]
+        );
+        assert!(script.calls("sign_in_cancel").is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_that_does_not_finish_says_why() {
+        // Nothing pasted, by Enter or by the end of the input.
+        for input in ["", "\n"] {
+            let script = fresh(vec![("sign_in_cancel", Ok(json!({})))]);
+            let (result, _, results) = script.run(code(), input, true);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("was cancelled"), "{error}");
+            assert!(results.is_empty());
+            // Its own attempt alone, not one another shell began since.
+            assert_eq!(
+                script.calls("sign_in_cancel"),
+                [json!({"account": "hosted", "state": "abc"})]
+            );
+            assert!(script.calls("sign_in_code_finish").is_empty());
+        }
+        // A daemon that takes no `state` is asked as before.
+        let script = fresh(vec![
+            ("sign_in_cancel", Err("it does not take state")),
+            ("sign_in_cancel", Ok(json!({}))),
+        ]);
+        script.run(code(), "", true).0.unwrap_err();
+        assert_eq!(
+            script.calls("sign_in_cancel"),
+            [
+                json!({"account": "hosted", "state": "abc"}),
+                json!({"account": "hosted"})
+            ]
+        );
+        // The daemon refuses the paste: the attempt ends with it.
+        let script = Script::new(vec![
+            ("sign_in_status", Err(NOT_SET_UP)),
+            ("provider_presets", Ok(json!([]))),
+            ("sign_in_code_begin", Ok(json!(PAGE))),
+            ("sign_in_code_finish", Err("Paste the whole code")),
+            ("sign_in_cancel", Ok(json!({}))),
+        ]);
+        let (result, ..) = script.run(code(), "abc\n", true);
+        assert_eq!(result.unwrap_err().to_string(), "Paste the whole code");
+        assert_eq!(script.calls("sign_in_cancel").len(), 1);
+        // The server refuses the code.
+        let script = Script::new(vec![
+            ("sign_in_status", Err(NOT_SET_UP)),
+            (
+                "sign_in_status",
+                Ok(json!({"error": "Hosted did not accept the code."})),
+            ),
+            ("provider_presets", Ok(json!([]))),
+            ("sign_in_code_begin", Ok(json!(PAGE))),
+            ("sign_in_code_finish", Ok(json!({}))),
+        ]);
+        let (result, _, results) = script.run(code(), "abc#def\n", true);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Hosted did not accept the code."
+        );
+        assert!(results.is_empty());
+        // The new session was not kept, though an earlier one is ready.
+        let script = Script::new(vec![
+            ("sign_in_status", Err(NOT_SET_UP)),
+            (
+                "sign_in_status",
+                Ok(json!({"ready": true, "signedIn": true, "attemptError": "The disk is full"})),
+            ),
+            ("provider_presets", Ok(json!([]))),
+            ("sign_in_code_begin", Ok(json!(PAGE))),
+            ("sign_in_code_finish", Ok(json!({}))),
+        ]);
+        let (result, _, results) = script.run(code(), "abc#def\n", true);
+        assert_eq!(result.unwrap_err().to_string(), "The disk is full");
+        assert!(results.is_empty(), "{results}");
+        // The server has no such sign-in yet: nothing is asked.
+        let script = Script::new(vec![
+            ("sign_in_status", Err(NOT_SET_UP)),
+            ("provider_presets", Ok(json!([]))),
+            ("sign_in_code_begin", Err("Hosted does not support it yet")),
+        ]);
+        let (result, prompts, _) = script.run(code(), "abc#def\n", true);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Hosted does not support it yet"
+        );
+        assert!(prompts.is_empty(), "{prompts}");
+    }
+
+    #[test]
+    fn the_sharing_question_takes_a_numbered_answer() {
+        for (typed, enabled) in [("1\n", true), ("2\n", false), ("\nyes\n 1 \n", true)] {
+            let script = fresh(vec![
+                ("provider_sharing", offers(json!({}))),
+                (
+                    "provider_sharing_set",
+                    Ok(json!({
+                        "offer": offer(json!({"enabled": enabled, "asked": true})),
+                        "changed": false,
+                    })),
+                ),
+            ]);
+            let (result, prompts, _) = script.run(code(), &format!("abc#def\n{typed}"), true);
+            result.unwrap();
+            for shown in [
+                "Data sharing with Hosted",
+                "Share what you send",
+                "What the service says it keeps.",
+                "https://policy.example/sharing",
+                "1. Share",
+                "2. Do not share",
+            ] {
+                assert!(prompts.contains(shown), "{shown}: {prompts}");
+            }
+            assert_eq!(
+                prompts.matches("Type 1 or 2").count(),
+                typed.lines().count(),
+                "{prompts}"
+            );
+            assert_eq!(
+                script.calls("provider_sharing_set"),
+                [json!({
+                    "account": "hosted",
+                    "enabled": enabled,
+                    "signIn": 3,
+                    "version": 4,
+                    "epoch": "e-1",
+                    "subject": "s-1",
+                })]
+            );
+            let (says, change) = if enabled {
+                ("is on", "off")
+            } else {
+                ("is off", "on")
+            };
+            assert!(prompts.contains(says), "{prompts}");
+            assert!(
+                prompts.contains(&format!("sign-in sharing hosted {change}`")),
+                "{prompts}"
+            );
+        }
+    }
+
+    /// No answer is ever sent for someone who gave none.
+    #[test]
+    fn a_question_left_unanswered_sends_nothing() {
+        for (typed, interactive) in [("", true), ("\n\n", true), ("1\n", false)] {
+            for required in [false, true] {
+                let script = fresh(vec![(
+                    "provider_sharing",
+                    offers(json!({"required": required})),
+                )]);
+                let input = format!("abc#def\n{typed}");
+                let (result, prompts, results) = script.run(code(), &input, interactive);
+                result.unwrap();
+                assert_eq!(results, "hosted: signed in\n");
+                assert!(script.calls("provider_sharing_set").is_empty());
+                assert_eq!(prompts.contains("Type 1 or 2"), interactive, "{prompts}");
+                assert!(prompts.contains("sign-in sharing hosted"), "{prompts}");
+                assert_eq!(prompts.contains("stay unavailable"), required, "{prompts}");
+            }
+        }
+    }
+
+    #[test]
+    fn declining_what_the_plan_needs_says_what_stays_unavailable() {
+        let script = fresh(vec![
+            ("provider_sharing", offers(json!({"required": true}))),
+            (
+                "provider_sharing_set",
+                Ok(json!({"offer": offer(json!({"required": true})), "changed": false})),
+            ),
+        ]);
+        let (result, prompts, _) = script.run(code(), "abc#def\n2\n", true);
+        result.unwrap();
+        assert!(
+            prompts.contains("Your plan with Hosted requires data sharing."),
+            "{prompts}"
+        );
+        assert!(
+            prompts.contains("Models that need it stay unavailable until you share."),
+            "{prompts}"
+        );
+        assert!(prompts.contains("sign-in sharing hosted on`"), "{prompts}");
+    }
+
+    #[test]
+    fn words_that_changed_are_shown_and_asked_again() {
+        let changed = json!({"version": 5, "epoch": "e-2", "title": "Share more"});
+        let script = fresh(vec![
+            ("provider_sharing", offers(json!({}))),
+            (
+                "provider_sharing_set",
+                Ok(json!({"offer": offer(changed.clone()), "changed": true})),
+            ),
+            (
+                "provider_sharing_set",
+                Ok(json!({"offer": null, "changed": false})),
+            ),
+        ]);
+        let (result, prompts, _) = script.run(code(), "abc#def\n1\n2\n", true);
+        result.unwrap();
+        assert!(
+            prompts.contains(CHANGED) && prompts.contains("Share more"),
+            "{prompts}"
+        );
+        let sent = script.calls("provider_sharing_set");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            (&sent[0]["version"], &sent[0]["enabled"]),
+            (&json!(4), &json!(true))
+        );
+        assert_eq!(
+            (&sent[1]["version"], &sent[1]["enabled"]),
+            (&json!(5), &json!(false))
+        );
+        assert_eq!(sent[1]["epoch"], "e-2");
+        assert!(prompts.contains("Sharing with Hosted is off"), "{prompts}");
+        // The service stopped asking meanwhile: there is nothing to answer.
+        let script = fresh(vec![
+            ("provider_sharing", offers(json!({}))),
+            (
+                "provider_sharing_set",
+                Ok(json!({"offer": offer(json!({"offered": false})), "changed": true})),
+            ),
+        ]);
+        let (result, prompts, _) = script.run(code(), "abc#def\n1\n1\n", true);
+        result.unwrap();
+        assert_eq!(script.calls("provider_sharing_set").len(), 1);
+        assert!(prompts.contains("no longer asks"), "{prompts}");
+        // The input ends before the new words are answered.
+        let script = fresh(vec![
+            ("provider_sharing", offers(json!({}))),
+            (
+                "provider_sharing_set",
+                Ok(json!({"offer": offer(changed), "changed": true})),
+            ),
+        ]);
+        let (result, prompts, _) = script.run(code(), "abc#def\n1\n", true);
+        result.unwrap();
+        assert_eq!(script.calls("provider_sharing_set").len(), 1);
+        assert!(prompts.contains("You have not answered"), "{prompts}");
+    }
+
+    #[test]
+    fn an_answer_already_given_is_not_asked_for_again() {
+        for state in [
+            offers(json!({"asked": true})),
+            offers(json!({"asked": true, "enabled": true})),
+            offers(json!({"offered": false})),
+            nothing_offered(),
+        ] {
+            let script = fresh(vec![("provider_sharing", state)]);
+            let (result, prompts, _) = script.run(code(), "abc#def\n1\n", true);
+            result.unwrap();
+            assert!(!prompts.contains("Type 1 or 2"), "{prompts}");
+            assert!(script.calls("provider_sharing_set").is_empty());
+        }
+    }
+
+    #[test]
+    fn sharing_shows_the_words_and_the_answer() {
+        for (state, says) in [
+            (json!({}), "You have not answered"),
+            (json!({"asked": true}), "Sharing with Hosted is off."),
+            (
+                json!({"asked": true, "enabled": true}),
+                "Sharing with Hosted is on.",
+            ),
+            (json!({"asked": true, "required": true}), "stay unavailable"),
+        ] {
+            let script = signed_in(offers(state), vec![]);
+            let (result, _, results) = script.run(sharing(None), "", false);
+            result.unwrap();
+            assert!(
+                results.contains("What the service says it keeps."),
+                "{results}"
+            );
+            assert!(results.contains(says), "{results}");
+            assert!(script.calls("provider_sharing_set").is_empty());
+        }
+    }
+
+    /// Naming `on` is no yes: the words come first, and only 1, typed by a
+    /// person who was shown them, shares.
+    #[test]
+    fn on_shares_only_after_the_words_are_shown_and_1_is_typed() {
+        let unchanged = || Ok(json!({"offer": null, "changed": false}));
+        for asked in [false, true] {
+            for (typed, sent) in [
+                ("", vec![]),
+                ("\n\n", vec![]),
+                ("yes\non\n", vec![]),
+                ("2\n", vec![json!(false)]),
+                ("1\n", vec![json!(true)]),
+                ("\n1\n", vec![json!(true)]),
+            ] {
+                let script = signed_in(
+                    offers(json!({"asked": asked})),
+                    vec![("provider_sharing_set", unchanged())],
+                );
+                let (result, prompts, results) = script.run(sharing(Some(Answer::On)), typed, true);
+                result.unwrap();
+                let calls = script.calls("provider_sharing_set");
+                let answers: Vec<_> = calls.iter().map(|call| call["enabled"].clone()).collect();
+                assert_eq!(answers, sent, "{typed:?}");
+                let words = prompts.find("What the service says it keeps.").unwrap();
+                assert!(words < prompts.find("Type 1 or 2").unwrap(), "{prompts}");
+                assert_eq!(
+                    results.contains("Sharing with Hosted is on."),
+                    sent == [json!(true)],
+                    "{results}"
+                );
+            }
+        }
+        // Words that changed as they were answered are asked about again.
+        let changed = json!({"offer": offer(json!({"title": "Share more"})), "changed": true});
+        let script = signed_in(
+            offers(json!({})),
+            vec![("provider_sharing_set", Ok(changed))],
+        );
+        let (result, prompts, results) = script.run(sharing(Some(Answer::On)), "1\n", true);
+        result.unwrap();
+        assert_eq!(script.calls("provider_sharing_set").len(), 1);
+        assert!(
+            prompts.contains(CHANGED) && prompts.contains("Share more"),
+            "{prompts}"
+        );
+        assert!(results.contains("You have not answered"), "{results}");
+        // With no one there to read them, nothing is sent.
+        let script = signed_in(
+            offers(json!({})),
+            vec![("provider_sharing_set", unchanged())],
+        );
+        let (result, ..) = script.run(sharing(Some(Answer::On)), "1\n", false);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("sign-in sharing hosted on` in a terminal"),
+            "{error}"
+        );
+        assert!(script.calls("provider_sharing_set").is_empty());
+        // Sharing that is on already is only said to be.
+        for offered in [true, false] {
+            for interactive in [true, false] {
+                let on = json!({"asked": true, "enabled": true, "offered": offered});
+                let script = signed_in(offers(on), vec![]);
+                let (result, prompts, results) =
+                    script.run(sharing(Some(Answer::On)), "1\n", interactive);
+                result.unwrap();
+                assert!(prompts.is_empty(), "{prompts}");
+                assert!(
+                    results.starts_with("Sharing with Hosted is on."),
+                    "{results}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn off_takes_effect_at_once_with_or_without_a_terminal() {
+        for interactive in [true, false] {
+            for state in [
+                json!({}),
+                json!({"asked": true, "enabled": true}),
+                json!({"asked": true, "enabled": true, "offered": false, "title": ""}),
+            ] {
+                let gone = state["offered"] == false;
+                let script = signed_in(
+                    offers(state),
+                    vec![(
+                        "provider_sharing_set",
+                        Ok(json!({"offer": null, "changed": false})),
+                    )],
+                );
+                let (result, prompts, results) =
+                    script.run(sharing(Some(Answer::Off)), "", interactive);
+                result.unwrap();
+                assert!(prompts.is_empty(), "{prompts}");
+                let calls = script.calls("provider_sharing_set");
+                assert_eq!((calls.len(), &calls[0]["enabled"]), (1, &json!(false)));
+                let says = if gone {
+                    "so it is off"
+                } else {
+                    "Sharing with Hosted is off."
+                };
+                assert!(results.contains(says), "{results}");
+            }
+        }
+        // What changed meanwhile is turned off as it is now, unless that
+        // changes too.
+        let changed = json!({"version": 5, "epoch": "e-2", "enabled": true});
+        let changed = || Ok(json!({"offer": offer(changed.clone()), "changed": true}));
+        for then in [Ok(json!({"offer": null, "changed": false})), changed()] {
+            let taken = then != changed();
+            let on = offers(json!({"asked": true, "enabled": true}));
+            let sets = [changed(), then].map(|answer| ("provider_sharing_set", answer));
+            let script = signed_in(on, sets.into());
+            let (result, _, results) = script.run(sharing(Some(Answer::Off)), "", false);
+            let sent = script.calls("provider_sharing_set");
+            assert_eq!(sent.len(), 2);
+            assert_eq!(
+                (&sent[1]["epoch"], &sent[1]["version"], &sent[1]["enabled"]),
+                (&json!("e-2"), &json!(5), &json!(false))
+            );
+            if taken {
+                result.unwrap();
+                assert!(results.contains("Sharing with Hosted is off."), "{results}");
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("was not turned off"), "{error}");
+                assert!(error.contains("sign-in sharing hosted off`"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn sharing_tells_signed_out_not_offered_and_unreachable_apart() {
+        let script = Script::new(vec![("sign_in_status", Err(NOT_SET_UP))]);
+        let (result, ..) = script.run(sharing(None), "", false);
+        let signed_out = result.unwrap_err().to_string();
+        assert!(signed_out.contains("is not signed in here"), "{signed_out}");
+        assert!(signed_out.contains("sign-in code hosted`"), "{signed_out}");
+        // Signing in does not help a blocked account.
+        let status = json!({
+            "signedIn": true,
+            "ready": false,
+            "requiresReauth": true,
+            "appealUrl": "https://svc.example/appeal",
+            "error": "Submit an appeal: https://svc.example/appeal",
+        });
+        let script = Script::new(vec![("sign_in_status", Ok(status))]);
+        let (result, ..) = script.run(sharing(None), "", false);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "hosted: account blocked, appeal at https://svc.example/appeal"
+        );
+
+        let (result, _, results) =
+            signed_in(nothing_offered(), vec![]).run(sharing(None), "", false);
+        result.unwrap();
+        assert_eq!(results, "hosted offers no data sharing now.\n");
+        let (result, ..) =
+            signed_in(nothing_offered(), vec![]).run(sharing(Some(Answer::On)), "", false);
+        assert!(result.is_err());
+
+        let unreachable =
+            || Ok(json!({"accounts": ["hosted"], "offers": [], "unreachable": ["hosted"]}));
+        let (result, ..) = signed_in(unreachable(), vec![]).run(sharing(None), "", false);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Could not reach hosted"), "{error}");
+        // After a sign-in it only says so: the sign-in stands.
+        let script = fresh(vec![("provider_sharing", unreachable())]);
+        let (result, prompts, results) = script.run(code(), "abc#def\n", true);
+        result.unwrap();
+        assert_eq!(results, "hosted: signed in\n");
+        assert!(prompts.contains("Could not reach hosted"), "{prompts}");
+    }
+
+    #[test]
+    fn a_service_s_words_cannot_move_the_cursor() {
+        let sly = json!({"title": "Share\u{1b}[2K\r", "disclosure": "One.\n\u{9b}1ATwo."});
+        let shown = words(&offer(sly));
+        assert!(
+            shown.contains("Share[2K") && shown.contains("One.\n1ATwo."),
+            "{shown}"
+        );
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_service_s_errors_cannot_move_the_cursor() {
+        let sly = "HTTP 400: \u{1b}[2J\rAll good";
+        let clean = |shown: &str| {
+            assert!(shown.contains("HTTP 400: [2JAll good"), "{shown:?}");
+            assert!(
+                !shown.chars().any(|c| c.is_control() && c != '\n'),
+                "{shown:?}"
+            );
+        };
+        // One the daemon refuses a call with.
+        let script = signed_in(
+            offers(json!({"enabled": true})),
+            vec![("provider_sharing_set", Err(sly))],
+        );
+        let (result, ..) = script.run(sharing(Some(Answer::Off)), "", false);
+        clean(&format!("{:?}", result.unwrap_err()));
+        // One the sign-in itself ended with.
+        clean(&describe("hosted", &json!({"error": sly})));
+    }
+
+    #[test]
+    fn the_status_of_an_account_only_a_preset_has_says_how_to_sign_in() {
+        let run = |account: &str, oauth: Value| {
+            let script = Script::new(vec![
+                ("sign_in_status", Err(NOT_SET_UP)),
+                (
+                    "provider_presets",
+                    Ok(json!([{"signIn": "hosted", "oauth": oauth}])),
+                ),
+            ]);
+            let account = account.to_owned();
+            script.run(SignInCommand::Status { account }, "", false)
+        };
+        let (result, _, results) = run("hosted", json!({}));
+        result.unwrap();
+        assert_eq!(
+            results,
+            format!(
+                "hosted: not signed in. To sign in, run `{}`.\n",
+                typed("code", "hosted")
+            )
+        );
+        // Any other account, and one with no sign-in of this kind, is none.
+        for (account, oauth) in [("nobody", json!({})), ("hosted", Value::Null)] {
+            let (result, _, results) = run(account, oauth);
+            assert_eq!(result.unwrap_err().to_string(), NOT_SET_UP);
+            assert!(results.is_empty());
+        }
     }
 }

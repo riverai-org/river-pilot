@@ -250,6 +250,11 @@ pub struct Link {
     samples_sent: Mutex<std::time::Instant>,
     /// When a sleep first closed this peer link since its last catch-up.
     woke: Mutex<Option<tokio::time::Instant>>,
+    /// Sleep duration detected by `tick` since the last completed catch-up,
+    /// paired with when it was recorded so sibling Control/Data ticks after
+    /// one wake coalesce instead of double-counting. Cleared when `woke()` is
+    /// consumed after a catch-up succeeds.
+    slept: Mutex<Option<(tokio::time::Instant, Duration)>>,
     /// Both connections' supervisors, which `stop` ends (`ended`).
     supervisors: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Link-wide direct-SSH fallback state shared across Control and Data
@@ -990,6 +995,7 @@ impl Link {
             tail: Mutex::new(None),
             samples_sent: Mutex::new(std::time::Instant::now()),
             woke: Mutex::new(None),
+            slept: Mutex::new(None),
             supervisors: Mutex::default(),
             fallback: Mutex::default(),
         })
@@ -1985,6 +1991,10 @@ impl Link {
                         }
                     };
                     let _ = child.wait().await;
+                    // If the socket closed with EOF/RST on wake before the next
+                    // ping tick fired, capture the sleep duration here so
+                    // reconnect logic still sees how long the machine slept.
+                    self.record_sleep(role, &mut ticked);
                     half.drain_stderr().await;
                     (error, false, true, false)
                 }
@@ -2187,6 +2197,42 @@ impl Link {
         }
     }
 
+    /// Measures wall-minus-monotonic drift since `ticked`, records any machine
+    /// sleep >= `SLEPT_AFTER` in `woke`/`slept`, and resets `ticked` to now.
+    fn record_sleep(
+        &self,
+        role: Role,
+        ticked: &mut (std::time::SystemTime, std::time::Instant),
+    ) -> Option<Duration> {
+        let slept = ticked
+            .0
+            .elapsed()
+            .unwrap_or_default()
+            .saturating_sub(ticked.1.elapsed());
+        *ticked = (std::time::SystemTime::now(), std::time::Instant::now());
+        if slept >= SLEPT_AFTER {
+            info!(host = %self.label, ?role, slept_ms = slept.as_millis(), "link slept");
+            if self.side.handler.is_some() {
+                let now = tokio::time::Instant::now();
+                self.woke.lock().get_or_insert(now);
+                let mut recorded = self.slept.lock();
+                match &mut *recorded {
+                    Some((at, prev)) => {
+                        if at.elapsed() >= Duration::from_secs(2) {
+                            *prev = prev.saturating_add(slept);
+                            *at = now;
+                        } else {
+                            *prev = (*prev).max(slept);
+                        }
+                    }
+                    None => *recorded = Some((now, slept)),
+                }
+                return Some(slept);
+            }
+        }
+        None
+    }
+
     /// One ping interval of `role`'s connection, last ticked at `ticked`:
     /// why the connection is dead, or else a ping. A peer link whose machine
     /// slept is dead whole, since sleep may have ended its connections
@@ -2197,24 +2243,12 @@ impl Link {
         ticked: &mut (std::time::SystemTime, std::time::Instant),
         silence: Duration,
     ) -> Option<String> {
-        let slept = ticked
-            .0
-            .elapsed()
-            .unwrap_or_default()
-            .saturating_sub(ticked.1.elapsed());
-        *ticked = (std::time::SystemTime::now(), std::time::Instant::now());
-        if slept >= SLEPT_AFTER {
-            info!(host = %self.label, ?role, slept_ms = slept.as_millis(), "link slept");
-            if self.side.handler.is_some() {
-                self.woke
-                    .lock()
-                    .get_or_insert_with(tokio::time::Instant::now);
-                self.restart(match role {
-                    Role::Control => Role::Data,
-                    Role::Data => Role::Control,
-                });
-                return Some(format!("the machine slept for {} ms", slept.as_millis()));
-            }
+        if let Some(slept) = self.record_sleep(role, ticked) {
+            self.restart(match role {
+                Role::Control => Role::Data,
+                Role::Data => Role::Control,
+            });
+            return Some(format!("the machine slept for {} ms", slept.as_millis()));
         }
         let half = self.half(role);
         let excused = half.excused.lock().lock().until;
@@ -2241,9 +2275,17 @@ impl Link {
     }
 
     /// How long ago a sleep first closed this peer link since the last
-    /// time this was asked.
+    /// time this was asked. Also clears `slept` once the catch-up completes.
     pub fn woke(&self) -> Option<Duration> {
-        self.woke.lock().take().map(|woke| woke.elapsed())
+        let woke = self.woke.lock().take().map(|woke| woke.elapsed());
+        *self.slept.lock() = None;
+        woke
+    }
+
+    /// Wall-clock sleep duration detected by `tick` since the last completed
+    /// catch-up (non-consuming so retries still observe it).
+    pub fn slept(&self) -> Option<Duration> {
+        self.slept.lock().map(|(_, slept)| slept)
     }
 
     #[cfg(test)]
@@ -8361,8 +8403,21 @@ sleep 30
         assert!(dead.is_some_and(|dead| dead.contains("slept")));
         assert_eq!(restarted(), [false, true]);
         assert_eq!(*link.woke.lock(), first, "the first wake is kept");
+        let recorded_slept = link.slept().expect("sleep duration recorded");
+        assert!(
+            recorded_slept >= Duration::from_secs(55) && recorded_slept <= Duration::from_secs(70),
+            "sibling Control/Data ticks must coalesce one sleep, not double-count: {recorded_slept:?}"
+        );
         assert!(link.woke().is_some());
+        assert!(link.slept().is_none(), "taking woke clears slept");
         assert!(link.woke().is_none(), "a catch-up takes the wake once");
+        // EOF on wake before the next ping tick calls `record_sleep` on loop exit.
+        let mut eof_slept = slept();
+        assert!(link.record_sleep(Role::Data, &mut eof_slept).is_some());
+        let recorded_eof = link.slept().expect("EOF-before-tick must record sleep");
+        assert!(recorded_eof >= Duration::from_secs(55));
+        assert!(link.woke().is_some());
+        assert!(link.slept().is_none());
         assert_eq!(link.tick(Role::Data, &mut ticked, DATA_SILENCE), None);
 
         let window = self::link();

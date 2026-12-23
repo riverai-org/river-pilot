@@ -10232,6 +10232,9 @@ body,
 .brief-bar-actions {
   margin-left: auto;
 }
+.brief-download {
+  display: inline-flex;
+}
 .brief-bar-icon {
   display: inline-flex;
   align-items: center;

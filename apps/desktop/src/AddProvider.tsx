@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react';
-import { type ChatgptAccount, useSignIn } from './ChatgptControls';
+import { AccountBlocked, type ChatgptAccount, useSignIn } from './ChatgptControls';
 import { ErrorDetails } from './ErrorDetails';
 import { claimEscape } from './hooks';
 import { imeKey } from './keys';
@@ -1162,6 +1162,8 @@ function SignInProgress({
   const signingOutFailed =
     !!status && status.signedIn && !status.ready && !status.requiresReauth && !status.pending;
   const failure = !status?.pending && phase === null ? error || status?.error : '';
+  // The block has its own words; what else went wrong shows beside them.
+  const problem = failure && !error && status?.appealUrl ? status.attemptError : failure;
   return (
     <>
       {header}
@@ -1214,14 +1216,17 @@ function SignInProgress({
           </label>
         </>
       )}
-      {failure && (
+      {failure && status?.appealUrl && (
+        <AccountBlocked label={label} appealUrl={status.appealUrl} />
+      )}
+      {problem && (
         <ErrorDetails
           message={
             signingOutFailed
               ? `Finish signing out of ${label} before signing in again.`
               : `Couldn’t sign in to ${label}.`
           }
-          detail={failure}
+          detail={problem}
         />
       )}
       <footer className="add-provider-foot">

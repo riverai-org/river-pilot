@@ -277,9 +277,11 @@ class NewThreadTest {
         runCurrent()
         assertEquals(Triple(one.host, one.call, one.args()), relay.calls.single())
         assertTrue(starts.queued.value.single().failed)
+        assertEquals("Unsupported", starts.queued.value.single().refusal)
         assertEquals("/repo/src", store.listFolder(one.host, "/repo").entries.single().path)
         val next = Relay()
         val restored = open(next).threadStarts
+        assertEquals("Unsupported", restored.queued.value.single().refusal)
         next.hosts("desktop")
         runCurrent()
         assertTrue(next.calls.isEmpty())

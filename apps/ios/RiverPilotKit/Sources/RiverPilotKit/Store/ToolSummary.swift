@@ -133,8 +133,8 @@ public struct ToolSummary: Hashable, Sendable {
         case "switch_workspace": return ("Switch workspace", base(str("cwd")))
         case "worktrees": return ("List worktrees", "")
         case "ui":
-            let labels = ["open_document": "Open document", "set_placement": "Move thread", "set_hold": "Change hold", "set_title": "Rename thread"]
-            let object = [str("title"), base(str("document")), str("placement"), str("hold")].first { !$0.isEmpty } ?? ""
+            let labels = ["open_document": "Open document", "set_placement": "Move thread", "set_hold": "Change hold", "set_waiting": "Set what it waits for", "set_title": "Rename thread"]
+            let object = [str("title"), base(str("document")), str("placement"), str("hold"), str("waiting_for")].first { !$0.isEmpty } ?? ""
             return (labels[str("action")] ?? "Adjust UI", object)
         default: return (name.isEmpty ? "Tool call" : name, "")
         }

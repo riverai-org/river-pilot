@@ -87,6 +87,7 @@ struct ThreadIndicators {
         case .ready: "Subagents awaiting review"
         case .review: "Awaiting parent review"
         case .draft: "Unsent draft"
+        case .workLeft: Self.waitingFor(flag?.waitingFor, snapshot)
         }
         var parts = [status]
         if let wake, mark.state == .armed || mark.state == .cooldown { parts.append("Next tick \(wake)") }
@@ -100,6 +101,17 @@ struct ThreadIndicators {
 
     private static func time(_ value: String) -> String {
         ISODate.parse(value)?.formatted(date: .numeric, time: .shortened) ?? value
+    }
+
+    private static func waitingFor(_ waiting: WaitingFor?, _ snapshot: Snapshot?) -> String {
+        if let id = waiting?.thread {
+            let name = snapshot?.threads.first { $0.id == id }?.title ?? snapshot?.sidebarThreads?.first { $0.id == id }?.title
+            guard let title = name, !title.isEmpty else { return "Waiting" }
+            return "Waiting on \(title)"
+        }
+        if let text = waiting?.text { return "Waiting for \(text)" }
+        guard let prs = waiting?.prs, !prs.isEmpty else { return "Waiting" }
+        return "Waiting to merge PR " + prs.map { "#\($0)" }.joined(separator: ", ")
     }
 
     private static func waitingOn(_ thread: RiverPilotThread, _ snapshot: Snapshot?) -> String {

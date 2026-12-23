@@ -1058,6 +1058,8 @@ async fn a_hub_whose_cursor_cannot_be_served_takes_a_snapshot() -> Result<()> {
             generation: String::new(),
             after: 0,
             refresh: Vec::new(),
+            need_digests: None,
+            repos_digest: None,
         }
         .requires(),
         Some(SNAPSHOT_SINCE)

@@ -38,10 +38,17 @@ pub unsafe fn seal(home: &Path) {
 
 /// Panics unless every path `dirs` resolves to lies inside `home`, and
 /// nothing this process starts can reach this machine's user manager
-/// (`seal`), so a test daemon can never reach the user's store, pidfile,
-/// control socket, or service.
+/// (`seal`), so a test daemon can never reach the user's store, settings,
+/// pidfile, control socket, or service.
 pub fn assert_isolated(dirs: &Dirs, home: &Path) {
-    for path in [&dirs.root, &dirs.state, &dirs.socket, &dirs.pidfile()] {
+    for path in [
+        &dirs.root,
+        &dirs.config,
+        &dirs.hosts,
+        &dirs.state,
+        &dirs.socket,
+        &dirs.pidfile(),
+    ] {
         assert!(
             path.starts_with(home),
             "{} is outside the test's home {}; the test would reach a real river-pilot-daemon",

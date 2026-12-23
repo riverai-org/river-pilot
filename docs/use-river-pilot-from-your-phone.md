@@ -80,6 +80,18 @@ river-pilot-daemon phones enable                      # public relays
 river-pilot-daemon phones enable --relays none --listen 100.101.102.103
 ```
 
+The phone uses the models that computer is set up for. If it has none yet, run
+this in a shell on it:
+
+```sh
+~/.local/share/river-pilot/daemon/current/river-pilot-daemon onboard doctor
+```
+
+It prints the command that signs the computer in to a hosted account: you open
+a page on the phone, and paste the code it shows back into the shell
+([Signing in with a code](providers.md#signing-in-with-a-code)). When a thread
+stops because such a computer is signed out, the phone shows the same command.
+
 ## 2. Pair the phone
 
 1. On the computer, click the phone icon and choose **Pair a phone**. River Pilot shows a QR code and a

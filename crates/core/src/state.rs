@@ -286,6 +286,10 @@ impl Store {
             {
                 entry["openTask"] = json!(task);
             }
+            // Not for what: that can name a hidden thread or its pull request.
+            if thread.waiting_for.is_some() && thread.status == Status::Idle {
+                entry["waiting"] = json!(true);
+            }
             if let Some(sleep) = thread.sleep.as_ref().filter(|sleep| !sleep.tick) {
                 entry["sleep"] = json!({
                     "until": sleep.until,
@@ -294,6 +298,12 @@ impl Store {
                 });
             } else if let Some(sleep) = thread.sleep.as_ref().filter(|_| thread.armed_tick()) {
                 entry["nextTickAt"] = json!(sleep.until);
+            } else if let Some(until) = thread
+                .persistent
+                .as_ref()
+                .and_then(|persistent| persistent.busy_tick.as_ref())
+            {
+                entry["nextTickAt"] = json!(until);
             }
             if let Some(reminder) = &thread.reminder {
                 entry["reminder"] = json!({"until": reminder.until, "text": reminder.text});

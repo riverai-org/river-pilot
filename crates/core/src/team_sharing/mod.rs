@@ -479,6 +479,23 @@ pub fn authorize_external_team_turn(
     thread_id: &str,
     request_id: Option<&str>,
 ) -> Result<bool> {
+    authorize_external_team_turn_for_owner(root, config, store, thread_id, request_id, None)
+}
+
+pub(crate) fn hosted_owner_check(core: &Core) -> Option<Option<String>> {
+    directories()
+        .into_iter()
+        .find_map(|d| d.owner_subject(core))
+}
+
+pub fn authorize_external_team_turn_for_owner(
+    root: &Path,
+    config: &TeamSharingConfig,
+    store: &mut crate::store::Store,
+    thread_id: &str,
+    request_id: Option<&str>,
+    hosted_owner: Option<Option<&str>>,
+) -> Result<bool> {
     let thread = store.thread(thread_id)?;
     let mut to_check: Vec<crate::delegation::ExternalTeamRequestMeta> = Vec::new();
     let mut request_is_external = false;
@@ -542,7 +559,7 @@ pub fn authorize_external_team_turn(
             && match db.as_ref() {
                 Some(db) => {
                     let caller = auth::ExternalCallerIdentity::from_stored_caller(&meta.caller);
-                    auth::evaluate_share_access(
+                    match auth::evaluate_share_access(
                         store,
                         db,
                         config,
@@ -553,8 +570,20 @@ pub fn authorize_external_team_turn(
                             mode: auth::ExternalAccessMode::Write,
                             min_share_set_version: None,
                         },
-                    )?
-                    .is_ok()
+                    )? {
+                        Ok(a) if a.share.audience_kind != AudienceKind::Peers => match hosted_owner
+                        {
+                            Some(sub) => {
+                                config.hosted_directory_enabled
+                                    && sub.is_some()
+                                    && db.directory_owner_block_reason(sub)?.is_none()
+                                    && db.directory_policy_freshness_error()?.is_none()
+                            }
+                            None => true,
+                        },
+                        Ok(_) => true,
+                        Err(_) => false,
+                    }
                 }
                 None => false,
             };
@@ -633,8 +662,25 @@ pub fn authorize_external_team_thread_resume(
     store: &mut crate::store::Store,
     thread_id: &str,
 ) -> Result<bool> {
+    authorize_external_team_thread_resume_for_owner(root, config, store, thread_id, None)
+}
+
+pub fn authorize_external_team_thread_resume_for_owner(
+    root: &Path,
+    config: &TeamSharingConfig,
+    store: &mut crate::store::Store,
+    thread_id: &str,
+    hosted_owner: Option<Option<&str>>,
+) -> Result<bool> {
     let req_id = store.thread(thread_id)?.request_id;
-    authorize_external_team_turn(root, config, store, thread_id, req_id.as_deref())
+    authorize_external_team_turn_for_owner(
+        root,
+        config,
+        store,
+        thread_id,
+        req_id.as_deref(),
+        hosted_owner,
+    )
 }
 
 fn set_maintenance_fence(conn: &rusqlite::Connection, task: &str, active: bool) -> Result<bool> {
@@ -2430,6 +2476,11 @@ pub trait TeamDirectory: Send + Sync + 'static {
         self.id()
     }
     fn is_available(&self, core: &Core) -> bool;
+    /// Account subject enforced by this directory: `None` if unbound/OSS,
+    /// `Some(sub)` when account-bound (`Some(None)` while signed out).
+    fn owner_subject(&self, _core: &Core) -> Option<Option<String>> {
+        None
+    }
     fn list_peers<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryPeer>>>;
     fn list_shares<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryShare>>>;
     fn resolve_owner_hosts<'a>(
@@ -2655,9 +2706,24 @@ pub async fn apply_directory_reconciliation(
     shares: &[DirectorySnapshotShare],
     revocations: &[DirectorySnapshotRevocation],
 ) -> Result<AppliedDirectorySnapshot> {
+    apply_directory_reconciliation_for_owner(core, None, remote_version, shares, revocations).await
+}
+
+pub async fn apply_directory_reconciliation_for_owner(
+    core: &Core,
+    owner: Option<&str>,
+    remote_version: i64,
+    shares: &[DirectorySnapshotShare],
+    revocations: &[DirectorySnapshotRevocation],
+) -> Result<AppliedDirectorySnapshot> {
     let (res, rev_turns) = {
         let (_g, mut st) = (rpcs::lock_share_mutations(), core.state.store.lock());
         let mut db = TeamSharingDb::open(&core.state.root, &core.state.host)?;
+        if let Some(o) = owner
+            && let Some(msg) = db.directory_owner_block_reason(Some(o))?
+        {
+            anyhow::bail!("{msg}");
+        }
         if shares
             .iter()
             .any(|s| s.host_ids.iter().any(|h| h.trim() == core.state.host))
@@ -2665,7 +2731,13 @@ pub async fn apply_directory_reconciliation(
             set_fence_durable(&mut st, true)?;
         }
         let res = db
-            .apply_directory_snapshot(&core.state.host, remote_version, shares, revocations)
+            .apply_directory_snapshot_for_owner(
+                &core.state.host,
+                owner,
+                remote_version,
+                shares,
+                revocations,
+            )
             .inspect_err(|_| {
                 let _ = set_fence_durable(&mut st, db.has_any_shares().unwrap_or(true));
             })?;

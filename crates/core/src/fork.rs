@@ -2602,6 +2602,7 @@ pub(crate) fn fresh_identity(thread: &mut Thread) {
     thread.reminder = None;
     thread.retry = None;
     thread.nudge = None;
+    thread.waiting_for = None;
     thread.persistent = None;
     thread.retire_on_idle = false;
     // The copy answers to no caller, acts for no one and holds no grant.

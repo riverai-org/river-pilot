@@ -1915,3 +1915,306 @@ fn reversible_retirement_keeps_rebased_positions_of_already_retired_children() -
     assert_eq!(store.thread(&moving)?.position, 2 * gap);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_wait_outlives_an_undo_window_on_either_side_and_ends_with_the_awaited_thread()
+-> Result<()> {
+    for undone in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let awaited = create_used(&mut store, root.path(), "Awaited");
+        let waiter = create_used(&mut store, root.path(), "Waiter");
+        let worded = create_used(&mut store, root.path(), "Waits in words");
+        store.set_waiting(&waiter, Some(awaited.clone()), None)?;
+        store.set_waiting(&worded, None, Some("the signed contract".into()))?;
+        let (core, events) = make_core(root.path(), store);
+        let waiting = |id: &str| -> Result<Value> {
+            Ok(serde_json::to_value(core.state.store.lock().thread(id)?)?["waitingFor"].clone())
+        };
+        let named = json!({"thread": awaited});
+
+        // The waiters' own retirement, taken back.
+        for (id, before) in [
+            (&waiter, named.clone()),
+            (&worded, json!({"text": "the signed contract"})),
+        ] {
+            let token = new_id();
+            place(&core, id, Placement::Active, Placement::Retired, &token)?;
+            assert_eq!(waiting(id)?, Value::Null);
+            undo(&core, id, &token)?;
+            assert_eq!(waiting(id)?, before);
+        }
+
+        // The awaited thread's retirement counts once it can't be undone.
+        let token = new_id();
+        place(
+            &core,
+            &awaited,
+            Placement::Active,
+            Placement::Retired,
+            &token,
+        )?;
+        crate::sleep::check_due(&core);
+        assert_eq!(waiting(&waiter)?, named);
+        if undone {
+            undo(&core, &awaited, &token)?;
+            crate::sleep::check_due(&core);
+            assert_eq!(waiting(&waiter)?, named);
+            continue;
+        }
+        expire_token(&core.state.store.lock(), &token);
+        crate::sleep::check_due(&core);
+        assert_eq!(waiting(&waiter)?, Value::Null);
+        assert!(events.0.lock().iter().any(|event| {
+            event["kind"] == "thread"
+                && event["threadId"] == waiter
+                && event["thread"]["placement"] == "active"
+                && event["thread"].get("waitingFor").is_none()
+        }));
+        let store = core.state.store.lock();
+        assert!(store.queued(Some(&waiter))?.is_empty());
+        assert_eq!(store.thread(&waiter)?.status, Status::Idle);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wait_here_outlives_the_undo_window_on_a_linked_computer() -> Result<()> {
+    let (here, there) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut owner = Store::open(there.path())?;
+    let awaited = create_used(&mut owner, there.path(), "Awaited");
+    // Long idle, so only the retirement below can make it recent.
+    let mut idle = owner.thread(&awaited)?;
+    idle.last_used_at = "2020-01-01T00:00:00.000Z".into();
+    owner.save_thread(&idle)?;
+    let mut store = Store::open(here.path())?;
+    let waiter = create_used(&mut store, here.path(), "Waiter");
+    store.replica_put_thread(&idle)?;
+    store.set_waiting(&waiter, Some(awaited.clone()), None)?;
+    let (there, _) = make_core(there.path(), owner);
+    let (here, _) = make_core(here.path(), store);
+    assert_ne!(here.state.host, there.state.host);
+    // The wait here once `row` arrived and the scheduler ran.
+    let synced = |row: &crate::model::Thread| -> Result<Value> {
+        here.state.store.lock().replica_put_thread(row)?;
+        crate::sleep::check_due(&here);
+        let waiter = here.state.store.lock().thread(&waiter)?;
+        Ok(serde_json::to_value(waiter)?["waitingFor"].clone())
+    };
+    let row = || there.state.store.lock().thread(&awaited);
+    let named = json!({"thread": awaited});
+
+    let token = new_id();
+    let retire = |token: &str| {
+        place(
+            &there,
+            &awaited,
+            Placement::Active,
+            Placement::Retired,
+            token,
+        )
+    };
+    retire(&token)?;
+    let retired = row()?;
+    assert_eq!(retired.placement, Placement::Retired);
+    assert_eq!(synced(&retired)?, named);
+    undo(&there, &awaited, &token)?;
+    assert_eq!(synced(&row()?)?, named);
+
+    retire(&new_id())?;
+    let mut retired = row()?;
+    assert_eq!(synced(&retired)?, named);
+    retired.last_used_at = "2020-01-01T00:00:00.000Z".into();
+    assert_eq!(synced(&retired)?, Value::Null);
+    Ok(())
+}
+
+/// A hidden thread whose row is gone, closed here or dropped as another
+/// host's copy, still counts as hidden: a limited computer learns its ID
+/// neither from a wait it left nor from one that Undo brings back.
+#[tokio::test]
+async fn a_removed_private_thread_stays_hidden_through_undo() -> Result<()> {
+    use crate::{
+        action::{Action, Actor},
+        session::{CallPolicy, Frame, Request, handle, handle_in_with_policy},
+    };
+    let limited = CallPolicy {
+        peer_supports_thread_flags: true,
+        ..CallPolicy::default()
+    };
+    for copy in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let mut hidden = create_empty(&mut store, root.path(), "Hidden");
+        if copy {
+            let mut row = store.thread(&hidden)?;
+            row.id = new_id();
+            row.host = "linked-computer".into();
+            row.flags.insert("private".into());
+            hidden = row.id.clone();
+            store.replica_put_thread(&row)?;
+        } else {
+            store.set_flag(&hidden, "private", true)?;
+        }
+        let waiting = create_used(&mut store, root.path(), "Waiting");
+        let undone = create_used(&mut store, root.path(), "Undone");
+        for id in [&waiting, &undone] {
+            store.set_waiting(id, Some(hidden.clone()), None)?;
+        }
+        let (core, events) = make_core(root.path(), store);
+        let token = new_id();
+        place(
+            &core,
+            &undone,
+            Placement::Active,
+            Placement::Retired,
+            &token,
+        )?;
+        if copy {
+            core.state.store.lock().replica_delete_thread(&hidden)?;
+        } else {
+            let action = Action::CloseThread {
+                id: hidden.clone(),
+                if_untitled: false,
+            };
+            handle(&core, Actor::User, Request::Act { action }).await?;
+        }
+        {
+            let store = core.state.store.lock();
+            assert!(store.find_thread(&hidden)?.is_none(), "copy {copy}");
+            let left = store.thread(&waiting)?.waiting_for.unwrap_or_default();
+            assert_eq!(left.thread.as_ref(), Some(&hidden), "copy {copy}");
+            // As the next start reads it.
+            store.reload_flagged_threads_cache()?;
+        }
+        let ask = |request| {
+            let peer = Actor::Peer("remote-peer".into());
+            handle_in_with_policy(&core, peer, request, None, limited.clone())
+        };
+        let snapshot = ask(Request::Snapshot).await?;
+        let row = snapshot["threads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|thread| thread["id"] == waiting)
+            .expect("the waiting thread is sent");
+        assert_eq!(row["waitingFor"], json!({}), "copy {copy}");
+        events.0.lock().clear();
+        let action = Action::UndoPlacement {
+            id: undone.clone(),
+            token,
+            at: Some(chrono::Utc::now().timestamp_millis()),
+        };
+        let restored = ask(Request::Act { action }).await?;
+        assert_eq!(restored["waitingFor"], json!({}), "copy {copy}");
+        let mut filter = crate::link::serve::PeerFlagFilter::new(core.state.host.clone());
+        let mut waits = 0;
+        for payload in events.0.lock().iter() {
+            waits += usize::from(payload["thread"]["waitingFor"]["thread"] == hidden);
+            let line = serde_json::to_string(&Frame::Event {
+                event: "river-pilot-event".into(),
+                payload: payload.clone(),
+                from: None,
+            })?;
+            let sent = filter.filter(line.into(), true, &limited.peer_supported_flags);
+            assert!(!sent.unwrap_or_default().contains(&hidden), "copy {copy}");
+        }
+        assert!(waits > 0, "Undo announced the wait it brought back");
+    }
+    Ok(())
+}
+
+/// The copy of a thread whose computer is offline can name a removed private
+/// thread, or its pull request, for any time. The statement that prunes
+/// `flagged_deletions` at each start is the one earlier builds run too. It
+/// takes the other rows, and leaves the mark of a removed thread however late.
+#[tokio::test]
+async fn the_mark_of_a_removed_private_thread_is_never_pruned() -> Result<()> {
+    use crate::{action::Actor, model::WaitingFor, session};
+    for names_pr in [false, true] {
+        let root = tempfile::tempdir()?;
+        {
+            let mut store = Store::open(root.path())?;
+            let kept = create_used(&mut store, root.path(), "Kept");
+            let hidden = create_empty(&mut store, root.path(), "Hidden");
+            let mut copy = store.thread(&kept)?;
+            copy.id = new_id();
+            copy.host = "offline-computer".into();
+            copy.waiting_for = Some(WaitingFor {
+                thread: (!names_pr).then(|| hidden.clone()),
+                prs: names_pr.then_some(7302).into_iter().collect(),
+                ..Default::default()
+            });
+            store.replica_put_thread(&copy)?;
+            for id in [&hidden, &kept] {
+                store.set_flag(id, "private", true)?;
+            }
+            store.set_flag(&kept, "private", false)?;
+            let mut dropped = store.thread(&hidden)?;
+            assert!(store.delete_empty_thread(&hidden)?.is_some());
+            dropped.id = new_id();
+            dropped.host = "linked-computer".into();
+            for _ in 0..3 {
+                store.replica_put_thread(&dropped)?;
+                store.replica_delete_thread(&dropped.id)?;
+            }
+            let in_a_century = chrono::Utc::now().timestamp() + 100 * 365 * 86_400;
+            store.conn.execute(
+                "DELETE FROM flagged_deletions WHERE at < ?1",
+                [in_a_century - 86_400],
+            )?;
+        }
+        let store = Store::open(root.path())?;
+        let (left, of_kept): (i64, i64) = store.conn.query_row(
+            "SELECT count(*), count(id) FROM flagged_deletions LEFT JOIN threads ON id=thread_id",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (core, _) = make_core(root.path(), store);
+        let peer = Actor::Peer("remote-peer".into());
+        let limited = session::CallPolicy::default();
+        let request = session::Request::Snapshot;
+        let snapshot = session::handle_in_with_policy(&core, peer, request, None, limited).await?;
+        let mut rows = snapshot["threads"].as_array().into_iter().flatten();
+        let copy = rows.find(|thread| thread["host"] == "offline-computer");
+        let copy = copy.expect("the copy is sent");
+        assert_eq!(copy["waitingFor"], json!({}), "names a PR: {names_pr}");
+        // One for the closed thread; for the copy, one for each computer.
+        assert_eq!((left, of_kept), (3, 0), "marks of removed threads only");
+    }
+    Ok(())
+}
+
+/// A removed thread's mark moves from the threads held to the threads
+/// removed. A computer asking at that moment finds it in one or the other.
+#[test]
+fn a_private_thread_is_hidden_at_every_moment_of_its_removal() {
+    use std::{
+        collections::BTreeSet,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    let (host, done) = (new_id(), AtomicBool::new(false));
+    let private = BTreeSet::from(["private".to_owned()]);
+    let hold = |held: bool| {
+        let (flagged, removed) = if held {
+            (
+                vec![("thread".to_owned(), private.clone())],
+                BTreeSet::new(),
+            )
+        } else {
+            (Vec::new(), BTreeSet::from([private.clone()]))
+        };
+        crate::store::replace_host_flagged_threads(&host, flagged, removed);
+    };
+    hold(true);
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                assert!(crate::store::hides_a_thread(&host, BTreeSet::is_empty));
+            }
+        });
+        (0..100_000).for_each(|turn| hold(turn % 2 == 0));
+        done.store(true, Ordering::Relaxed);
+        asked.join().expect("always hidden");
+    });
+}

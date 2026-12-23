@@ -1513,9 +1513,16 @@ it('downloads a brief from the toolbar and from the menu of its tab while anothe
       .mock.calls.filter(([command]) => command === 'save_file')
       .map((call) => (call[2] as { headers: Record<string, string> }).headers['x-file-name']);
 
+  const choose = (menu: string) =>
+    act(async () =>
+      [...document.querySelectorAll<HTMLButtonElement>(`${menu} [role="menuitem"]`)]
+        .find((button) => button.textContent?.trim() === 'Download as Markdown')!
+        .click(),
+    );
   await act(async () =>
     container.querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Download"]')!.click(),
   );
+  await choose('[role="menu"][aria-label="Download"]');
   await vi.waitFor(() => expect(savedNames()).toEqual([name]));
 
   const tabs = [...container.querySelectorAll<HTMLElement>('.editor-tab')];
@@ -1523,9 +1530,6 @@ it('downloads a brief from the toolbar and from the menu of its tab while anothe
   await act(async () => {
     tabs[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
   });
-  const download = [
-    ...document.querySelectorAll<HTMLButtonElement>('.editor-tab-menu [role="menuitem"]'),
-  ].find((button) => button.textContent?.trim() === 'Download brief')!;
-  await act(async () => download.click());
+  await choose('.editor-tab-menu');
   await vi.waitFor(() => expect(savedNames()).toEqual([name, name]));
 });

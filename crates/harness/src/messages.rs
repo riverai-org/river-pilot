@@ -451,7 +451,8 @@ pub fn body(request: &Request) -> Result<Value> {
 /// `body` for the endpoint at `base_url`, which picks the web search tool
 /// version. Server tool blocks are sent back only while web search is
 /// offered; without the tool the API rejects them. Blocks from another
-/// model or endpoint go as text (`as_text`).
+/// model or endpoint go as text (`as_text`), and so do all of them while the
+/// request searches with River Pilot's own tool instead.
 pub fn body_at(request: &Request, base_url: &str) -> Result<Value> {
     let origin = Origin {
         model: request.model.clone(),
@@ -464,6 +465,8 @@ pub fn body_at(request: &Request, base_url: &str) -> Result<Value> {
         }
         _ => true,
     };
+    let searches =
+        request.web_search.is_some() || crate::hosted_search::lists_replaced(&request.tools);
     let rewritten;
     let input = if request.input.iter().all(sendable) {
         request.input.as_slice()
@@ -473,7 +476,7 @@ pub fn body_at(request: &Request, base_url: &str) -> Result<Value> {
             .iter()
             .filter_map(|item| match item {
                 _ if sendable(item) => Some(item.clone()),
-                Item::Other(other) if request.web_search.is_some() => as_text(other),
+                Item::Other(other) if searches => as_text(other),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -1021,6 +1024,7 @@ impl MessagesClient {
         };
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
+        let repeatable = self.dialect.repeatable(response.headers());
         let error_body = read_http_error(response, self.retry.idle_timeout).await;
         let message = format_http_error(
             "messages",
@@ -1041,7 +1045,7 @@ impl MessagesClient {
             && let Some(error) =
                 crate::responses::service_error(status, &text, message.clone(), after)
         {
-            return Err(error);
+            return Err(error.unavailable(status, &self.endpoint().base_url, repeatable));
         }
         if quota || quota_error(&text) || matches!(status.as_u16(), 401 | 403) {
             return Err(RequestError::Terminal(message));
@@ -1059,13 +1063,10 @@ impl MessagesClient {
         {
             return Err(RequestError::ContextLimit(message));
         }
-        Err(RequestError::from_status(
-            status,
-            &text,
-            message,
-            after,
-            &self.endpoint().base_url,
-        ))
+        Err(
+            RequestError::from_status(status, &text, message, after, &self.endpoint().base_url)
+                .unavailable(status, &self.endpoint().base_url, repeatable),
+        )
     }
 
     /// The models `GET <base>/models` lists, with their owners where the
@@ -1846,6 +1847,7 @@ impl ResponsesClient for MessagesClient {
                 Some(sink),
                 self.backoff.as_deref(),
                 self.provider_name.as_deref(),
+                &request.model,
                 |_| async move {
                     let sent = lean.get().unwrap_or(body);
                     let result = self
@@ -1902,6 +1904,7 @@ impl ResponsesClient for MessagesClient {
                         Some(sink),
                         self.backoff.as_deref(),
                         self.provider_name.as_deref(),
+                        &request.model,
                         |_| self.stream_once(shorter, sink, unused, None, Some(resends)),
                     )
                     .await

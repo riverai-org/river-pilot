@@ -182,6 +182,18 @@ pub struct TurnsArgs {
 
 /// The relay call `call`, one of `directory`, `sync` and `turns`.
 pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
+    answer_for_peer(core, call, args, None).await
+}
+
+/// Like [`answer`], passing the peer's withheld thread ids into `sync::replica`
+/// so content-hash checks (`needDigests` / `reposDigest`) evaluate strictly
+/// over entries visible to the requesting peer.
+pub(crate) async fn answer_for_peer(
+    core: &Core,
+    call: &str,
+    args: Value,
+    withheld: Option<HashSet<String>>,
+) -> Result<Value> {
     let core = core.clone();
     match call {
         "directory" => {
@@ -203,7 +215,8 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
                     .state
                     .emit_seq
                     .load(std::sync::atomic::Ordering::Acquire);
-                let mut reply = replica(&core.state.reader.lock(), &args)?;
+                let mut reply =
+                    replica_for_peer(&core.state.reader.lock(), &args, withheld.as_ref())?;
                 reply["emitSeq"] = json!(emitted);
                 Ok(reply)
             })
@@ -241,7 +254,7 @@ fn replica_bytes(asked: Option<usize>, boot: bool) -> usize {
 }
 
 fn replica_may_carry_needs(core: &Core, args: &ReplicaArgs) -> Result<bool> {
-    if args.full || args.boot_tail.is_some() {
+    if args.full || args.check_needs || args.boot_tail.is_some() {
         return Ok(true);
     }
     let Some(boot) = &args.boot else {
@@ -607,6 +620,22 @@ pub struct ReplicaArgs {
     /// edited or revoked ancestor content.
     #[serde(default)]
     pub inherited_invalidation: bool,
+    /// Check needs and repository URLs even when `full` is false (used on brief
+    /// `Data` reconnects so small tables stay incremental while broadcast-only
+    /// needs and repo URLs are still reconciled against `need_digests` /
+    /// `repos_digest`).
+    #[serde(default)]
+    pub check_needs: bool,
+    /// Canonical 128-bit SHA-256 hex digest per need id currently held by the
+    /// hub (`need_digest`), so unchanged needs (including embedded PR payloads)
+    /// are omitted and only changed/added needs plus `needsRemoved` ids are sent.
+    #[serde(default)]
+    pub need_digests: Option<BTreeMap<String, String>>,
+    /// Canonical 128-bit SHA-256 hex digest of the peer's `repo_urls` map
+    /// currently held by the hub (`repos_digest`), so an unchanged map is
+    /// omitted and acknowledged with `reposUnchanged: true`.
+    #[serde(default)]
+    pub repos_digest: Option<String>,
 }
 
 /// What a hub's copies of this host's threads need, as entries a peer's
@@ -641,6 +670,17 @@ pub struct ReplicaArgs {
 /// when the cursor names another store or entries the log no longer keeps; a
 /// boot page says `through` and the `next` page's id, none after the last.
 pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value> {
+    replica_for_peer(store, args, None)
+}
+
+/// Like [`replica`], filtering `needs` and `repo_urls` against `withheld`
+/// before comparing `need_digests` and `repos_digest` so withheld threads never
+/// affect digest matches or leak presence.
+pub(crate) fn replica_for_peer(
+    store: &crate::store::Store,
+    args: &ReplicaArgs,
+    withheld: Option<&HashSet<String>>,
+) -> Result<Value> {
     let tx = store.conn.unchecked_transaction()?;
     let head = log::head(&tx)?;
     let generation = log::generation(&tx)?;
@@ -980,8 +1020,17 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
         &asked,
         incremental_envelope_bytes(&generation, through),
     );
-    if args.full {
-        budget.include_needs()?;
+    let needs_diff = if args.full || args.check_needs {
+        Some(budget.include_needs_filtered(
+            args.need_digests.as_ref(),
+            args.repos_digest.as_ref(),
+            withheld,
+        )?)
+    } else {
+        None
+    };
+    if args.check_needs && !full {
+        budget.include_dissolved_warps()?;
     }
     if full {
         budget.include_requests()?;
@@ -1154,6 +1203,8 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
         }
     }
     let (entries, requests, warps, added) = budget.finish();
+    let needs_full = needs_diff.as_ref().is_some_and(|diff| diff.needs_full);
+    let dissolved_only = args.check_needs && !full && !warps;
     let mut reply = json!({
         "entries": entries,
         "generation": generation,
@@ -1161,10 +1212,26 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
         "more": more,
         "requests": requests,
         "warps": warps,
-        "needs": args.full,
+        "needs": needs_full,
         "queuedAll": full,
         "inboxAll": full,
     });
+    if dissolved_only {
+        reply["dissolved"] = json!(true);
+    }
+    if let Some(diff) = needs_diff {
+        if diff.needs_delta {
+            reply["needsDelta"] = json!(true);
+            if !diff.needs_removed.is_empty() {
+                reply["needsRemoved"] = json!(diff.needs_removed);
+            }
+        }
+        if diff.repos_unchanged {
+            reply["reposUnchanged"] = json!(true);
+        } else if diff.repos_full && !diff.needs_full {
+            reply["repos"] = json!(true);
+        }
+    }
     if let Some(next_cursor) = flagged_next {
         reply["flaggedNext"] = json!(next_cursor);
     }
@@ -1468,6 +1535,7 @@ struct ReplicaBudget<'a> {
     inbox_cache: HashMap<String, Option<Value>>,
     request_cache: Option<RequestCache>,
     warp_cache: Option<Vec<Value>>,
+    dissolved_entries: Vec<Value>,
     need_entries: Vec<Value>,
 }
 
@@ -1493,6 +1561,7 @@ impl<'a> ReplicaBudget<'a> {
             inbox_cache: HashMap::new(),
             request_cache: None,
             warp_cache: None,
+            dissolved_entries: Vec::new(),
             need_entries: Vec::new(),
         }
     }
@@ -1557,9 +1626,51 @@ impl<'a> ReplicaBudget<'a> {
         )?))
     }
 
-    fn include_needs(&mut self) -> Result<()> {
-        self.need_entries = need_entries(self.store)?;
-        self.bytes += entries_bytes(&self.need_entries);
+    fn include_needs_filtered(
+        &mut self,
+        need_digests: Option<&BTreeMap<String, String>>,
+        repos_digest_in: Option<&String>,
+        withheld: Option<&HashSet<String>>,
+    ) -> Result<NeedsDiff> {
+        let diff = diff_needs_and_repos(self.store, need_digests, repos_digest_in, withheld)?;
+        self.bytes += entries_bytes(&diff.entries);
+        // Account for delta envelope flags and `needsRemoved` ids in the page budget.
+        if diff.needs_delta {
+            self.bytes += r#","needsDelta":true"#.len();
+            if !diff.needs_removed.is_empty() {
+                self.bytes += r#","needsRemoved":[]"#.len()
+                    + diff
+                        .needs_removed
+                        .iter()
+                        .map(|id| id.len() + 3)
+                        .sum::<usize>();
+            }
+        }
+        if diff.repos_unchanged {
+            self.bytes += r#","reposUnchanged":true"#.len();
+        } else if diff.repos_full && !diff.needs_full {
+            self.bytes += r#","repos":true"#.len();
+        }
+        self.need_entries = diff.entries;
+        Ok(NeedsDiff {
+            entries: Vec::new(),
+            needs_full: diff.needs_full,
+            needs_delta: diff.needs_delta,
+            needs_removed: diff.needs_removed,
+            repos_full: diff.repos_full,
+            repos_unchanged: diff.repos_unchanged,
+        })
+    }
+
+    fn include_dissolved_warps(&mut self) -> Result<()> {
+        let entries: Vec<Value> = self
+            .store
+            .dissolved_warps()?
+            .into_iter()
+            .map(|id| json!({"tbl": "dissolved", "key": id, "row": true}))
+            .collect();
+        self.bytes += entries_bytes(&entries) + r#","dissolved":true"#.len();
+        self.dissolved_entries = entries;
         Ok(())
     }
 
@@ -1806,6 +1917,8 @@ impl<'a> ReplicaBudget<'a> {
             && let Some(warps) = self.warp_cache.take()
         {
             entries.extend(warps);
+        } else if !self.dissolved_entries.is_empty() {
+            entries.extend(self.dissolved_entries);
         }
         entries.extend(self.need_entries);
         (entries, self.requests, self.warps, self.added)
@@ -1987,21 +2100,131 @@ fn warp_entries(store: &crate::store::Store) -> Result<Vec<Value>> {
     Ok(entries)
 }
 
-fn need_entries(store: &crate::store::Store) -> Result<Vec<Value>> {
+/// Canonical 128-bit SHA-256 hex digest of a single `NeedsHuman` JSON value,
+/// ignoring `ownerHost` so live `river-pilot-needs-human` broadcasts and
+/// `sync::replica` / `SnapshotSince` rows hash identically.
+pub(crate) fn need_digest(need: &Value) -> String {
+    let mut canonical = need.clone();
+    if let Some(obj) = canonical.as_object_mut() {
+        obj.remove("ownerHost");
+    }
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    hex::encode(&digest[..16])
+}
+
+/// Canonical 128-bit SHA-256 hex digest of a peer's `thread_id -> repo_url` map.
+pub(crate) fn repos_digest<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let sorted: BTreeMap<&str, &str> = entries.into_iter().collect();
+    let mut hasher = Sha256::new();
+    for (thread, url) in sorted {
+        hasher.update((thread.len() as u64).to_be_bytes());
+        hasher.update(thread.as_bytes());
+        hasher.update((url.len() as u64).to_be_bytes());
+        hasher.update(url.as_bytes());
+    }
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+struct NeedsDiff {
+    entries: Vec<Value>,
+    needs_full: bool,
+    needs_delta: bool,
+    needs_removed: Vec<String>,
+    repos_full: bool,
+    repos_unchanged: bool,
+}
+
+fn diff_needs_and_repos(
+    store: &crate::store::Store,
+    need_digests: Option<&BTreeMap<String, String>>,
+    repos_digest_in: Option<&String>,
+    withheld: Option<&HashSet<String>>,
+) -> Result<NeedsDiff> {
     let mut entries = Vec::new();
-    for (index, need) in store.listed_needs(None)?.into_iter().enumerate() {
-        let mut need = serde_json::to_value(need)?;
-        if need.get("ownerHost").is_none() {
-            need["ownerHost"] = json!(store.host);
+    let is_withheld = |thread_id: &str| withheld.is_some_and(|w| w.contains(thread_id));
+
+    let visible_needs: Vec<Value> = store
+        .listed_needs(None)?
+        .into_iter()
+        .filter(|need| !is_withheld(&need.thread_id))
+        .map(|need| {
+            let mut val = serde_json::to_value(need)?;
+            if val.get("ownerHost").is_none() {
+                val["ownerHost"] = json!(store.host);
+            }
+            Ok(val)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let (needs_full, needs_delta, needs_removed) = if let Some(client_digests) = need_digests {
+        let mut live_ids = HashSet::with_capacity(visible_needs.len());
+        for (index, need) in visible_needs.into_iter().enumerate() {
+            let id = need["id"].as_str().unwrap_or_default().to_owned();
+            let digest = need_digest(&need);
+            live_ids.insert(id.clone());
+            if client_digests.get(&id).map(String::as_str) != Some(digest.as_str()) {
+                let thread = need["threadId"].clone();
+                entries.push(
+                    json!({"tbl": "need", "key": index.to_string(), "thread": thread, "row": need}),
+                );
+            }
         }
-        let thread = need["threadId"].clone();
-        entries
-            .push(json!({"tbl": "need", "key": index.to_string(), "thread": thread, "row": need}));
-    }
-    for (thread, url) in store.repo_urls()? {
-        entries.push(json!({"tbl": "repo", "key": thread, "thread": thread, "row": url}));
-    }
-    Ok(entries)
+        let removed: Vec<String> = client_digests
+            .keys()
+            .filter(|id| !live_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        (false, true, removed)
+    } else {
+        for (index, need) in visible_needs.into_iter().enumerate() {
+            let thread = need["threadId"].clone();
+            entries.push(
+                json!({"tbl": "need", "key": index.to_string(), "thread": thread, "row": need}),
+            );
+        }
+        (true, false, Vec::new())
+    };
+
+    let visible_repos: Vec<(String, String)> = store
+        .repo_urls()?
+        .into_iter()
+        .filter(|(thread, _)| !is_withheld(thread))
+        .collect();
+    let (repos_full, repos_unchanged) = if let Some(client_digest) = repos_digest_in {
+        let current = repos_digest(
+            visible_repos
+                .iter()
+                .map(|(thread, url)| (thread.as_str(), url.as_str())),
+        );
+        if current == *client_digest {
+            (false, true)
+        } else {
+            for (thread, url) in visible_repos {
+                entries.push(json!({"tbl": "repo", "key": thread, "thread": thread, "row": url}));
+            }
+            (true, false)
+        }
+    } else {
+        for (thread, url) in visible_repos {
+            entries.push(json!({"tbl": "repo", "key": thread, "thread": thread, "row": url}));
+        }
+        (true, false)
+    };
+
+    Ok(NeedsDiff {
+        entries,
+        needs_full,
+        needs_delta,
+        needs_removed,
+        repos_full,
+        repos_unchanged,
+    })
+}
+
+fn need_entries(store: &crate::store::Store) -> Result<Vec<Value>> {
+    Ok(diff_needs_and_repos(store, None, None, None)?.entries)
 }
 
 /// Per-store random epoch and HMAC-SHA256 secret used to key boot-tail

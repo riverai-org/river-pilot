@@ -1333,6 +1333,8 @@ async fn needs_reconcile_on_a_reader_and_take_the_writer_only_to_resolve() -> Re
                 generation,
                 after,
                 refresh: Vec::new(),
+                need_digests: None,
+                repos_digest: None,
             },
         )
         .await?;

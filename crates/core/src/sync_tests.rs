@@ -3196,3 +3196,229 @@ async fn replica_incremental_does_not_bloat_pages_with_unrelated_request_threads
     core.state.agent.shutdown();
     Ok(())
 }
+
+/// Content-hash comparison for `needs` (including embedded PR payloads) and
+/// `repo_urls`:
+/// - Legacy callers without `needDigests` / `reposDigest` receive the full
+///   legacy reply (`needs: true`, all `need` and `repo` entries).
+/// - Callers sending matching `needDigests` + `reposDigest` receive zero
+///   `need` and zero `repo` entries (`needs: false`, `needsDelta: true`,
+///   `reposUnchanged: true`).
+/// - When one need changes, one is removed, and one is added, only the changed
+///   and added needs are sent plus `needsRemoved` for the deleted id.
+/// - Withheld threads are excluded before digest comparison so newly-private
+///   needs are removed on the peer and guessed digests never leak presence.
+#[tokio::test]
+async fn replica_need_digests_and_repos_digest_skip_unchanged_and_send_surgical_delta() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let mut tids = Vec::new();
+    for n in 0..20 {
+        let id = thread(&core, &format!("Digest thread {n}"))?;
+        tids.push(id);
+    }
+    let tid = tids[0].clone();
+    {
+        let store = core.state.store.lock();
+        let cwd: String = store.conn.query_row(
+            "SELECT json_extract(body,'$.cwd') FROM threads WHERE id=?1",
+            [&tid],
+            |row| row.get(0),
+        )?;
+        let key = json!([Value::Null, cwd]).to_string();
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES(?1, json_object('url', 'https://github.com/acme/repo'))",
+            [&key],
+        )?;
+        for n in 0..10 {
+            let need_id = format!("decision:{tid}:pr:{n}");
+            let pr_url = format!("https://github.com/acme/repo/pull/{}", 100 + n);
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": format!("Merge PR #{n}"),
+                "url": pr_url,
+                "prUrl": pr_url,
+                "threadId": tid,
+                "threadTitle": "Digest thread 0",
+                "since": format!("2026-12-09T00:00:{n:02}Z"),
+                "context": format!("Context for PR {n}"),
+                "pr": {
+                    "id": pr_url,
+                    "url": pr_url,
+                    "number": 100 + n,
+                    "title": format!("PR {n}"),
+                    "state": "OPEN",
+                    "checks": "pending",
+                    "checkDetails": [
+                        {"name": "ci", "state": "pending", "link": "", "required": true}
+                    ]
+                }
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tid, body.to_string()],
+            )?;
+        }
+    }
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let head = log::head(&core.state.reader.lock().conn)?.0;
+
+    // 1. Legacy hub (no digests): receives all 10 needs and all 20 repo URLs.
+    let legacy = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": &generation,
+            "after": head,
+            "full": true,
+            "limitBytes": 60 * 1024,
+        }))?,
+    )?;
+    assert_eq!(legacy["needs"], true);
+    assert!(legacy.get("needsDelta").is_none());
+    assert!(legacy.get("reposUnchanged").is_none());
+    let mut need_digests = std::collections::BTreeMap::new();
+    let mut repo_map = std::collections::BTreeMap::new();
+    for entry in legacy["entries"].as_array().context("entries")? {
+        match entry["tbl"].as_str() {
+            Some("need") => {
+                let row = &entry["row"];
+                let id = row["id"].as_str().context("need id")?.to_owned();
+                need_digests.insert(id, sync::need_digest(row));
+            }
+            Some("repo") => {
+                let key = entry["key"].as_str().context("repo key")?.to_owned();
+                let url = entry["row"].as_str().context("repo url")?.to_owned();
+                repo_map.insert(key, url);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(need_digests.len(), 10);
+    assert_eq!(repo_map.len(), 20);
+    let repos_digest = sync::repos_digest(repo_map.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+
+    // 2. Matching digests with checkNeeds: zero need and zero repo entries sent.
+    let unchanged = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": &generation,
+            "after": head,
+            "full": false,
+            "checkNeeds": true,
+            "needDigests": &need_digests,
+            "reposDigest": &repos_digest,
+            "limitBytes": 60 * 1024,
+        }))?,
+    )?;
+    assert_eq!(unchanged["needs"], false);
+    assert_eq!(unchanged["needsDelta"], true);
+    assert!(unchanged.get("needsRemoved").is_none());
+    assert_eq!(unchanged["reposUnchanged"], true);
+    assert!(
+        unchanged["entries"]
+            .as_array()
+            .context("entries")?
+            .is_empty(),
+        "matching digests must emit zero need/repo entries: {unchanged}"
+    );
+
+    // 3. Mutate 1 need's PR checks, resolve 1 need, add 1 new need -> surgical delta.
+    let changed_id = format!("decision:{tid}:pr:2");
+    let removed_id = format!("decision:{tid}:pr:5");
+    let added_id = format!("decision:{tid}:pr:99");
+    {
+        let store = core.state.store.lock();
+        store.conn.execute(
+            "UPDATE human_decisions SET body = json_set(body, '$.pr.checks', 'passed', '$.pr.checkDetails', json('[]')) WHERE id=?1",
+            [&changed_id],
+        )?;
+        store
+            .conn
+            .execute("DELETE FROM human_decisions WHERE id=?1", [&removed_id])?;
+        let new_body = json!({
+            "id": added_id,
+            "kind": "decision",
+            "title": "New card",
+            "url": format!("thread:{tid}"),
+            "threadId": tid,
+            "threadTitle": "Digest thread 0",
+            "since": "2026-12-09T01:00:00Z",
+            "context": "Brand new decision",
+        });
+        store.conn.execute(
+            "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+            rusqlite::params![added_id, tid, new_body.to_string()],
+        )?;
+    }
+    let delta = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": &generation,
+            "after": head,
+            "full": false,
+            "checkNeeds": true,
+            "needDigests": &need_digests,
+            "reposDigest": &repos_digest,
+            "limitBytes": 60 * 1024,
+        }))?,
+    )?;
+    assert_eq!(delta["needs"], false);
+    assert_eq!(delta["needsDelta"], true);
+    assert_eq!(delta["reposUnchanged"], true);
+    assert_eq!(delta["needsRemoved"], json!([removed_id]));
+    let sent_needs: Vec<String> = delta["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter(|e| e["tbl"] == "need")
+        .filter_map(|e| e["row"]["id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(sent_needs, vec![changed_id.clone(), added_id.clone()]);
+    assert!(
+        delta["entries"]
+            .as_array()
+            .context("entries")?
+            .iter()
+            .all(|e| e["tbl"] != "repo"),
+        "unchanged repos must not be resent"
+    );
+
+    // 4. Withheld thread privacy: withholding `tid` removes all its needs and
+    // causes `reposDigest` to mismatch (emitting only the 19 non-withheld repos).
+    let withheld: std::collections::HashSet<String> = [tid.clone()].into();
+    let private_reply = sync::replica_for_peer(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": &generation,
+            "after": head,
+            "full": false,
+            "checkNeeds": true,
+            "needDigests": &need_digests,
+            "reposDigest": &repos_digest,
+            "limitBytes": 60 * 1024,
+        }))?,
+        Some(&withheld),
+    )?;
+    assert_eq!(private_reply["needsDelta"], true);
+    assert_eq!(
+        private_reply["needsRemoved"].as_array().map(Vec::len),
+        Some(10),
+        "all 10 needs on the withheld thread must be removed on the peer"
+    );
+    assert_eq!(private_reply["repos"], true);
+    assert!(private_reply.get("reposUnchanged").is_none());
+    let sent_repos: Vec<&str> = private_reply["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter(|e| e["tbl"] == "repo")
+        .filter_map(|e| e["key"].as_str())
+        .collect();
+    assert_eq!(sent_repos.len(), 19);
+    assert!(!sent_repos.contains(&tid.as_str()));
+
+    core.state.agent.shutdown();
+    Ok(())
+}

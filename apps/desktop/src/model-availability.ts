@@ -18,6 +18,8 @@ export interface Availability {
   reason?: string;
   /** The sign-ins providers wait for, by name. */
   waiting?: string[];
+  /** Its blocked accounts, by name, and where to appeal: none waits for a sign-in. */
+  blocked?: { label: string; appealUrl: string }[];
   default?: string | null;
 }
 

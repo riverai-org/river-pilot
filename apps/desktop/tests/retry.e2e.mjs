@@ -252,7 +252,7 @@ describe('Stream retries', () => {
     const errors = (await items(id)).filter((item) => item.kind === 'error');
     assert.equal(errors.length, 1);
     assert.match(errors[0].text, /4 attempts/);
-    assert.match(errors[0].text, /503|unavailable/);
+    assert.match(errors[0].text, /502|unavailable/);
     const error = $('.message.error details');
     await error.waitForExist();
     assert.equal(await error.getAttribute('open'), null);

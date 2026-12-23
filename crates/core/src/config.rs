@@ -804,8 +804,17 @@ pub struct Harness {
     pub persistent_compaction_keep_messages: usize,
     pub reserved_output_tokens: u64,
     /// How long a turn keeps retrying a model endpoint that cannot be reached
-    /// (DNS, connect, TLS) or answers 408 before it fails; 0 retries such a
-    /// request like an answered one, a few attempts over seconds.
+    /// (DNS, connect, TLS), answers 408, or answers 503 before any answer,
+    /// before it fails; 0 retries such a request like an
+    /// answered one, a few attempts over seconds.
+    ///
+    /// 30 by default, under the no-artificial-limits rule: the service outage
+    /// of 2026-12-23 lasted 19 minutes, and a turn should ride out one like
+    /// it with room to spare. Past the window the thread fails. One that never
+    /// connected is resumed by the shared gateway probe once the endpoint
+    /// answers, so for it the bound only moves a longer outage from each
+    /// turn's retries to that one probe; one whose service kept answering
+    /// 503 is retried by a message.
     pub connect_retry_minutes: f64,
 }
 
@@ -832,7 +841,7 @@ impl Default for Harness {
             persistent_compaction_keep_tokens: 5_000,
             persistent_compaction_keep_messages: 1,
             reserved_output_tokens: 20_000,
-            connect_retry_minutes: 10.0,
+            connect_retry_minutes: 30.0,
         }
     }
 }
@@ -5073,6 +5082,7 @@ fn apply_published_with_secrets(
         shared_changed,
         changed_standalone_providers,
         changed_endpoint_api_keys,
+        dropped_accounts,
     ) = {
         let current = state.config.lock();
         let mut changed_standalone = Vec::new();
@@ -5107,12 +5117,19 @@ fn apply_published_with_secrets(
                 changed_keys.push(account.to_owned());
             }
         }
+        // The accounts no provider uses any more. Their sign-ins may stay.
+        let accounts = |config: &Config| -> BTreeSet<String> {
+            let accounts = config.providers.iter().filter_map(Provider::account);
+            accounts.map(str::to_owned).collect()
+        };
+        let dropped = &accounts(&current) - &accounts(&config);
         (
             current.providers != config.providers,
             current.worktree_cleanup != config.worktree_cleanup,
             current.shared_daemon.enabled != config.shared_daemon.enabled,
             changed_standalone,
             changed_keys,
+            dropped,
         )
     };
     crate::update_setting::set(config.updates.automatic);
@@ -5136,6 +5153,10 @@ fn apply_published_with_secrets(
     }
     for provider_id in changed_standalone_providers {
         crate::providers::provider_credential_changed(core, &provider_id);
+    }
+    for account in dropped_accounts {
+        crate::providers::credential_changed(core, &account);
+        crate::errors::withdraw_account(core, &account);
     }
     // The daemon's broadcast platform holds opener frames (URLs, paths) back
     // from every window but an isolated shared client while it is shared.

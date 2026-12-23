@@ -1134,6 +1134,7 @@ async fn stale_rate_limit_response_never_clears_a_newer_service_pause() {
         Some(&sink),
         Some(shared.as_ref()),
         Some("Example"),
+        "m",
         move |_| {
             attempts_clone.fetch_add(1, Ordering::SeqCst);
             let shared = shared_clone.clone();

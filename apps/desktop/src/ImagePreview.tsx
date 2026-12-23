@@ -24,11 +24,12 @@ import {
 import { fileReference } from './fileReference';
 import { Files } from './hooks';
 import { hostLabel } from './hosts';
+import { documentImage, imageUrl } from './imageReads';
 import { copyLinkUrl, isExternalBrowserClick, openLinkDefaultBrowser } from './linkActions';
 import { ExternalBrowserIcon } from './LinkHoverBar';
 import { report } from './report';
 import { usePeerRead } from './usePeerRead';
-import { documentBasename, isLocalAbsolutePath } from './workspace';
+import { documentBasename } from './workspace';
 import { ZoomLightbox } from './ZoomLightbox';
 
 /**
@@ -114,13 +115,6 @@ function seriesOf(opener: Element): Element[] {
     : [opener];
 }
 
-/** `src` when it is an image to show as it is, rather than a file to read. */
-function imageUrl(src: string) {
-  return /^https?:\/\//i.test(src) || /^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/i.test(src)
-    ? src
-    : undefined;
-}
-
 export function ImagePreview({
   src,
   alt,
@@ -168,18 +162,10 @@ export function ImagePreview({
           )
       : undefined;
   const named = [alt || 'Image', file && file !== alt && `(${file})`].filter(Boolean).join(' ');
-  const load = useCallback(async () => {
-    const reference = fileReference(src);
-    if (reference) {
-      const home = reference.path.startsWith('~/') || reference.path.startsWith('~\\');
-      if (!cwd && !isLocalAbsolutePath(reference.path) && !home)
-        throw new Error(`No workspace is available to resolve ${reference.path}`);
-      return files.readImage(reference.path, cwd ?? '', host);
-    }
-    const url = imageUrl(src);
-    if (url) return { url };
-    throw new Error(`Unsupported image source: ${src}`);
-  }, [src, cwd, host, files]);
+  const load = useCallback(
+    () => documentImage(src, cwd, host, files.readImage),
+    [src, cwd, host, files],
+  );
   const image = usePeerRead(host, load);
   // A streamed message can render an outside-workspace image before the host
   // snapshots it on message completion; retry once after streaming ends.

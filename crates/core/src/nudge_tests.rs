@@ -14,10 +14,10 @@ use crate::{
     store::Store,
 };
 
-const FAR: &str = "2099-06-15T16:00:00.000Z";
-const PR: &str = "https://github.com/river-pilot/repo/pull/41";
+pub(crate) const FAR: &str = "2099-06-15T16:00:00.000Z";
+pub(crate) const PR: &str = "https://github.com/river-pilot/repo/pull/41";
 
-fn thread(store: &mut Store, title: &str) -> Result<String> {
+pub(crate) fn thread(store: &mut Store, title: &str) -> Result<String> {
     let id = Uuid::new_v4().to_string();
     store.create(
         &id,
@@ -35,7 +35,7 @@ fn thread(store: &mut Store, title: &str) -> Result<String> {
     Ok(id)
 }
 
-fn family(store: &mut Store) -> Result<(String, String)> {
+pub(crate) fn family(store: &mut Store) -> Result<(String, String)> {
     let parent = thread(store, "Chief of Staff")?;
     let child = thread(store, "Worker")?;
     let warp = store.create_warp("Family")?;
@@ -45,7 +45,7 @@ fn family(store: &mut Store) -> Result<(String, String)> {
     Ok((parent, child))
 }
 
-fn request(store: &mut Store, id: &str, caller: Caller, text: &str) -> Result<String> {
+pub(crate) fn request(store: &mut Store, id: &str, caller: Caller, text: &str) -> Result<String> {
     let (message, _) =
         store.enqueue_request(id, text.into(), Vec::new(), Vec::new(), caller, None)?;
     store.claim_queued(id, Some(&message.id))?;
@@ -59,13 +59,13 @@ fn start(store: &mut Store, id: &str, message: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn reply(store: &mut Store, id: &str, text: &str) -> Result<()> {
+pub(crate) fn reply(store: &mut Store, id: &str, text: &str) -> Result<()> {
     store.event(&json!({"kind":"item","threadId":id,"item":{"id":Uuid::new_v4().to_string(),"threadId":id,"kind":"assistant","state":"complete","text":text}}))?;
     store.event(&json!({"kind":"status","threadId":id,"status":"idle"}))?;
     Ok(())
 }
 
-fn pr(store: &mut Store, id: &str, checks: &str) -> Result<()> {
+pub(crate) fn pr(store: &mut Store, id: &str, checks: &str) -> Result<()> {
     store.save_pr(
         id,
         json!({"id":PR,"url":PR,"number":41,"title":"Change 41","state":"OPEN","checks":checks,"mergedAt":null}),
@@ -845,9 +845,29 @@ fn dismissing_a_decision_while_a_pr_is_pending_arms_the_nudge_again() -> Result<
     Ok(())
 }
 
-struct UnlockedEvents {
+pub(crate) struct UnlockedEvents {
     state: std::sync::Weak<State>,
-    emitted: parking_lot::Mutex<Vec<Value>>,
+    pub(crate) emitted: parking_lot::Mutex<Vec<Value>>,
+}
+
+pub(crate) fn core(root: &std::path::Path, store: Store) -> Result<(Core, Arc<UnlockedEvents>)> {
+    let state = Arc::new(State::new(
+        Install {
+            root: root.into(),
+            resource_dir: root.into(),
+            system_config_dir: root.into(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?);
+    let events = Arc::new(UnlockedEvents {
+        state: Arc::downgrade(&state),
+        emitted: parking_lot::Mutex::new(Vec::new()),
+    });
+    let core = Core::new(state, events.clone(), Arc::new(NoopPlatform));
+    Ok((core, events))
 }
 
 impl Events for UnlockedEvents {
@@ -878,22 +898,7 @@ async fn pr_refresh_releases_store_before_emitting_and_waking_callers() -> Resul
     )?;
     pr(&mut store, &child, "pending")?;
     reply(&mut store, &child, "Waiting.")?;
-    let state = Arc::new(State::new(
-        Install {
-            root: root.path().into(),
-            resource_dir: root.path().into(),
-            system_config_dir: root.path().into(),
-            version: "test".into(),
-        },
-        store,
-        Config::default(),
-        None,
-    )?);
-    let events = Arc::new(UnlockedEvents {
-        state: Arc::downgrade(&state),
-        emitted: parking_lot::Mutex::new(Vec::new()),
-    });
-    let core = Core::new(state, events, Arc::new(NoopPlatform));
+    let (core, _) = core(root.path(), store)?;
     crate::workflow::record_pr(
         &core,
         &child,

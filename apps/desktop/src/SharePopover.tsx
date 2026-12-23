@@ -50,6 +50,7 @@ import { hostEpoch, useHosts, type HostLink } from './hosts';
 import { KeyConfig } from './keys';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { errorText, reportUnscoped } from './report';
+import { LeftOutImages, PersonalPaths, useSharePreview } from './ShareImages';
 import type { SettingTarget } from './settingsIndex';
 
 const POPOVER_EDGE = 8;
@@ -537,6 +538,44 @@ export function SharePopover({
     : undefined;
   const activeSupportsLiveUpdates = matchingProvider?.capabilities.liveUpdates ?? false;
 
+  const isBehind =
+    activeShare?.state === 'active' &&
+    Boolean(activeShare.liveSync ? activeShare.liveSyncError : activeShare.localChanged);
+  const {
+    supported: previewSupported,
+    preview,
+    error: previewError,
+    retry: retryPreview,
+  } = useSharePreview(
+    canForward &&
+      !coldLoading &&
+      (activeShare ? isBehind : effectiveProvider?.status.kind === 'ready'),
+    {
+      host: scopedHost,
+      threadId,
+      provider: activeShare?.provider ?? effectiveProvider?.id,
+      targetKind,
+      targetRef,
+      cwd,
+      title: activeShare?.title ?? title,
+      shareId: activeShare?.id,
+    },
+    activeShare && `${activeShare.revision} ${activeShare.sha256}`,
+  );
+  const isChecking = previewSupported && !preview && !previewError;
+  const paths = preview?.paths ?? [];
+  const asks = isBehind && paths.length > 0;
+  const canUpdate = !isRemoteSupported || previewSupported;
+
+  const previewAlert = previewError && (
+    <div className="share-update-row" role="alert">
+      <span>{previewError}</span>
+      <button type="button" onClick={retryPreview}>
+        Try again
+      </button>
+    </div>
+  );
+
   const copyLink = useCallback(
     (url: string) => {
       setError('');
@@ -626,6 +665,7 @@ export function SharePopover({
       liveSync,
       audienceKind,
       audienceEmails,
+      confirmedPaths: paths,
     })
       .then((created) => {
         if (!mountedRef.current) return;
@@ -636,6 +676,8 @@ export function SharePopover({
         if (!mountedRef.current) return;
         setCreating(false);
         setError(errorText(err));
+        // The document may have changed since it was read.
+        retryPreview();
       });
   };
 
@@ -643,7 +685,7 @@ export function SharePopover({
     if (!activeShare || activeShare.state !== 'active' || updating) return;
     setError('');
     setUpdating(true);
-    void updateArtifactShare(activeShare, threadId)
+    void updateArtifactShare(activeShare, threadId, paths)
       .then(() => {
         if (mountedRef.current) setUpdating(false);
       })
@@ -651,6 +693,8 @@ export function SharePopover({
         if (!mountedRef.current) return;
         setUpdating(false);
         setError(errorText(err));
+        // The document may have changed since it was read.
+        retryPreview();
       });
   };
 
@@ -805,31 +849,48 @@ export function SharePopover({
             </button>
           </div>
 
-          {activeShare.state === 'active' && activeShare.liveSync && activeShare.liveSyncError && (
+          {isBehind && previewAlert}
+          {isBehind && <LeftOutImages images={preview?.leftOut ?? []} />}
+
+          {asks && (
+            <>
+              <PersonalPaths paths={paths} />
+              <div className="share-update-row">
+                <span>The latest edit isn’t in this link yet.</span>
+                <button type="button" disabled={updating} onClick={handleUpdate}>
+                  {updating ? 'Updating…' : 'Update link anyway'}
+                </button>
+              </div>
+            </>
+          )}
+
+          {!asks && isBehind && !previewError && activeShare.liveSync && (
             <div className="share-update-row share-paused-row" role="status">
               <span>
-                {isRemoteSupported
-                  ? `Live sync paused on ${remoteHostName}: ${activeShare.liveSyncError}. Ask the agent on ${remoteHostName} to retry sync.`
-                  : `Live sync paused: ${activeShare.liveSyncError}`}
+                {canUpdate
+                  ? `Live sync paused: ${activeShare.liveSyncError}`
+                  : `Live sync paused on ${remoteHostName}: ${activeShare.liveSyncError}. Ask the agent on ${remoteHostName} to retry sync.`}
               </span>
-              {!isRemoteSupported && (
-                <button type="button" disabled={updating} onClick={handleUpdate}>
-                  {updating ? 'Retrying…' : 'Retry sync'}
+              {canUpdate && (
+                <button type="button" disabled={updating || isChecking} onClick={handleUpdate}>
+                  {updating ? 'Retrying…' : isChecking ? 'Checking document…' : 'Retry sync'}
                 </button>
               )}
             </div>
           )}
 
-          {activeShare.state === 'active' && activeShare.localChanged && !activeShare.liveSync && (
+          {!asks && isBehind && !previewError && !activeShare.liveSync && (
             <div className="share-update-row">
               <span>
-                {isRemoteSupported
-                  ? `Changes on ${remoteHostName} aren’t in this link yet. Ask the agent on ${remoteHostName} to update this link.`
-                  : 'Local changes aren’t in this link yet.'}
+                {!isRemoteSupported
+                  ? 'Local changes aren’t in this link yet.'
+                  : canUpdate
+                    ? `Changes on ${remoteHostName} aren’t in this link yet.`
+                    : `Changes on ${remoteHostName} aren’t in this link yet. Ask the agent on ${remoteHostName} to update this link.`}
               </span>
-              {!isRemoteSupported && (
-                <button type="button" disabled={updating} onClick={handleUpdate}>
-                  {updating ? 'Updating…' : 'Update link'}
+              {canUpdate && (
+                <button type="button" disabled={updating || isChecking} onClick={handleUpdate}>
+                  {updating ? 'Updating…' : isChecking ? 'Checking document…' : 'Update link'}
                 </button>
               )}
             </div>
@@ -1095,14 +1156,35 @@ export function SharePopover({
                 </label>
               )}
 
+              {!previewSupported ? (
+                <p className="share-status-note">
+                  {isRemoteSupported
+                    ? `Images stored on ${remoteHostName} won’t show in the link. Update River Pilot here and there to see which ones.`
+                    : 'Images stored on this computer won’t show in the link. Update River Pilot to see which ones.'}
+                </p>
+              ) : previewAlert ? (
+                previewAlert
+              ) : (
+                <>
+                  <LeftOutImages images={preview?.leftOut ?? []} />
+                  <PersonalPaths paths={paths} />
+                </>
+              )}
+
               <div className="share-actions">
                 <button
                   type="button"
                   className="primary"
-                  disabled={creating}
+                  disabled={creating || (previewSupported && !preview)}
                   onClick={handleCreate}
                 >
-                  {creating ? 'Creating link…' : 'Create link'}
+                  {creating
+                    ? 'Creating link…'
+                    : isChecking
+                      ? 'Checking document…'
+                      : paths.length > 0
+                        ? 'Create link anyway'
+                        : 'Create link'}
                 </button>
               </div>
             </>

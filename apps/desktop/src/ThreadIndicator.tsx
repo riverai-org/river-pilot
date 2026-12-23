@@ -42,6 +42,7 @@ export function threadIndicatorState({
   waitingOn,
 }: {
   working?: string;
+  /** What a delegating or idle thread waits on, in words. */
   waitingOn?: string;
   status: Status;
   unread: boolean;
@@ -59,7 +60,7 @@ export function threadIndicatorState({
   const statusLabel =
     status === 'running'
       ? working
-      : status === 'delegating'
+      : status === 'delegating' || status === 'idle'
         ? (waitingOn ?? labels[status])
         : labels[status];
   // A delegated child's result awaits review unless the parent acknowledged
@@ -89,8 +90,10 @@ export function threadIndicatorState({
     status === 'idle' && !sleeping && !armed && !paused && !hasAlert && !!nudge?.task
       ? nudge.task
       : undefined;
+  const waits = status === 'idle' && Boolean(waitingOn);
   const hasDraft =
     status === 'idle' &&
+    !waits &&
     !unread &&
     !parent &&
     !waiting &&
@@ -125,11 +128,23 @@ export function threadIndicatorState({
                   : parent
                     ? `Requested by ${parent} · ${state}${unread ? ' · Unread' : ''}`
                     : unread
-                      ? status === 'idle'
+                      ? status === 'idle' && !waits
                         ? 'Unread'
                         : `${statusLabel} · Unread`
                       : statusLabel;
-  return { label, sleeping, running, hasDraft, hasAlert, openTask, armed, paused, review, waiting };
+  return {
+    label,
+    sleeping,
+    running,
+    hasDraft,
+    hasAlert,
+    openTask,
+    armed,
+    paused,
+    review,
+    waiting,
+    waits,
+  };
 }
 
 export function ThreadIndicator({
@@ -145,7 +160,7 @@ export function ThreadIndicator({
   const indicator = threadIndicatorState(
     silent ? { ...props, working: `${link?.name} not responding` } : props,
   );
-  const { label, sleeping, hasDraft, hasAlert, openTask, armed, paused, review, waiting } =
+  const { label, sleeping, hasDraft, hasAlert, openTask, armed, paused, review, waiting, waits } =
     indicator;
   const running = indicator.running && !silent;
   const { shape, tone, detail, unreadBadge } = threadShape({
@@ -160,6 +175,7 @@ export function ThreadIndicator({
     openTask: Boolean(openTask),
     review,
     subthreads: waiting || undefined,
+    waits,
   });
   const workingOrIdle = shape === 'arc' || shape === 'ring' || shape === 'dot';
   const arc = useThreadSpinner(shape === 'arc');

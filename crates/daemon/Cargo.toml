@@ -34,6 +34,7 @@ toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -64,7 +65,6 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-webpki = "0.103"
 tempfile = "3"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-url = "2"
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["fs", "process", "pty", "thread"] }

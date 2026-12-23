@@ -1354,6 +1354,89 @@ impl Account for Seat {
     }
 }
 
+/// `hosted`, which a shell can sign in to, and `other`, which it cannot, as
+/// ChatGPT's; both signed out, with a provider of each.
+fn signed_out(root: &Path) -> (crate::oauth::Session, Accounts, [Provider; 2]) {
+    let accounts = Accounts::default();
+    let config = crate::oauth::SignInConfig {
+        name: "Hosted".into(),
+        issuer: "https://auth.example".into(),
+        client_id: "river-pilot-test".into(),
+        ..Default::default()
+    };
+    let session = crate::oauth::Session::open(root, "hosted", config).unwrap();
+    accounts.register("hosted", Arc::new(session.clone()));
+    accounts.register("other", Arc::new(Seat(false)));
+    let providers = ["hosted", "other"].map(|account| {
+        let credential = Credential::Session(account.into());
+        Provider::new("p", Api::Chat, "https://models.example/v1", credential)
+    });
+    (session, accounts, providers)
+}
+
+/// The desktop app runs this core too, as this test does: its words name
+/// Settings alone, and are those `setupError` looks for
+/// (apps/desktop/src/SetupPrompt.tsx).
+#[tokio::test]
+async fn a_desktop_is_told_only_of_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, accounts, providers) = signed_out(root.path());
+    for provider in &providers {
+        assert_eq!(
+            accounts.require_ready(provider).unwrap_err().to_string(),
+            "Sign in to Hosted in Settings to use this provider"
+        );
+    }
+    let asked = SessionAuth::credentials(&session, None).await.unwrap_err();
+    assert_eq!(
+        asked.to_string(),
+        "Sign in to Hosted in Settings to use this provider."
+    );
+    let none = Config {
+        providers: Vec::new(),
+        ..Config::default()
+    };
+    let unset = Catalog::default().route(&none, "any-model").await;
+    assert_eq!(
+        unset.unwrap_err().to_string(),
+        "No model provider is configured; add one in Settings"
+    );
+}
+
+/// The daemon's also name what to run on its host, in words `setupError`
+/// still finds.
+#[test]
+fn a_server_is_told_what_to_run() {
+    let root = tempfile::tempdir().unwrap();
+    let daemon = Some("~/current/river-pilot-daemon");
+    let (_, accounts, providers) = signed_out(root.path());
+    let refusals = providers.map(|provider| {
+        accounts
+            .check_ready(&provider, daemon)
+            .unwrap_err()
+            .to_string()
+    });
+    assert_eq!(
+        refusals,
+        [
+            "Sign in to Hosted in Settings, or with `~/current/river-pilot-daemon sign-in code hosted`, to use this provider",
+            "Sign in to Hosted in Settings to use this provider",
+        ]
+    );
+    let add = "No model provider is configured; add one in Settings";
+    let account = crate::provider::first_sign_in();
+    assert_eq!(
+        no_provider(daemon),
+        account.map_or(add.to_owned(), |account| format!(
+            "{add}, or sign in with `~/current/river-pilot-daemon sign-in code {account}`"
+        ))
+    );
+    assert_eq!(
+        review_sharing(daemon, "hosted"),
+        "Review data sharing before you try again, in Settings or with `~/current/river-pilot-daemon sign-in sharing hosted`."
+    );
+}
+
 #[tokio::test]
 async fn one_sign_in_s_providers_read_as_one_group_and_each_account_as_its_own() {
     let second = "hosted-1a2b3c4d5e6f4a1b8c2d3e4f5a6b7c8d";
@@ -4213,6 +4296,25 @@ fn a_refusal_card_says_the_service_s_words_and_offers_its_fix() {
         );
     }
 
+    // The account blocked, with the page its preset names to appeal on: the
+    // card a refused renewal raises. Any other page is the service's own.
+    let appeal = crate::provider::preset(&hosted.preset)
+        .unwrap()
+        .appeal_url
+        .as_str();
+    let card = refusal_card("Svc", &hosted, "blocked", "Matched rule 7", Some(appeal));
+    assert_eq!(
+        crate::errors::Notice {
+            id: card.id.clone(),
+            ..blocked_notice(&account, "Svc", appeal)
+        },
+        card
+    );
+    let page = "https://svc.example/help";
+    let card = refusal_card("Svc", &hosted, "blocked", "No longer open", Some(page));
+    assert_eq!(card.url.as_deref(), Some(page));
+    assert_eq!(card.url_label, None);
+
     // Data not shared: the account's data sharing, where its preset offers
     // it.
     // Its own address, which a service may name, is no page to open.
@@ -5756,6 +5858,200 @@ async fn oauth_sign_in_notification_withdraws_open_sign_in_notice() {
         core.state.notices.lock().is_empty(),
         "completing OAuth sign-in must withdraw its open sign-in notice"
     );
+}
+
+/// The page the first-run preset itself names, which its service sends.
+fn first_run_appeal() -> &'static str {
+    let appeal = crate::first_run_tests::first_run().appeal_url.as_str();
+    assert!(crate::sharing::https(appeal), "{appeal:?}");
+    appeal
+}
+
+/// An account blocked while an older River Pilot ran, which kept only that its
+/// session ended, is asked about once after the update: the card then says
+/// that it is blocked, in place of the one that said to sign in again.
+#[tokio::test]
+async fn an_account_blocked_before_an_update_is_told_so_after_it() {
+    let root = tempfile::tempdir().unwrap();
+    let hosted = crate::first_run_tests::stand().await;
+    let account = hosted.preset.sign_in.clone();
+    let mut providers = hosted.preset.providers.clone();
+    providers[0].owner_dialects.clear();
+    let config = Config {
+        providers,
+        sign_ins: BTreeMap::from([(account.clone(), hosted.preset.oauth.clone().unwrap())]),
+        ..Config::default()
+    };
+    let core = core_in(root.path(), config, None);
+    let session = core.state.sign_ins.get(&account).unwrap();
+    crate::first_run_tests::sign_in_with(&hosted, &session).await;
+    hosted.service.lock().refresh_tokens.clear();
+    let used = session.credentials(None).await.unwrap().access_token;
+    session.credentials(Some(&used)).await.unwrap_err();
+    let client = RoutedClient::new(core.clone());
+    let model = format!("{}/m", hosted.preset.providers[0].id);
+    let error = format!("{:#}", turn(&client, &model).await.unwrap_err());
+    assert!(error.contains("session expired"), "{error}");
+
+    // The preset now names its appeal page.
+    session.appeals_at(first_run_appeal());
+    hosted.service.lock().refusal_page = Some(first_run_appeal());
+    let asked = || {
+        let service = hosted.service.lock();
+        let tokens = service
+            .hits
+            .iter()
+            .filter(|hit| hit.ends_with("/oauth/token"));
+        tokens.count()
+    };
+    let before = asked();
+    for _ in 0..2 {
+        let error = format!("{:#}", turn(&client, &model).await.unwrap_err());
+        assert!(error.contains("account is blocked"), "{error}");
+        let notices = core.state.notices.lock().clone();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].url.as_deref(), Some(first_run_appeal()));
+    }
+    assert_eq!(asked(), before + 1);
+}
+
+/// A renewal refused for a blocked account raises one card, at once, that says
+/// so and links the appeal page. Later turns add no other and ask the server
+/// nothing; signing in again takes it down.
+#[tokio::test]
+async fn a_blocked_account_s_refused_renewal_raises_one_card_to_appeal() {
+    let appeal = first_run_appeal();
+    let root = tempfile::tempdir().unwrap();
+    let hosted = crate::first_run_tests::stand().await;
+    let account = hosted.preset.sign_in.clone();
+    let mut providers = hosted.preset.providers.clone();
+    providers[0].owner_dialects.clear();
+    let config = Config {
+        providers,
+        sign_ins: BTreeMap::from([(account.clone(), hosted.preset.oauth.clone().unwrap())]),
+        ..Config::default()
+    };
+    let core = core_in(root.path(), config, None);
+    let session = core.state.sign_ins.get(&account).unwrap();
+    crate::first_run_tests::sign_in_with(&hosted, &session).await;
+    session.appeals_at(appeal);
+    {
+        let mut service = hosted.service.lock();
+        service.refresh_tokens.clear();
+        service.refusal_page = Some(appeal);
+    }
+    let used = session.credentials(None).await.unwrap().access_token;
+    session.credentials(Some(&used)).await.unwrap_err();
+
+    let name = session.display_name();
+    let card = |core: &Core| {
+        let notices = core.state.notices.lock().clone();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].title, format!("Your {name} account is blocked"));
+        assert_eq!(notices[0].url.as_deref(), Some(appeal));
+        assert_eq!(notices[0].url_label.as_deref(), Some("Submit an appeal"));
+        assert!(!notices[0].open_providers && notices[0].sign_in.is_none());
+        assert!(!notices[0].text.contains("Sign in"), "{notices:?}");
+    };
+    card(&core);
+    // Put away, it stays away while nothing more is learned of the account.
+    core.state.notices.lock().clear();
+    session.begin_relayed(43117).await.unwrap();
+    session.cancel();
+    assert!(core.state.notices.lock().is_empty());
+
+    let hits = hosted.service.lock().hits.len();
+    let client = RoutedClient::new(core.clone());
+    let model = format!("{}/m", hosted.preset.providers[0].id);
+    let error = format!("{:#}", turn(&client, &model).await.unwrap_err());
+    assert!(error.contains("account is blocked") && error.contains(appeal));
+    assert!(!error.contains("Sign in"), "{error}");
+    card(&core);
+    // Nor does the window say that the provider waits for a sign-in.
+    let config = core.state.config.lock().clone();
+    let asked = availability(&core.state.catalog, &config, &model).await;
+    assert_eq!(asked["available"], false, "{asked}");
+    assert_eq!(asked["waiting"], json!([]), "{asked}");
+    let blocked = json!([{"label": name, "appealUrl": appeal}]);
+    assert_eq!(asked["blocked"], blocked, "{asked}");
+    let reason = asked["reason"].as_str().unwrap();
+    assert!(
+        reason.ends_with(&account_blocked(&name, appeal)),
+        "{reason}"
+    );
+    assert_eq!(hosted.service.lock().hits.len(), hits, "nothing is asked");
+
+    crate::first_run_tests::sign_in_with(&hosted, &session).await;
+    assert!(core.state.notices.lock().is_empty());
+}
+
+/// A blocked account does not hide why another provider, the one that the model
+/// names, cannot be used.
+#[tokio::test]
+async fn a_blocked_account_does_not_hide_another_provider_s_refusal() {
+    struct Barred;
+    impl SessionAuth for Barred {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async { anyhow::bail!("blocked") })
+        }
+    }
+    impl Account for Barred {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn readiness(&self) -> Readiness {
+            Readiness::Blocked("https://svc.example/appeal")
+        }
+        fn label(&self) -> String {
+            "Svc".into()
+        }
+    }
+    let catalog = Catalog::default();
+    catalog.accounts.register("barred", Arc::new(Barred));
+    let server = ModelServer::serving(&[("m", "x")]).await;
+    let providers = ["barred", "absent"].map(|account| {
+        let mut provider = server.provider(account, Api::Responses);
+        provider.credential = Credential::Session(account.into());
+        provider
+    });
+    let config = config_with(providers.into());
+    let blocked = account_blocked("Svc", "https://svc.example/appeal");
+    let asked = availability(&catalog, &config, "absent/m").await;
+    let reason = asked["reason"].as_str().unwrap();
+    assert!(reason.contains(r#"No sign-in named "absent""#), "{reason}");
+    assert!(reason.ends_with(&blocked), "{reason}");
+    // Its own is said once.
+    let asked = availability(&catalog, &config, "barred/m").await;
+    let reason = asked["reason"].as_str().unwrap();
+    assert_eq!(reason.matches(&blocked).count(), 1, "{reason}");
+}
+
+/// Removing an account's last provider takes down its cards, though its
+/// sign-in stays set up. Another change to the settings leaves them.
+#[tokio::test]
+async fn removing_a_provider_takes_its_account_s_cards_down() {
+    let hosted = crate::first_run_tests::first_run();
+    let account = hosted.sign_in.as_str();
+    let mut config = Config {
+        providers: hosted.providers.clone(),
+        sign_ins: BTreeMap::from([(account.to_owned(), hosted.oauth.clone().unwrap())]),
+        ..Config::default()
+    };
+    let (_root, core) = core_with(config.clone(), None);
+    crate::errors::show(&core, blocked_notice(account, "Svc", "https://svc.example"));
+    let expired = sign_in_notice(account, "Svc", "Svc", Readiness::RequiresReauth);
+    crate::errors::show(&core, expired.unwrap());
+    config.providers[0].name = "Renamed".into();
+    crate::config::apply_for_test(&core, config.clone()).unwrap();
+    assert_eq!(core.state.notices.lock().len(), 2);
+    config.providers.clear();
+    crate::config::apply_for_test(&core, config).unwrap();
+    assert!(core.state.notices.lock().is_empty());
 }
 
 /// `RoutedClient` invalidates its cached client when a provider's session
@@ -8265,6 +8561,7 @@ async fn explicit_epoch_monotonic_source_revision_ignores_out_of_order_callback(
         generation: 2,
         signed_in: true,
         requires_reauth: false,
+        blocked: false,
         account_id: Some("acct-2".into()),
     });
     let (epoch_2, gate_2) = core.state.catalog.account_epoch_and_backoff(&scope_key);
@@ -8288,6 +8585,7 @@ async fn explicit_epoch_monotonic_source_revision_ignores_out_of_order_callback(
         generation: 1,
         signed_in: true,
         requires_reauth: false,
+        blocked: false,
         account_id: Some("acct-1".into()),
     });
     let (epoch_after_stale, gate_after_stale) =
@@ -8302,6 +8600,7 @@ async fn explicit_epoch_monotonic_source_revision_ignores_out_of_order_callback(
         generation: 2,
         signed_in: true,
         requires_reauth: false,
+        blocked: false,
         account_id: Some("acct-2".into()),
     });
     let (epoch_after_dup, gate_after_dup) =
@@ -8315,6 +8614,7 @@ async fn explicit_epoch_monotonic_source_revision_ignores_out_of_order_callback(
         generation: 2,
         signed_in: true,
         requires_reauth: true,
+        blocked: false,
         account_id: Some("acct-2".into()),
     });
     let (epoch_after_reauth, gate_after_reauth) =

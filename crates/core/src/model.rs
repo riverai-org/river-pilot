@@ -168,6 +168,10 @@ pub struct Thread {
     /// it back to work (`nudge.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nudge: Option<Nudge>,
+    /// What the thread still waits for while idle, so its row does not read
+    /// as finished (`waiting.rs`). Shown only: nothing wakes for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<WaitingFor>,
     /// The host id of the daemon that owns this thread: the only one that
     /// runs its agent loop. Every other daemon holds a replica it never
     /// writes except from the owner's events (`replica.rs`).
@@ -261,6 +265,16 @@ impl Thread {
         self.rev += 1;
     }
 
+    /// A new turn ends the wait the thread put in words.
+    pub fn end_worded_wait(&mut self) {
+        let waiting = self.waiting_for.take().unwrap_or_default();
+        self.waiting_for = WaitingFor {
+            text: None,
+            ..waiting
+        }
+        .some();
+    }
+
     /// Marks the thread unread on its owner and counts the raise.
     pub fn raise_unread(&mut self) {
         self.unread = true;
@@ -344,6 +358,12 @@ pub struct Persistence {
     /// when `failures` resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<TurnFailure>,
+    /// When the safety-net tick is due (UTC RFC3339) while the thread
+    /// delegates or waits on running tools. An idle thread's tick is its
+    /// `sleep`; this one is kept apart so that clients and builds that read
+    /// `sleep` as the thread sleeping never take a working thread for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_tick: Option<String>,
 }
 
 impl Persistence {
@@ -355,6 +375,7 @@ impl Persistence {
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         }
     }
 }
@@ -371,6 +392,29 @@ fn is_zero(value: &u32) -> bool {
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+/// The first of these that is set is what the thread waits for. Every field is
+/// optional, so an older reader takes a row with a kind of wait it lacks.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingFor {
+    /// The thread it said it waits for; ends when that one sends something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// Who or what else it said it waits for; ends with its next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The numbers of the open pull requests it drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prs: Vec<i64>,
+}
+
+impl WaitingFor {
+    /// `None` when nothing is left to wait for.
+    pub fn some(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]

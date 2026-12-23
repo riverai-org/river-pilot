@@ -15,6 +15,24 @@ export function fencedSource(node: ExtraProps['node'], language: string): string
   return code.children.map((child) => (child.type === 'text' ? child.value : '')).join('');
 }
 
+/** Renders `tex` into `element`; TeX that cannot be read shows as its source. */
+export function renderTex(element: HTMLElement, tex: string, display: boolean) {
+  try {
+    katex.render(tex, element, {
+      displayMode: display,
+      output: 'mathml',
+      throwOnError: false,
+      strict: false,
+      trust: false,
+      maxExpand: 1000,
+      maxSize: 20,
+    });
+  } catch {
+    // throwOnError covers TeX errors; anything else falls back to the source.
+    element.textContent = tex;
+  }
+}
+
 /**
  * Renders TeX as MathML, which WebKit lays out natively: no KaTeX fonts or
  * inline style attributes, so the packaged CSP is unaffected. KaTeX is
@@ -24,22 +42,7 @@ export const Tex = memo(function Tex({ tex, display }: { tex: string; display: b
   const target = useRef<HTMLSpanElement>(null);
   const direction = useContext(ChatTextDirection);
   useLayoutEffect(() => {
-    const element = target.current;
-    if (!element) return;
-    try {
-      katex.render(tex, element, {
-        displayMode: display,
-        output: 'mathml',
-        throwOnError: false,
-        strict: false,
-        trust: false,
-        maxExpand: 1000,
-        maxSize: 20,
-      });
-    } catch {
-      // throwOnError covers TeX errors; anything else falls back to the source.
-      element.textContent = tex;
-    }
+    if (target.current) renderTex(target.current, tex, display);
   }, [tex, display]);
   return (
     <span

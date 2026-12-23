@@ -7,6 +7,7 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::Result;
+use river_pilot_harness::SessionAuth as _;
 use serde_json::{Value, json};
 
 use crate::{
@@ -143,6 +144,134 @@ async fn phone_limits_read_only_the_hosted_session_and_project_validated_windows
     Ok(())
 }
 
+/// `read_providers`, as an agent's turn calls it.
+async fn agent_reads(core: &Core, presets: &[crate::provider::Preset], view: &str) -> Value {
+    let request = serde_json::from_value(json!({ "view": view })).unwrap();
+    crate::provider_limits::agent::read(core, presets, request)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_agent_reads_what_is_left_and_nothing_of_the_account() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let presets = std::slice::from_ref(&stand.preset);
+    let window = json!({"id":"five_hour", "label":"5 hours", "window_seconds":18000,
+        "used_percent":28, "remaining_percent":72, "resets_at":"2026-12-04T03:00:00+02:00",
+        "limit_usd":"$11"});
+    stand.service.lock().limits = Some(json!({"windows":[window], "primary_pool_key":"pro",
+        "balance":"$11", "email":"person@example.com", "pools":[
+        {"pool_key":"pro", "label":"Pro models", "models":["kimi"], "windows":[window]},
+        {"pool_key":"other", "label":"Other models", "windows":[
+            {"id":"seven_day", "label":"Weekly", "used_percent":100, "remaining_percent":0}]}]}));
+    assert_eq!(
+        agent_reads(&core, presets, "limits").await,
+        json!({"providers":[{"provider":stand.preset.name, "windows":[
+            {"label":"5h", "pool":"Pro models", "models":["kimi"], "remainingPercent":72,
+             "resetsAt":"2026-12-04T01:00:00Z"},
+            {"label":"7d", "pool":"Other models", "models":[], "remainingPercent":0}]}]})
+    );
+
+    // A lone pool still says which models it is for.
+    stand.service.lock().limits = Some(json!({"windows":[window], "primary_pool_key":"pro",
+        "pools":[{"pool_key":"pro", "label":"Pro models", "models":["kimi"], "windows":[window]}]}));
+    let lone = agent_reads(&core, presets, "limits").await;
+    let windows = &lone["providers"][0]["windows"];
+    assert_eq!(windows.as_array().unwrap().len(), 1, "{lone}");
+    assert_eq!(windows[0]["pool"], "Pro models");
+    assert_eq!(windows[0]["models"], json!(["kimi"]));
+
+    // No limit, and a reading that failed, are told apart.
+    stand.service.lock().limits = Some(json!({"windows":[]}));
+    let none = agent_reads(&core, presets, "limits").await;
+    assert_eq!(none["providers"][0]["windows"], json!([]));
+    stand.service.lock().limits = Some(json!({"windows":[{}]}));
+    let failed = agent_reads(&core, presets, "limits").await;
+    assert_eq!(failed["providers"][0]["windows"], Value::Null);
+
+    let models = agent_reads(&core, presets, "models").await;
+    let listed = format!("{}/glm-fixture", stand.preset.providers[0].id);
+    assert!(
+        models["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(listed)),
+        "{models}"
+    );
+    assert!(!models.to_string().contains("access-"), "{models}");
+
+    // Signed out, there is no account to ask of, and no one is asked.
+    core.state
+        .sign_ins
+        .get(&stand.preset.sign_in)?
+        .sign_out()
+        .await?;
+    let hits = stand.service.lock().hits.len();
+    assert_eq!(
+        agent_reads(&core, presets, "limits").await,
+        json!({"providers":[]})
+    );
+    assert_eq!(stand.service.lock().hits.len(), hits);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_never_gets_a_services_own_words_on_a_failed_listing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let core = core_with_preset(&stand, root.path(), true).await;
+    // As a server that repeats the key it was sent.
+    let refusal = json!({"error": {"code": "invalid_key", "message": "Bad key: access-1"}});
+    stand.service.lock().listing_answer = Some((400, Vec::new(), refusal));
+    let models = agent_reads(&core, std::slice::from_ref(&stand.preset), "models").await;
+    assert_eq!(models["models"], json!([]));
+    let unavailable = models["unavailable"].as_array().unwrap();
+    assert!(!unavailable.is_empty());
+    for provider in unavailable {
+        assert_eq!(provider["reason"], "could not be read", "{models}");
+    }
+    assert!(!models.to_string().contains("access-1"), "{models}");
+
+    // An account the service blocked is not one to sign in to again.
+    let session = core.state.sign_ins.get(&stand.preset.sign_in)?;
+    session.appeals_at("https://svc.example/appeal");
+    {
+        let mut service = stand.service.lock();
+        service.refresh_tokens.clear();
+        service.refusal_page = Some("https://svc.example/appeal");
+    }
+    let used = session.credentials(None).await?.access_token;
+    session.credentials(Some(&used)).await.unwrap_err();
+    let models = agent_reads(&core, std::slice::from_ref(&stand.preset), "models").await;
+    let unavailable = models["unavailable"].as_array().unwrap();
+    assert!(!unavailable.is_empty());
+    for provider in unavailable {
+        assert_eq!(provider["reason"], "the account is blocked", "{models}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_agents_own_turn_reads_the_providers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let core = core_with_preset(&stand, root.path(), false).await;
+    let call = |agent| {
+        let input = json!({"view": "limits"});
+        crate::workflow::execute(&core, "", crate::tools::READ_PROVIDERS, input, agent)
+    };
+    let error = call(false).await.unwrap_err().to_string();
+    assert!(error.contains("own agents"), "{error}");
+    // No thread is running a turn.
+    assert!(call(true).await.is_err());
+    assert!(!crate::team_sharing::is_external_team_tool_allowed(
+        crate::tools::READ_PROVIDERS
+    ));
+    Ok(())
+}
+
 #[cfg(river_pilot_chatgpt_sign_in)]
 #[tokio::test]
 async fn phone_limits_show_both_providers_without_account_or_redemption_details() -> Result<()> {
@@ -175,6 +304,13 @@ async fn phone_limits_show_both_providers_without_account_or_redemption_details(
             {"provider":"ChatGPT", "windows":[{"label":"5h", "remainingPercent":86}],
              "credits":{"hasCredits":true,"unlimited":false,"balance":"42.50"}}
         ]})
+    );
+    let (reply, ()) = tokio::join!(biased; agent_reads(&core, presets, "limits"), async {
+        auth.observe_response(&url, &headers);
+    });
+    assert_eq!(
+        reply["providers"][1],
+        json!({"provider":"ChatGPT", "windows":[{"label":"5h", "remainingPercent":86}]})
     );
     assert_eq!(
         read(&core, presets).await["providers"][1],

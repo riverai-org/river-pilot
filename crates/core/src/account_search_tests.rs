@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use river_pilot_harness::coordinator::Input;
-use river_pilot_harness::responses::SignedIn;
+use river_pilot_harness::responses::{Request, SignedIn};
+use river_pilot_harness::{HostedSearch, ResponsesClient};
 use serde_json::{Value, json};
 
 use crate::account_search::{
@@ -17,8 +18,9 @@ use crate::account_search::{
 use crate::app::Core;
 use crate::first_run_tests::{Answer, Stand, sign_in_with, stand};
 use crate::model::Workspace;
-use crate::provider::Preset;
+use crate::provider::{Api, Preset};
 use crate::provider_limits_tests::core_with_preset;
+use crate::providers::RoutedClient;
 use crate::web_search::Query;
 
 fn on(used: u64) -> Answer {
@@ -217,6 +219,20 @@ async fn an_answer_to_an_earlier_sign_in_changes_nothing() -> Result<()> {
     Ok(())
 }
 
+fn asking(model: String) -> Request {
+    Request {
+        model,
+        effort: None,
+        instructions: "Help.".into(),
+        input: Vec::new(),
+        tools: vec![json!({"type": "function", "name": "web_search", "parameters": {}})],
+        web_search: Some(HostedSearch::default()),
+        thread: None,
+        tools_read_only: false,
+        force_tools_none: false,
+    }
+}
+
 /// Another user who signs in while an answer is on its way gets none of the
 /// searches it asks for.
 #[tokio::test]
@@ -225,26 +241,83 @@ async fn a_search_never_runs_for_a_later_sign_in() -> Result<()> {
     let stand = stand().await;
     let core = core_with_preset(&stand, root.path(), true).await;
     let presets = presets(&stand);
+    *core.state.account_search.presets.lock() = Some(presets.to_vec());
     stand.service.lock().search = Some((on(0), found()));
     refresh(&core, presets).await;
     let before = signed_in(&core, &stand);
 
-    let session = core.state.sign_ins.get(&stand.preset.sign_in)?;
-    session.sign_out().await?;
-    sign_in_with(&stand, &session).await;
-    refresh(&core, presets).await;
-    assert!(offered(&core, &model(&stand)));
-    let query = Query::parse(json!({"query": "rust"}))?;
-    let search = |by: SignedIn| {
-        let (core, query) = (&core, &query);
-        async move { search(core, presets, &by, query, || {}).await }
+    let hold = Arc::new(tokio::sync::Notify::new());
+    stand.service.lock().hold_inference = Some(hold.clone());
+    let client = RoutedClient::new(core.clone());
+    let request = asking(model(&stand));
+    let (events, mut seen) = tokio::sync::mpsc::channel(32);
+    let another_signs_in = async {
+        while stand.service.lock().inference.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let session = core.state.sign_ins.get(&stand.preset.sign_in)?;
+        session.sign_out().await?;
+        sign_in_with(&stand, &session).await;
+        refresh(&core, presets).await;
+        hold.notify_one();
+        anyhow::Ok(())
     };
-    let error = search(before).await.unwrap_err();
+    let (answer, switched, ()) =
+        tokio::join!(client.stream(&request, events), another_signs_in, async {
+            while seen.recv().await.is_some() {}
+        });
+    switched?;
+    let by = answer?.account;
+    assert_eq!(by.as_ref(), Some(&before));
+    assert!(offered(&core, &model(&stand)));
+
+    let query = Query::parse(json!({"query": "rust"}))?;
+    let search = |by| ANSWERED_BY.scope(by, search_in_turn(&core, &query, || {}));
+    let error = search(by).await.unwrap_err();
     assert!(error.to_string().contains("not available"), "{error}");
     assert!(stand.service.lock().searches.is_empty());
 
-    search(signed_in(&core, &stand)).await?;
+    search(Some(signed_in(&core, &stand))).await?;
     assert_eq!(stand.service.lock().searches.len(), 1);
+    Ok(())
+}
+
+/// Claude on the account searches with River Pilot's tool while the session
+/// has it, also on a provider saved with the hosted search on, and otherwise
+/// as before.
+#[tokio::test]
+async fn claude_on_the_account_gets_the_tool_rather_than_its_hosted_search() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let mut providers = stand.preset.providers.iter();
+    let claude = providers.find(|provider| provider.api == Api::Messages);
+    let claude = claude.unwrap();
+    assert!(claude.dialect.hosted_search);
+    let client = RoutedClient::new(core.clone());
+    let sent = async |request: &Request| -> Result<Vec<Value>> {
+        let (events, mut seen) = tokio::sync::mpsc::channel(32);
+        let (answer, ()) = tokio::join!(client.stream(request, events), async {
+            while seen.recv().await.is_some() {}
+        });
+        answer?;
+        let service = stand.service.lock();
+        let request = service.inference_requests.last().unwrap();
+        let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..])?;
+        Ok(body["tools"].as_array().unwrap().clone())
+    };
+
+    let mut request = asking(format!("{}/claude-fixture", claude.id));
+    let tools = sent(&request).await?;
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert_eq!(tools[0]["name"], "web_search");
+    assert!(tools[0]["input_schema"].is_object(), "{tools:?}");
+
+    request.tools.clear();
+    let tools = sent(&request).await?;
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    let kind = tools[0]["type"].as_str().unwrap();
+    assert!(kind.starts_with("web_search_"), "{kind}");
     Ok(())
 }
 

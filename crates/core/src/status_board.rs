@@ -352,7 +352,7 @@ fn facts_sql([thread, kind, data, at, id, source]: [&str; 6]) -> String {
     };
     let thread_facts = |id: &str| {
         format!(
-            "json((SELECT json_object('title',json_extract(t.body,'$.title'),'status',json_extract(t.body,'$.status'),'warp',json(w.body)) FROM threads t LEFT JOIN warps w ON w.id=json_extract(t.body,'$.warp') WHERE t.id={id}))"
+            "json((SELECT json_object('title',json_extract(t.body,'$.title'),'status',json_extract(t.body,'$.status'),'openTask',json_extract(t.body,'$.nudge.task'),'waitingFor',json_extract(t.body,'$.waitingFor'),'warp',json(w.body)) FROM threads t LEFT JOIN warps w ON w.id=json_extract(t.body,'$.warp') WHERE t.id={id}))"
         )
     };
     let (acted, from) = (text("$.actorThread"), text("$.from"));
@@ -632,7 +632,7 @@ fn nonempty(value: &Value) -> Option<&str> {
 
 fn live_thread_part(conn: &Connection, id: &str) -> Result<Value> {
     let thread: Option<String> = conn
-        .prepare_cached("SELECT json_object('title',json_extract(t.body,'$.title'),'status',json_extract(t.body,'$.status'),'warp',json(w.body)) FROM threads t LEFT JOIN warps w ON w.id=json_extract(t.body,'$.warp') WHERE t.id=?1")?
+        .prepare_cached("SELECT json_object('title',json_extract(t.body,'$.title'),'status',json_extract(t.body,'$.status'),'openTask',json_extract(t.body,'$.nudge.task'),'waitingFor',json_extract(t.body,'$.waitingFor'),'warp',json(w.body)) FROM threads t LEFT JOIN warps w ON w.id=json_extract(t.body,'$.warp') WHERE t.id=?1")?
         .query_row([id], |row| row.get(0))
         .optional()?;
     let thread = thread
@@ -644,7 +644,13 @@ fn live_thread_part(conn: &Connection, id: &str) -> Result<Value> {
 
 fn thread_part(id: &str, thread: &Value) -> Value {
     let title = nonempty(&thread["title"]).unwrap_or(id);
-    json!({"kind":"thread","id":id,"threadId":id,"label":thread_label(title),"title":title,"status":thread["status"],"warp":thread["warp"]})
+    let mut part = json!({"kind":"thread","id":id,"threadId":id,"label":thread_label(title),"title":title,"status":thread["status"],"warp":thread["warp"]});
+    for key in ["openTask", "waitingFor"] {
+        if !thread[key].is_null() {
+            part[key] = thread[key].clone();
+        }
+    }
+    part
 }
 
 fn pr_part(url: &str, title: &str) -> Result<Value> {

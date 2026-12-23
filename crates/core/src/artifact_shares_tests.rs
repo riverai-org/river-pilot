@@ -11149,16 +11149,12 @@ async fn peer_artifact_shares_end_to_end_forwards_all_four_ops_and_keeps_local_o
     assert_eq!(revoked["share"]["state"], "revoked");
     assert_eq!(owner_provider.revoke_calls().len(), 1);
 
-    // 6. Strictly local-only ops (`share_update`, `share_set_live_sync`, `share_byo`,
+    // 6. Strictly local-only ops (`share_set_live_sync`, `share_byo`,
     //    `share_forget_removed_provider`, `share_artifact`) MUST be refused both at hub
     //    `forwardable` (0 peer calls) and directly on owner from the admitted personal peer
     //    before any lookup, leaving existing shares Active with 0 revokes.
     let calls_before = hub_to_owner_calls.load(Ordering::SeqCst);
     for (op, payload) in [
-        (
-            "share_update",
-            json!({ "id": plan_share_id, "host": owner.state.host }),
-        ),
         (
             "share_set_live_sync",
             json!({ "id": plan_share_id, "liveSync": true, "host": owner.state.host }),
@@ -11906,8 +11902,8 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
         .unwrap()
         .to_owned();
     // Also verify a local relative-path share in an alternate directory (`outside_dir/pub.md`,
-    // matching a worktree/subdir switch) stays Active when a peer calls local-only `share_update`
-    // or `share_set_live_sync` (refused before any lookup, 0 revokes).
+    // matching a worktree/subdir switch) stays Active when a peer calls `share_update`, which its
+    // tighter confinement refuses, or local-only `share_set_live_sync` (0 revokes).
     fs_err::write(outside_dir.path().join("pub.md"), "other dir pub.md\n")?;
     let local_rel_other_cwd_share_id = handle(
         &owner,
@@ -11927,19 +11923,26 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
         .as_str()
         .unwrap()
         .to_owned();
-    for (op, payload) in [
-        ("share_update", json!({ "id": local_outside_share_id })),
+    for (op, payload, reason) in [
+        (
+            "share_update",
+            json!({ "id": local_outside_share_id }),
+            "Refusing to share file outside the workspace",
+        ),
         (
             "share_set_live_sync",
             json!({ "id": local_outside_share_id, "liveSync": true }),
+            "Not available on this host",
         ),
         (
             "share_update",
             json!({ "id": local_rel_other_cwd_share_id }),
+            "Shared file moved or its canonical path changed",
         ),
         (
             "share_set_live_sync",
             json!({ "id": local_rel_other_cwd_share_id, "liveSync": true }),
+            "Not available on this host",
         ),
     ] {
         let err = handle_in_with_policy(
@@ -11954,8 +11957,8 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
             full_policy.clone(),
         )
         .await
-        .expect_err("peer update/live-sync must be refused before any lookup");
-        assert_eq!(format!("{err:#}"), "Not available on this host", "{op}");
+        .expect_err("peer update/live-sync must be refused");
+        assert_eq!(format!("{err:#}"), reason, "{op}");
     }
     for sid in [&local_outside_share_id, &local_rel_other_cwd_share_id] {
         assert_eq!(
@@ -12060,7 +12063,12 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
         )
         .await
         .expect_err("peer update/live-sync hitting peer-only withheld scan must be refused");
-        assert_eq!(format!("{err:#}"), "Not available on this host", "{op}");
+        let err = format!("{err:#}");
+        assert!(!err.contains("AlphaPeerOnlySecretTitle"), "{err}");
+        match op {
+            "share_update" => assert!(err.contains("private or withheld"), "{err}"),
+            _ => assert_eq!(err, "Not available on this host"),
+        }
     }
     assert_eq!(
         get_share(&owner.state.store.lock(), &local_peer_withheld_share_id)?
@@ -13505,5 +13513,491 @@ async fn live_sync_waits_for_file_stability_before_uploading_truncated_or_partia
     assert_eq!(provider.updates.lock().last().unwrap().bytes, b"");
 
     core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pictures and paths of the user's computers in shared documents
+// ---------------------------------------------------------------------------
+
+async fn share_op(core: &Core, thread_id: &str, operation: &str, input: Value) -> Result<Value> {
+    handle(
+        core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_id.to_owned(),
+            operation: operation.to_owned(),
+            input: Some(input),
+        },
+    )
+    .await
+}
+
+fn edit_brief(core: &Core, thread: &str, brief: &str, text: &str) -> Result<()> {
+    let revision = core.state.store.lock().plan(brief)?["revision"].clone();
+    core.state.store.lock().update_brief(
+        thread,
+        json!({"id": brief, "revision": revision, "text": text}),
+    )?;
+    Ok(())
+}
+
+/// Local pictures and links are left out, and anything else that says whose
+/// computer this is stops the upload until the user has confirmed exactly that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_that_names_the_users_places_waits_for_the_user() -> Result<()> {
+    let (root, ws) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Report Thread", ws.path())?;
+    let text = format!(
+        "![One]({}/one.png) ![Two](shots/two.png) [code](~/code/main.rs)\n",
+        ws.path().display()
+    );
+    let html = "<img src='/Users/someone/a.png'> /etc/fstab\n";
+    fs_err::write(ws.path().join("report.md"), &text)?;
+    fs_err::write(ws.path().join("page.html"), html)?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({"title": "Report", "summary": "Summary", "text": text}),
+    )?;
+    let brief = brief["id"].as_str().unwrap();
+
+    // Nothing is left to ask about once the pictures and links are words.
+    for (kind, target) in [("brief", brief), ("file", "report.md")] {
+        let input = json!({"provider": "cloud-a", "targetKind": kind, "targetRef": target});
+        let preview = share_op(&core, &tid, "share_preview", input.clone()).await?;
+        assert_eq!(preview["leftOut"][0]["name"], "one.png");
+        assert_eq!(preview["leftOut"][1]["alt"], "Two");
+        assert_eq!(preview["paths"], json!([]));
+        share_op(&core, &tid, "share_create", input).await?;
+        let upload = provider.publishes.lock().last().unwrap().clone();
+        let sent = String::from_utf8(upload.bytes.clone())?;
+        assert_eq!(sent, "\\[Image: One\\] \\[Image: Two\\] code\n");
+        let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&upload.bytes));
+        assert_eq!(upload.sha256, hash, "a provider checks what it was sent");
+    }
+
+    // Any other format is sent as it is, after the user has seen its paths.
+    let mut input = json!({"provider": "cloud-a", "targetKind": "file", "targetRef": "page.html"});
+    let uploads = provider.upload_count();
+    let listed = share_op(&core, &tid, "share_preview", input.clone()).await?["paths"].clone();
+    assert_eq!(listed, json!(["/Users/someone/a.png"]));
+    for confirmed in [Value::Null, json!([]), json!(["/Users/someone"])] {
+        input["confirmedPaths"] = confirmed;
+        let refused = share_op(&core, &tid, "share_create", input.clone()).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("/Users/someone/a.png"), "{refused}");
+    }
+    assert_eq!(provider.upload_count(), uploads);
+    input["confirmedPaths"] = listed;
+    let share = share_op(&core, &tid, "share_create", input.clone()).await?["share"].clone();
+    let sent = provider.publishes.lock().last().unwrap().bytes.clone();
+    assert_eq!(sent, html.as_bytes());
+
+    // An update asks only about what is new. A new link asks about everything.
+    fs_err::write(ws.path().join("page.html"), format!("{html} D:/more"))?;
+    let preview = share_op(&core, &tid, "share_preview", input.clone()).await?;
+    assert_eq!(preview["paths"], json!(["/Users/someone/a.png", "D:/more"]));
+    input["shareId"] = share["id"].clone();
+    let preview = share_op(&core, &tid, "share_preview", input.clone()).await?;
+    assert_eq!(preview["paths"], json!(["D:/more"]));
+    let update = |paths: &Value| json!({"id": share["id"], "confirmedPaths": paths});
+    let refused = share_op(&core, &tid, "share_update", update(&Value::Null)).await;
+    assert!(refused.unwrap_err().to_string().contains("D:/more"));
+    share_op(&core, &tid, "share_update", update(&preview["paths"])).await?;
+    assert_eq!(provider.updates.lock().len(), 1);
+
+    // What a link may say counts for its own document, and until it is revoked.
+    let other = json!({
+        "provider": "cloud-a", "targetKind": "file", "targetRef": "report.md", "title": "D:/more",
+        "shareId": share["id"],
+    });
+    let preview = share_op(&core, &tid, "share_preview", other).await?;
+    assert_eq!(preview["paths"], json!(["D:/more"]));
+    let preview = share_op(&core, &tid, "share_preview", input.clone()).await?;
+    assert_eq!(preview["paths"], json!([]));
+    share_op(&core, &tid, "share_revoke", json!({"id": share["id"]})).await?;
+    let preview = share_op(&core, &tid, "share_preview", input).await?;
+    assert_eq!(preview["paths"], json!(["/Users/someone/a.png", "D:/more"]));
+
+    // The title is sent too.
+    let home = crate::machine::home_dir().unwrap();
+    let titled = core.state.store.lock().create_brief(
+        &tid,
+        json!({"title": format!("Notes on {home}/x"), "summary": "Summary", "text": "Text"}),
+    )?;
+    let input = json!({"provider": "cloud-a", "targetKind": "brief", "targetRef": titled["id"]});
+    let refused = share_op(&core, &tid, "share_create", input).await;
+    assert!(refused.unwrap_err().to_string().contains(&home));
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A live link takes edits by itself, but not one that names a new place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_link_holds_an_edit_that_names_a_new_place() -> Result<()> {
+    let (root, ws) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Report Thread", ws.path())?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({"title": "Report", "summary": "Summary", "text": "In /home/someone/Client Alpha"}),
+    )?;
+    let brief = brief["id"].as_str().unwrap();
+    let input = json!({
+        "provider": "cloud-a", "targetKind": "brief", "targetRef": brief, "liveSync": true,
+        "confirmedPaths": ["/home/someone/Client Alpha"],
+    });
+    let share = share_op(&core, &tid, "share_create", input).await?["share"].clone();
+    let id = share["id"].as_str().unwrap();
+    let sent = || {
+        let update = provider
+            .updates
+            .lock()
+            .last()
+            .map(|update| update.bytes.clone());
+        String::from_utf8(update.unwrap_or_default()).unwrap()
+    };
+    let view = async || -> Result<Value> {
+        let target = json!({"targetKind": "brief", "targetRef": brief});
+        Ok(share_op(&core, &tid, "share_list", target).await?["shares"][0].clone())
+    };
+
+    edit_brief(&core, &tid, brief, "Still in /home/someone/Client Alpha")?;
+    sync_live_share(&core, id).await?;
+    assert_eq!(sent(), "Still in /home/someone/Client Alpha");
+
+    edit_brief(&core, &tid, brief, "Now in /home/someone/Client Beta")?;
+    sync_live_share(&core, id).await?;
+    assert_eq!(sent(), "Still in /home/someone/Client Alpha");
+    let held = view().await?;
+    assert_eq!(held["localChanged"], true);
+    let reason = held["liveSyncError"].as_str().unwrap();
+    assert!(reason.contains("names a place"), "{reason}");
+    assert!(!reason.contains("someone"), "{reason}");
+
+    // An earlier version uploads whatever differs from the stored hash.
+    let stored: String = core.state.reader.lock().conn.query_row(
+        "SELECT sha256 FROM artifact_shares",
+        [],
+        |row| row.get(0),
+    )?;
+    let own = <sha2::Sha256 as sha2::Digest>::digest("Now in /home/someone/Client Beta");
+    assert_eq!(stored, hex::encode(own));
+    // It still waits when looked at again, and only for what was not confirmed.
+    sync_live_share(&core, id).await?;
+    assert_eq!(view().await?["liveSyncError"], held["liveSyncError"]);
+    share_op(&core, &tid, "share_update", json!({"id": id}))
+        .await
+        .unwrap_err();
+    assert_eq!(sent(), "Still in /home/someone/Client Alpha");
+    assert_eq!(view().await?["localChanged"], true);
+
+    let confirmed = json!({"id": id, "confirmedPaths": ["/home/someone/Client Beta"]});
+    share_op(&core, &tid, "share_update", confirmed).await?;
+    assert_eq!(sent(), "Now in /home/someone/Client Beta");
+    assert_eq!(view().await?["localChanged"], false);
+    assert_eq!(view().await?["liveSyncError"], Value::Null);
+
+    // An edit that takes the place out again needs no one; one that puts it
+    // back does.
+    edit_brief(&core, &tid, brief, "Nowhere")?;
+    sync_live_share(&core, id).await?;
+    assert_eq!(sent(), "Nowhere");
+    edit_brief(&core, &tid, brief, "Again in /home/someone/Client Beta")?;
+    sync_live_share(&core, id).await?;
+    assert_eq!(sent(), "Nowhere");
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// What was confirmed for a few people is not confirmed for everyone, and the
+/// title is checked with the text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wider_audience_and_a_new_title_are_asked_about() -> Result<()> {
+    let (root, ws) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Report Thread", ws.path())?;
+    fs_err::write(ws.path().join("report.md"), "In /home/someone/a")?;
+    let share = |audience: &str, title: &str, confirmed: Value| {
+        let input = json!({
+            "provider": "cloud-a", "targetKind": "file", "targetRef": "report.md",
+            "audienceKind": audience, "title": title, "confirmedPaths": confirmed,
+        });
+        let (core, tid) = (core.clone(), tid.clone());
+        async move { share_op(&core, &tid, "share_create", input).await }
+    };
+    share("org", "Report", json!(["/home/someone/a"])).await?;
+    share("org", "Report", Value::Null).await?;
+    let refused = share("anyone_with_link", "Report", Value::Null).await;
+    assert!(refused.unwrap_err().to_string().contains("/home/someone/a"));
+    let refused = share("org", "~/plans", Value::Null).await;
+    assert!(refused.unwrap_err().to_string().contains("~/plans"));
+    assert_eq!(provider.upload_count(), 2);
+
+    let input = json!({
+        "provider": "cloud-a", "targetKind": "file", "targetRef": "report.md", "title": "~/plans",
+    });
+    // The list is enough for a wider audience too, also when the window does not
+    // know that this document has a link.
+    let listed = share_op(&core, &tid, "share_preview", input).await?["paths"].clone();
+    assert_eq!(listed, json!(["/home/someone/a", "~/plans"]));
+    share("anyone_with_link", "~/plans", listed).await?;
+    assert_eq!(provider.upload_count(), 3);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// An agent cannot decide what a link says about the user's computers. It is told
+/// before anyone is asked, and again if the document changes after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_sends_only_the_places_the_user_confirmed() -> Result<()> {
+    let (root, ws) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Report Thread", ws.path())?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({"title": "Report", "summary": "Summary", "text": "In /home/someone/a"}),
+    )?;
+    let brief = brief["id"].as_str().unwrap();
+    {
+        let store = core.state.store.lock();
+        let mut thread = store.thread(&tid)?;
+        thread.active_turn = true;
+        store.save_thread(&thread)?;
+    }
+    let call = json!({
+        "op": "publish", "provider": "cloud-a", "target_kind": "brief", "target_ref": brief,
+        "confirmedPaths": ["/home/someone/a"],
+    });
+    let publish = || {
+        let tool = crate::tools::SHARE_ARTIFACT;
+        crate::workflow::execute_in_turn(&core, &tid, tool, call.clone(), None)
+    };
+    let refusal = || crate::artifact_shares::agent_share_refusal(&core, &tid, &call);
+
+    let refused = refusal().await.unwrap();
+    assert!(refused.contains("/home/someone/a"), "{refused}");
+    publish().await.unwrap_err();
+    assert_eq!(provider.upload_count(), 0);
+
+    // The user shares it themselves, so the agent may update that link.
+    let input = json!({
+        "provider": "cloud-a", "targetKind": "brief", "targetRef": brief,
+        "confirmedPaths": ["/home/someone/a"],
+    });
+    share_op(&core, &tid, "share_create", input).await?;
+    edit_brief(&core, &tid, brief, "Still in /home/someone/a")?;
+    assert_eq!(refusal().await, None);
+    publish().await?;
+    edit_brief(&core, &tid, brief, "In /home/someone/b")?;
+    let refused = publish().await.unwrap_err().to_string();
+    assert!(refused.contains("/home/someone/b"), "{refused}");
+    assert_eq!(provider.upload_count(), 2);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// An earlier version uploads a document as it is whenever the stored hash is
+/// not the document's own, so after a rollback it must find them equal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_finds_nothing_to_upload() -> Result<()> {
+    let (root, ws) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    let tid = create_thread(&core, "Report Thread", ws.path())?;
+    let text = "![Shot](/home/someone/a.png)\n";
+    fs_err::write(ws.path().join("report.md"), text)?;
+    let input = json!({"provider": "cloud-a", "targetKind": "file", "targetRef": "report.md"});
+    share_op(&core, &tid, "share_create", input.clone()).await?;
+    let stored: String = core.state.reader.lock().conn.query_row(
+        "SELECT sha256 FROM artifact_shares",
+        [],
+        |row| row.get(0),
+    )?;
+    let own = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text));
+    assert_eq!(stored, own);
+    let listed = share_op(&core, &tid, "share_list", input).await?;
+    assert_eq!(listed["shares"][0]["localChanged"], false);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// The window on one computer asks another what a link would leave out. The
+/// answer covers only a document that computer lets it share, and a version
+/// without the question is never sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_computer_asks_first_and_the_owner_checks() -> Result<()> {
+    let (owner_root, ws) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (owner, _) = make_core(owner_root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    owner
+        .state
+        .shares
+        .set_test_providers(vec![provider.clone()]);
+    let policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    let shares = crate::link::PEER_ARTIFACT_SHARES.to_owned();
+    let preview = crate::link::PEER_SHARE_PREVIEW.to_owned();
+    // A computer that sees `owner` as running `capabilities`.
+    let linked = |capabilities: Vec<String>| -> Result<_> {
+        let root = tempfile::tempdir()?;
+        let (hub, _) = make_core(root.path())?;
+        let options = |peer_core, capabilities| StubPeerOpts {
+            peer_core,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities,
+            policy: policy.clone(),
+        };
+        let (calls, _) = register_stub_peer(
+            &hub,
+            &owner.state.host,
+            "owner-box",
+            options(Some(owner.clone()), capabilities),
+        )?;
+        register_stub_peer(
+            &owner,
+            &hub.state.host,
+            &hub.state.host,
+            options(None, vec![shares.clone()]),
+        )?;
+        Ok((root, hub, calls))
+    };
+
+    let tid = create_thread(&owner, "Report Thread", ws.path())?;
+    let secret_tid = create_thread(&owner, "Secret Thread", ws.path())?;
+    let brief = |thread: &str| {
+        owner.state.store.lock().create_brief(
+            thread,
+            json!({
+                "title": "Report",
+                "summary": "Summary",
+                "text": "![Shot](/etc/shot.png)\n\nSee /Users/someone/work and /etc/fstab",
+            }),
+        )
+    };
+    let (open, secret) = (brief(&tid)?, brief(&secret_tid)?);
+    owner
+        .state
+        .store
+        .lock()
+        .set_flag(&secret_tid, "private", true)?;
+    let ask = async |hub: &Core, kind: &str, target: &Value| {
+        let input = json!({
+            "host": owner.state.host, "provider": "cloud-a", "targetKind": kind, "targetRef": target,
+        });
+        share_op(hub, &tid, "share_preview", input).await
+    };
+
+    // A computer that shares but cannot preview yet is not asked.
+    let (_old_root, old, calls) = linked(vec![shares.clone()])?;
+    let refused = ask(&old, "brief", &open["id"]).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("update River Pilot"),
+        "{refused:#}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // Its window cannot list the paths, so the owner refuses and names them.
+    let create = async |hub: &Core, confirmed: Value| {
+        let input = json!({
+            "host": owner.state.host, "provider": "cloud-a", "targetKind": "brief",
+            "targetRef": open["id"], "confirmedPaths": confirmed,
+        });
+        share_op(hub, &tid, "share_create", input).await
+    };
+    let refused = format!("{:#}", create(&old, Value::Null).await.unwrap_err());
+    assert!(refused.contains("/Users/someone/work"), "{refused}");
+    assert!(!refused.contains("fstab"), "{refused}");
+    assert_eq!(provider.upload_count(), 0);
+
+    let (_hub_root, hub, _) = linked(vec![shares.clone(), preview])?;
+    let answer = ask(&hub, "brief", &open["id"]).await?;
+    assert_eq!(answer["leftOut"][0]["name"], "shot.png");
+    assert_eq!(answer["leftOut"].as_array().unwrap().len(), 1);
+    assert_eq!(answer["paths"], json!(["/Users/someone/work"]));
+    for (kind, target) in [
+        ("brief", &secret["id"]),
+        ("file", &json!("/etc/passwd")),
+        ("file", &json!("../elsewhere.md")),
+    ] {
+        let refused = format!("{:#}", ask(&hub, kind, target).await.unwrap_err());
+        assert!(!refused.contains("Secret"), "{refused}");
+    }
+    assert_eq!(provider.upload_count(), 0);
+    let share = create(&hub, answer["paths"].clone()).await?["share"].clone();
+    assert_eq!(provider.upload_count(), 1);
+
+    // An edit is confirmed from there too, and changes the same link.
+    edit_brief(
+        &owner,
+        &tid,
+        open["id"].as_str().unwrap(),
+        "In /Users/someone/new",
+    )?;
+    let update = async |hub: &Core, id: &Value, confirmed: Value| {
+        let input = json!({"host": owner.state.host, "id": id, "confirmedPaths": confirmed});
+        share_op(hub, &tid, "share_update", input).await
+    };
+    let new = json!(["/Users/someone/new"]);
+    update(&old, &share["id"], new.clone()).await.unwrap_err();
+    let refused = update(&hub, &share["id"], json!([])).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("/Users/someone/new"));
+    assert_eq!(provider.updates.lock().len(), 0);
+    let updated = update(&hub, &share["id"], new).await?["share"].clone();
+    assert_eq!(updated["url"], share["url"]);
+    assert_eq!(provider.updates.lock().len(), 1);
+
+    // What the other computer may not send does not end a link made here.
+    let outside = tempfile::tempdir()?;
+    fs_err::write(outside.path().join("notes.md"), "One")?;
+    let file = json!({
+        "provider": "cloud-a", "targetKind": "file", "targetRef": outside.path().join("notes.md"),
+    });
+    let own = share_op(&owner, &tid, "share_create", file).await?["share"].clone();
+    fs_err::write(outside.path().join("notes.md"), "Two")?;
+    update(&hub, &own["id"], json!([])).await.unwrap_err();
+    let state: String = owner.state.reader.lock().conn.query_row(
+        "SELECT state FROM artifact_shares WHERE id = ?1",
+        [own["id"].as_str().unwrap()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(state, "active");
+
+    // Nor does it learn what a link it may not see was allowed to name.
+    let write = |text: &str| fs_err::write(ws.path().join("own.md"), text);
+    write("In /Users/someone/hidden")?;
+    let mut file = json!({"provider": "cloud-a", "targetKind": "file", "targetRef": "own.md"});
+    let mut unthreaded = file.clone();
+    unthreaded["cwd"] = json!(ws.path());
+    unthreaded["confirmedPaths"] = json!(["/Users/someone/hidden"]);
+    share_op(&owner, "", "share_create", unthreaded).await?;
+    let asked = ask(&hub, "file", &json!("own.md")).await?;
+    assert_eq!(asked["paths"], json!(["/Users/someone/hidden"]));
+    file["host"] = json!(owner.state.host);
+    for text in ["In /Users/someone/hidden", "In /Users/someone/other"] {
+        write(text)?;
+        let refused = share_op(&hub, &tid, "share_create", file.clone()).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("Not available on this host"), "{refused}");
+        assert!(!refused.contains("/Users/someone"), "{refused}");
+    }
+    assert!(crate::link::PEER_ONLY_CAPABILITIES.contains(&crate::link::PEER_SHARE_PREVIEW));
+
+    owner.state.agent.shutdown();
+    hub.state.agent.shutdown();
     Ok(())
 }

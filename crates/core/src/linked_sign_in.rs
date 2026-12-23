@@ -557,6 +557,8 @@ pub async fn offer(core: &Core, host: &str, account: &str, explicit: bool) -> Re
             }
         } else if standing.declined {
             (Kind::SignedOut, None)
+        } else if standing.blocked {
+            (Kind::Skipped, standing.reason.clone())
         } else if standing.ended {
             (Kind::Ended, None)
         } else {
@@ -921,6 +923,14 @@ pub async fn answer(core: &Core, from: &str, op: Op) -> Result<Value> {
                     },
                 },
             };
+            // A sign-in with a code goes on here, before the account is set
+            // up: a session made now would only lose to it.
+            if standing.wanted
+                && let Some(what) = core.state.sign_ins.signing_in(&account)
+            {
+                standing.wanted = false;
+                standing.reason = Some(format!("{what} is in progress here"));
+            }
             if let Some(asked) = handoff {
                 let received = core
                     .state
@@ -1087,17 +1097,8 @@ async fn keep(
         {
             bail!(reason);
         }
-        // Made from the settings as they are on disk when it is saved,
-        // under the lock every save takes, so neither a Settings change nor
-        // another addition made meanwhile is undone.
-        let account_name = account.to_owned();
-        crate::config::patch_with(core, |current| {
-            if current.sign_ins.contains_key(&account_name) {
-                return Ok(None);
-            }
-            addition(current, &account_name, config, preset).map(Some)
-        })
-        .await?;
+        let preset = preset.and_then(crate::provider::preset);
+        add(core, account, config, preset, || true).await?;
     }
     core.state
         .sign_ins
@@ -1106,18 +1107,41 @@ async fn keep(
         .await
 }
 
+/// Adds the sign-in `account` to the settings (`addition`), unless they have
+/// it or `go` says not to; whether it did. The patch is made from the
+/// settings as they are on disk when it is saved, under the lock every save
+/// takes, so neither a Settings change nor another addition made meanwhile
+/// is undone; and with the providers in use now (`Accounts::settle`), so
+/// one that is there only by default is not dropped.
+pub(crate) async fn add(
+    core: &Core,
+    account: &str,
+    config: SignInConfig,
+    preset: Option<&crate::provider::Preset>,
+    go: impl FnOnce() -> bool,
+) -> Result<bool> {
+    crate::config::patch_with(core, |current| {
+        if current.sign_ins.contains_key(account) || !go() {
+            return Ok(None);
+        }
+        let mut current = current.clone();
+        core.state.catalog.accounts.settle(&mut current);
+        addition(&current, account, config, preset).map(Some)
+    })
+    .await
+}
+
 /// The settings patch that adds the sign-in `account` to `current`:
-/// `preset`'s, from this build's own presets, when it is the preset of that
-/// sign-in at the same server, with its providers ahead of the others unless
-/// a provider already uses the account (as first run sets a preset up), or
-/// else `config` alone.
+/// `preset`'s, when it is the preset of that sign-in at the same server, with
+/// its providers ahead of the others unless a provider already uses the
+/// account (as first run sets a preset up), or else `config` alone.
 pub(crate) fn addition(
     current: &crate::config::Config,
     account: &str,
     config: SignInConfig,
-    preset: Option<&str>,
+    preset: Option<&crate::provider::Preset>,
 ) -> Result<Value> {
-    let preset = preset.and_then(crate::provider::preset).filter(|preset| {
+    let preset = preset.filter(|preset| {
         preset.sign_in == account
             && preset.oauth.as_ref().is_some_and(|oauth| {
                 oauth.issuer == config.issuer && oauth.client_id == config.client_id

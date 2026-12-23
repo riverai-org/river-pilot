@@ -39,6 +39,7 @@ function shapeFor(props: Props, silent = false) {
     openTask: Boolean(state.openTask),
     review: state.review,
     subthreads: state.waiting || undefined,
+    waits: state.waits,
   });
 }
 
@@ -60,7 +61,12 @@ function* everyState(): Generator<[Props, boolean]> {
                     { ...sleep, tick: true },
                   ])
                     for (const persistent of [undefined, { tickSecs: 3600 }])
-                      for (const nudge of [undefined, { task: 'Open request' }])
+                      for (const [nudge, waitingOn] of [
+                        [undefined, undefined],
+                        [{ task: 'Open request' }, undefined],
+                        [undefined, 'Waiting to merge PR #1'],
+                        [{ task: 'Open request' }, 'Waiting to merge PR #1'],
+                      ] as const)
                         for (const queuePaused of flags)
                           for (const silent of status === 'running' ? flags : [false])
                             yield [
@@ -76,6 +82,7 @@ function* everyState(): Generator<[Props, boolean]> {
                                 sleep: sleeping,
                                 persistent,
                                 nudge,
+                                waitingOn,
                                 queuePaused,
                               },
                               silent,
@@ -118,6 +125,11 @@ describe('thread shape', () => {
     [
       'an open task',
       { status: 'idle', unread: false, nudge: { task: 'Open request' } },
+      'dashed-ring',
+    ],
+    [
+      'idle with a pull request to merge',
+      { status: 'idle', unread: false, waitingOn: 'Waiting to merge PR #1' },
       'dashed-ring',
     ],
     ['unread', { status: 'idle', unread: true }, 'dot'],

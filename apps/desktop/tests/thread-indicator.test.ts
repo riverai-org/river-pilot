@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { setHostsForTest } from '../src/hosts';
 import { ThreadIndicator } from '../src/ThreadIndicator';
+import { waitingForLabel } from '../src/ThreadWaits';
 import type { Status } from '../src/types';
 
 describe('thread indicator', () => {
@@ -297,6 +298,23 @@ describe('thread indicator', () => {
     expect(markup).toContain('data-indicator="open-task"');
     expect(markup).toContain('data-shape="dashed-ring"');
   });
+  it.each([
+    [{}, 'Waiting to merge PR #35880'],
+    [{ unread: true }, 'Waiting to merge PR #35880 · Unread'],
+    [{ draft: 'Later' }, 'Waiting to merge PR #35880'],
+  ])('draws an idle thread that still waits as waiting, not as finished: %j', (patch, label) => {
+    const markup = renderToStaticMarkup(
+      createElement(ThreadIndicator, {
+        status: 'idle',
+        unread: false,
+        waitingOn: 'Waiting to merge PR #35880',
+        ...patch,
+      }),
+    );
+    expect(markup).toContain(`aria-label="${label}"`);
+    expect(markup).toContain('data-shape="dashed-ring"');
+    expect(markup).toContain('data-tone="muted"');
+  });
   it('keeps outstanding child work visible when the parent is idle', () => {
     const markup = renderToStaticMarkup(
       createElement(ThreadIndicator, { status: 'idle', unread: false, delegatedStatus: 'working' }),
@@ -338,4 +356,10 @@ describe('thread indicator', () => {
       if (unread) expect(markup).toContain('thread-unread-dot');
     }
   });
+});
+
+it('says only that a thread waits when its computer keeps the reason to itself', () => {
+  expect(waitingForLabel({ status: 'idle', waitingFor: {} }, {})).toBe('Waiting');
+  expect(waitingForLabel({ status: 'idle' }, {})).toBeUndefined();
+  expect(waitingForLabel({ status: 'running', waitingFor: {} }, {})).toBeUndefined();
 });

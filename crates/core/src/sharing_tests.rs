@@ -602,6 +602,11 @@ async fn a_newer_state_outlives_its_offer_and_no_older_answer_replaces_it() {
     let failed = offers_in(&core, &presets).await;
     assert_eq!(failed.accounts, std::slice::from_ref(&account));
     assert!(failed.offers.is_empty());
+    // A service that fails is told apart from one that offers nothing.
+    assert_eq!(failed.unreachable, std::slice::from_ref(&account));
+    stand.service.lock().sharing_answer = Some((404, Vec::new(), json!({})));
+    let nothing = offers_in(&core, &presets).await;
+    assert!(nothing.offers.is_empty() && nothing.unreachable.is_empty());
     stand.service.lock().sharing_answer = Some((200, Vec::new(), on.clone()));
     assert!(shown(&core, &presets).await.is_empty());
     assert_eq!(

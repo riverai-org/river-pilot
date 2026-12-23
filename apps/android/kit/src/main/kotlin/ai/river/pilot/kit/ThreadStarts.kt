@@ -17,6 +17,8 @@ data class QueuedThread(
     val start: NewThreadRequest,
     val failed: Boolean = false,
     val device: String? = null,
+    /** What the computer said when it refused the start. */
+    val refusal: String? = null,
 )
 
 /**
@@ -161,7 +163,11 @@ internal constructor(
                     else
                         rows.map {
                             if (it == row)
-                                it.copy(failed = false, device = pairedDevice(row.start.host))
+                                it.copy(
+                                    failed = false,
+                                    device = pairedDevice(row.start.host),
+                                    refusal = null,
+                                )
                             else it
                         }
                 }
@@ -189,6 +195,7 @@ internal constructor(
             var advance = false
             try {
                 if (host in forgetting || sync(host) !== connection) return@launch
+                var refusal: String? = null
                 val refused =
                     try {
                         check(next.device == pairedDevice(host))
@@ -206,10 +213,14 @@ internal constructor(
                                     failure !is IllegalStateException
                         )
                             return@launch
+                        refusal = (failure as? RelayError.HostError)?.hostMessage
                         true
                     }
                 change { rows ->
-                    if (refused) rows.map { if (it == next) it.copy(failed = true) else it }
+                    if (refused)
+                        rows.map {
+                            if (it == next) it.copy(failed = true, refusal = refusal) else it
+                        }
                     else rows.filterNot { it.start.id == id }
                 }
                 advance = true

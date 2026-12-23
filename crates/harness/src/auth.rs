@@ -199,6 +199,8 @@ fn without_credential(error: anyhow::Error) -> RequestError {
         Some(CredentialError::Unreachable { url, .. }) => RequestError::Unreachable {
             message,
             base_url: url.clone(),
+            after: None,
+            unavailable: false,
         },
         Some(CredentialError::Unavailable { .. }) => RequestError::Retryable {
             message,
@@ -343,6 +345,10 @@ impl Authorizer {
     }
 
     fn apply(&self, request: reqwest::RequestBuilder, secret: &Secret) -> reqwest::RequestBuilder {
+        let request = match crate::responses::retry_mark() {
+            Some(mark) => request.header(crate::responses::RETRY_HEADER, mark),
+            None => request,
+        };
         let (token, headers) = match secret {
             Secret::None => return request,
             Secret::Key(key) => (key.as_str(), &[][..]),
@@ -416,6 +422,9 @@ impl Authorizer {
                 }
                 continue;
             }
+            // Only the answer this call returns tells an outage's probe the
+            // service is back: a 401 refreshed above is not one.
+            crate::responses::observe_answer(response.status());
             if let Some(session) = &self.session {
                 session.observe_response(response.url(), response.headers());
             }
@@ -442,6 +451,7 @@ impl Authorizer {
             let message = format!("request to {what} failed: {error}");
             RequestError::from_send(error, message, &self.endpoint.base_url)
         })?;
+        crate::responses::observe_answer(response.status());
         self.header_policy.verify_response(response.headers())?;
         if let Some(session) = &self.session {
             session.observe_response(response.url(), response.headers());

@@ -19,15 +19,20 @@ export const RetryStatus = memo(function RetryStatus({ retry }: { retry: RetrySt
   const limited = clockTime(retry.rateLimitedSince);
   const provider = retry.provider?.trim();
   const busy = !!limited && !!provider;
-  const countdown = busy
+  const hint = unreachable ? ' · Stop to cancel or switch models' : '';
+  const countdown = unreachable
     ? seconds > 0
       ? ` in ${seconds}s`
       : '…'
-    : seconds > 0
-      ? ` · in ${seconds}s`
-      : '…';
+    : busy
+      ? seconds > 0
+        ? ` in ${seconds}s`
+        : '…'
+      : seconds > 0
+        ? ` · in ${seconds}s`
+        : '…';
   const attempt = unreachable
-    ? `Model gateway unreachable since ${unreachable} · retrying · attempt ${retry.attempt}`
+    ? `Model service unavailable since ${unreachable} · retrying`
     : busy
       ? retry.busyScope === 'service'
         ? `${provider} is busy, retrying`
@@ -39,12 +44,13 @@ export const RetryStatus = memo(function RetryStatus({ retry }: { retry: RetrySt
     <div
       className="trace activity-line retry-status"
       role="status"
-      aria-label={attempt}
+      aria-label={attempt + hint}
       title={retry.reason}
     >
       <span className="shimmer" aria-hidden="true">
         {attempt}
         {countdown}
+        {hint}
       </span>
     </div>
   );

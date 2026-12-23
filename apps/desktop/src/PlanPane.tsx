@@ -55,7 +55,7 @@ import {
   RICH_HTML_BRIEFS_CAPABILITY,
   supportsRichHtmlPreview,
 } from './briefHtml';
-import { downloadBrief } from './briefDownload';
+import { briefDownloads } from './briefDownload';
 import { RichHtmlBrief } from './RichHtmlBrief';
 import { ShareTrigger } from './SharePopover';
 
@@ -856,14 +856,7 @@ function PlanSession({
                 : undefined
             }
             extraActions={
-              savedBrief
-                ? () => [
-                    {
-                      label: 'Download brief',
-                      run: () => void downloadBrief(savedBrief, preview.current),
-                    },
-                  ]
-                : undefined
+              savedBrief ? () => briefDownloads(savedBrief, thread, preview.current) : undefined
             }
             label="Document actions"
           />

@@ -639,6 +639,7 @@ fn concurrent_reader_never_observes_partial_reminder_or_lost_persistent_reminder
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         }),
     )?;
     store.sleep_thread(
@@ -822,6 +823,7 @@ fn concurrent_reader_never_observes_quota_resume_with_stale_backoff() -> Result<
             tick_backoff_max_minutes: None,
             retry_after: None,
             last_failure: None,
+            busy_tick: None,
         }),
     )?;
     store.event(&json!({"kind":"status","threadId":id,"status":"failed","turn":false}))?;
@@ -833,6 +835,7 @@ fn concurrent_reader_never_observes_quota_resume_with_stale_backoff() -> Result<
         tick_backoff_max_minutes: None,
         retry_after: Some("2099-01-01T00:00:00.000Z".into()),
         last_failure: None,
+        busy_tick: None,
     });
     store.save_thread(&thread)?;
 
