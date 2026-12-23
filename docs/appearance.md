@@ -55,12 +55,11 @@ condensed Helvetica capitals; times and counts are in the window's mono; and
 what is read, a reply, a message, a control's own words, is Helvetica upright.
 In a conversation, what a turn did is a small readout in capitals, a reply's
 lists are ticked off with an accent square, and a file it names is in mono.
-The Overview, Pull requests, History and Inbox pages are set the same way
+The Pull requests, History and Inbox pages are set the same way
 (`apps/desktop/src/sortie/pages.css`): a page's name is a title card over its
 count; a row of choices, a button, a kind and a state are labels; a thread or
-a pull request is named as the thread list names a thread; the choice made in
-a row of them is boxed in the accent; and each total on the Overview is a
-gauge in the colour the display gives that count. An
+a pull request is named as the thread list names a thread; and the choice made
+in a row of them is boxed in the accent. An
 agent at work has a segmented bar stepping along under its name, one that
 waits for you is tagged HOLD in red and one that failed FAULT, and approvals
 and the Chief of Staff's decisions are taped off with a red hazard stripe.
@@ -91,16 +90,7 @@ It stops while the window is hidden, and it and the theme's bars and blinks
 hold still under Reduce Motion. Beside the text it also draws the Chief of
 Staff's figure, rings turning about three arms, each arm a ladder whose rungs
 fill with what it counts: the agents in flight, what waits on you, and what
-has finished unread. The Overview has a picture of its own
-instead, under its totals (`apps/desktop/src/sortie/OverviewDisplay.tsx`,
-drawn by `overviewDraw.ts` from `fleet.ts`). A globe is the fleet now: a ring
-for each warp, an arc on it for each agent in the colour of its state, and a
-sphere inside for the Chief of Staff, with a mark falling to it each time an
-agent reports a step. Beside it, or under it where the page is narrow, a feed
-is the last three minutes: above its line the agents in flight, a band to a
-warp, and below it the steps they reported a minute, with a scale and the
-totals now. Both are read from the window's own rows, noted once a second and
-kept only in memory. Genesis also sounds
+has finished unread. Genesis also sounds
 (`apps/desktop/src/sortie/sound.ts`, played by `cues.ts`), and sparingly: a
 click when you send, open a thread or a page, or press a button that answers
 something; and a short figure for news. Of the open thread it says all its

@@ -38,8 +38,7 @@ export const groups: Record<string, SceneName[]> = {
     'approval-thread',
   ],
   Workspace: ['plan', 'brief', 'document-reader', 'changes', 'quick-open', 'palette'],
-  'Overview & activity': [
-    'overview',
+  Activity: [
     'history',
     'empty-history',
     'inbox',
@@ -55,6 +54,7 @@ export const groups: Record<string, SceneName[]> = {
     'chief-decisions',
     'thread-decisions',
     'thread-decision',
+    'thread-decision-long',
   ],
   'Settings & models': [
     'settings',

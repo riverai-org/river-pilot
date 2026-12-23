@@ -76,7 +76,6 @@ words! {
         Inbox => "inbox",
         Prs => "prs",
         History => "history",
-        Overview => "overview",
     }
 }
 

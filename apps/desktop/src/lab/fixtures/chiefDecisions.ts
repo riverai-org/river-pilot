@@ -1,6 +1,37 @@
 import type { TranscriptPage } from '../../transcripts';
 import type { Item, NeedsHuman, Thread } from '../../types';
 
+const LONG_CONTEXT = `These are the orders I would work under. Nothing is written until you adopt them.
+
+## What I do without asking
+
+- Start, brief, retarget and retire worker threads in the Staff warp.
+- Create worktrees and branches, and let workers push branches that are not the default branch.
+- Open pull requests, and answer a worker's question when the orders already settle it.
+- Keep one status line current for every lane, and a report after each finished piece of work.
+
+## What I ask you first
+
+1. Merging a pull request, or pushing to a default branch.
+2. Anything that touches production, a cluster, a deploy or shared infrastructure.
+3. Spending money, or using \`sudo\`.
+4. Sending a message to a person.
+
+## How I report
+
+A short report when a lane finishes, and a digest at the end of the day. A decision that waits on you is one question with the choice I would make, never a list of open ends. I keep each report to what changed, what it cost, and what is next.
+
+## Where the orders live
+
+The policy is a folder of plain files under \`~/.agents/skills/chief-of-staff-policy\`. Each lane has a commission there: its scope, its budget, and who it answers to. You can edit any of them, and I read them again before I act.
+
+## Lanes
+
+- **Forecast:** the launch and its dress rehearsals. Budget: 16 GPUs for rehearsals, a reservation only with your date.
+- **Research:** the rainfall archive. Budget: $40 of CPU a day until the pilots pass.
+- **River Pilot:** the desktop app's open pull requests. No budget.
+- **Stations:** the four stations and their sensors. No budget.`;
+
 /**
  * A Chief of Staff's evening across four projects, written by hand: captains
  * report in turn, the Chief of Staff answers each and posts decisions without
@@ -10,6 +41,8 @@ import type { Item, NeedsHuman, Thread } from '../../types';
 export function chiefEvening(
   chief: Thread,
   threads: Thread[],
+  /** Adds a decision whose context is a whole document. */
+  long = false,
 ): { page: TranscriptPage; needs: NeedsHuman[] } {
   const titled = (title: string) => threads.find((thread) => thread.title === title)!;
   const forecast = titled('Forecast captain');
@@ -203,6 +236,21 @@ export function chiefEvening(
     ),
     said('eve-stations-reply', 'The stations are healthy: 4 reporting, every sensor in range.'),
   ];
+  // A decision whose thread pasted a whole document as its context: the answer must stay in reach.
+  if (long)
+    items.push(
+      asked(
+        'eve-orders',
+        'Adopt these standing orders?',
+        ['Adopt', 'Change something', 'Not now'],
+        {
+          blockedOn: 'Approve the standing orders.',
+          context: LONG_CONTEXT,
+          recommendation: 'Adopt',
+          priority: 'p2',
+        },
+      ),
+    );
   return {
     page: {
       threadId: chief.id,

@@ -46,7 +46,7 @@ const BATCH: Limits = Limits {
 /// A peer whose log this daemon tails (`peers::tails`) is no different
 /// here: each row its log brings is written to the replica as the runtime
 /// event that says the same, and re-emitted as one.
-const PASSED: &[&str] = &[
+pub(crate) const PASSED: &[&str] = &[
     "river-pilot-hosts",
     "river-pilot-peer-synced",
     crate::peers::TRANSCRIPT_STALE,
@@ -75,7 +75,7 @@ const PASSED: &[&str] = &[
 ];
 
 /// Of `PASSED`, the events whose newest copy replaces every older one.
-const LATEST: &[&str] = &[
+pub(crate) const LATEST: &[&str] = &[
     "river-pilot-hosts",
     "river-pilot-needs-human",
     "river-pilot-notices",
@@ -211,6 +211,11 @@ pub async fn feed(
                                     core.state.peers.is_shared(),
                                     &line,
                                 ) && super::serve::allow_share_event(shared_client, &line)
+                                    && super::serve::allow_host_only_module_event(
+                                        core.state.peers.is_shared(),
+                                        shared_client,
+                                        &line,
+                                    )
                                 {
                                     hear(
                                         &line,
@@ -289,6 +294,11 @@ pub async fn feed(
                 Ok(line) => {
                     if super::serve::allow_platform_frame(core.state.peers.is_shared(), &line)
                         && super::serve::allow_share_event(shared_client, &line)
+                        && super::serve::allow_host_only_module_event(
+                            core.state.peers.is_shared(),
+                            shared_client,
+                            &line,
+                        )
                     {
                         let queued = out.queue.len();
                         hear(
@@ -549,13 +559,19 @@ fn take(
         return;
     }
     // The repository URLs `repo_urls::publish` sends peers are not a window's,
-    // and a host's phones status and Needs-you notices are its own, never a peer's.
-    if !PASSED.contains(&event.as_str())
+    // and a host's phones status, Needs-you notices, and module-declared
+    // host-only events are its own, never a peer's.
+    let module_host_only = crate::modules::is_host_only_latest_event(&event);
+    if (!PASSED.contains(&event.as_str()) && !module_host_only)
         || (event == crate::repo_urls::EVENT && frame.from.is_none())
-        || (matches!(
-            event.as_str(),
-            "river-pilot-phones" | "river-pilot-notices" | crate::provider_billing::VERSION_EVENT
-        ) && frame.from.is_some())
+        || ((module_host_only
+            || matches!(
+                event.as_str(),
+                "river-pilot-phones"
+                    | "river-pilot-notices"
+                    | crate::provider_billing::VERSION_EVENT
+            ))
+            && frame.from.is_some())
     {
         return;
     }
@@ -568,7 +584,7 @@ fn take(
         return;
     }
     if let Some(line) = data_line_plain(line) {
-        let key = LATEST.contains(&event.as_str()).then_some(event);
+        let key = (LATEST.contains(&event.as_str()) || module_host_only).then_some(event);
         out.push(key, line);
     }
 }
@@ -1123,6 +1139,222 @@ mod tests {
             "rev 2 must be coalesced: {second}"
         );
         assert!(out.pop().is_none(), "no extra frame should remain");
+    }
+
+    #[test]
+    fn module_declared_host_only_latest_event_passes_locally_coalesces_and_drops_remote() {
+        let _guard =
+            crate::modules::register_test_host_only_latest_event("test-module-host-only-state");
+
+        let local = r#"{"event":"test-module-host-only-state","payload":{"rev":1}}"#;
+        let lines = passed(local);
+        assert_eq!(
+            lines.len(),
+            1,
+            "local module host-only event must pass tail"
+        );
+        assert!(lines[0].contains("test-module-host-only-state"));
+
+        let remote =
+            r#"{"event":"test-module-host-only-state","payload":{"rev":1},"from":"remote-peer"}"#;
+        assert!(
+            passed(remote).is_empty(),
+            "remote peer module host-only event must never pass tail"
+        );
+
+        let mut out = Outgoing::default();
+        let mut live = Live::default();
+        let mut totals = Totals::default();
+        let mut peers = Encoder::default();
+        for rev in 1..=3 {
+            let frame =
+                format!(r#"{{"event":"test-module-host-only-state","payload":{{"rev":{rev}}}}}"#);
+            take(
+                &frame,
+                "mac",
+                true,
+                &mut out,
+                &mut live,
+                &mut totals,
+                &mut peers,
+            );
+        }
+        let first = out.pop().expect("first module event goes immediately");
+        assert!(first.contains(r#""rev":1"#), "{first}");
+        assert!(
+            out.pop().is_none(),
+            "burst module events inside SETTLE must coalesce under LATEST"
+        );
+        let due = out
+            .due()
+            .expect("coalesced module event must be held until SETTLE");
+        std::thread::sleep(
+            due.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+        );
+        let second = out
+            .pop()
+            .expect("latest coalesced module event must release after SETTLE");
+        assert!(second.contains(r#""rev":3"#), "{second}");
+        assert!(!second.contains(r#""rev":2"#), "{second}");
+        assert!(out.pop().is_none(), "no extra frame should remain");
+    }
+
+    #[tokio::test]
+    async fn shared_host_empty_hello_reconnect_never_receives_module_host_only_events() -> Result<()>
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        use crate::{
+            app::{Core, Install, State},
+            config::Config,
+            link::{
+                serve::{Broadcast, Clients, Feed, Inbound, data},
+                wire::{ClientId, DataMsg, Hello, LINK_LEVEL, Line, PROTOCOL, Role, encode},
+            },
+            store::Store,
+        };
+
+        let _guard =
+            crate::modules::register_test_host_only_latest_event("test-shared-reconnect-telemetry");
+
+        for (shared_daemon, use_tail) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let root = tempfile::tempdir()?;
+            let store = Store::open(root.path())?;
+            let generation = crate::log::generation(&store.conn)?;
+            let mut cfg = Config::default();
+            cfg.shared_daemon.enabled = shared_daemon;
+            let state = Arc::new(State::new(
+                Install {
+                    root: root.path().to_owned(),
+                    resource_dir: root.path().to_owned(),
+                    system_config_dir: root.path().to_owned(),
+                    version: "test".into(),
+                },
+                store,
+                cfg,
+                None,
+            )?);
+            let broadcast = Arc::new(Broadcast::default());
+            let core = Core::new(state, broadcast.clone(), broadcast.clone());
+            core.state.peers.set_shared(shared_daemon);
+            assert_eq!(core.state.peers.is_shared(), shared_daemon);
+
+            let clients = Arc::new(Clients::default());
+            let (daemon_end, client_end) = tokio::io::duplex(64 * 1024);
+            let (daemon_read, daemon_write) = tokio::io::split(daemon_end);
+            let events = broadcast.subscribe();
+
+            // Reproduces a teammate's personal daemon reconnecting to a shared host:
+            // empty `Hello.host`, no `SHARED_CLIENT` capability, `Inbound::app()` (`shared_client = false`).
+            let hello = Hello {
+                role: Role::Data,
+                client: ClientId::fresh(),
+                protocol: PROTOCOL,
+                host: String::new(),
+                name: "reconnecting-peer".into(),
+                version: "test".into(),
+                instance: "i".into(),
+                capabilities: if use_tail {
+                    vec![TAIL.to_owned(), TURNS.to_owned()]
+                } else {
+                    Vec::new()
+                },
+                link_level: LINK_LEVEL,
+                shared: false,
+                os: None,
+                home: None,
+            };
+            let serve_core = core.clone();
+            let serve_clients = clients.clone();
+            let server = tokio::spawn(async move {
+                let feed: Feed<fn(&str) -> bool> = if use_tail {
+                    Feed::Tail {
+                        turns: true,
+                        skip_fork_items: true,
+                    }
+                } else {
+                    Feed::Events {
+                        selected: |_| false,
+                    }
+                };
+                data(
+                    BufReader::new(daemon_read).lines(),
+                    daemon_write,
+                    hello,
+                    &serve_core,
+                    &serve_clients,
+                    &Inbound::app(),
+                    events,
+                    feed,
+                    || {},
+                )
+                .await
+            });
+
+            let (client_read, mut client_write) = tokio::io::split(client_end);
+            let mut client_lines = BufReader::new(client_read).lines();
+            client_write
+                .write_all(encode(&Line::Msg(DataMsg::Credit { bytes: 65536 })).as_bytes())
+                .await?;
+            if use_tail {
+                client_write
+                    .write_all(
+                        encode(&Line::Msg(DataMsg::Tail {
+                            after: Seq(0),
+                            generation,
+                        }))
+                        .as_bytes(),
+                    )
+                    .await?;
+            }
+            client_write.flush().await?;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Emit the host-only module telemetry followed by a sentinel event (`river-pilot-daily`).
+            core.emit(
+                "test-shared-reconnect-telemetry",
+                json!({"state": "speaking"}),
+            )?;
+            core.emit("river-pilot-daily", json!(null))?;
+
+            let mut received = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+                    .await??
+                    .expect("client stream remained open");
+                if let Ok(Line::Msg(DataMsg::Event { name, .. })) =
+                    serde_json::from_str::<Line<DataMsg>>(&line)
+                {
+                    let is_sentinel = name == "river-pilot-daily";
+                    received.push(name);
+                    if is_sentinel {
+                        break;
+                    }
+                }
+            }
+            drop(client_write);
+            drop(client_lines);
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+
+            let got_telemetry = received
+                .iter()
+                .any(|n| n == "test-shared-reconnect-telemetry");
+            if shared_daemon {
+                assert!(
+                    !got_telemetry,
+                    "shared daemon (use_tail={use_tail}) leaked host-only module event to empty-host reconnect: {received:?}"
+                );
+            } else {
+                assert!(
+                    got_telemetry,
+                    "personal daemon (use_tail={use_tail}) dropped local owner host-only module event: {received:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

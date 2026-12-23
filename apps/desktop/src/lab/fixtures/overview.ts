@@ -4,7 +4,7 @@ import type { PullRequest, StatusActivity, Thread } from '../../types';
 import { emptyStatus } from './inbox';
 
 /**
- * What the Overview and Pull requests pages read, written by hand for the
+ * What the Pull requests page reads, written by hand for the
  * sample project: one thread working and one asking, and a pull request in
  * each group, one merged. Not recorded from a host.
  */

@@ -504,6 +504,9 @@ pub struct Agent {
     /// Notified when the last drain ends and when the process starts
     /// shutting down: deliveries a drain held wait on it (`admit_after_drains`).
     drains_ended: tokio::sync::Notify,
+    /// Notified once when `shutdown` starts so background relays exit
+    /// immediately without polling `shutting_down()`.
+    shutdown_notify: tokio::sync::Notify,
     /// Threads whose turn `session` admitted and has not yet handed to the
     /// session's loop, which counts it from then on (`Handle::pending`): with
     /// them, `running_turns` sees a turn from its admission, so a drain read
@@ -642,6 +645,7 @@ impl Agent {
             draining: Mutex::new(0),
             held: Mutex::default(),
             drains_ended: tokio::sync::Notify::new(),
+            shutdown_notify: tokio::sync::Notify::new(),
             admitted: Mutex::default(),
             wake_failures: Mutex::default(),
             fenced_through: Mutex::default(),
@@ -3006,6 +3010,7 @@ impl Agent {
         self.cancel_all_external_approvals();
         // A delivery a drain holds gives up, leaving its message queued.
         self.drains_ended.notify_waiters();
+        self.shutdown_notify.notify_waiters();
         let executors: Vec<_> = self.executors.lock().values().flatten().cloned().collect();
         for executor in executors {
             executor.close();
@@ -3033,6 +3038,18 @@ impl Agent {
     /// Whether `shutdown` has run in this process.
     pub fn shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Resolves immediately once `shutdown` has been called on this agent,
+    /// allowing background tasks to `select!` cleanly with zero polling.
+    pub async fn wait_shutdown(&self) {
+        let notified = self.shutdown_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.shutting_down() {
+            return;
+        }
+        notified.await;
     }
 
     /// Ends one admission, as a caller of `session` does when its guard

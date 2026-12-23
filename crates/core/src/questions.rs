@@ -35,7 +35,7 @@ pub struct QuestionInput {
     /// The ID of the thread the question is about, when it is not this one. Needs you heads the card with that thread's warp and name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
-    /// Always: a short paragraph the user can decide from without opening the thread: the situation, the problem, and the fix you propose. Show what the decision turns on here, as a Markdown image or a link, instead of saying where in the thread it is.
+    /// Always: two or three plain sentences the user can decide from without opening the thread: the situation, the problem, and the fix you propose. Link a document, a plan, or a long list; never paste it here. Show what the decision turns on here, as a Markdown image or a link, instead of saying where in the thread it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     /// The choice you would make (or choices when multiple=true); with options, from them.

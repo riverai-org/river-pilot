@@ -19,4 +19,4 @@ user's threads through the phone listener or a linked host without being
 paired or linked, or running code through a
 crafted transcript or repository are all in scope. `apps/ios/SECURITY.md`
 and `apps/android/SECURITY.md` are the threat models of the phone apps and
-their direct connection to the daemon.
+their connection to the daemon.

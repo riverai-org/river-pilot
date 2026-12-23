@@ -332,7 +332,8 @@ cat > "$stage/app.metainfo.xml" <<EOF
       <li>Your models, your keys: OpenAI, Anthropic, Google, OpenRouter, Groq, DeepSeek, xAI, OpenAI-compatible servers, Ollama, or LM Studio.</li>
       <li>Warps and delegation: spawn workers, delegate plans, ask reviewers for verdicts, and run persistent threads that keep watch.</li>
       <li>Git built in: a worktree per thread and pull request tracking from CI through merge.</li>
-      <li>Private by default: threads stay on your machines with no telemetry.</li>
+      <li>Threads are kept on your own machines. What an agent works with, such as your messages and the files it reads, goes to the model providers you choose.</li>
+      <li>The published desktop app reports which features and models you use, never your work. It asks first, with the box already ticked, and you can turn it off in Settings.</li>
     </ul>
   </description>
   <launchable type="desktop-id">${bundle_id}.desktop</launchable>
@@ -532,7 +533,12 @@ description: |
   Linux hosts over SSH.
   Group threads into warps, use your own model provider keys or local models
   (Ollama, LM Studio), and review questions, approvals, and pull requests from
-  one Needs-you list on desktop or phone. Private by default with no telemetry.
+  one Needs-you list on desktop or phone.
+  Threads are kept on your own machines. What an agent works with, such as your
+  messages and the files it reads, goes to the model providers you choose. The
+  published desktop app reports which features and models you use, never your
+  work. It asks first, with the box already ticked, and you can turn it off in
+  Settings. The River Pilot source has the details in docs/privacy.md.
 vendor: "${vendor}"
 homepage: "${homepage}"
 license: "Apache-2.0"

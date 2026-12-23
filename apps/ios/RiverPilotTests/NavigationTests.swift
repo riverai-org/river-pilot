@@ -55,6 +55,52 @@ struct NavigationTests {
         window.isHidden = true
     }
 
+    /// Phantom zero-height `keyboardWillShow` notifications (such as iOS 27 on iPhone Duo
+    /// during rotation or fold transitions) must never hide the floating tab dock.
+    @Test func phantomKeyboardNotificationsKeepTheTabDockVisible() throws {
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(),
+            pairings: InMemoryDirectPairingStore(
+                DirectPairing(
+                    url: URL(string: "wss://127.0.0.1:9/client")!, pin: Data(count: 32), hostId: "h", hostName: "Mac",
+                    device: "d")),
+            transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore())
+        let controller = UIHostingController(rootView: RootView(model: model))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 951, height: 669))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        controller.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        controller.view.layoutIfNeeded()
+
+        let reader = try #require(views(in: controller.view, matching: FoldReaderView.self).first)
+        func dockVisible() -> Bool {
+            TabDockOverlay.shouldShow(
+                twoPane: true,
+                pathEmpty: model.path(model.selectedTab).isEmpty,
+                keyboardCoversBottom: reader.fold.keyboardCoversBottom)
+        }
+
+        #expect(dockVisible(), "tab dock is initially visible")
+
+        NotificationCenter.default.post(
+            name: UIResponder.keyboardWillShowNotification, object: nil,
+            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 273, y: -24, width: 662.43, height: 0))])
+        #expect(dockVisible(), "phantom zero-height keyboardWillShow keeps the tab dock visible")
+
+        NotificationCenter.default.post(
+            name: UIResponder.keyboardWillShowNotification, object: nil,
+            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 0, y: 405, width: 951, height: 264))])
+        #expect(!dockVisible(), "real docked keyboard hides the tab dock")
+
+        NotificationCenter.default.post(
+            name: UIResponder.keyboardWillHideNotification, object: nil,
+            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: CGRect(x: 0, y: 669, width: 951, height: 264))])
+        #expect(dockVisible(), "hiding the keyboard restores the tab dock")
+    }
+
     @Test func theTabsAreThreadsPullRequestsAndSearch() {
         #expect(AppTab.allCases == [.threads, .docs, .pullRequests, .search])
         #expect(AppModel(

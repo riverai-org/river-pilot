@@ -543,6 +543,10 @@
   width: 16px;
   text-align: center;
 }
+/* Retired's date headings start where the titles do, past the rows' 4px inset. */
+:root[data-palette='clearwater'] .retired-group-heading {
+  padding-left: 32px;
+}
 /* Backlog and Retired: rounded rows like the warps, no rule above them, and
    even padding so a hover's backing sits evenly around the label. */
 :root[data-palette='clearwater'] .section-toggle {

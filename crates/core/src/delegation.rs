@@ -2990,9 +2990,11 @@ impl Store {
 
     /// The digests a runtime event on `id` owes its watchers, given the
     /// status the thread had before it. Running and a repeated status never
-    /// fire; idle fires only after a reply in the turn that just ended; a
-    /// failure the gateway probe will recover from (`gateway.rs`) is
-    /// reported by that probe, coalesced across threads.
+    /// fire; idle fires only after a reply in the turn that just ended;
+    /// delegating fires unless the thread last settled as delegating too and
+    /// neither replied nor asked a question since; a failure the gateway
+    /// probe will recover from (`gateway.rs`) is reported by that probe,
+    /// coalesced across threads.
     pub fn watch_event(
         &mut self,
         id: &str,
@@ -3041,7 +3043,19 @@ impl Store {
                 }
                 Status::Disconnected => Settled::Disconnected,
                 Status::Killed => Settled::Killed,
-                Status::Delegating => Settled::Delegating,
+                Status::Delegating => {
+                    let watchers = self.watchers(id)?;
+                    if watchers.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    if let Some(since) = self.delegating_since(id)?
+                        && !self.replied_after(id, since)?
+                        && !self.asked_after(id, since)?
+                    {
+                        return Ok(Vec::new());
+                    }
+                    return self.digest(id, Settled::Delegating, watchers);
+                }
             },
             RuntimeEvent::Notification { item, .. } => Settled::Notified(item.text.clone()),
             _ => return Ok(Vec::new()),
@@ -3113,12 +3127,45 @@ impl Store {
             .is_some_and(crate::sleep::is_quota_failure))
     }
 
+    /// The seq of the status `id` settled in before the one just recorded,
+    /// when that was delegating too.
+    fn delegating_since(&self, id: &str) -> Result<Option<i64>> {
+        let before: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT seq, json_extract(body,'$.status') FROM events
+                 WHERE thread_id=?1 AND json_extract(body,'$.kind')='status'
+                   AND json_extract(body,'$.status')!='running'
+                 ORDER BY seq DESC LIMIT 1 OFFSET 1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(before
+            .filter(|(_, status)| status == "delegating")
+            .map(|(seq, _)| seq))
+    }
+
+    /// Whether `id` asked a question after `seq`. A question sends watchers
+    /// no digest of its own.
+    fn asked_after(&self, id: &str, seq: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' AND seq>?2)",
+            params![id, seq],
+            |row| row.get(0),
+        )?)
+    }
+
     fn replied_this_turn(&self, id: &str) -> Result<bool> {
         let turn_seq: i64 = self.conn.query_row(
             "SELECT coalesce((SELECT seq FROM events WHERE thread_id=?1 AND json_extract(body,'$.turn')=1 ORDER BY seq DESC LIMIT 1), 0)",
             [id],
             |row| row.get(0),
         )?;
+        self.replied_after(id, turn_seq)
+    }
+
+    fn replied_after(&self, id: &str, seq: i64) -> Result<bool> {
         let mut stmt = self.conn.prepare(
             "SELECT coalesce(json_extract(body,'$.text'),'') FROM items
              WHERE thread_id=?1
@@ -3126,7 +3173,7 @@ impl Store {
                AND json_extract(body,'$.kind')='assistant'
                AND coalesce(json_extract(body,'$.completedSeq'),0) > ?2",
         )?;
-        let mut rows = stmt.query(params![id, turn_seq])?;
+        let mut rows = stmt.query(params![id, seq])?;
         while let Some(row) = rows.next()? {
             let text: String = row.get(0)?;
             if !text.trim().is_empty() {

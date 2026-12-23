@@ -218,6 +218,7 @@ import {
   hostOf,
   hostReady,
   hostsSnapshot,
+  markSynced,
   hostWorkspace,
   isLocal,
   loadHosts,
@@ -325,6 +326,16 @@ import {
 } from './closeThread';
 import { ThreadIndicator, threadIndicatorState, workingLabel } from './ThreadIndicator';
 import { ThreadMeta } from './ThreadMeta';
+import {
+  expandSubthreadAncestors,
+  pruneCollapsedSubthreads,
+  readCollapsedSubthreads,
+  setSubthreadsCollapsed,
+  toggleSubthreadCollapsed,
+  toggleWarpSubthreads,
+  warpSubthreadsState,
+  writeCollapsedSubthreads,
+} from './sidebarCollapse';
 import {
   arrange,
   attention,
@@ -699,6 +710,12 @@ export function App() {
         const row = stateRef.current.threads.find((entry) => entry.id === threadId);
         return Boolean(row?.host && local && row.host !== local);
       },
+      (threadId) => {
+        if (!hostsSnapshot().hosts.some((link) => link.synced === false)) return false;
+        const named = (thread: Thread) => thread.id === threadId;
+        const thread = peerThreadsStore.get().find(named) ?? stateRef.current.threads.find(named);
+        return hostOf(thread)?.synced === false;
+      },
     ),
   );
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
@@ -724,6 +741,48 @@ export function App() {
       return next;
     });
   }, []);
+  const [collapsedSubthreads, setCollapsedSubthreads] = useState<ReadonlySet<string>>(() =>
+    readCollapsedSubthreads(),
+  );
+  const toggleSubthreads = useCallback((id: string) => {
+    setCollapsedSubthreads((current) => {
+      const next = toggleSubthreadCollapsed(current, id);
+      writeCollapsedSubthreads(next);
+      return next;
+    });
+  }, []);
+  const expandSubthreads = useCallback((id: string) => {
+    setCollapsedSubthreads((current) => {
+      const next = setSubthreadsCollapsed(current, [id], false);
+      if (next !== current) writeCollapsedSubthreads(next);
+      return next;
+    });
+  }, []);
+  const toggleWarpSubthreadsCollapsed = useCallback(
+    (
+      branches: readonly ThreadBranch[],
+      currentSelected: string,
+      excludedIds?: ReadonlySet<string>,
+    ) => {
+      setCollapsedSubthreads((current) => {
+        const next = toggleWarpSubthreads(current, branches, currentSelected, excludedIds);
+        if (next !== current) writeCollapsedSubthreads(next);
+        return next;
+      });
+    },
+    [],
+  );
+  const expandAncestors = useCallback(
+    (id: string) => {
+      const byId = snapshotStore.threadById(stateRef.current);
+      setCollapsedSubthreads((current) => {
+        const next = expandSubthreadAncestors(current, byId, id);
+        if (next !== current) writeCollapsedSubthreads(next);
+        return next;
+      });
+    },
+    [snapshotStore, stateRef],
+  );
   const [renamingWarp, setRenamingWarp] = useState<{ id: string; value: string }>();
   const [initialized, setInitialized] = useState(false);
   // Whether a bootstrap read the rows and the snapshot: `initialized` is also set when one fails,
@@ -2155,6 +2214,7 @@ export function App() {
   useEffect(() => {
     if (!initialized) return;
     const stop = listen<{ host: string }>('river-pilot-peer-synced', ({ payload }) => {
+      markSynced(payload.host);
       retryCloses();
       noteSync();
       if (intentQueue.current.length || pendingFollows.current.size) pumpIntents();
@@ -2469,6 +2529,7 @@ export function App() {
       // it, and nothing asks the host about it until then (`provisional.ts`).
       setSurface('chat');
       closeSheet('threads');
+      expandAncestors(id);
       const current = navigation.getState().current.location;
       if (id === current.thread && !current.destination) {
         // Picking the survivor of a closed split is a choice too. Navigation
@@ -2478,7 +2539,7 @@ export function App() {
       }
       navigate({ ...savedThreadLocation(id), warpFilter: current.warpFilter }, options);
     },
-    [navigate, navigation, closeSheet, setSurface, forgetPlacementSelection],
+    [navigate, navigation, closeSheet, setSurface, forgetPlacementSelection, expandAncestors],
   );
   /** Reveals the active thread's chatbox, closing any covering workspace sheet or takeover tab. */
   const revealChat = useCallback(() => {
@@ -2627,7 +2688,8 @@ export function App() {
   const destinationTitle = (entry: NavigationEntry | undefined) => {
     if (!entry) return '';
     const { location, title } = entry;
-    if (location.destination) return destinationName(location.destination);
+    const page = location.destination && destinationName(location.destination);
+    if (page) return page;
     const threadTitle = location.thread ? titles[location.thread] : undefined;
     const withThread = (name: string) => (threadTitle ? `${name} — ${threadTitle}` : name);
     if (location.document) {
@@ -2866,6 +2928,7 @@ export function App() {
       if (!target) return;
       setQuery('');
       if (target.warp) setWarpCollapsed(target.warp, false);
+      expandAncestors(id);
       if (target.placement === 'backlog') setBacklog(true);
       if (target.placement === 'retired') setRetired(true);
       if (destination?.item || destination?.need || destination?.latest)
@@ -2879,7 +2942,15 @@ export function App() {
           ?.scrollIntoView?.({ block: 'nearest' });
       });
     },
-    [snapshotStore, stateRef, setWarpCollapsed, revealWorkspace, navigate, setSurface],
+    [
+      snapshotStore,
+      stateRef,
+      setWarpCollapsed,
+      expandAncestors,
+      revealWorkspace,
+      navigate,
+      setSurface,
+    ],
   );
   /**
    * Opens `brief` in the workspace side pane without switching the active thread
@@ -5237,6 +5308,7 @@ export function App() {
   const endSidebarDrag = useRef<ReturnType<typeof dragSidebar>>(undefined);
   const dragStructureRef = useRef('');
   const dragCollapsedRef = useRef(collapsedWarps);
+  const dragSubthreadsCollapsedRef = useRef(collapsedSubthreads);
   useEffect(() => () => endSidebarDrag.current?.dispose(), []);
   const checkSidebarDrag = useEffectEvent((threads: Thread[]) => {
     const drag = endSidebarDrag.current;
@@ -5246,12 +5318,34 @@ export function App() {
       return;
     }
     const next = threadDragStructure(threads);
-    if (next !== dragStructureRef.current || collapsedWarps !== dragCollapsedRef.current)
+    if (
+      next !== dragStructureRef.current ||
+      collapsedWarps !== dragCollapsedRef.current ||
+      collapsedSubthreads !== dragSubthreadsCollapsedRef.current
+    )
       drag.cancel();
   });
   useLayoutEffect(() => {
     checkSidebarDrag(stateRef.current.threads);
-  }, [collapsedWarps, stateRef]);
+  }, [collapsedWarps, collapsedSubthreads, stateRef]);
+  const previousSelectedRef = useRef(selected);
+  useEffect(() => {
+    if (selected === previousSelectedRef.current) return;
+    previousSelectedRef.current = selected;
+    if (selected) expandAncestors(selected);
+  }, [selected, expandAncestors]);
+  const pruneSubthreadsForThreads = useEffectEvent((threads: Thread[]) => {
+    if (!loaded) return;
+    const liveIds = new Set(threads.filter((entry) => !entry.deleted).map((entry) => entry.id));
+    setCollapsedSubthreads((current) => {
+      const next = pruneCollapsedSubthreads(current, liveIds);
+      if (next !== current) writeCollapsedSubthreads(next);
+      return next;
+    });
+  });
+  useEffect(() => {
+    pruneSubthreadsForThreads(stateRef.current.threads);
+  }, [loaded, stateRef]);
   // Run thread-list reactions directly off the snapshot store so background thread
   // batches never force a root `App()` re-render.
   const onThreadsChange = useEffectEvent((snapshot: Snapshot) => {
@@ -5261,6 +5355,7 @@ export function App() {
       new Set(snapshot.threads.filter((entry) => !entry.deleted).map((entry) => entry.id)),
     );
     pruneSplitForThreads(snapshot.threads);
+    pruneSubthreadsForThreads(snapshot.threads);
     checkNotificationClick(snapshot);
     checkSidebarDrag(snapshot.threads);
   });
@@ -5286,6 +5381,7 @@ export function App() {
       endSidebarDrag.current?.dispose();
       dragStructureRef.current = threadDragStructure(stateRef.current.threads);
       dragCollapsedRef.current = collapsedWarps;
+      dragSubthreadsCollapsedRef.current = collapsedSubthreads;
       endSidebarDrag.current = dragSidebar({
         event: event.nativeEvent,
         source: event.currentTarget.closest<HTMLElement>('.warp')!,
@@ -5311,7 +5407,7 @@ export function App() {
         fail,
       });
     },
-    [renamingWarp, fail, collapsedWarps, stateRef],
+    [renamingWarp, fail, collapsedWarps, collapsedSubthreads, stateRef],
   );
   const beginSort = useCallback(
     (event: React.PointerEvent<HTMLDivElement>, thread: Thread) => {
@@ -5321,7 +5417,7 @@ export function App() {
         thread.placement === 'retired' ||
         thread.parent ||
         (event.target as HTMLElement).closest(
-          '.thread-actions, .thread-prs, .thread-sims, .thread-needs-human, input',
+          '.thread-actions, .thread-prs, .thread-sims, .thread-needs-human, .thread-subthreads-toggle, input',
         )
       )
         return;
@@ -5330,6 +5426,7 @@ export function App() {
       endSidebarDrag.current?.dispose();
       dragStructureRef.current = threadDragStructure(stateRef.current.threads);
       dragCollapsedRef.current = collapsedWarps;
+      dragSubthreadsCollapsedRef.current = collapsedSubthreads;
       endSidebarDrag.current = dragSidebar({
         event: event.nativeEvent,
         source: event.currentTarget.closest<HTMLElement>('.thread-family')!,
@@ -5349,7 +5446,7 @@ export function App() {
         fail,
       });
     },
-    [renaming, moveNear, fail, openSideBySide, collapsedWarps, stateRef],
+    [renaming, moveNear, fail, openSideBySide, collapsedWarps, collapsedSubthreads, stateRef],
   );
   // Dragging a pill out of a split's row ends the split as the drag starts;
   // the thread's own row then moves by the usual rules, so a drop on another
@@ -5408,6 +5505,7 @@ export function App() {
       endSidebarDrag.current?.dispose();
       dragStructureRef.current = threadDragStructure(stateRef.current.threads);
       dragCollapsedRef.current = collapsedWarps;
+      dragSubthreadsCollapsedRef.current = collapsedSubthreads;
       endSidebarDrag.current = dragSidebar({
         event: event.nativeEvent,
         source: event.currentTarget.closest<HTMLElement>('.thread-family')!,
@@ -5457,6 +5555,7 @@ export function App() {
       snapshotStore,
       stateRef,
       collapsedWarps,
+      collapsedSubthreads,
     ],
   );
   const swallowSortedClick = useCallback((e: React.MouseEvent) => {
@@ -5506,6 +5605,8 @@ export function App() {
     setRenaming,
     closeThread,
     place,
+    toggleSubthreads,
+    expandSubthreads,
     fail,
   };
   const rowHandlers = useRef(handlers);
@@ -5664,22 +5765,24 @@ export function App() {
   );
   /**
    * The sidebar's title-bar button, on `side` of the window: it shows and hides the workspace
-   * pane as a sidebar, and opens that sidebar when tabs are currently shown above the chat on a
-   * window wide enough for both.
+   * pane as a sidebar. While the expanded tab strip shows in the chat's place there is no sidebar
+   * to show or hide, so it is disabled; the strip's button moves the tabs back to a sidebar. On a
+   * page such as History the strip is away, and the button still brings the workspace back.
    */
   const paneButton = (side: 'left' | 'right') => {
     if (setupHidesList || (takeover && layout !== 'wide')) return null;
     const sidebarOpen = !takeover && rightVisible;
-    const buttonLabel = sidebarOpen
-      ? `Hide ${side} pane`
-      : takeover && chatCovered
-        ? `Dock ${side} pane as sidebar`
-        : `Show ${side} pane`;
+    const buttonLabel = sidebarOpen ? `Hide ${side} pane` : `Show ${side} pane`;
     return (
       <button
         className="pane-toggle"
         aria-label={buttonLabel}
-        title={`Workspace pane ${label(config, 'toggle_record')}`}
+        title={
+          tabsUp
+            ? 'The tabs are expanded: move them to a sidebar from the end of the tab strip'
+            : `Workspace pane ${label(config, 'toggle_record')}`
+        }
+        disabled={tabsUp}
         onClick={(e) => {
           const keyboard = e.detail === 0;
           moving(() => togglePane('right', keyboard));
@@ -6010,6 +6113,8 @@ export function App() {
             setUnfolded={setUnfolded}
             collapsedWarps={collapsedWarps}
             setWarpCollapsed={setWarpCollapsed}
+            collapsedSubthreads={collapsedSubthreads}
+            expandAncestors={expandAncestors}
             foldClock={foldClock}
             foldIdle={foldIdle}
             draggedOut={draggedOut}
@@ -6126,13 +6231,9 @@ export function App() {
                           needs={snap.needsHuman}
                           items={snap.items}
                           threads={snap.threads}
-                          activity={snap.activity}
                           warps={warps}
-                          selectedThreadId={thread?.id}
                           select={select}
                           openNeed={openNeed}
-                          openWarp={openWarp}
-                          openEvent={openStatusEvent}
                           dates={workDates}
                           setDates={setWorkDates}
                           fail={fail}
@@ -6523,7 +6624,11 @@ export function App() {
               }
               split={!!split}
               needs={activeNeeds}
-              select={select}
+              select={(id) => {
+                const target = snapshotStore.threadById(stateRef.current).get(id);
+                if (target?.warp) setWarpCollapsed(target.warp, false);
+                select(id);
+              }}
               openSettings={(target) => setSettings(target ?? 'general')}
               refreshThread={refreshThread}
               refreshAll={refreshAll}
@@ -6687,25 +6792,53 @@ export function App() {
         </ContextMenu>
       )}
       {menu && menuWarp && (
-        <ContextMenu x={menu.x} y={menu.y}>
-          <button
-            role="menuitem"
-            onClick={() => {
-              setWarpDialog({ warp: menuWarp });
-            }}
-          >
-            Edit warp…
-          </button>
-          <hr />
-          <button
-            role="menuitem"
-            onClick={() => {
-              void act({ action: 'delete_warp', warp: menuWarp.id }).catch(fail);
-            }}
-          >
-            Dissolve
-          </button>
-        </ContextMenu>
+        <WithSnapshot store={snapshotStore}>
+          {(snap) => {
+            const warpRoots = threadTree(
+              snap.threads.filter((entry) => !entry.deleted && entry.warp === menuWarp.id),
+            ).filter((branch) => branch.thread.placement === 'active');
+            const splitIds =
+              split && !activity && sideThread ? new Set([split.left, split.right]) : undefined;
+            const subthreads = warpSubthreadsState(
+              warpRoots,
+              selected,
+              collapsedSubthreads,
+              splitIds,
+            );
+            return (
+              <ContextMenu x={menu.x} y={menu.y}>
+                {subthreads.hasSubthreads && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      if (collapsedWarps.has(menuWarp.id)) setWarpCollapsed(menuWarp.id, false);
+                      toggleWarpSubthreadsCollapsed(warpRoots, selected, splitIds);
+                    }}
+                  >
+                    {subthreads.allCollapsed ? 'Expand all subthreads' : 'Collapse all subthreads'}
+                  </button>
+                )}
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setWarpDialog({ warp: menuWarp });
+                  }}
+                >
+                  Edit warp…
+                </button>
+                <hr />
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    void act({ action: 'delete_warp', warp: menuWarp.id }).catch(fail);
+                  }}
+                >
+                  Dissolve
+                </button>
+              </ContextMenu>
+            );
+          }}
+        </WithSnapshot>
       )}
       <ContentContextMenu ref={appContentMenu} fail={fail} label="Text actions" />
       <WindowResizeEdges
@@ -6753,6 +6886,8 @@ interface SidebarHandlers {
   setRenaming(value: { id: string; value: string }): void;
   closeThread(id: string): void;
   place(thread: Thread, placement: Thread['placement'], from: Element): Promise<unknown>;
+  toggleSubthreads(id: string): void;
+  expandSubthreads(id: string): void;
   fail(error: unknown): void;
 }
 
@@ -6811,6 +6946,10 @@ interface SidebarThreadProps extends ThreadActionProps {
   parent?: string;
   edits?: ThreadActivity;
   needs: number;
+  hasSubthreads: boolean;
+  subthreadsCollapsed: boolean;
+  hiddenSubthreadCount: number;
+  hiddenSubthreadNeeds: number;
   current: boolean;
   rowSelected: boolean;
   pendingFlags?: ReadonlySet<string>;
@@ -6837,6 +6976,10 @@ const SidebarThread = memo(function SidebarThread({
   parent,
   edits,
   needs,
+  hasSubthreads,
+  subthreadsCollapsed,
+  hiddenSubthreadCount,
+  hiddenSubthreadNeeds,
   current,
   rowSelected,
   pendingFlags,
@@ -6873,9 +7016,12 @@ const SidebarThread = memo(function SidebarThread({
                 : t.status === 'idle' && t.queuePaused && inboxPending
                   ? `paused · ${inboxPending} waiting`
                   : t.status;
+  const totalNeeds = needs + hiddenSubthreadNeeds;
   const needsLabel =
-    needs > 0
-      ? `${needs} ${needs === 1 ? 'needs' : 'need'} you · ${rowSelected ? 'Open Needs you' : 'Open thread'}`
+    totalNeeds > 0
+      ? hiddenSubthreadNeeds > 0 && needs === 0
+        ? `${totalNeeds} ${totalNeeds === 1 ? 'needs' : 'need'} you in subthreads · Expand`
+        : `${totalNeeds} ${totalNeeds === 1 ? 'needs' : 'need'} you${hiddenSubthreadNeeds > 0 ? ` · ${hiddenSubthreadNeeds} in subthreads` : ''} · ${rowSelected ? 'Open Needs you' : 'Open thread'}`
       : undefined;
   const indicator = {
     status: t.status,
@@ -6947,17 +7093,56 @@ const SidebarThread = memo(function SidebarThread({
         edits={edits}
         details={pending ? [`Not confirmed yet: ${pending}`] : undefined}
       />
+      {hasSubthreads && (
+        <button
+          type="button"
+          className="thread-subthreads-toggle"
+          aria-expanded={!subthreadsCollapsed}
+          aria-label={
+            subthreadsCollapsed
+              ? `Expand ${hiddenSubthreadCount} ${hiddenSubthreadCount === 1 ? 'subthread' : 'subthreads'} for ${t.title}`
+              : `Collapse subthreads for ${t.title}`
+          }
+          title={
+            subthreadsCollapsed
+              ? `Expand ${hiddenSubthreadCount} ${hiddenSubthreadCount === 1 ? 'subthread' : 'subthreads'}`
+              : 'Collapse subthreads'
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            handlers.current.toggleSubthreads(t.id);
+          }}
+        >
+          <svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true">
+            <path
+              d={subthreadsCollapsed ? 'm4.5 3 3 3-3 3' : 'm3 4.5 3 3 3-3'}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          {subthreadsCollapsed && hiddenSubthreadCount > 0 && (
+            <span className="thread-subthreads-count">{hiddenSubthreadCount}</span>
+          )}
+        </button>
+      )}
       {pending ? (
         <span className="thread-meta thread-pending">Pending</span>
       ) : (
         !compact && <ThreadMeta thread={t} onClick={open} />
       )}
-      {needs > 0 && (
+      {totalNeeds > 0 && (
         <button
           className="thread-needs-human"
           title={needsLabel}
           aria-label={needsLabel}
           onClick={() => {
+            if (hiddenSubthreadNeeds > 0) {
+              handlers.current.expandSubthreads(t.id);
+              if (needs === 0) return;
+            }
             if (rowSelected) {
               window.dispatchEvent(new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }));
             } else {
@@ -6965,7 +7150,7 @@ const SidebarThread = memo(function SidebarThread({
             }
           }}
         >
-          {needs}
+          {totalNeeds}
         </button>
       )}
       <ThreadPullRequests threadId={t.id} />
@@ -7650,6 +7835,8 @@ const SidebarThreads = memo(function SidebarThreads({
   setUnfolded,
   collapsedWarps,
   setWarpCollapsed,
+  collapsedSubthreads,
+  expandAncestors,
   foldClock,
   foldIdle,
   draggedOut,
@@ -7709,6 +7896,8 @@ const SidebarThreads = memo(function SidebarThreads({
   setUnfolded(update: (current: ReadonlySet<string>) => ReadonlySet<string>): void;
   collapsedWarps: ReadonlySet<string>;
   setWarpCollapsed(id: string, collapsed: boolean): void;
+  collapsedSubthreads: ReadonlySet<string>;
+  expandAncestors(id: string): void;
   foldClock: number;
   foldIdle: boolean;
   draggedOut?: string;
@@ -7781,6 +7970,26 @@ const SidebarThreads = memo(function SidebarThreads({
     return grouped;
   }, [state.outstandingRequests]);
   const pairShown = split && !activity && sideThread ? split : undefined;
+  // Split participants render as `pairRow` / `.split-away` without a disclosure
+  // toggle or rolled-up Needs-you badge, so reveal their descendants while split.
+  const splitParticipantIds = useMemo(
+    () => (pairShown ? new Set([pairShown.left, pairShown.right]) : undefined),
+    [pairShown],
+  );
+  const effectiveCollapsedSubthreads = useMemo(() => {
+    if (!splitParticipantIds || collapsedSubthreads.size === 0) return collapsedSubthreads;
+    let overlap = false;
+    for (const id of splitParticipantIds) {
+      if (collapsedSubthreads.has(id)) {
+        overlap = true;
+        break;
+      }
+    }
+    if (!overlap) return collapsedSubthreads;
+    const next = new Set(collapsedSubthreads);
+    for (const id of splitParticipantIds) next.delete(id);
+    return next;
+  }, [collapsedSubthreads, splitParticipantIds]);
   const listsRow = (id: string) => roots.some((branch) => branchContains(branch, id));
   const pairHost = pairShown
     ? listsRow(pairShown.left)
@@ -7944,7 +8153,9 @@ const SidebarThreads = memo(function SidebarThreads({
               key={branch.thread.id}
               branch={branch}
               selected={selected}
-              renderRow={(node, depth, counts) => {
+              collapsedSubthreads={effectiveCollapsedSubthreads}
+              draggedOut={draggedOut}
+              renderRow={(node, depth, counts, subthreads) => {
                 const t = node.thread;
                 if (pairShown && (t.id === pairShown.left || t.id === pairShown.right)) {
                   if (t.id !== pairHost)
@@ -7960,6 +8171,9 @@ const SidebarThreads = memo(function SidebarThreads({
                 }
                 const rowWarp = compact ? warps.find((warp) => warp.id === t.warp) : undefined;
                 const requests = outstandingByCaller.get(t.id);
+                const hiddenSubthreadNeeds = subthreads.collapsed
+                  ? branchNeeds(shownChildren(node, selected), threadBadgeNeeds, selected)
+                  : 0;
                 return (
                   <SidebarThread
                     t={t}
@@ -7983,6 +8197,10 @@ const SidebarThreads = memo(function SidebarThreads({
                     }
                     edits={state.activity[t.id]}
                     needs={threadBadgeNeeds.get(t.id) ?? 0}
+                    hasSubthreads={subthreads.hasChildren}
+                    subthreadsCollapsed={subthreads.collapsed}
+                    hiddenSubthreadCount={subthreads.hiddenCount}
+                    hiddenSubthreadNeeds={hiddenSubthreadNeeds}
                     current={selected === t.id}
                     rowSelected={selected === t.id && !activity}
                     pendingFlags={pendingFlags.get(t.id)}
@@ -8082,6 +8300,9 @@ const SidebarThreads = memo(function SidebarThreads({
           }}
           openMatch={(threadId, itemId) => {
             track({ event: 'search_result_opened' });
+            const target = byId.get(threadId);
+            if (target?.warp) setWarpCollapsed(target.warp, false);
+            expandAncestors(threadId);
             closeSheet('threads');
             if (itemId) setRevealRequest((request) => request + 1);
             navigate({ ...savedThreadLocation(threadId), item: itemId });
@@ -8123,26 +8344,26 @@ const SidebarThreads = memo(function SidebarThreads({
               <OfflineHosts threads={state.threads} />
               {list('active')}
               <button
-                className="section-toggle"
+                className="section-toggle sidebar-section"
                 aria-expanded={backlog}
                 onClick={() => {
                   setBacklog(!backlog);
                 }}
               >
-                <span className="caret">{backlog ? '▾' : '▸'}</span> Backlog
+                <SectionChevron /> Backlog
                 <span className="count">
                   {roots.filter((branch) => branch.thread.placement === 'backlog').length}
                 </span>
               </button>
               {backlog && list('backlog')}
               <button
-                className="section-toggle"
+                className="section-toggle sidebar-section"
                 aria-expanded={retired}
                 onClick={() => {
                   setRetired(!retired);
                 }}
               >
-                <span className="caret">{retired ? '▾' : '▸'}</span> Retired
+                <SectionChevron /> Retired
                 <span className="count">
                   {roots.filter((branch) => branch.thread.placement === 'retired').length}
                 </span>
@@ -8159,3 +8380,19 @@ const SidebarThreads = memo(function SidebarThreads({
     </>
   );
 });
+
+/** The mark on Backlog and Retired: it points right while the list is closed and down while open. */
+function SectionChevron() {
+  return (
+    <svg className="caret" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+      <path
+        d="m6 3.5 4.5 4.5L6 12.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}

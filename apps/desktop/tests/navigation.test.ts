@@ -6,6 +6,7 @@ import {
   savedThreadLocation,
   type Location,
 } from '../src/navigation';
+import { destinationName } from '../src/destinations';
 import { closeTab, savedWorkspace } from '../src/workspace';
 
 function setup(initial: Location = { thread: 'a' }) {
@@ -89,6 +90,47 @@ describe('the retired PRs view', () => {
     const history = createNavigation({ thread: 'a' }, storage);
     expect(history.getState().current.location).toEqual({ thread: 'a', destination: 'prs' });
     expect(history.getState().back[0].location).toEqual({ thread: 'a', destination: 'prs' });
+  });
+});
+
+describe('a page since removed', () => {
+  it('restores a place saved on the Overview page as its conversation', () => {
+    const values = new Map([
+      [
+        NAVIGATION_KEY,
+        JSON.stringify({
+          back: [
+            { location: { thread: 'a', destination: 'overview' } },
+            { location: { thread: 'a', destination: 'inbox' } },
+          ],
+          current: { location: { thread: 'a', destination: 'overview' } },
+          forward: [
+            { location: { thread: 'b', destination: 'prs' } },
+            { location: { destination: 'overview' } },
+          ],
+        }),
+      ],
+    ]);
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => void values.set(key, value),
+    };
+    const history = createNavigation({ thread: 'a' }, storage);
+    const state = history.getState();
+    expect(state.current.location).toEqual({ thread: 'a' });
+    expect(state.back.map((entry) => entry.location)).toEqual([
+      { thread: 'a' },
+      { thread: 'a', destination: 'inbox' },
+    ]);
+    expect(state.forward.map((entry) => entry.location)).toEqual([
+      { thread: 'b', destination: 'prs' },
+      {},
+    ]);
+    // Back and Forward name every place without a throw.
+    for (const name of ['overview', 'nowhere']) expect(destinationName(name)).toBeUndefined();
+    expect(destinationName('prs')).toBe('Pull requests');
+    history.go('back');
+    expect(history.getState().current.location).toEqual({ thread: 'a', destination: 'inbox' });
   });
 });
 

@@ -263,6 +263,16 @@ export async function loadHosts(): Promise<HostsState> {
   return next;
 }
 
+/**
+ * The hub caught up with host `id`. Its list of links says so too, but up to
+ * 100 ms later, and what follows from the host is current from now on.
+ */
+export function markSynced(id: string) {
+  if (!state.hosts.some((link) => link.id === id && link.synced === false)) return;
+  const hosts = state.hosts.map((link) => (link.id === id ? { ...link, synced: true } : link));
+  set({ ...state, hosts });
+}
+
 export function hostsSnapshot(): HostsState {
   return state;
 }

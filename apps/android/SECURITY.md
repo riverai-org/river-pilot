@@ -222,7 +222,7 @@ The verdicts are the iPhone app's:
   (`android:allowBackup="false"`, `data_extraction_rules`), so neither the
   pairing nor anything else reaches another phone.
 
-## Optional usage reporting
+## Usage reporting
 
 Only a configured signed release reports [usage](../../docs/privacy.md#mobile-usage-events).
 This flow is independent of pairing. An isolated OkHttp client sends typed

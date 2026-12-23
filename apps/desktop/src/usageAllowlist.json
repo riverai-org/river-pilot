@@ -13,8 +13,7 @@
       "view": [
         "inbox",
         "prs",
-        "history",
-        "overview"
+        "history"
       ]
     },
     {

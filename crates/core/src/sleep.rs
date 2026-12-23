@@ -453,12 +453,18 @@ impl Store {
     }
 
     /// Peer events reset tick backoff but don't ask for a reply. A peer work
-    /// request, unlike an event, joins the active requests checked here.
+    /// request, unlike an event, joins the active requests checked here. A
+    /// persistent thread's reminder takes its tick's place, and is its only
+    /// scheduled wake-up while it delegates, so it may end as quietly as a
+    /// tick. The memory agent's filing and dream asks only borrow the
+    /// reminder notice and always need an answer.
     pub(crate) fn requests_allow_silence(&self, id: &str) -> Result<bool> {
         let active = self.requests(id, RequestState::Active)?;
         if active.is_empty() {
             return Ok(false);
         }
+        let thread = self.thread(id)?;
+        let quiet_reminders = thread.persistent.is_some() && !thread.memory_agent;
         // A peer wake can start a fresh session while a request stays open.
         // Its final reply survives the session, but accepting a new input
         // (including a question answer) clears completionReplyId.
@@ -482,10 +488,12 @@ impl Store {
                     return Ok(false);
                 }
                 let item = serde_json::from_str(&row.get::<_, String>(2)?)?;
-                if !matches!(
-                    item_notice(&item),
-                    Some(Notice::Tick { .. } | Notice::Restart { .. })
-                ) {
+                let silent = match item_notice(&item) {
+                    Some(Notice::Tick { .. } | Notice::Restart { .. }) => true,
+                    Some(Notice::Reminder { .. }) => quiet_reminders,
+                    _ => false,
+                };
+                if !silent {
                     return Ok(false);
                 }
             }

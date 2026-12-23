@@ -57,6 +57,34 @@ const lastSummary = () =>
       active: row?.dataset.active ?? null,
     };
   });
+/**
+ * Waits until no span is opening and the element `selector` names holds still.
+ * An opened span draws its events a frame or more after the click and grows to
+ * them, then the transcript follows its end, a frame later again: the rows
+ * around it move until both stop, and a click aimed at one meanwhile lands on
+ * what took its place.
+ */
+const stopped = (selector) =>
+  browser.waitUntil(
+    () =>
+      browser.executeAsync((selector, done) => {
+        const opening = () =>
+          [...document.querySelectorAll('.collapsed-updates')].some(
+            (span) => span.getAnimations().length > 0,
+          );
+        window.requestAnimationFrame(() => {
+          const row = document.querySelector(selector);
+          if (!row || opening()) return done(false);
+          const top = row.getBoundingClientRect().top;
+          window.requestAnimationFrame(() =>
+            window.requestAnimationFrame(() =>
+              done(row.isConnected && !opening() && row.getBoundingClientRect().top === top),
+            ),
+          );
+        });
+      }, selector),
+    { timeoutMsg: `${selector} never held still` },
+  );
 const workingSeconds = (text) => {
   const match = /Working (?:(\d+)m)?(\d+)?s?/.exec(text);
   if (!match) return NaN;
@@ -307,14 +335,20 @@ describe('Transcript spans', () => {
     assert.equal(shape.reachable, true);
     assert.equal(shape.pinned, false);
     assert.equal(shape.beforeFooter, true);
-    await $(`.collapsed-updates[data-scroll-items~="${call.id}"] > summary`).click();
-    await $('.collapsed-updates[data-scroll-items~="later-digest-0"] > summary').click();
-    assert.equal((await $$('.collapsed-updates .peer-row')).length, 3);
-    await $(`[data-call-id="${call.id}"][aria-busy="true"]`).waitForExist();
+    const callSpan = `.collapsed-updates[data-scroll-items~="${call.id}"]`;
+    const digestSpan = '.collapsed-updates[data-scroll-items~="later-digest-0"]';
+    await $(`${callSpan} > summary`).click();
+    await $(`${callSpan} [data-call-id="${call.id}"][aria-busy="true"]`).waitForExist();
+    await stopped(`${digestSpan} > summary`);
+    await $(`${digestSpan} > summary`).click();
+    await browser.waitUntil(async () => (await $$(`${digestSpan} .peer-row`)).length === 3, {
+      timeoutMsg: 'the digest span never showed its three digests',
+    });
     assert.equal((await $$('.collapsed-updates .work-block')).length, 0);
     await put({ ...narration, display: 'background' });
     const background = $(`.collapsed-updates[data-scroll-items~="${narration.id}"]`);
     await background.waitForExist();
+    await stopped(`.collapsed-updates[data-scroll-items~="${narration.id}"] > summary`);
     await background.$('summary').click();
     await background.$(`.message.assistant[data-item-id="${narration.id}"]`).waitForExist();
     const styles = await browser.execute(

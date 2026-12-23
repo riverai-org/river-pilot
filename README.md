@@ -75,13 +75,17 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
 
 - **Your machines.** Link hosts over SSH. Every thread on every host shows in
   one window, and a thread runs where its code and credentials are.
-- **Your phone.** The iPhone and Android apps connect straight to your
-  computer over Tailscale, a VPN or your Wi-Fi, with no relay.
+- **Your phone.** The iPhone and Android apps connect to your computer end to
+  end encrypted: directly when they can, otherwise through a relay that can't
+  read the traffic. The default is n0.computer's public relays; you can use
+  your own or none ([Phones](docs/privacy.md#phones)).
 - **Private by default.** Your threads stay on your machines. River Pilot talks to
-  the model providers you choose and to GitHub for updates. The published
-  desktop, iPhone and Android apps report which pages and actions you use,
-  never your work. The desktop app asks at first launch and has a switch for
-  it ([Privacy](docs/privacy.md#usage-analytics-in-the-desktop-app)).
+  the model providers you choose, to GitHub for updates and, during setup, to a
+  hosted account's service to check its launch offer. The published desktop,
+  iPhone and Android apps report which pages and actions you use, and the
+  desktop app which models, never your work. The desktop app asks at first
+  launch, with the box already ticked, and has a switch for it. The phone apps
+  have neither ([Privacy](docs/privacy.md)).
 - **Open source.** Apache-2.0, built in Rust and React.
 
 ## Install

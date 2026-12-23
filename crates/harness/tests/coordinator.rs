@@ -40,6 +40,9 @@ struct Scripted {
     compaction_returns_tool_call_once: Mutex<bool>,
     compaction_gate: Mutex<Option<Arc<Semaphore>>>,
     compaction_started: Notify,
+    /// The summary streams a delta every ten seconds for this long, as a
+    /// large thread's summary does, before it completes.
+    compaction_streams_for: Mutex<Duration>,
     stream_failures: Mutex<u32>,
     context_limit_failures: Mutex<u32>,
     /// Ordinal numbers (from 1) of thread requests that fail at the context
@@ -72,6 +75,7 @@ impl Scripted {
             compaction_returns_tool_call_once: Mutex::new(false),
             compaction_gate: Mutex::new(None),
             compaction_started: Notify::new(),
+            compaction_streams_for: Mutex::new(Duration::ZERO),
             stream_failures: Mutex::new(0),
             context_limit_failures: Mutex::new(0),
             context_limit_at: Mutex::new(Vec::new()),
@@ -93,7 +97,12 @@ impl Scripted {
 }
 
 impl Scripted {
-    async fn summarize(&self, items: usize, force_tools_none: bool) -> Result<Completion> {
+    async fn summarize(
+        &self,
+        items: usize,
+        force_tools_none: bool,
+        sink: EventSink,
+    ) -> Result<Completion> {
         *self.compactions.lock() += 1;
         if !force_tools_none && std::mem::take(&mut *self.compaction_returns_tool_call_once.lock())
         {
@@ -112,6 +121,18 @@ impl Scripted {
         self.compaction_started.notify_one();
         if let Some(gate) = gate {
             gate.acquire().await.expect("compaction gate open").forget();
+        }
+        let streams_for = *self.compaction_streams_for.lock();
+        let mut streamed = Duration::ZERO;
+        while streamed < streams_for {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            streamed += Duration::from_secs(10);
+            let _ = sink
+                .send(StreamEvent::TextDelta {
+                    item_id: "summary".into(),
+                    delta: "more summary ".into(),
+                })
+                .await;
         }
         if *self.compaction_fails.lock() {
             anyhow::bail!("responses: HTTP 500: unavailable");
@@ -170,7 +191,7 @@ impl ResponsesClient for Scripted {
             {
                 self.summary_requests.lock().push(request.clone());
                 return self
-                    .summarize(request.input.len() - 1, request.force_tools_none)
+                    .summarize(request.input.len() - 1, request.force_tools_none, sink)
                     .await;
             }
             let ordinal = {
@@ -436,11 +457,21 @@ async fn drain_until(
     events: &mut mpsc::Receiver<Event>,
     stop: impl Fn(&Event) -> bool,
 ) -> Vec<Event> {
+    drain_until_within(events, Duration::from_secs(10), stop).await
+}
+
+/// `drain_until` with each event allowed `limit`, for waits a paused clock
+/// skips through, such as a compaction that streams for minutes.
+async fn drain_until_within(
+    events: &mut mpsc::Receiver<Event>,
+    limit: Duration,
+    stop: impl Fn(&Event) -> bool,
+) -> Vec<Event> {
     let mut collected = Vec::new();
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        let event = tokio::time::timeout(limit, events.recv())
             .await
-            .expect("event within 10s")
+            .expect("event within the limit")
             .expect("event channel open");
         let done = stop(&event);
         collected.push(event);
@@ -6167,10 +6198,10 @@ async fn compaction_stops_without_rerunning_tools(requested: bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn hung_compaction_has_a_total_deadline_and_clears_its_status() {
+async fn a_compaction_still_streaming_after_minutes_is_not_cut_off() {
     let dir = tempfile::tempdir().unwrap();
     let client = Scripted::new(vec![vec![assistant("one")], vec![assistant("two")]]);
-    *client.compaction_gate.lock() = Some(Arc::new(Semaphore::new(0)));
+    *client.compaction_streams_for.lock() = Duration::from_secs(600);
     *client.usage.lock() = Usage {
         total_tokens: 18_000,
         ..Usage::default()
@@ -6183,33 +6214,92 @@ async fn hung_compaction_has_a_total_deadline_and_clears_its_status() {
     say(&handle, &"x".repeat(40_000)).await;
     drain_until(&mut events, idle).await;
     say(&handle, "second").await;
-    drain_until(&mut events, |event| {
-        matches!(event, Event::Compacting(true))
-    })
-    .await;
-    client.compaction_started.notified().await;
-    tokio::time::advance(Duration::from_secs(121)).await;
-    let completed = drain_until(&mut events, idle).await;
-    assert!(
-        completed
-            .iter()
-            .any(|event| matches!(event, Event::Compacting(false)))
+    let started = tokio::time::Instant::now();
+    let turn = drain_until_within(&mut events, Duration::from_secs(3600), idle).await;
+    assert!(started.elapsed() >= Duration::from_secs(600));
+    let errors: Vec<_> = turn
+        .iter()
+        .filter(|event| matches!(event, Event::Error(_)))
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        turn.iter()
+            .filter_map(|event| match event {
+                Event::Compacting(active) => Some(*active),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [true, false]
     );
-    assert!(completed.iter().any(|event| matches!(event, Event::Error(message) if message.contains("Timed out waiting for context compaction"))));
-    assert!(
-        completed
-            .iter()
-            .any(|event| matches!(event, Event::Compacted(_)))
+    assert_eq!(
+        turn.iter()
+            .filter(|event| matches!(event, Event::CompactionCall(_)))
+            .count(),
+        1
     );
-    assert_eq!(client.requests.lock().len(), 2);
+    assert_eq!(*client.compactions.lock(), 1);
+    let requests = client.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        serde_json::to_string(&requests[1].input)
+            .unwrap()
+            .contains("[summary of"),
+        "the next call carries the model's summary, not a local trim"
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn compaction_timeout_during_fallback_retry_preserves_first_call_accounting() {
+async fn a_slow_compaction_after_a_context_limit_recovers_with_its_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("recovered")]]);
+    *client.context_limit_failures.lock() = 1;
+    *client.compaction_streams_for.lock() = Duration::from_secs(600);
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let old = vec![
+        Item::user_text("x".repeat(40_000)),
+        assistant("earlier answer"),
+    ];
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        cfg,
+        History {
+            active: old.clone(),
+            originals: old,
+            input_id: None,
+        },
+        client.clone(),
+        host(),
+        tx,
+    );
+    say(&handle, "continue").await;
+    let started = tokio::time::Instant::now();
+    let turn = drain_until_within(&mut events, Duration::from_secs(3600), idle).await;
+    assert!(started.elapsed() >= Duration::from_secs(600));
+    let errors: Vec<_> = turn
+        .iter()
+        .filter(|event| matches!(event, Event::Error(_)))
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(turn.iter().any(|event| assistant_said(event, "recovered")));
+    assert_eq!(*client.compactions.lock(), 1);
+    let requests = client.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        serde_json::to_string(&requests[1].input)
+            .unwrap()
+            .contains("[summary of"),
+        "the retry carries the model's summary, not a local trim"
+    );
+}
+
+#[tokio::test]
+async fn compaction_failure_during_fallback_retry_preserves_first_call_accounting() {
     let dir = tempfile::tempdir().unwrap();
     let client = Scripted::new(vec![vec![assistant("one")], vec![assistant("two")]]);
     *client.compaction_returns_tool_call_once.lock() = true;
-    *client.compaction_gate.lock() = Some(Arc::new(Semaphore::new(0)));
+    *client.compaction_fails.lock() = true;
     *client.usage.lock() = Usage {
         total_tokens: 18_000,
         ..Usage::default()
@@ -6222,13 +6312,7 @@ async fn compaction_timeout_during_fallback_retry_preserves_first_call_accountin
     say(&handle, &"x".repeat(40_000)).await;
     drain_until(&mut events, idle).await;
     say(&handle, "second").await;
-    let mut seen = drain_until(&mut events, |event| {
-        matches!(event, Event::Compacting(true))
-    })
-    .await;
-    client.compaction_started.notified().await;
-    tokio::time::advance(Duration::from_secs(121)).await;
-    seen.extend(drain_until(&mut events, idle).await);
+    let seen = drain_until(&mut events, idle).await;
 
     let calls: Vec<_> = seen
         .iter()
@@ -6240,11 +6324,13 @@ async fn compaction_timeout_during_fallback_retry_preserves_first_call_accountin
     assert_eq!(
         calls.len(),
         1,
-        "first completed summary call must be recorded even when the fallback retry times out"
+        "first completed summary call must be recorded even when the fallback retry fails"
     );
     assert_eq!(calls[0].response_id, "summary_tool_call");
     assert_eq!(calls[0].usage.total_tokens, SUMMARY_TOKENS);
-    assert!(seen.iter().any(|event| matches!(event, Event::Error(message) if message.contains("Timed out waiting for context compaction"))));
+    assert!(seen.iter().any(
+        |event| matches!(event, Event::Error(message) if message.contains("trimmed locally"))
+    ));
     assert!(
         seen.iter()
             .any(|event| matches!(event, Event::Compacted(_)))

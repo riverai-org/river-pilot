@@ -12,6 +12,7 @@ import {
 import { useOwnerSupports, useSelfHost } from './HostChip';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { shownNeed } from './citationMarkers';
+import { DecisionContext } from './DecisionContext';
 import { Actions, FileHost, FileThread, Recommendation, recommendedOptions } from './hooks';
 import { ThreadRepositories } from './githubRepositories';
 import { useThreadReferences } from './threadReferences';
@@ -541,9 +542,9 @@ export function NeedCard({
           </p>
         )}
         {need.context && (
-          <div className="need-brief" onCopy={copyRichSelection}>
+          <DecisionContext className="need-brief" onCopy={copyRichSelection}>
             <Markdown text={need.context} breaks {...references} {...links} />
-          </div>
+          </DecisionContext>
         )}
         {!!recommended.length && (
           <p className="need-recommendation">

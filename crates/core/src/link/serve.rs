@@ -419,6 +419,20 @@ pub(crate) fn allow_share_event(shared: bool, line: &str) -> bool {
             && !line.starts_with(r#"{"event":"river-pilot-team-shares-changed""#))
 }
 
+/// Suppresses module-declared host-only latest events whenever this daemon runs
+/// in shared mode (`core.state.peers.is_shared()`) or the session is a
+/// `shared_client`. Enforced server-side so a teammate's personal daemon
+/// reconnecting to a shared host with an empty `Hello.host` and no
+/// `SHARED_CLIENT` capability still never receives host-private telemetry.
+pub(crate) fn allow_host_only_module_event(
+    shared_daemon: bool,
+    shared_client: bool,
+    line: &str,
+) -> bool {
+    (!shared_daemon && !shared_client)
+        || crate::modules::host_only_latest_event_in_frame(line).is_none()
+}
+
 /// Withholds team-sharing capabilities from `Hello.capabilities` for shared
 /// daemons and `shared_client` sessions.
 pub(crate) fn filter_hello_capabilities(mut hello: Hello, shared_client: bool) -> Hello {
@@ -444,7 +458,8 @@ pub fn wanted(line: &str, audience: Audience) -> bool {
     };
     let host_only = line.starts_with(r#"{"event":"river-pilot-phones""#)
         || line.starts_with(r#"{"event":"river-pilot-notices""#)
-        || line.starts_with(r#"{"event":"river-pilot-min-client-version""#);
+        || line.starts_with(r#"{"event":"river-pilot-min-client-version""#)
+        || crate::modules::host_only_latest_event_in_frame(line).is_some();
     if audience == Audience::App {
         // Every frame but the repository URLs `repo_urls::publish` sends peers,
         // and never a peer's phones status or Needs-you notices.
@@ -1851,6 +1866,11 @@ where
                                     .is_some_and(|peer| peer.can(crate::github_cli::METHOD))))
                         || !allow_platform_frame(core.state.peers.is_shared(), &line)
                         || !allow_share_event(suppress_share, &line)
+                        || !allow_host_only_module_event(
+                            core.state.peers.is_shared(),
+                            shared_client,
+                            &line,
+                        )
                         || (peer_tail
                             && tails.load(std::sync::atomic::Ordering::Acquire)
                             && !tail_peer_wants(&line, &shows))
@@ -3109,7 +3129,7 @@ enum Class {
 
 /// Events whose payload is the whole of what they report, so only the newest
 /// matters.
-const WHOLE_STATE_EVENTS: &[&str] = &[
+pub(crate) const WHOLE_STATE_EVENTS: &[&str] = &[
     "river-pilot-needs-human",
     "river-pilot-warps",
     crate::warps::DISSOLVED_WARPS,
@@ -3173,7 +3193,9 @@ fn classify(line: &str) -> Class {
     }
     if let Some(event) = WHOLE_STATE_EVENTS
         .iter()
+        .copied()
         .find(|event| line.starts_with(&format!(r#"{{"event":"{event}""#)))
+        .or_else(|| crate::modules::host_only_latest_event_in_frame(line))
     {
         let from = serde_json::from_str::<FromHead>(line)
             .ok()
@@ -3871,6 +3893,49 @@ mod forward_tests {
                 "peer {event} must not go to peers"
             );
         }
+        let _mod_event_guard =
+            crate::modules::register_test_host_only_latest_event("test-module-serve-host-only");
+        let mod_event = |from: Option<&str>| -> Arc<str> {
+            serde_json::to_string(&Frame::Event {
+                event: "test-module-serve-host-only".to_owned(),
+                from: from.map(str::to_owned),
+                payload: serde_json::json!({"level": 0.5}),
+            })
+            .unwrap()
+            .into()
+        };
+        assert!(
+            matches!(classify(&mod_event(None)), Class::Latest(_)),
+            "module host-only event must coalesce under Class::Latest"
+        );
+        assert!(
+            wanted(&mod_event(None), Audience::App),
+            "local module host-only event goes to local app"
+        );
+        assert!(
+            !wanted(&mod_event(Some("peer")), Audience::App),
+            "peer module host-only event must not go to app"
+        );
+        assert!(
+            !wanted(&mod_event(None), Audience::Peer),
+            "local module host-only event must never leak to linked peers"
+        );
+        assert!(
+            !wanted(&mod_event(Some("peer")), Audience::Peer),
+            "peer module host-only event must not go to peers"
+        );
+        assert!(
+            allow_host_only_module_event(false, false, &mod_event(None)),
+            "owner session on personal daemon receives local module host-only event"
+        );
+        assert!(
+            !allow_host_only_module_event(false, true, &mod_event(None)),
+            "shared_client session must never receive local module host-only events"
+        );
+        assert!(
+            !allow_host_only_module_event(true, false, &mod_event(None)),
+            "shared daemon must block local module host-only events even when client omits SHARED_CLIENT"
+        );
         assert!(matches!(classify(&resync_line()), Class::Other));
     }
 

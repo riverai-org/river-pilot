@@ -18,6 +18,10 @@ nonisolated enum SplitLogic {
     /// What the pane beside the list always keeps.
     static let minDetailWidth: CGFloat = 320
     static let snapTolerance: CGFloat = 8
+    /// Room a root page's top bar keeps above it to clear a wide rounded display corner.
+    static let cornerClearance: CGFloat = 28
+    /// Height of a root page's custom top bar (`RootChrome`).
+    static let rootBarHeight: CGFloat = 52
     static let listWidthKey = "split.listWidth"
     static let lastThreadKey = "split.lastThread"
 
@@ -76,6 +80,61 @@ nonisolated enum SplitLogic {
         guard let parts = text?.split(separator: "\n", maxSplits: 1).map(String.init), parts.count == 2 else { return nil }
         return ThreadKey(host: parts[0], thread: parts[1])
     }
+
+    /// Top padding a root page's bar adds so its leading controls stay clear of a
+    /// wide screen's rounded top-leading corner when both top and leading safe areas
+    /// are thin (e.g. unfolded iPhone Duo landscape, or iPad). Narrow and closed
+    /// windows rely on their system safe area alone.
+    static func topBarCornerClearance(windowSize: CGSize, safeArea: UIEdgeInsets) -> CGFloat {
+        guard mode(width: windowSize.width) == .twoPane,
+              safeArea.top < cornerClearance,
+              safeArea.left < cornerClearance
+        else { return 0 }
+        return cornerClearance - safeArea.top
+    }
+
+    /// Extra top padding needed so a root page's top bar clears any active occlusion
+    /// (such as a front camera cutout) that overlaps the bar inside the horizontal
+    /// safe area. Side-edge occlusions already cleared by `safeArea.left` or
+    /// `safeArea.right` (such as iPhone Duo's right-edge status area) and cutouts
+    /// past the sidebar pane in two-pane mode are ignored.
+    static func topBarOcclusionClearance(
+        windowSize: CGSize,
+        safeArea: UIEdgeInsets,
+        occlusions: [CGRect],
+        twoPane: Bool,
+        listWidth: CGFloat
+    ) -> CGFloat {
+        let safeMinX = safeArea.left
+        let safeMaxX = windowSize.width - safeArea.right
+        guard safeMaxX > safeMinX else { return 0 }
+        let barMaxX = twoPane
+            ? min(safeMaxX, safeMinX + clamp(listWidth, total: windowSize.width - safeArea.left))
+            : safeMaxX
+        let top = safeArea.top
+        var extra: CGFloat = 0
+        for frame in occlusions {
+            guard frame.width > 0.5, frame.height > 0.5 else { continue }
+            guard frame.maxX > safeMinX + 1, frame.minX < barMaxX - 1 else { continue }
+            if frame.minY < top + rootBarHeight, frame.maxY > top + 1 {
+                extra = max(extra, ceil(frame.maxY + 4 - top))
+            }
+        }
+        return extra
+    }
+
+    /// Whether a keyboard end frame (in the window's coordinate space) actually
+    /// covers the bottom of the window where the floating tab dock sits.
+    /// Rejects zero-height, offscreen, and mid-screen floating keyboard frames —
+    /// including the phantom zero-height `keyboardWillShow` notifications iOS 27
+    /// posts on iPhone Duo during rotation and fold transitions.
+    static func keyboardCoversBottom(frame: CGRect, in windowBounds: CGRect) -> Bool {
+        guard !frame.isNull, !frame.isEmpty, frame.width > 1, frame.height > 1,
+              !windowBounds.isEmpty else { return false }
+        let overlap = frame.intersection(windowBounds)
+        guard !overlap.isNull, !overlap.isEmpty, overlap.height >= 24 else { return false }
+        return overlap.maxY >= windowBounds.maxY - 4
+    }
 }
 
 /// What the device says of its fold, and the list's width beside it. The
@@ -92,11 +151,19 @@ final class FoldState {
     var cornerTop: CGFloat = 0
     /// Combined top clearance for root bars past rounded corners and active camera occlusions.
     var topClearance: CGFloat { max(cornerTop, extraTop) }
+    /// Whether an on-screen keyboard currently covers the bottom of the window where the tab dock sits.
+    var keyboardCoversBottom = false
     /// The hinge, as `UIHingeInteraction` last said: its angle in radians and whether it is open.
     var hingeAngle: CGFloat?
     var hingeOpen: Bool?
     /// The list's width in two panes.
-    var listWidth: CGFloat = SplitLogic.defaultListWidth
+    var listWidth: CGFloat = SplitLogic.defaultListWidth {
+        didSet {
+            if listWidth != oldValue { onListWidthChange?() }
+        }
+    }
+    /// Notifies `FoldReaderView` when `listWidth` changes without subscribing `RootView`.
+    @ObservationIgnored var onListWidthChange: (() -> Void)?
     /// Where the last touch began, across the window.
     @ObservationIgnored var lastTouchX: CGFloat = .infinity
 
@@ -117,8 +184,14 @@ struct FoldReader: UIViewRepresentable {
 }
 
 final class FoldReaderView: UIView {
-    private let fold: FoldState
+    let fold: FoldState
     private let touches = TouchOrigin()
+    /// Most recent non-empty keyboard end frame in screen coordinates, kept so a
+    /// notification that lands a frame before window bounds settle re-evaluates on layout.
+    private var lastKeyboardScreenFrame: CGRect?
+    /// Tracks whether a keyboard show cycle is active so trailing frame-change
+    /// notifications after a hide cannot repopulate `lastKeyboardScreenFrame`.
+    private var isKeyboardShowing = false
 
     init(fold: FoldState) {
         self.fold = fold
@@ -126,6 +199,13 @@ final class FoldReaderView: UIView {
         isUserInteractionEnabled = false
         isAccessibilityElement = false
         touches.fold = fold
+        fold.onListWidthChange = { [weak self] in self?.setNeedsLayout() }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(keyboardFrameChanged(_:)), name: UIResponder.keyboardWillShowNotification, object: nil)
+        center.addObserver(self, selector: #selector(keyboardFrameChanged(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        center.addObserver(self, selector: #selector(keyboardFrameChanged(_:)), name: UIResponder.keyboardDidChangeFrameNotification, object: nil)
+        center.addObserver(self, selector: #selector(keyboardHidden(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
+        center.addObserver(self, selector: #selector(keyboardHidden(_:)), name: UIResponder.keyboardDidHideNotification, object: nil)
         #if compiler(>=6.4)
             if #available(iOS 27.1, *) {
                 addInteraction(UIHingeInteraction { [weak self] _, update in
@@ -145,10 +225,73 @@ final class FoldReaderView: UIView {
         super.didMoveToWindow()
         touches.view?.removeGestureRecognizer(touches)
         window?.addGestureRecognizer(touches)
+        if window == nil {
+            isKeyboardShowing = false
+            lastKeyboardScreenFrame = nil
+            if fold.keyboardCoversBottom { fold.keyboardCoversBottom = false }
+        } else {
+            updateKeyboardCoverage()
+        }
     }
 
-    /// The room a top bar needs above it to clear a rounded display corner.
-    private static let cornerClearance: CGFloat = 28
+    @objc private func keyboardFrameChanged(_ note: Notification) {
+        if let noteScreen = note.object as? UIScreen, let windowScreen = window?.windowScene?.screen, noteScreen !== windowScreen {
+            return
+        }
+        guard let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else {
+            return
+        }
+        guard !endFrame.isNull, !endFrame.isEmpty, endFrame.width > 1, endFrame.height > 1 else {
+            isKeyboardShowing = false
+            lastKeyboardScreenFrame = nil
+            if fold.keyboardCoversBottom { fold.keyboardCoversBottom = false }
+            return
+        }
+        if note.name == UIResponder.keyboardWillShowNotification {
+            isKeyboardShowing = true
+        } else if !isKeyboardShowing {
+            return
+        }
+        lastKeyboardScreenFrame = endFrame
+        updateKeyboardCoverage()
+        if let window, !window.bounds.isEmpty, !fold.keyboardCoversBottom {
+            let local = localKeyboardFrame(endFrame, in: window)
+            if local.minY >= window.bounds.maxY - 1 {
+                lastKeyboardScreenFrame = nil
+            }
+        }
+    }
+
+    @objc private func keyboardHidden(_ note: Notification) {
+        if let noteScreen = note.object as? UIScreen, let windowScreen = window?.windowScene?.screen, noteScreen !== windowScreen {
+            return
+        }
+        isKeyboardShowing = false
+        lastKeyboardScreenFrame = nil
+        if fold.keyboardCoversBottom { fold.keyboardCoversBottom = false }
+    }
+
+    private func localKeyboardFrame(_ screenFrame: CGRect, in window: UIWindow) -> CGRect {
+        if let screen = window.windowScene?.screen {
+            return window.coordinateSpace.convert(screenFrame, from: screen.coordinateSpace)
+        }
+        return window.convert(screenFrame, from: nil)
+    }
+
+    private func updateKeyboardCoverage() {
+        guard let window, let screenFrame = lastKeyboardScreenFrame else {
+            if fold.keyboardCoversBottom { fold.keyboardCoversBottom = false }
+            return
+        }
+        let localFrame = localKeyboardFrame(screenFrame, in: window)
+        let twoPane = SplitLogic.mode(width: window.bounds.width) == .twoPane
+        let dockWidth = twoPane
+            ? min(window.bounds.width, window.safeAreaInsets.left + SplitLogic.clamp(fold.listWidth, total: window.bounds.width - window.safeAreaInsets.left))
+            : window.bounds.width
+        let dockBounds = CGRect(x: window.bounds.minX, y: window.bounds.minY, width: dockWidth, height: window.bounds.height)
+        let covered = SplitLogic.keyboardCoversBottom(frame: localFrame, in: dockBounds)
+        if fold.keyboardCoversBottom != covered { fold.keyboardCoversBottom = covered }
+    }
 
     /// UIKit lays the view out again when its reserved regions change.
     override func layoutSubviews() {
@@ -157,41 +300,35 @@ final class FoldReaderView: UIView {
         // zeroes `self.safeAreaInsets`, which previously made Closed mode double-count the
         // status bar / camera cutout on top of `.safeAreaInset(edge: .top)`.
         let windowSafe = window?.safeAreaInsets ?? safeAreaInsets
-        let top = windowSafe.top
-        let left = windowSafe.left
-        let isWideOrOpen = fold.hingeOpen == true || bounds.width >= SplitLogic.threshold
+        let windowSize = window?.bounds.size ?? bounds.size
+        let twoPane = SplitLogic.mode(width: windowSize.width) == .twoPane
 
         var seam: CGRect?
-        var extraTop: CGFloat = 0
+        var occlusions: [CGRect] = []
         #if compiler(>=6.4)
             if #available(iOS 27.1, *) {
                 if let region = reservedRegions(kind: .division).first(where: \.isActive), region.frame.midX > 0 {
                     seam = convert(region.frame, to: nil)
                 }
-                if isWideOrOpen {
-                    for region in reservedRegions(kind: .occlusion) where region.isActive {
-                        let frame = convert(region.frame, to: nil)
-                        // Only in unfolded/wide mode can an inner-display cutout extend past a thin top safe area;
-                        // Closed mode's system window `safeAreaInsets.top` already clears the status bar & island.
-                        if frame.width > 0.5, frame.height > 0.5, frame.minY < top + 52, frame.maxY > top + 1 {
-                            extraTop = max(extraTop, ceil(frame.maxY + 4 - top))
-                        }
-                    }
+                for region in reservedRegions(kind: .occlusion) where region.isActive {
+                    occlusions.append(convert(region.frame, to: nil))
                 }
             }
         #endif
-        if seam == nil, fold.hingeOpen != nil, bounds.width >= SplitLogic.threshold {
+        if seam == nil, fold.hingeOpen != nil, twoPane {
             seam = convert(CGRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height), to: nil)
         }
-        // Only when unfolded/wide with thin top & leading safe areas does the top bar sit in
-        // the display's rounded corner; Closed mode's system top safe area already clears it.
-        var cornerTop: CGFloat = 0
-        if isWideOrOpen, top < Self.cornerClearance, left < Self.cornerClearance {
-            cornerTop = Self.cornerClearance - top
-        }
+        let extraTop = SplitLogic.topBarOcclusionClearance(
+            windowSize: windowSize,
+            safeArea: windowSafe,
+            occlusions: occlusions,
+            twoPane: twoPane,
+            listWidth: fold.listWidth)
+        let cornerTop = SplitLogic.topBarCornerClearance(windowSize: windowSize, safeArea: windowSafe)
         if fold.cornerTop != cornerTop { fold.cornerTop = cornerTop }
         if fold.seam != seam { fold.seam = seam }
         if fold.extraTop != extraTop { fold.extraTop = extraTop }
+        updateKeyboardCoverage()
     }
 }
 

@@ -210,7 +210,7 @@ struct ThreadRowButton: View {
             Text(name)
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)
-                .foregroundStyle(backlogWarp?.color.map(Theme.Palette.warp) ?? Theme.Palette.muted)
+                .foregroundStyle(backlogWarp?.color.map(Theme.Palette.warpInk) ?? Theme.Palette.muted)
                 .padding(.horizontal, 4)
                 .background(Theme.Palette.warpFill(backlogWarp?.color), in: Theme.shape(4))
                 .frame(maxWidth: 110, alignment: .trailing)

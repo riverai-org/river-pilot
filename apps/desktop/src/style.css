@@ -1560,6 +1560,31 @@ nav {
 .work-content > .message:last-child {
   padding-bottom: 0;
 }
+/* Opened work sits on a faint fill, so where it starts and ends is plain against the chat. */
+.work-content:has(> .work-close) {
+  margin-top: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+/* At its foot, a round button that folds it again without scrolling back up to its heading. */
+.work-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: 12px auto 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+  font-size: 12px;
+}
+.work-close:hover {
+  background: color-mix(in srgb, var(--text) 17%, transparent);
+}
 .collapsed-updates > .work-content > .message.assistant {
   color: var(--text);
 }
@@ -1676,14 +1701,17 @@ nav {
   content: '';
   flex: none;
   align-self: center;
-  width: 0;
-  height: 0;
-  margin: 0 4px 0 2px;
-  border-left: 4px solid var(--subtle);
-  border-top: 3px solid transparent;
-  border-bottom: 3px solid transparent;
+  /* The chevron of the thread list's sections, drawn in the row's own quiet colour. */
+  width: 10px;
+  height: 10px;
+  margin: 0 3px 0 0;
+  background: var(--subtle);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m6 3.5 4.5 4.5L6 12.5' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m6 3.5 4.5 4.5L6 12.5' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    center / contain no-repeat;
   transition: transform 120ms;
-  opacity: 0.6;
+  opacity: 0.7;
 }
 .trace:hover > summary::before,
 .pr-tool-toggle:hover::before {
@@ -4386,23 +4414,19 @@ a.pr-status-token:hover {
   overflow-wrap: anywhere;
 }
 .need-brief {
-  margin: 0 0 8px;
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.need-brief > :first-child {
-  margin-top: 0;
-}
-.need-brief > :last-child {
-  margin-bottom: 0;
+.need-question > .decision-context {
+  margin: 0 0 8px;
 }
 .need-recommendation {
   margin: 0 0 8px;
   color: var(--muted);
   font-size: 12px;
 }
-.need-question:has(> .question-card:not([open])) :is(.need-brief, .need-recommendation) {
+.need-question:has(> .question-card:not([open])) :is(.decision-context, .need-recommendation) {
   display: none;
 }
 .need-question:has(> .question-card:not([open])) .need-why {
@@ -5628,6 +5652,17 @@ select option {
   color: var(--subtle);
   font-size: 10px;
 }
+/* Backlog and Retired in the thread list open and close on a chevron that turns. Its box
+   reaches 2px into the gap after it, so the label starts where the titles under it do. */
+.section-toggle.sidebar-section .caret {
+  flex: none;
+  width: 12px;
+  margin-right: -2px;
+  transition: transform 0.12s;
+}
+.section-toggle.sidebar-section[aria-expanded='true'] .caret {
+  transform: rotate(90deg);
+}
 .section-toggle .count {
   margin-left: auto;
   color: var(--subtle);
@@ -6268,6 +6303,9 @@ body,
 }
 .pane-toggle:hover {
   background: transparent;
+}
+.pane-toggle:disabled {
+  opacity: 0.35;
 }
 /* How many tabs a pane put away holds: a quiet number over the corner of its button's icon. */
 .pane-toggle:has(> .pane-count) {
@@ -10277,6 +10315,51 @@ body,
   margin-inline-start: 15px;
   border-inline-start: 1px solid var(--border);
 }
+.thread-subthreads-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  order: 1;
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  margin-right: 4px;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--subtle);
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.65;
+}
+.thread-row:hover .thread-subthreads-toggle,
+.thread-row:focus-within .thread-subthreads-toggle,
+.thread-subthreads-toggle[aria-expanded='false'] {
+  opacity: 1;
+}
+.thread-subthreads-toggle[aria-expanded='false'] {
+  padding: 0 5px 0 3px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--muted);
+}
+.thread-subthreads-toggle:hover,
+.thread-subthreads-toggle:focus-visible {
+  color: var(--text);
+  background: var(--hover);
+}
+.thread-subthreads-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.thread-subthreads-count {
+  font-weight: 500;
+}
+body.sorting .thread-row .thread-subthreads-toggle {
+  pointer-events: none;
+}
 .thread-branch-attention {
   display: inline-grid;
   place-items: center;
@@ -13770,12 +13853,6 @@ button.attachment-file:hover .attachment-file-footer {
   gap: 6px;
   margin: 2px 0 8px;
 }
-.decision-brief > .markdown > :first-child {
-  margin-top: 0;
-}
-.decision-brief > .markdown > :last-child {
-  margin-bottom: 0;
-}
 .decision-priority {
   padding: 0 6px;
   border-radius: 999px;
@@ -14255,4 +14332,62 @@ button.attachment-file:hover .attachment-file-footer {
   font-size: 10px;
   line-height: 16px;
   pointer-events: none;
+}
+
+/* What a thread wrote to explain a decision. It reads as a note, not a page: a column a line of
+   prose fits, headings the size of the text, and room between paragraphs. A long one is cut to
+   its first lines until the reader opens it, so the answer under it stays in view; the fade at
+   the cut says more is below. */
+.decision-context {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.decision-context-text {
+  min-width: 0;
+  max-width: min(100%, 72ch);
+  overflow: hidden;
+}
+.decision-context-text[data-cut] {
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 36px), transparent);
+}
+.decision-context-text > * > :first-child {
+  margin-top: 0;
+}
+.decision-context-text > * > :last-child {
+  margin-bottom: 0;
+}
+.decision-context-text > * > :is(p, ul, ol, pre, blockquote, table) {
+  margin: 0 0 8px;
+}
+.decision-context-text > * > :is(h1, h2, h3, h4, h5, h6) {
+  margin: 12px 0 4px;
+  font-size: inherit;
+  font-weight: 600;
+  line-height: inherit;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.decision-context-text :is(ul, ol) {
+  padding-left: 20px;
+}
+.decision-context-text li {
+  margin: 2px 0;
+}
+.decision-context-more {
+  padding: 2px 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+.decision-context-more:hover {
+  background: var(--hover);
 }

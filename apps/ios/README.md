@@ -76,7 +76,7 @@ even while you dictate.
 TestFlight is the release channel. After the Apple setup below, each dispatch
 of `river-pilot-ios.yml` on `main` builds and uploads to TestFlight.
 
-The app connects straight to your River Pilot computers over Iroh or a network you set up: the same Wi-Fi, Tailscale or WireGuard ([docs/phones.md](../../docs/phones.md)).
+The app connects to your River Pilot computers end to end encrypted over Iroh, directly when it can and otherwise through a relay. With relays set to **None**, it must reach them over the same Wi-Fi, Tailscale or WireGuard ([docs/phones.md](../../docs/phones.md)).
 To pair, click the phone icon at the top right of River Pilot on your computer (or open its Settings → Phones) and choose **Pair a phone**. On the phone, the app's welcome leads to a page
 that shows those clicks on a toy desktop, then to a scanner for the code; a link can be pasted there
 instead, and the Camera app still opens a scanned code in River Pilot. You can pair multiple computers at once

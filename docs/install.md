@@ -232,8 +232,9 @@ gh attestation verify <downloaded-file> --repo riverai-org/river-pilot
 
 ## Phones
 
-The River Pilot app for iPhone and Android connects straight to River Pilot on your
-computer, with no account and no server in between.
+The River Pilot app for iPhone and Android connects to River Pilot on your
+computer, end to end encrypted, directly or through a relay that can't read it.
+You don't need a River Pilot account.
 [Use River Pilot from your phone](use-river-pilot-from-your-phone.md) covers installing it
 and pairing it.
 
@@ -260,7 +261,7 @@ before showing it ([Privacy](privacy.md#launch-offers-at-setup)). River Pilot ca
 provider's own API: a typed key is checked before it is saved and kept out of
 `config.toml` (on macOS it goes to Keychain). Environment variables such as
 `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`
-also work for development and automation. A build you make yourself sends no usage analytics; the published one asks at first launch and does until you turn them off ([Privacy](privacy.md#usage-analytics-in-the-desktop-app)).
+also work for development and automation. A build you make yourself sends no usage analytics; the published desktop app asks at first launch, with the box already ticked, and sends them until you turn them off ([Privacy](privacy.md#usage-analytics-in-the-desktop-app)).
 
 On a host without a window, `river-pilot-daemon onboard` sets and checks the same
 state from a shell (`~/.local/share/river-pilot/daemon/current/river-pilot-daemon` on a

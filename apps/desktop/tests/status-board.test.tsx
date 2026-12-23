@@ -325,7 +325,6 @@ const render = (
     threads?: Thread[];
     active?: boolean;
     focusEvent?: ActivityEvent;
-    page?: boolean;
   } = {},
 ) =>
   act(async () =>
@@ -390,40 +389,6 @@ it('reports the cards it draws as shown while it is the open tab, and none while
   expect(reports.at(-1)).toEqual([]);
   await draw(false);
   expect(reports.at(-1)).toEqual([]);
-});
-
-it('reports no cards as the Overview, which draws totals instead', async () => {
-  const reports: (readonly string[])[] = [];
-  await act(async () =>
-    root.render(
-      <NeedsShown value={(_, keys) => reports.push(keys)}>
-        <StatusBoard
-          page
-          needs={[
-            {
-              id: 'question:a',
-              kind: 'question',
-              dismissed: false,
-              version: 'v1',
-              title: 'Which?',
-              url: 'thread:a',
-              threadId: 'a',
-              threadTitle: 'A',
-              since: '2026-11-24T08:00:00Z',
-            } as NeedsHuman,
-          ]}
-          threads={[]}
-          warps={[]}
-          openThread={openThread}
-          openEvent={openEvent}
-          openWarp={openWarp}
-          openMilestone={openMilestone}
-          fail={fail}
-        />
-      </NeedsShown>,
-    ),
-  );
-  expect(reports.flat()).toEqual([]);
 });
 
 const click = (selector: string) =>
@@ -640,67 +605,6 @@ it('shows the empty state when only dismissed legacy decisions remain', async ()
   expect(section.querySelector('.count')?.textContent).toBe('0');
   expect(section.querySelector('h2 + .needs-empty')?.textContent).toBe('Nothing needs you.');
   expect(section.querySelector('[data-need-id]')).toBeNull();
-});
-
-it('leaves Needs you to the Inbox when it is the Overview page, and keeps the rest', async () => {
-  const decision: NeedsHuman = {
-    id: 'decision',
-    kind: 'decision',
-    dismissed: false,
-    version: 'v1',
-    title: 'Pick a station',
-    threadId: 'actor',
-    threadTitle: 'Original title',
-    url: 'thread:actor',
-    since: '2026-10-20T12:00:00Z',
-  };
-  await render({ needs: [decision] });
-  expect(container.querySelector('.status-needs [data-need-id]')).not.toBeNull();
-  expect(container.querySelector('.status-resizer')).not.toBeNull();
-  await render({ needs: [decision], page: true });
-  expect(container.querySelector('[data-need-id]')).toBeNull();
-  expect(container.querySelector('.status-resizer')).toBeNull();
-  expect(container.querySelector('.status-stats')).toBeNull();
-  expect(container.querySelector('.overview-cards')).not.toBeNull();
-  expect(container.querySelector('.overview-threads')).not.toBeNull();
-  expect(container.querySelector('.hosts-block')).not.toBeNull();
-  expect(container.querySelector('.status-history')).not.toBeNull();
-});
-
-it("takes the Overview page's pull request total from the status page and opens its pages from the cards", async () => {
-  const location = { thread: 'actor', destination: 'overview' as const };
-  const navigate = vi.fn();
-  const history = {
-    navigate,
-    getState: () => ({ current: { location } }),
-  } as unknown as Navigation;
-  vi.mocked(workflow).mockResolvedValue(page([]));
-  await act(async () =>
-    root.render(
-      <NavigationContext value={{ history, entry: { location } as NavigationEntry }}>
-        <StatusBoard
-          page
-          needs={[]}
-          threads={[]}
-          warps={[]}
-          openThread={openThread}
-          openEvent={openEvent}
-          openWarp={openWarp}
-          openMilestone={openMilestone}
-          fail={fail}
-        />
-      </NavigationContext>,
-    ),
-  );
-  expect(container.querySelector('[data-stat="prs-open"] strong')!.textContent).toBe(
-    String(stats.prs.open),
-  );
-  await click('[data-stat="prs-open"]');
-  await click('[data-stat="needs-you"]');
-  expect(navigate.mock.calls.map(([to]) => to)).toEqual([
-    { thread: 'actor', destination: 'prs' },
-    { thread: 'actor', destination: 'inbox' },
-  ]);
 });
 
 it('renders exactly five ordered stats, counting a thread with a pending blocking question as Waiting', async () => {
@@ -1604,7 +1508,9 @@ it('shows fresh totals once held ones are 30 s old, as for a connected peer too 
     .mockResolvedValueOnce(open(11))
     .mockResolvedValue({
       ...open(4),
-      unreachable: [{ name: 'vm-ada', error: 'runs a River Pilot without cross-host status; update it' }],
+      unreachable: [
+        { name: 'vm-ada', error: 'runs a River Pilot without cross-host status; update it' },
+      ],
     });
   const value = () =>
     container.querySelector('[data-stat="prs-open"] .status-stat-value')?.textContent;

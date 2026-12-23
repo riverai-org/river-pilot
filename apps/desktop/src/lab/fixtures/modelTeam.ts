@@ -430,7 +430,7 @@ export function modelPrs(threads: Thread[]): PrIndex {
   };
 }
 
-/** What the status bar and the Overview count for the team. */
+/** What the status bar counts for the team. */
 export const modelStatus: StatusActivity = {
   ...emptyStatus,
   stats: {

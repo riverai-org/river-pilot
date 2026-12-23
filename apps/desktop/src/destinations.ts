@@ -1,28 +1,32 @@
 import { openNeeds } from './NeedsYou';
-import { isRunning } from './threadStatus';
-import type { NeedsHuman, PullRequest, Thread } from './types';
+import type { NeedsHuman, PullRequest } from './types';
 
-/** The four pages the sidebar opens in the main pane, in the order it lists them. */
+/** The pages that open in the main pane in place of the conversation. */
 export const DESTINATIONS = [
   { id: 'inbox', name: 'Inbox' },
   { id: 'prs', name: 'Pull requests' },
   { id: 'history', name: 'History' },
-  { id: 'overview', name: 'Overview' },
 ] as const;
 
 export type Destination = (typeof DESTINATIONS)[number]['id'];
 
 /**
- * The pages the sidebar lists, the Overview first. The Inbox is left out for now: what waits on
+ * The pages the sidebar lists. The Inbox is left out for now: what waits on
  * the user is answered in its thread and counted on the thread that acts for
  * them. Its page still opens from a saved place or a link.
  */
-export const LISTED_DESTINATIONS = (['overview', 'prs', 'history'] as const).map((id) =>
+export const LISTED_DESTINATIONS = (['prs', 'history'] as const).map((id) =>
   DESTINATIONS.find((each) => each.id === id)!,
 );
 
-export function destinationName(destination: Destination): string {
-  return DESTINATIONS.find(({ id }) => id === destination)!.name;
+/** Whether `value` names a page there is: a saved place may name one since removed. */
+export function isDestination(value: unknown): value is Destination {
+  return DESTINATIONS.some(({ id }) => id === value);
+}
+
+/** The page's name, or nothing for a name that is no page (one since removed). */
+export function destinationName(destination: string): string | undefined {
+  return DESTINATIONS.find(({ id }) => id === destination)?.name;
 }
 
 /**
@@ -55,11 +59,4 @@ export function pullRequestSummary(prs: readonly PullRequest[]): string {
 
 export function historySummary(results: number, planned: number): string {
   return joined([plural(results, 'result', 'results'), `${planned} planned`]);
-}
-
-/** Threads still in play: not deleted and not retired. */
-export function overviewSummary(threads: readonly Thread[]): string {
-  const live = threads.filter((thread) => !thread.deleted && thread.placement !== 'retired');
-  const running = live.filter((thread) => isRunning(thread.status)).length;
-  return joined([plural(live.length, 'thread', 'threads'), running > 0 && `${running} running`]);
 }

@@ -1,5 +1,5 @@
 import { createContext } from 'react';
-import type { Destination } from './destinations';
+import { isDestination, type Destination } from './destinations';
 import { flushAllPlanDrafts } from './planDrafts';
 import { readJsonArray, readJsonObject } from './storageJson';
 import type { ActivityEvent } from './types';
@@ -111,6 +111,8 @@ export function createNavigation(
       // A session saved before destinations marked the work log, now History, this way.
       const { activity, ...location } = entry.location as Location & { activity?: boolean };
       entry.location = activity ? { ...location, destination: 'history' } : location;
+      // A page since removed (the Overview): the place falls back to its conversation.
+      if (!isDestination(entry.location.destination)) delete entry.location.destination;
       const document = entry.location.document;
       // The pane's retired PRs view is the sidebar's Pull requests page.
       if (document && retiredTab(document)) {
@@ -333,7 +335,7 @@ export function captureNavigationView(): NavigationView {
       : undefined;
   const documentTitle = briefTitle || activeTab?.textContent || undefined;
   const history = document.querySelector<HTMLElement>(
-    '.destination-page .status-history, .workspace-panel:not([hidden]) .status-history',
+    '.workspace-panel:not([hidden]) .status-history',
   );
   if (!history) return { documentTitle };
   const top = history.getBoundingClientRect().top;

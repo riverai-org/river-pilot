@@ -559,7 +559,7 @@ export function startConsole() {
   };
   document.addEventListener('scroll', scrolled, { capture: true, passive: true });
 
-  // Watched, the figure is turned by hand, as the Overview's is: a drag across the pane spins it
+  // Watched, the figure is turned by hand: a drag across the pane spins it
   // by as much as the drag is long, on top of its own turning, and let go while it is moving it
   // keeps turning and runs down over a second or so.
   let turned = 0;
@@ -805,8 +805,6 @@ export function startConsole() {
     if (main.hasAttribute('inert')) return undefined;
     const thread = ownPane();
     const own = thread ?? main;
-    // The Overview has a picture of the fleet of its own: two at once is one too many.
-    if (document.querySelector('.status-board.overview')) return undefined;
     const read = own
       .querySelector('.messages-content, .thread-starters, .destination-header')
       ?.closest<HTMLElement>('.messages-content, .thread-starters, section');
@@ -930,7 +928,7 @@ export function startConsole() {
     }
     const where = place();
     if (!where) {
-      // No conversation is in sight (the Overview, a page): there is no display to turn to.
+      // No conversation is in sight (a page): there is no display to turn to.
       if (watched) setWatch(false);
       canvas.style.display = 'none';
       noWords();

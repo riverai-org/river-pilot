@@ -1863,6 +1863,73 @@ async fn missing_first_event_times_out_and_retries() {
 }
 
 #[tokio::test]
+async fn a_started_stream_that_goes_silent_ends_after_the_longest_silence() {
+    let status = sse(vec![
+        json!({"event_type":"interaction.status_update","status":"in_progress"}),
+    ]);
+    for filler in [None, Some(": keep-alive\n\n".to_owned()), Some(status)] {
+        let started = sse(events(false)[..3].to_vec());
+        let app = Router::new().route(
+            "/v1beta/interactions",
+            post(move || {
+                let started = started.clone();
+                let filler = filler.clone();
+                async move {
+                    let chunks = futures_util::stream::unfold(false, move |sent| {
+                        let started = started.clone();
+                        let filler = filler.clone();
+                        async move {
+                            if !sent {
+                                return Some((Ok::<_, std::io::Error>(started), true));
+                            }
+                            let Some(filler) = filler else {
+                                std::future::pending::<()>().await;
+                                return None;
+                            };
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Some((Ok(filler), true))
+                        }
+                    });
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(chunks))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = Endpoint {
+            base_url: format!("http://{address}/v1beta"),
+            auth: AuthScheme::GoogApiKey,
+            credential: Credential::Token("test-key".into()),
+        };
+        let client = InteractionsClient::new(
+            endpoint,
+            RetryPolicy {
+                attempts: 1,
+                base_delay: Duration::ZERO,
+                first_byte_timeout: Duration::from_millis(150),
+                first_event_timeout: Duration::from_millis(40),
+                thinking_timeout: Duration::from_millis(40),
+                idle_timeout: Duration::from_millis(40),
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let (result, _) =
+            tokio::time::timeout(Duration::from_secs(5), run_retries(&client, &request()))
+                .await
+                .expect("a stalled stream must end, whatever fills its silence");
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("Gemini stream idle"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    }
+}
+
+#[tokio::test]
 async fn keepalive_only_stream_hits_first_event_timeout() {
     let cases = [
         vec![],

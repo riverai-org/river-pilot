@@ -10,7 +10,6 @@ struct RootView: View {
     @AppStorage(PaletteID.key) private var palette = PaletteID.standard
     @AppStorage(Theme.pureBlackKey) private var pureBlack = false
     @Environment(SampleMode.self) private var sample: SampleMode?
-    @State private var keyboardUp = false
     @State private var fold = FoldState()
     @State private var window = WindowMetrics(total: 0, leading: 0)
     /// The window is wide and nothing was there to open beside the list yet.
@@ -149,8 +148,6 @@ struct RootView: View {
         }
         // A new store, when another River Pilot pairs, follows anew, into its own dashboard.
         .task(id: ObjectIdentifier(model.store)) { await model.dashboard.follow(store: model.store) }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
     }
 
     /// The four tabs under the dock, hosted in a lazy `ZStack` rather than `TabView` so
@@ -179,13 +176,8 @@ struct RootView: View {
             visitedTabs.insert(selected)
         }
         .overlay(alignment: .bottom) {
-            // The keyboard takes the dock's place. In two panes the dock stays with the list, clear of the seam.
-            if twoPane || model.path(model.selectedTab).isEmpty, !keyboardUp {
-                TabDock(model: model) { showingNeeds = true }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            TabDockOverlay(model: model, fold: fold, twoPane: twoPane) { showingNeeds = true }
         }
-        .animation(.snappy(duration: 0.25), value: model.path(model.selectedTab).isEmpty)
     }
 
     /// The pane beside the list: the tab's first pushed page as the root of
@@ -267,6 +259,30 @@ nonisolated struct WindowMetrics: Equatable, Sendable {
 struct ShownPath: Hashable {
     let tab: AppTab
     let routes: [Route]
+}
+
+/// Hosts the floating tab dock so keyboard visibility updates only invalidate the dock overlay.
+struct TabDockOverlay: View {
+    let model: AppModel
+    let fold: FoldState
+    let twoPane: Bool
+    let openNeeds: () -> Void
+
+    static func shouldShow(twoPane: Bool, pathEmpty: Bool, keyboardCoversBottom: Bool) -> Bool {
+        (twoPane || pathEmpty) && !keyboardCoversBottom
+    }
+
+    var body: some View {
+        let pathEmpty = model.path(model.selectedTab).isEmpty
+        Group {
+            // The keyboard takes the dock's place. In two panes the dock stays with the list, clear of the seam.
+            if Self.shouldShow(twoPane: twoPane, pathEmpty: pathEmpty, keyboardCoversBottom: fold.keyboardCoversBottom) {
+                TabDock(model: model, openNeeds: openNeeds)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.25), value: pathEmpty)
+    }
 }
 
 /// The tab bar: a glass capsule of icons, 64 by 44 pt a tab, and New

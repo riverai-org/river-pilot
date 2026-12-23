@@ -137,20 +137,22 @@ const deferredReceived = new Map<string, Set<string>>();
 
 /**
  * Whether any registered transcript cache has started reading `threadId`'s
- * first page and has not landed it yet (`transcripts.ts` buffers incoming item
- * rows until that first page resolves, so settling `deliveredState` early
- * would hide the only visible copy of a message sent meanwhile).
+ * first page and has not landed it yet, or keeps rows back until a page after
+ * a dropped link (`transcripts.ts` buffers incoming item rows until that page
+ * resolves, so settling `deliveredState` early would hide the only visible
+ * copy of a message sent meanwhile).
  */
-function buffersFirstPage(threadId: string): boolean {
+function buffersRows(threadId: string): boolean {
   for (const cache of transcriptCaches.keys()) {
     const state = cache.get(threadId);
-    if (!state.loaded && (state.loading || state.error !== undefined)) return true;
+    if (state.holding || (!state.loaded && (state.loading || state.error !== undefined)))
+      return true;
   }
   return false;
 }
 
 function flushDeferredReceived(threadId: string) {
-  if (buffersFirstPage(threadId)) return;
+  if (buffersRows(threadId)) return;
   const held = deferredReceived.get(threadId);
   if (!held?.size) return;
   deferredReceived.delete(threadId);
@@ -326,7 +328,7 @@ export async function followOutbox() {
     ].filter((item) => item.kind === 'user');
     const items: string[] = [];
     for (const item of userItems) {
-      if (buffersFirstPage(item.threadId)) {
+      if (buffersRows(item.threadId)) {
         let held = deferredReceived.get(item.threadId);
         if (!held) {
           held = new Set();
@@ -360,7 +362,7 @@ export async function followOutbox() {
     if (listed.length) {
       const listedThreads = [...new Set(listed.map((message) => message.threadId))];
       for (const thread of listedThreads) reportSettling(thread);
-      const unloaded = new Set(listedThreads.filter((thread) => buffersFirstPage(thread)));
+      const unloaded = new Set(listedThreads.filter((thread) => buffersRows(thread)));
       dispatch({
         kind: 'listed',
         sends: listed.map(queuedSend),
@@ -398,7 +400,7 @@ function expireLater(id: string) {
     const entry = deliveredState.messages.get(id);
     if (!entry) return;
     const thread = entry.send.item.threadId;
-    if (buffersFirstPage(thread)) {
+    if (buffersRows(thread)) {
       expireLater(id);
       return;
     }
@@ -752,7 +754,7 @@ export function acknowledgeListed(ids: readonly string[]) {
   });
   const uniqueThreads = [...new Set(threads)];
   for (const thread of uniqueThreads) reportSettling(thread);
-  const unloaded = new Set(uniqueThreads.filter((thread) => buffersFirstPage(thread)));
+  const unloaded = new Set(uniqueThreads.filter((thread) => buffersRows(thread)));
   dispatch({ kind: 'listedIds', ids, unloaded });
 }
 

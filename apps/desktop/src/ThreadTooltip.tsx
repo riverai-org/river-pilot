@@ -19,6 +19,7 @@ import {
   subscribeHosts,
 } from './hosts';
 import { warpAccent } from './warpStyle';
+import { handleSidebarKeyDown } from './sidebarCollapse';
 import { SpinnersActive } from './threadSpinner';
 import type { Thread, ThreadActivity, Warp } from './types';
 
@@ -44,6 +45,9 @@ export function SidebarTooltips({ children }: { children: ReactNode }) {
       // Marked while scrolled, for the fade at its top edge; set directly, so scrolling renders nothing.
       onScroll={(event) => {
         event.currentTarget.toggleAttribute('data-scrolled', event.currentTarget.scrollTop > 0);
+      }}
+      onKeyDown={(event) => {
+        handleSidebarKeyDown(event.currentTarget, event.nativeEvent);
       }}
     >
       {children}

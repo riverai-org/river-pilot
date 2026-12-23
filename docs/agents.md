@@ -228,7 +228,9 @@ A digest is a peer event of kind `watch` naming the watched thread's title, id,
 warp, what it did, and a short excerpt of its latest reply, question, or error.
 It fires when the watched thread replies and goes idle, waits for a question or
 approval, fails, disconnects, is killed, starts delegating, retires, calls
-`notify_user`, or has an attached PR merge or close. Running never fires.
+`notify_user`, or has an attached PR merge or close. Running never fires. A
+thread that was delegating and still is fires again only when it has replied or
+asked a question since.
 
 A turn that ends idle while a thread caller's request is still active, with no
 running tool, queued message, unread peer event, sleep, reminder, or open

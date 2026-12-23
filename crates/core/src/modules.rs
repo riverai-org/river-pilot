@@ -362,6 +362,19 @@ pub trait ExtensionModule: Send + Sync + 'static {
     ) -> Option<crate::pr::CommentReview> {
         None
     }
+
+    /// Host-only, whole-state event names emitted by this module through
+    /// [`Core::emit`] that should reach only attached owner windows (never
+    /// linked peer hosts or shared-daemon teammates) and coalesce to the newest
+    /// copy in flight.
+    ///
+    /// In `Feed::Tail` mode, coalescing holds rapid bursts inside `tail::SETTLE`
+    /// (`100 ms`, ~10 Hz steady-state while delivering the first transition at
+    /// once). Names must be `1..=128` ASCII `[a-z0-9_-]` characters and must
+    /// not collide with built-in core events.
+    fn host_only_latest_events(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
 
 #[derive(Default)]
@@ -370,6 +383,45 @@ struct Registry {
     presets: Vec<(&'static str, &'static str)>,
     tools: Vec<(String, Arc<dyn ToolPlugin>)>,
     instructions: Vec<&'static str>,
+    host_only_latest_events: Vec<&'static str>,
+}
+
+static HAS_HOST_ONLY_LATEST_EVENTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn is_reserved_core_event(name: &str) -> bool {
+    matches!(
+        name,
+        "river-pilot-attach"
+            | "river-pilot-min-client-version"
+            | "river-pilot-shares-changed"
+            | "river-pilot-team-shares-changed"
+    ) || name == crate::session::ATTACHED
+        || name == crate::session::REFUSED
+        || name == crate::session::RESYNC
+        || crate::session::EVENTS.contains(&name)
+        || crate::link::tail::PASSED.contains(&name)
+        || crate::link::tail::LATEST.contains(&name)
+        || crate::link::serve::WHOLE_STATE_EVENTS.contains(&name)
+}
+
+fn validate_host_only_latest_event_name(module_id: &str, name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        bail!(
+            "extension module {module_id:?} declares invalid host-only event name {name:?} (must be 1..=128 ASCII [a-z0-9_-])"
+        );
+    }
+    if is_reserved_core_event(name) {
+        bail!(
+            "extension module {module_id:?} host-only event {name:?} conflicts with a built-in core event"
+        );
+    }
+    Ok(())
 }
 
 fn registry() -> &'static RwLock<Registry> {
@@ -382,9 +434,10 @@ fn registry() -> &'static RwLock<Registry> {
 /// Must be called during process startup before opening a store, starting a
 /// daemon, or launching a window. All validations (module ID uniqueness,
 /// flavor compatibility, preset TOML syntax, skill frontmatter & cross-list
-/// uniqueness, and tool name uniqueness against host tools, harness built-ins,
-/// existing plugins, and intra-module duplicates) complete under the registry
-/// write lock before mutating any global state.
+/// uniqueness, tool name uniqueness against host tools, harness built-ins,
+/// existing plugins, and intra-module duplicates, and host-only latest event
+/// syntax/uniqueness/non-collision with built-in core events) complete under
+/// the registry write lock before mutating any global state.
 pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
     let id = module.id();
     let flavor = module.flavor();
@@ -393,6 +446,7 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
     let optional_skills = module.optional_skills();
     let tools = module.tools();
     let instructions = module.host_instructions();
+    let host_only_latest_events = module.host_only_latest_events();
 
     let mut guard = registry().write();
 
@@ -439,6 +493,18 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
         named_tools.push((name, plugin));
     }
 
+    // 6. Validate host-only latest event declarations (syntax, reserved core names, duplicates).
+    let mut seen_events = HashSet::new();
+    for &event in &host_only_latest_events {
+        validate_host_only_latest_event_name(id, event)?;
+        if !seen_events.insert(event) {
+            bail!("extension module {id:?} declares duplicate host-only event {event:?}");
+        }
+        if guard.host_only_latest_events.contains(&event) {
+            bail!("extension module {id:?} host-only event {event:?} is already registered");
+        }
+    }
+
     // All checks succeeded: commit atomically.
     river_pilot_harness::skills::register_batch(&builtin_skills, &optional_skills)?;
     if let Some(f) = flavor {
@@ -446,6 +512,12 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
     }
     guard.presets.extend(presets);
     guard.tools.extend(named_tools);
+    if !host_only_latest_events.is_empty() {
+        guard
+            .host_only_latest_events
+            .extend(host_only_latest_events);
+        HAS_HOST_ONLY_LATEST_EVENTS.store(true, std::sync::atomic::Ordering::Release);
+    }
     if let Some(text) = instructions
         && !text.trim().is_empty()
     {
@@ -503,6 +575,86 @@ pub(crate) fn has_workflow_tool(name: &str) -> bool {
 /// Concatenated host instructions contributed by registered modules.
 pub fn host_instructions() -> String {
     registry().read().instructions.join("\n")
+}
+
+#[cfg(test)]
+static TEST_HOST_ONLY_LATEST_EVENTS: std::sync::LazyLock<RwLock<Vec<(u64, &'static str)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+#[must_use]
+pub(crate) struct TestHostOnlyEventGuard {
+    id: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestHostOnlyEventGuard {
+    fn drop(&mut self) {
+        TEST_HOST_ONLY_LATEST_EVENTS
+            .write()
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_host_only_latest_event(event: &'static str) -> TestHostOnlyEventGuard {
+    validate_host_only_latest_event_name("test", event).expect("valid test event name");
+    let id = NEXT_HOST_TEST_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TEST_HOST_ONLY_LATEST_EVENTS.write().push((id, event));
+    TestHostOnlyEventGuard { id }
+}
+
+fn find_host_only_latest_event(name: &str) -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(&(_, registered)) = TEST_HOST_ONLY_LATEST_EVENTS
+        .read()
+        .iter()
+        .find(|(_, registered)| *registered == name)
+    {
+        return Some(registered);
+    }
+    if !HAS_HOST_ONLY_LATEST_EVENTS.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    registry()
+        .read()
+        .host_only_latest_events
+        .iter()
+        .copied()
+        .find(|&registered| registered == name)
+}
+
+/// Whether `name` is a module-declared host-only, latest-only event.
+pub(crate) fn is_host_only_latest_event(name: &str) -> bool {
+    find_host_only_latest_event(name).is_some()
+}
+
+/// Extracts the exact `"event"` name from a serialized `Frame::Event` line
+/// when it matches a module-declared host-only, latest-only event.
+///
+/// Matches the exact JSON `"event":"<name>"` delimiter (so `"foo"` cannot
+/// match `"foobar"`). Returns `None` in one atomic load when no module has
+/// registered host-only events.
+pub(crate) fn host_only_latest_event_in_frame(line: &str) -> Option<&'static str> {
+    let rest = line.strip_prefix(r#"{"event":""#)?;
+    let end = rest.find('"')?;
+    let event = &rest[..end];
+    let after = rest.as_bytes().get(end + 1).copied();
+    if !matches!(after, Some(b',' | b'}')) {
+        return None;
+    }
+    find_host_only_latest_event(event)
+}
+
+/// Verifies that a connected Unix domain socket peer runs as this process's
+/// effective UID, preventing another local user on shared hosts from spoofing
+/// `/tmp/*.sock` companion streams.
+#[cfg(unix)]
+pub fn is_same_user_unix_peer(stream: &tokio::net::UnixStream) -> bool {
+    stream
+        .peer_cred()
+        .ok()
+        .is_some_and(|cred| cred.uid() == rustix::process::geteuid().as_raw())
 }
 
 /// Combined active flavor and registered module metadata for frontend clients.
@@ -1110,5 +1262,86 @@ mod tests {
         assert_eq!(meta.flavor.page_scheme, "river-pilot-page");
         assert_eq!(meta.flavor.dev_port, 1420);
         assert_eq!(meta.flavor.badge, None);
+    }
+
+    #[test]
+    fn host_only_latest_event_validation_registration_and_exact_frame_matching() {
+        let too_long = "a".repeat(129);
+        for bad in [
+            "",
+            too_long.as_str(),
+            "UpperCase",
+            "has space",
+            "bad\"quote",
+            "river-pilot-event",
+            "river-pilot-attach",
+            "river-pilot-resync",
+            "river-pilot-needs-human",
+            "river-pilot-phones",
+            "river-pilot-notices",
+            "file-changed",
+        ] {
+            assert!(
+                validate_host_only_latest_event_name("mod-x", bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(validate_host_only_latest_event_name("mod-x", "ext-custom-state_1").is_ok());
+
+        struct BadHostOnlyEventModule(&'static str, Vec<&'static str>);
+        impl ExtensionModule for BadHostOnlyEventModule {
+            fn id(&self) -> &'static str {
+                self.0
+            }
+            fn host_only_latest_events(&self) -> Vec<&'static str> {
+                self.1.clone()
+            }
+        }
+
+        // Invalid syntax, reserved built-in collision, and intra-module duplicates fail atomically.
+        let err_invalid = register(Arc::new(BadHostOnlyEventModule(
+            "bad-ev-1",
+            vec!["BadName"],
+        )))
+        .unwrap_err();
+        assert!(err_invalid.to_string().contains("invalid host-only event"));
+
+        let err_reserved = register(Arc::new(BadHostOnlyEventModule(
+            "bad-ev-2",
+            vec!["river-pilot-needs-human"],
+        )))
+        .unwrap_err();
+        assert!(
+            err_reserved
+                .to_string()
+                .contains("conflicts with a built-in")
+        );
+
+        let err_dup = register(Arc::new(BadHostOnlyEventModule(
+            "bad-ev-3",
+            vec!["ext-dup-test", "ext-dup-test"],
+        )))
+        .unwrap_err();
+        assert!(err_dup.to_string().contains("duplicate host-only event"));
+
+        let _guard = register_test_host_only_latest_event("ext-host-only-demo");
+        assert!(is_host_only_latest_event("ext-host-only-demo"));
+        assert!(!is_host_only_latest_event("ext-host-only-demo-extra"));
+        assert_eq!(
+            host_only_latest_event_in_frame(
+                r#"{"event":"ext-host-only-demo","payload":{"ok":true}}"#
+            ),
+            Some("ext-host-only-demo")
+        );
+        assert_eq!(
+            host_only_latest_event_in_frame(
+                r#"{"event":"ext-host-only-demo-extra","payload":{"ok":true}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            host_only_latest_event_in_frame(r#"{"event":"ext-host-only-demo"}"#),
+            Some("ext-host-only-demo")
+        );
     }
 }

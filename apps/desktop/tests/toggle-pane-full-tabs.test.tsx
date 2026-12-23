@@ -460,7 +460,7 @@ describe('with the tabs in a sidebar beside the chat', () => {
 
 it('runs from the palette while a page has the main pane, and opens the thread beside it', async () => {
   await start({ placement: 'takeover', right: 'hidden' });
-  await click('.destinations [data-destination="overview"]');
+  await click('.destinations [data-destination="history"]');
   await vi.waitFor(() =>
     expect(container.querySelector('.conversation .destination-page')).not.toBeNull(),
   );
@@ -470,12 +470,37 @@ it('runs from the palette while a page has the main pane, and opens the thread b
   expect(chatShows()).toBe(true);
 });
 
-it('keeps the title-bar right-pane button in wide takeover mode and expands an open sidebar tab in front', async () => {
+it.each(['history', 'prs'])(
+  'keeps the title-bar right-pane button working on the %s page, with the tabs expanded',
+  async (destination) => {
+    await start({ placement: 'takeover', right: 'hidden' });
+    await click(`.destinations [data-destination="${destination}"]`);
+    await vi.waitFor(() =>
+      expect(container.querySelector('.conversation .destination-page')).not.toBeNull(),
+    );
+    // The expanded strip is away while a page has the main pane, so the button is not disabled:
+    // it brings the workspace back, beside the chat.
+    const button = container.querySelector<HTMLButtonElement>(
+      '.title-bar button[aria-label="Show right pane"]',
+    )!;
+    expect(button.disabled).toBe(false);
+    await click('.title-bar button[aria-label="Show right pane"]');
+    expect(container.querySelector('.conversation .destination-page')).toBeNull();
+    expect(pane()).toEqual({ place: 'beside', right: 'shown' });
+  },
+);
+
+it('disables the title-bar right-pane button while the tabs are expanded, and expands an open sidebar tab in front', async () => {
   await start({ placement: 'takeover', right: 'hidden' });
   await click('.document-pane .chat-tab');
   expect(pane()).toEqual({ place: 'takeover', right: 'hidden' });
-  // Title-bar sidebar button stays available in takeover mode and opens the right sidebar.
-  await click('.title-bar button[aria-label="Show right pane"]');
+  // Expanded, there is no sidebar to show: the title bar's button is disabled, and the strip's
+  // moves the tabs to a sidebar.
+  const sidebarButton = () =>
+    container.querySelector<HTMLButtonElement>('.title-bar button[aria-label$="right pane"]')!;
+  expect(sidebarButton().disabled).toBe(true);
+  await click('.document-pane [aria-label="Show tabs in a sidebar"]');
+  expect(sidebarButton().disabled).toBe(false);
   expect(pane()).toEqual({ place: 'beside', right: 'shown' });
   expect(chatShows()).toBe(true);
   // Clicking Expand on a sidebar with an open tab expands that tab full-width rather than hiding it.
@@ -485,8 +510,9 @@ it('keeps the title-bar right-pane button in wide takeover mode and expands an o
   expect(pane()).toEqual({ place: 'takeover', right: 'shown' });
   expect(front()).toBe('tab-plans');
   expect(chatShows()).toBe(false);
-  // The title-bar button reflects that tabs are already visible and docks them to the sidebar.
-  await click('.title-bar button[aria-label="Dock right pane as sidebar"]');
+  // Expanded again, the title bar's button is disabled; the strip's docks the tabs.
+  expect(sidebarButton().disabled).toBe(true);
+  await click('.document-pane [aria-label="Show tabs in a sidebar"]');
   expect(pane()).toEqual({ place: 'beside', right: 'shown' });
   expect(front()).toBe('tab-plans');
   expect(chatShows()).toBe(true);

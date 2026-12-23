@@ -137,8 +137,8 @@ test('the inbox scene holds the open item behind each question and approval', as
     });
 });
 
-test('the overview and pull request scenes show every group and a thread in each live state', async () => {
-  for (const name of ['overview', 'pull-requests'] as const) {
+test('the pull requests scene shows every group and a thread in each live state', async () => {
+  for (const name of ['pull-requests'] as const) {
     const report = installHost(scenes[name]);
     const index = await invoke<PrIndex>('workflow', {
       threadId: '',

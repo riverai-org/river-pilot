@@ -2517,6 +2517,67 @@ fn harness_allows_silent_notices_but_requires_answers_to_work_requests() -> Resu
         assert_eq!(turn(user(restart.id, restart.prompt), None).await?, silent);
         assert_eq!(settle(Status::Idle)?, 0);
 
+        // A delegating thread arms no tick, so its own reminder keeps its
+        // sweeps running. That reminder may end as quietly as a tick.
+        let mut worker = {
+            let mut store = core.state.store.lock();
+            let worker = create(&mut store)?;
+            let mut worker = store.thread(&worker)?;
+            worker.parent = Some(id.clone());
+            worker.delegation = Some(crate::model::Delegation::Working);
+            store.save_thread(&worker)?;
+            running(&mut store, &id)?;
+            store.sleep_thread(&id, "2099-06-15T09:00:00-07:00", "Sweep", true)?;
+            store.event(&json!({"kind":"status","threadId":id,"status":"idle"}))?;
+            assert_eq!(store.thread(&id)?.status, Status::Delegating);
+            assert!(!store.thread(&id)?.armed_tick());
+            worker
+        };
+        let reminder = {
+            let mut store = core.state.store.lock();
+            let mut woke = store.wake_requests_due(FAR)?;
+            assert_eq!(woke.len(), 1);
+            let message = woke.pop().unwrap().1;
+            // The reminder steers into the delegating thread, as the agent
+            // delivers it.
+            store.claim_queued(&id, Some(&message.id))?;
+            store.event(&json!({"kind":"modelItem","threadId":id,"item":{
+                "type":"message","id":message.id,"role":"user","content":[]
+            }}))?;
+            running(&mut store, &id)?;
+            assert!(store.requests_allow_silence(&id)?);
+            // The memory agent's asks borrow the reminder notice and need
+            // an answer even if the user made it persistent.
+            let mut thread = store.thread(&id)?;
+            thread.memory_agent = true;
+            store.save_thread(&thread)?;
+            assert!(!store.requests_allow_silence(&id)?);
+            thread.memory_agent = false;
+            store.save_thread(&thread)?;
+            message
+        };
+        assert_eq!(
+            turn(user(reminder.id, reminder.prompt), None).await?,
+            silent
+        );
+        assert_eq!(settle(Status::Idle)?, 0);
+        {
+            let store = core.state.store.lock();
+            let thread = store.thread(&id)?;
+            assert_eq!(thread.status, Status::Delegating);
+            assert!(!thread.queue_paused);
+            worker.delegation = Some(crate::model::Delegation::Finished);
+            store.save_thread(&worker)?;
+        }
+        assert_eq!(settle(Status::Idle)?, 0);
+        assert!(
+            core.state
+                .store
+                .lock()
+                .requests(&id, RequestState::Active)?
+                .is_empty()
+        );
+
         // A request can stay open across sessions. On a peer wake, only the
         // store knows that the previous session already gave its final reply.
         for caller in [
@@ -2573,6 +2634,26 @@ fn harness_allows_silent_notices_but_requires_answers_to_work_requests() -> Resu
             );
             settle(Status::Failed)?;
         }
+
+        // A reminder on a thread that is not persistent still needs an answer.
+        let reminder = {
+            let mut store = core.state.store.lock();
+            store.set_persistent(&id, None)?;
+            let message = store.enqueue_reminder(
+                &id,
+                crate::message::Notice::Reminder {
+                    text: "Check the rollout".into(),
+                },
+            )?;
+            consume(&mut store, &id)?;
+            running(&mut store, &id)?;
+            assert!(!store.requests_allow_silence(&id)?);
+            message
+        };
+        assert_eq!(
+            turn(user(reminder.id, reminder.prompt), None).await?,
+            (HarnessStatus::Failed, 2, false)
+        );
         Ok::<_, anyhow::Error>(())
     })?;
     core.state.agent.shutdown();

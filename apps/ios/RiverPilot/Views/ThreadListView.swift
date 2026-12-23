@@ -938,7 +938,7 @@ private struct WarpHeader: View {
     }
 
     var body: some View {
-        let color = section.color.map(Theme.Palette.warp) ?? Theme.Palette.muted
+        let color = section.color.map(Theme.Palette.warpInk) ?? Theme.Palette.muted
         let counts = WarpActivity(rows: section.rows, selected: selected)
         HStack(spacing: 8) {
             Button(action: toggle) {
@@ -978,7 +978,7 @@ private struct WarpHeader: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.Palette.muted)
+                        .foregroundStyle(section.color.map(Theme.Palette.warpInkMuted) ?? Theme.Palette.muted)
                         .frame(width: 44, height: 28)
                         .contentShape(Rectangle())
                 }

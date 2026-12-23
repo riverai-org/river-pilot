@@ -1,8 +1,6 @@
 import { fetchWhenSubscribed } from './subscribed';
 import {
-  lazy,
   memo,
-  Suspense,
   useContext,
   type CSSProperties,
   useEffect,
@@ -18,11 +16,7 @@ import { listen } from '@tauri-apps/api/event';
 import { workflow } from './api';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { rowsStore } from './rows';
-import { useWornPalette } from './wornPalette';
-import { DestinationHeader } from './DestinationHeader';
-import { overviewSummary } from './destinations';
 import { NeedsYou } from './NeedsYou';
-import { OverviewCards, OverviewThreads } from './Overview';
 import { HostsBlock } from './HostsBlock';
 import { hostsSnapshot } from './hosts';
 import { OrphanDrafts } from './OrphanDrafts';
@@ -41,14 +35,10 @@ import type {
   StatusActivity,
   StatusStats as Totals,
   Thread,
-  ThreadActivity,
   Warp,
 } from './types';
 import type { LinkFiles } from './workspace';
 import { CAP } from './statusBoardCap';
-
-/** Sortie's picture of the fleet, which only a window wearing Sortie loads. */
-const OverviewDisplay = lazy(() => import('./sortie/OverviewDisplay'));
 
 const PAGE_SIZE = 100;
 /** How long a first load waits for every host before showing this daemon's own page. */
@@ -312,13 +302,7 @@ export function StatusBoard({
   openWarp,
   openMilestone,
   fail,
-  page = false,
-  activity,
 }: {
-  /** Shown as the Overview destination: no Needs you section, which is the Inbox there. */
-  page?: boolean;
-  /** Each thread's edits, for the Overview's Changes column. */
-  activity?: Record<string, ThreadActivity>;
   needs: NeedsHuman[];
   threads: Thread[];
   warps: Warp[];
@@ -327,14 +311,13 @@ export function StatusBoard({
   focusEvent?: ActivityEvent;
   openEvent(event: ActivityEvent): void;
   openThread(threadId: string, itemId?: string, needId?: string): void;
-  /** Where the files a Needs-you card links to resolve and open; the Overview page lists no cards. */
+  /** Where the files a Needs-you card links to resolve and open. */
   filesOf?(threadId: string): LinkFiles;
   openWarp(id: string): void;
   openMilestone(threadId: string, id: string): void;
   fail(error: unknown): void;
 }) {
   const board = useRef<HTMLElement>(null);
-  const sortie = useWornPalette() === 'sortie';
   useThreadTooltips(board, active);
   const pinned = useRef(true);
   const viewport = useRef<HTMLDivElement>(null);
@@ -603,121 +586,77 @@ export function StatusBoard({
   }
 
   return (
-    <section
-      ref={board}
-      className={page ? 'status-board overview' : 'status-board'}
-      aria-label={page ? 'Overview' : 'Status board'}
-    >
-      {page ? (
-        <>
-          <DestinationHeader name="Overview" counts={overviewSummary(threads)} />
-          <OverviewCards
-            threads={threads}
-            needs={needs}
-            prs={report?.stats.prs}
-            open={(destination) =>
-              navigation?.history.navigate({
-                ...navigation.history.getState().current.location,
-                destination,
-              })
-            }
-          />
-          {sortie && (
-            <Suspense fallback={null}>
-              <OverviewDisplay />
-            </Suspense>
-          )}
-        </>
-      ) : (
-        <>
-          <header className="status-heading">
-            <h1>Status board</h1>
-            <span className="muted">All threads</span>
-          </header>
-          <StatusStats stats={stats} openThread={openThread} fail={fail} />
-          <HostsBlock threads={threads} unreachable={report?.unreachable} />
-        </>
-      )}
+    <section ref={board} className="status-board" aria-label="Status board">
+      <header className="status-heading">
+        <h1>Status board</h1>
+        <span className="muted">All threads</span>
+      </header>
+      <StatusStats stats={stats} openThread={openThread} fail={fail} />
+      <HostsBlock threads={threads} unreachable={report?.unreachable} />
       <div className="status-split" ref={split}>
-        {page ? (
-          <>
-            <OverviewThreads
-              threads={threads}
+        <div className="status-needs" id="status-needs" style={{ height }}>
+          <div className="status-needs-content">
+            <OrphanDrafts fail={fail} />
+            <NeedsYou
               needs={needs}
-              activity={activity}
+              threads={threads}
+              warps={warps}
+              selectedThreadId={selectedThreadId}
+              showEmpty
+              // Seen while the board is the pane's open tab.
+              reportShown={active}
               openThread={openThread}
+              filesOf={filesOf}
+              fail={fail}
             />
-            <div className="overview-card overview-hosts">
-              <HostsBlock threads={threads} unreachable={report?.unreachable} />
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="status-needs" id="status-needs" style={{ height }}>
-              <div className="status-needs-content">
-                <OrphanDrafts fail={fail} />
-                <NeedsYou
-                  needs={needs}
-                  threads={threads}
-                  warps={warps}
-                  selectedThreadId={selectedThreadId}
-                  showEmpty
-                  // Seen while the board is the pane's open tab.
-                  reportShown={active && !page}
-                  openThread={openThread}
-                  filesOf={filesOf}
-                  fail={fail}
-                />
-              </div>
-            </div>
-            <div
-              className="status-resizer"
-              role="separator"
-              tabIndex={0}
-              aria-label="Resize Needs you"
-              aria-controls="status-needs"
-              aria-orientation="horizontal"
-              aria-valuemin={MIN_NEEDS_HEIGHT}
-              aria-valuemax={maxNeedsHeight}
-              aria-valuenow={height}
-              aria-valuetext={`${height} pixels`}
-              title="Drag to resize Needs you. Arrow keys resize; double-click resets."
-              onPointerDown={(event) => {
-                if (event.button !== 0) return;
-                event.preventDefault();
-                event.currentTarget.focus();
-                event.currentTarget.setPointerCapture(event.pointerId);
-                drag.current = { y: event.clientY, height };
-              }}
-              onPointerMove={(event) => {
-                if (drag.current) resizeNeeds(drag.current.height + event.clientY - drag.current.y);
-              }}
-              onPointerUp={(event) => {
-                drag.current = undefined;
-                if (event.currentTarget.hasPointerCapture(event.pointerId))
-                  event.currentTarget.releasePointerCapture(event.pointerId);
-              }}
-              onLostPointerCapture={() => {
-                drag.current = undefined;
-              }}
-              onPointerCancel={() => {
-                drag.current = undefined;
-              }}
-              onDoubleClick={() => setNeedsHeight(null)}
-              onKeyDown={(event) => {
-                const value = {
-                  ArrowUp: height - 16,
-                  ArrowDown: height + 16,
-                  Home: MIN_NEEDS_HEIGHT,
-                  End: maxNeedsHeight,
-                }[event.key];
-                if (value === undefined) return;
-                event.preventDefault();
-                resizeNeeds(value);
-              }}
-            />
-          </>
-        )}
+          </div>
+        </div>
+        <div
+          className="status-resizer"
+          role="separator"
+          tabIndex={0}
+          aria-label="Resize Needs you"
+          aria-controls="status-needs"
+          aria-orientation="horizontal"
+          aria-valuemin={MIN_NEEDS_HEIGHT}
+          aria-valuemax={maxNeedsHeight}
+          aria-valuenow={height}
+          aria-valuetext={`${height} pixels`}
+          title="Drag to resize Needs you. Arrow keys resize; double-click resets."
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            event.currentTarget.focus();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            drag.current = { y: event.clientY, height };
+          }}
+          onPointerMove={(event) => {
+            if (drag.current) resizeNeeds(drag.current.height + event.clientY - drag.current.y);
+          }}
+          onPointerUp={(event) => {
+            drag.current = undefined;
+            if (event.currentTarget.hasPointerCapture(event.pointerId))
+              event.currentTarget.releasePointerCapture(event.pointerId);
+          }}
+          onLostPointerCapture={() => {
+            drag.current = undefined;
+          }}
+          onPointerCancel={() => {
+            drag.current = undefined;
+          }}
+          onDoubleClick={() => setNeedsHeight(null)}
+          onKeyDown={(event) => {
+            const value = {
+              ArrowUp: height - 16,
+              ArrowDown: height + 16,
+              Home: MIN_NEEDS_HEIGHT,
+              End: maxNeedsHeight,
+            }[event.key];
+            if (value === undefined) return;
+            event.preventDefault();
+            resizeNeeds(value);
+          }}
+        />
         <div className="status-history-pane">
           {focusEvent && (
             <section

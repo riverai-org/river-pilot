@@ -773,23 +773,28 @@ impl InteractionsClient {
         let mut state = Steps::default();
         let mut first_event_deadline =
             Some(tokio::time::Instant::now() + self.retry.first_event_timeout);
+        // Gemini's events carry no phase to time as the other clients do, so
+        // a started stream with no step progress for the longest silence any
+        // request tolerates counts as stalled; keepalive bytes and status
+        // updates do not reset it.
+        let silence = self.retry.max_silence();
+        let mut stalled_at = tokio::time::Instant::now() + silence;
         loop {
-            let chunk = match first_event_deadline {
-                Some(deadline) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(self
-                            .retry
-                            .stream_timeout_error("Gemini ", StreamPhase::FirstEvent));
-                    }
-                    tokio::time::timeout_at(deadline, stream.next())
-                        .await
-                        .map_err(|_| {
-                            self.retry
-                                .stream_timeout_error("Gemini ", StreamPhase::FirstEvent)
-                        })?
-                }
-                None => stream.next().await,
+            let deadline = first_event_deadline.unwrap_or(stalled_at);
+            let stalled = || match first_event_deadline {
+                Some(_) => self
+                    .retry
+                    .stream_timeout_error("Gemini ", StreamPhase::FirstEvent),
+                None => retryable(format!(
+                    "Gemini stream idle for {silence:?} with no step progress"
+                )),
             };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(stalled());
+            }
+            let chunk = tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| stalled())?;
             let Some(chunk) = chunk else { break };
             let chunk =
                 chunk.map_err(|error| retryable(format!("Gemini stream read failed: {error}")))?;
@@ -819,8 +824,12 @@ impl InteractionsClient {
                 if let Some(completion) = result? {
                     return Ok(completion);
                 }
-                if event["event_type"].as_str() == Some("step.start") {
+                let kind = event["event_type"].as_str();
+                if kind == Some("step.start") {
                     first_event_deadline = None;
+                }
+                if matches!(kind, Some("step.start" | "step.delta" | "step.stop")) {
+                    stalled_at = tokio::time::Instant::now() + silence;
                 }
             }
         }

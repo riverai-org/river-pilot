@@ -52,25 +52,59 @@ enum Theme {
         static let userBubble = Theme.themed(.bubble, UIColor(resource: .Theme.bubble))
 
         /// The desktop's `--warp-N` colours (OKLCH) as sRGB, light and dark.
-        private static let warps: [(light: UInt32, dark: UInt32)] = [
+        private nonisolated static let warps: [(light: UInt32, dark: UInt32)] = [
             (0x4675A4, 0x8AB5E3), (0x42815A, 0x88C19B), (0x966634, 0xD5A77B), (0x7E649C, 0xBDA5DA), (0x9F5B5C, 0xE09D9C),
             (0x118186, 0x6FC1C5), (0x995B79, 0xD99CB8), (0x757633, 0xB4B67A), (0x7233BB, 0xB88DFF), (0x5449D0, 0x979CFF),
             (0x9827A0, 0xDF7BE5), (0xB8217C, 0xF780BC), (0xBE1219, 0xFF7266), (0xA90042, 0xF55A7D),
         ]
+        /// Desktop Clearwater OKLab mix shares (`apps/desktop/src/themes.css`).
+        nonisolated static let clearwaterFillShare = 0.09
+        nonisolated static let clearwaterInkShare = 0.55
+        nonisolated static let clearwaterInkMutedShare = 0.85
+        nonisolated static var warpCount: Int { warps.count }
+
+        private static let pageUI = Theme.themedUI(.page, UIColor(resource: .Theme.page))
         private static let cardUI = Theme.themedUI(.card, UIColor(resource: .Theme.card))
+        private static let borderUI = Theme.themedUI(.border, UIColor(resource: .Theme.border))
+        private static let mutedUI = Theme.themedUI(.muted, UIColor(resource: .Theme.muted))
         private static let warpColors: [Color] = warps.map { pair in
             Color(uiColor: UIColor { traits in
                 let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
-                return UIColor(
-                    red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+                return Theme.srgbUIColor(hex)
+            })
+        }
+        private static let warpInkColors: [Color] = warps.map { pair in
+            Color(uiColor: UIColor { traits in
+                let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
+                let warp = Theme.srgbUIColor(hex)
+                if traits.palette == .clearwater {
+                    return Theme.mixOKLab(warp, share: clearwaterInkShare, with: Theme.threadInkUI.resolvedColor(with: traits))
+                }
+                return warp
+            })
+        }
+        private static let warpInkMutedColors: [Color] = warps.map { pair in
+            Color(uiColor: UIColor { traits in
+                if traits.palette == .clearwater {
+                    let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
+                    let warp = Theme.srgbUIColor(hex)
+                    let base = cardUI.resolvedColor(with: traits)
+                    let fill = Theme.mixOKLab(warp, share: clearwaterFillShare, with: base)
+                    let ink = Theme.mixOKLab(warp, share: clearwaterInkShare, with: Theme.threadInkUI.resolvedColor(with: traits))
+                    return Theme.mixOKLab(ink, share: clearwaterInkMutedShare, with: fill)
+                }
+                return mutedUI.resolvedColor(with: traits)
             })
         }
         private static let warpFillColors: [Color] = warps.map { pair in
             Color(uiColor: UIColor { traits in
                 let base = cardUI.resolvedColor(with: traits)
+                let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
+                if traits.palette == .clearwater {
+                    return Theme.mixOKLab(Theme.srgbUIColor(hex), share: clearwaterFillShare, with: base)
+                }
                 var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
                 base.getRed(&r, green: &g, blue: &b, alpha: &a)
-                let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
                 let wr = CGFloat(hex >> 16 & 0xFF) / 255
                 let wg = CGFloat(hex >> 8 & 0xFF) / 255
                 let wb = CGFloat(hex & 0xFF) / 255
@@ -83,6 +117,8 @@ enum Theme {
         }
         private static let warpEdgeColors: [Color] = warps.map { pair in
             Color(uiColor: UIColor { traits in
+                // Desktop Clearwater renders warps as a borderless wash (`border-color: transparent`).
+                if traits.palette == .clearwater { return .clear }
                 let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
                 return UIColor(
                     red: CGFloat(hex >> 16 & 0xFF) / 255,
@@ -91,14 +127,96 @@ enum Theme {
                     alpha: 0.26)
             })
         }
+        private static let warpPlainFill = Color(uiColor: UIColor { traits in
+            if traits.palette == .clearwater { return pageUI.resolvedColor(with: traits) }
+            return cardUI.resolvedColor(with: traits)
+        })
+        private static let warpPlainEdge = Color(uiColor: UIColor { traits in
+            if traits.palette == .clearwater { return .clear }
+            return borderUI.resolvedColor(with: traits)
+        })
 
         /// A warp's colour, by the index the host gives it.
         static func warp(_ index: Int) -> Color { warpColors[abs(index % warpColors.count)] }
+        /// A warp's header/tag ink: in Clearwater, mixed with text in OKLab to match desktop contrast.
+        static func warpInk(_ index: Int) -> Color { warpInkColors[abs(index % warpInkColors.count)] }
+        /// Secondary controls on a warp header (`+`): tinted muted ink in Clearwater, standard muted otherwise.
+        static func warpInkMuted(_ index: Int) -> Color { warpInkMutedColors[abs(index % warpInkMutedColors.count)] }
 
-        /// A warp card's ground: the system's card with a trace of the warp's colour. Threads in no warp share a plain one.
-        static func warpFill(_ index: Int?) -> Color { index.map { warpFillColors[abs($0 % warpFillColors.count)] } ?? card }
-        /// The outline of that card.
-        static func warpEdge(_ index: Int?) -> Color { index.map { warpEdgeColors[abs($0 % warpEdgeColors.count)] } ?? border }
+        /// A warp card's ground: in Clearwater, a 9% OKLab wash over the card ground (page when unwarped); otherwise the card with a 6% tint.
+        static func warpFill(_ index: Int?) -> Color { index.map { warpFillColors[abs($0 % warpFillColors.count)] } ?? warpPlainFill }
+        /// The outline of that card: transparent in Clearwater to match desktop, tinted hairline otherwise.
+        static func warpEdge(_ index: Int?) -> Color { index.map { warpEdgeColors[abs($0 % warpEdgeColors.count)] } ?? warpPlainEdge }
+    }
+
+    nonisolated static func srgbUIColor(_ hex: UInt32) -> UIColor {
+        UIColor(
+            red: CGFloat(hex >> 16 & 0xFF) / 255,
+            green: CGFloat(hex >> 8 & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255,
+            alpha: 1)
+    }
+
+    /// `color-mix(in oklab, a share, b)` using Björn Ottosson's sRGB ↔ OKLab matrices,
+    /// matching `apps/desktop/src/themes.css` and `tests/clearwater-warps.test.ts`.
+    nonisolated static func mixOKLab(_ a: UIColor, share: Double, with b: UIColor) -> UIColor {
+        let (ar, ag, ab, aa) = srgbComponents(a)
+        let (br, bg, bb, ba) = srgbComponents(b)
+        let la = srgbToOKLab(ar, ag, ab)
+        let lb = srgbToOKLab(br, bg, bb)
+        let rest = 1 - share
+        let (r, g, bl) = oklabToSRGB(
+            la.0 * share + lb.0 * rest,
+            la.1 * share + lb.1 * rest,
+            la.2 * share + lb.2 * rest)
+        return UIColor(red: r, green: g, blue: bl, alpha: aa * share + ba * rest)
+    }
+
+    private nonisolated static func srgbComponents(_ color: UIColor) -> (Double, Double, Double, Double) {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return (Double(r), Double(g), Double(b), Double(a))
+        }
+        if let space = CGColorSpace(name: CGColorSpace.sRGB),
+           let converted = color.cgColor.converted(to: space, intent: .defaultIntent, options: nil),
+           let components = converted.components, components.count >= 3
+        {
+            let alpha = components.count >= 4 ? components[3] : converted.alpha
+            return (Double(components[0]), Double(components[1]), Double(components[2]), Double(alpha))
+        }
+        return (0, 0, 0, Double(color.cgColor.alpha))
+    }
+
+    private nonisolated static func srgbToLinear(_ channel: Double) -> Double {
+        let magnitude = abs(channel)
+        return magnitude <= 0.04045 ? channel / 12.92 : copysign(pow((magnitude + 0.055) / 1.055, 2.4), channel)
+    }
+
+    private nonisolated static func linearToSRGB(_ channel: Double) -> Double {
+        channel <= 0.0031308 ? 12.92 * channel : 1.055 * pow(max(channel, 0), 1 / 2.4) - 0.055
+    }
+
+    private nonisolated static func srgbToOKLab(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+        let lr = srgbToLinear(r), lg = srgbToLinear(g), lb = srgbToLinear(b)
+        let l = cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+        let m = cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+        let s = cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+        return (
+            0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+            1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+            0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s
+        )
+    }
+
+    private nonisolated static func oklabToSRGB(_ lightness: Double, _ a: Double, _ b: Double) -> (Double, Double, Double) {
+        let l = pow(lightness + 0.3963377774 * a + 0.2158037573 * b, 3)
+        let m = pow(lightness - 0.1055613458 * a - 0.0638541728 * b, 3)
+        let s = pow(lightness - 0.0894841775 * a - 1.291485548 * b, 3)
+        return (
+            min(1, max(0, linearToSRGB(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s))),
+            min(1, max(0, linearToSRGB(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s))),
+            min(1, max(0, linearToSRGB(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s)))
+        )
     }
 
     /// River Pilot's launch colours, behind the welcome and pairing pages in light

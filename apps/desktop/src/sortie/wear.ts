@@ -3,8 +3,8 @@ import { markSortieFace } from './face';
 import { onVersion, sortieVersion, wearVersion } from './version';
 
 /**
- * Sortie is a theme with displays of its own, behind the conversation and on
- * the Overview, and sounds to go with them. All of it is the theme's weight to
+ * Sortie is a theme with a display of its own, behind the conversation, and
+ * sounds to go with it. All of it is the theme's weight to
  * carry: it is loaded the first time the window wears Sortie, and a window in
  * any other theme never fetches it.
  *

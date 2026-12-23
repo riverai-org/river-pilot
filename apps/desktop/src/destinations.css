@@ -1,4 +1,4 @@
-/* The sidebar's four destinations, and the page each opens in the main pane. */
+/* The sidebar's destinations, and the page each opens in the main pane. */
 .destinations {
   display: flex;
   gap: 2px;
@@ -109,12 +109,6 @@
 .destination-inbox {
   flex: 1;
   font-size: 12px;
-}
-.destination-page > .status-board {
-  padding: 20px 28px 12px;
-}
-.destination-page > .status-board > .destination-header {
-  margin-bottom: 6px;
 }
 /* The page scrolls, so a group's list does not scroll inside it. */
 .destination-inbox .needs-human :where(.needs-group, .needs-dismissed) > ul {

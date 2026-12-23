@@ -9,7 +9,7 @@ import { useSyncExternalStore } from 'react';
  *   work and at rest, and can be turned to in place of the text
  *   (`watch.ts`); the Chief of Staff's thread keeps the fleet's readouts.
  * - `calm`: no display behind the conversation at all and nothing moving in
- *   the thread list. The Overview keeps its picture.
+ *   the thread list.
  *
  * The root says which is worn (`data-sortie-version`), the stylesheet and the
  * displays read it there, and the choice is saved on this device.

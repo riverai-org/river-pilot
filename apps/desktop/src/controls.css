@@ -136,14 +136,17 @@
 .modal label.check input[type='checkbox'] {
   flex: none;
   appearance: none;
-  width: 30px;
-  height: 18px;
+  width: 38px;
+  height: 22px;
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: 12px;
-  background: var(--control) radial-gradient(circle closest-side, var(--surface) 94%, transparent)
-    2px 50% / 14px 14px no-repeat;
+  border-radius: 999px;
+  /* Off reads as off against any surface: a track that stands out from a field, an edge, and
+     a white knob. */
+  background: color-mix(in srgb, var(--text) 30%, var(--surface))
+    radial-gradient(circle closest-side, #fff 94%, transparent) 3px 50% / 16px 16px no-repeat;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 18%, transparent);
   cursor: pointer;
   transition:
     background-position 0.12s,
@@ -152,7 +155,16 @@
 .modal label.check input[type='checkbox']:checked {
   background-color: var(--accent);
   background-image: radial-gradient(circle closest-side, var(--accent-ink) 94%, transparent);
-  background-position: 14px 50%;
+  background-position: 19px 50%;
+  box-shadow: none;
+}
+.modal label.check input[type='checkbox']:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.modal label.check input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /*

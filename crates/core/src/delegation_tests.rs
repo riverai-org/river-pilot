@@ -1952,6 +1952,110 @@ fn watch_fires_on_each_settled_transition_and_never_on_running() -> Result<()> {
     Ok(())
 }
 
+/// Ends `id`'s turn as the agent does: the store turns idle into delegating
+/// while delegated work is open, and watchers hear the recorded status.
+fn end_turn(store: &mut Store, id: &str) -> Result<Vec<(String, PeerEvent)>> {
+    let previous = store.thread(id)?.status;
+    store.event(&json!({"kind":"status","threadId":id,"status":"idle"}))?;
+    let status = store.thread(id)?.status;
+    store.watch_event(id, previous, &status_event(status))
+}
+
+#[test]
+fn a_silent_turn_of_a_delegating_thread_does_not_repeat_its_last_reply() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let (parent, child) = family(&mut store)?;
+    accept(
+        &mut store,
+        &child,
+        Caller::Thread {
+            thread: parent.clone(),
+        },
+    )?;
+    let watcher = thread(&mut store)?;
+    store.subscribe(&watcher, WatchScope::Thread, Some(&parent))?;
+    let start = |store: &mut Store| {
+        store.event(&json!({"kind":"status","threadId":parent,"status":"running","turn":true}))
+    };
+
+    start(&mut store)?;
+    let first = end_turn(&mut store, &parent)?;
+    assert_eq!(store.thread(&parent)?.status, Status::Delegating);
+    assert_eq!(first.len(), 1, "starting to delegate fires without a reply");
+
+    turn_with_reply(&mut store, &parent, "Release is out")?;
+    let replied = end_turn(&mut store, &parent)?;
+    assert_eq!(replied.len(), 1);
+    assert!(
+        replied[0].1.text.contains("is delegating: Release is out"),
+        "{}",
+        replied[0].1.text
+    );
+    store.take_peers(&watcher, None)?;
+
+    for _ in 0..4 {
+        start(&mut store)?;
+        assert!(end_turn(&mut store, &parent)?.is_empty());
+        assert_eq!(store.thread(&parent)?.status, Status::Delegating);
+    }
+    assert!(!store.has_pending_peers(&watcher)?);
+
+    turn_with_reply(&mut store, &parent, "Second release is out")?;
+    let news = end_turn(&mut store, &parent)?;
+    assert_eq!(news.len(), 1, "a new reply while delegating fires");
+    assert!(
+        news[0].1.text.contains("Second release is out"),
+        "{}",
+        news[0].1.text
+    );
+
+    turn_with_reply(&mut store, &parent, "Third release is out")?;
+    start(&mut store)?;
+    assert_eq!(
+        end_turn(&mut store, &parent)?.len(),
+        1,
+        "a reply before a message steered into the turn fires"
+    );
+    turn_with_reply(&mut store, &parent, " \n")?;
+    assert!(end_turn(&mut store, &parent)?.is_empty());
+
+    start(&mut store)?;
+    assert_eq!(settle(&mut store, &parent, "waiting")?.len(), 1);
+    store.event(&json!({"kind":"status","threadId":parent,"status":"running"}))?;
+    assert_eq!(
+        end_turn(&mut store, &parent)?.len(),
+        1,
+        "delegating again after waiting for an approval fires"
+    );
+
+    start(&mut store)?;
+    store.ask(
+        &parent,
+        json!({"questions":[{"question":"Ship it?","options":[]}]}),
+    )?;
+    assert_eq!(
+        end_turn(&mut store, &parent)?.len(),
+        1,
+        "a question asked while delegating fires"
+    );
+    start(&mut store)?;
+    assert!(
+        end_turn(&mut store, &parent)?.is_empty(),
+        "a question asked in an earlier turn does not fire again"
+    );
+
+    start(&mut store)?;
+    assert_eq!(settle(&mut store, &parent, "failed")?.len(), 1);
+    start(&mut store)?;
+    assert_eq!(
+        end_turn(&mut store, &parent)?.len(),
+        1,
+        "delegating again after a failure fires"
+    );
+    Ok(())
+}
+
 #[test]
 fn watch_scopes_cover_a_warp_or_everything_and_unsubscribe_stops_them() -> Result<()> {
     let root = tempfile::tempdir()?;

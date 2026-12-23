@@ -155,7 +155,7 @@ struct DeclaredNeedInput {
     /// Required for a decision: one sentence naming what the user must do or provide.
     #[serde(default)]
     blocked_on: Option<String>,
-    /// For a decision, always: a short paragraph the user can decide from
+    /// For a decision, always: two or three plain sentences the user can decide from
     /// without opening the thread: the situation, the problem, and the fix
     /// you propose. Show what the decision turns on here, as a Markdown
     /// image or a link, instead of saying where in the thread it is.
@@ -241,7 +241,7 @@ pub struct DeclaredNeed {
     /// Required for a decision: one sentence naming what the user must do or provide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_on: Option<String>,
-    /// For a decision, always: a short paragraph the user can decide from
+    /// For a decision, always: two or three plain sentences the user can decide from
     /// without opening the thread: the situation, the problem, and the fix
     /// you propose. Show what the decision turns on here, as a Markdown
     /// image or a link, instead of saying where in the thread it is.

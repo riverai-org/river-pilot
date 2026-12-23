@@ -16,7 +16,7 @@
 	<string>$(RIVER_PILOT_PRIVACY_URL)</string>
 	<key>RiverPilotSupportURL</key>
 	<string>$(RIVER_PILOT_SUPPORT_URL)</string>
-	<!-- The Mixpanel project opt-in usage analytics report to; empty in a build that names none, which has none. -->
+	<!-- The Mixpanel project usage analytics report to; empty in a build that names none, which has none. -->
 	<key>RiverPilotMixpanelToken</key>
 	<string>$(RIVER_PILOT_MIXPANEL_TOKEN)</string>
 	<!-- river-pilot://pair?… links: the Camera app, or another app, opens a pairing link in River Pilot. -->

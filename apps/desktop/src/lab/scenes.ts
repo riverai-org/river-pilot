@@ -646,7 +646,7 @@ function chiefDecisions(delegate = true, lone?: string): Scene {
     ) as typeof state.rows.entries,
   };
   const chief = threads.find((thread) => thread.id === CHIEF)!;
-  const evening = chiefEvening(chief, threads);
+  const evening = chiefEvening(chief, threads, lone === 'eve-orders');
   const open = (item: Item) => !lone || item.kind !== 'question' || item.state !== 'pending';
   const page = lone
     ? {
@@ -753,6 +753,7 @@ export const scenes = {
   'chief-decisions': chiefDecisions(),
   'thread-decisions': chiefDecisions(false),
   'thread-decision': chiefDecisions(false, 'eve-repeats'),
+  'thread-decision-long': chiefDecisions(false, 'eve-orders'),
   ...setupScenes(),
   settings: {
     ...opened,
@@ -858,7 +859,7 @@ export const scenes = {
     'A thread waits on three approvals: a command, then an edit, then another tool.',
     stationWaits([...station, ...approvals]),
   ),
-  destinations: scene('The Inbox, with two things waiting. The sidebar opens the other three.', {
+  destinations: scene('The Inbox, with two things waiting. The sidebar opens the other two.', {
     rows,
     snapshot: { ...snapshot, needsHuman: inboxNeeds(snapshot.threads) },
     selected: finishedFix,
@@ -985,10 +986,6 @@ export const scenes = {
     snapshot: { ...snapshot, needsHuman: inbox.needs },
     selected: finishedFix,
     destination: 'inbox',
-  }),
-  overview: scene('The Overview: totals, every thread in a table, hosts and live history.', {
-    ...working,
-    destination: 'overview',
   }),
   'pull-requests': scene('Pull requests grouped by what happens next, one of them selected.', {
     ...working,

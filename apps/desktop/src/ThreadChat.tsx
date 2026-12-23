@@ -3390,6 +3390,32 @@ const CollapsedUpdates = memo(
                   />
                 ),
               )}
+              {span.entries.length > 0 && (
+                <button
+                  type="button"
+                  className="work-close"
+                  aria-label="Close"
+                  title="Close"
+                  onClick={() => {
+                    const summary = element.current?.querySelector<HTMLElement>(':scope > summary');
+                    // Its heading comes into view first and stays put while the work under it
+                    // folds, so closing a tall block does not land the reader in later messages.
+                    summary?.scrollIntoView({ block: 'nearest' });
+                    summary?.click();
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                    <path
+                      d="m3.5 10 4.5-4.5 4.5 4.5"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </button>
+              )}
             </div>
           )}
         </details>

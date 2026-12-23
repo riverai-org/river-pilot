@@ -783,14 +783,17 @@ impl RetryPolicy {
         deadline: tokio::time::Instant,
         last_event_at: tokio::time::Instant,
     ) -> tokio::time::Instant {
-        let max_silence = self
-            .first_byte_timeout
-            .max(self.first_event_timeout)
-            .max(self.thinking_timeout)
-            .max(self.idle_timeout);
         (tokio::time::Instant::now() + self.idle_timeout)
             .max(deadline)
-            .min(last_event_at + max_silence)
+            .min(last_event_at + self.max_silence())
+    }
+
+    /// The longest silence any phase of a request tolerates.
+    pub(crate) fn max_silence(&self) -> Duration {
+        self.first_byte_timeout
+            .max(self.first_event_timeout)
+            .max(self.thinking_timeout)
+            .max(self.idle_timeout)
     }
 
     pub(crate) fn stream_timeout_error(&self, prefix: &str, phase: StreamPhase) -> RequestError {

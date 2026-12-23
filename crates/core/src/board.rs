@@ -30,7 +30,7 @@ pub struct Board {
     /// decision: one sentence naming what the user must do or provide.
     #[serde(default)]
     pub blocked_on: Option<String>,
-    /// decision: a short paragraph the user can decide from without opening the thread: the
+    /// decision: two or three plain sentences the user can decide from without opening the thread: the
     /// situation, the problem, and the fix you propose. Show what the decision turns on here, as
     /// a Markdown image or a link, instead of saying where in the thread it is.
     #[serde(default)]

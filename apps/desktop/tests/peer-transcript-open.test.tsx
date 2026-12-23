@@ -664,6 +664,100 @@ describe('linked-host transcript open without flicker or fast scroll', () => {
     expect(anchor.getBoundingClientRect().top).toBe(topBefore);
   });
 
+  it('keeps a reply back in App from a dropped link until the page after it, then shows the next at once', async () => {
+    const peerThread = makeThread('dropped', {
+      title: 'On a linked computer',
+      host: 'peer-host',
+      status: 'running',
+      activeTurn: true,
+    });
+    const said = (seq: number): Item => ({
+      id: `said-${seq}`,
+      threadId: peerThread.id,
+      seq,
+      kind: 'assistant',
+      state: 'complete',
+      text: `Said ${seq}`,
+    });
+    const link = (synced: boolean) => ({
+      id: 'peer-host',
+      name: 'vm-remote',
+      state: 'connected' as const,
+      synced,
+    });
+    const hosts = {
+      self: { id: 'self', name: 'local-mac' },
+      hosts: [link(true)],
+      config: { defaultHost: '', hosts: [] },
+    };
+    const reread = deferred<TranscriptPage>();
+    let dropped = false;
+    native.invoke.mockImplementation((command, args) => {
+      if (command === 'rows')
+        return Promise.resolve({
+          entries: [
+            rowEntry('threads', peerThread.id, peerThread.id, {
+              id: peerThread.id,
+              body: peerThread,
+            }),
+          ],
+          through: 1,
+        });
+      if (command === 'snapshot')
+        return Promise.resolve({
+          warps: [],
+          welcome: { threadId: null, dismissed: true },
+          config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+          configPath: '/tmp/config.toml',
+          home: '/tmp',
+          project: null,
+          launchThreads: null,
+          error: null,
+          closableTables: [],
+        });
+      if (command === 'views') return Promise.resolve({ outstandingRequests: [], closable: [] });
+      if (command === 'transcript_page')
+        return dropped
+          ? reread.promise
+          : Promise.resolve({ threadId: peerThread.id, items: [said(1)], before: null });
+      if (command === 'backend' && args?.method === 'hosts') return Promise.resolve(hosts);
+      if (command === 'usage_state')
+        return Promise.resolve({ epoch: 1, reporting: false, pending: false, host: '' });
+      return Promise.resolve();
+    });
+    setHostsForTest(hosts);
+    await act(async () => root.render(<App />));
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-thread="dropped"] .thread-select')).not.toBeNull(),
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-thread="dropped"] .thread-select')!.click();
+    });
+    const transcript = () => container.querySelector('.messages')?.textContent ?? '';
+    await vi.waitFor(() => expect(transcript()).toContain('Said 1'));
+    const hear = (name: string, payload: unknown) =>
+      act(async () => native.listeners.get(name)?.({ payload }));
+    const live = (seq: number) =>
+      hear('river-pilot-event', { kind: 'item', threadId: peerThread.id, item: said(seq) });
+
+    dropped = true;
+    await act(async () => setHostsForTest({ ...hosts, hosts: [link(false)] }));
+    await live(3);
+    expect(transcript()).not.toContain('Said 3');
+    // The hub says it caught up; its list of links has not come yet.
+    await hear('river-pilot-peer-synced', { host: 'peer-host' });
+    await act(async () =>
+      reread.resolve({
+        threadId: peerThread.id,
+        items: [said(1), said(2), said(3)],
+        before: null,
+      }),
+    );
+    expect(transcript()).toMatch(/Said 1.*Said 2.*Said 3/s);
+    await live(4);
+    expect(transcript()).toContain('Said 4');
+  });
+
   it('fork replaceAll drops inherited items at once while keeping own items across commit/unsubscribe/offline failure, and sets resetPending when no own items remain', async () => {
     const owned = Array.from({ length: 100 }, (_, i): Item => ({
       id: `owned-${i + 101}`,

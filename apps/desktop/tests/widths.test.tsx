@@ -341,7 +341,8 @@ it("with no choice, puts the pane's tabs in the chat's place and keeps the sideb
   expect(shape()).toMatchObject({ layout: 'wide', sheet: undefined, right: 'hidden' });
   expect(container.querySelector('main.conversation')!.hasAttribute('inert')).toBe(false);
   expect(columns()).not.toContain('500px');
-  expect(button('Show right pane')).not.toBeNull();
+  // Expanded, there is no sidebar to show, so its button is disabled.
+  expect(button('Show right pane').disabled).toBe(true);
   // A document opened there covers the chat; the strip's Chat tab brings the chat back.
   await point(container.querySelector<HTMLElement>('.open-document')!);
   expect(shape()).toMatchObject({ sheet: undefined, right: 'shown' });
@@ -350,7 +351,7 @@ it("with no choice, puts the pane's tabs in the chat's place and keeps the sideb
   expect(placement()).toBe('takeover');
   await point(container.querySelector<HTMLElement>('.open-document')!);
   expect(shape()).toMatchObject({ sheet: undefined, right: 'shown' });
-  expect(button('Dock right pane as sidebar')).not.toBeNull();
+  expect(button('Show right pane').disabled).toBe(true);
   await resizeTo(900);
   expect(placement()).toBe('takeover');
   expect(shape()).toMatchObject({ layout: 'medium', sheet: undefined, right: 'shown' });
@@ -552,11 +553,11 @@ it('opens the thread list as a sheet in one column, and closes it when a thread 
   expect(shape().sheet).toBeUndefined();
 
   await point(button('Show left pane'));
-  await point(container.querySelector('.destinations [data-destination="overview"]')!);
+  await point(container.querySelector('.destinations [data-destination="history"]')!);
   expect(shape().sheet).toBeUndefined();
   expect(
     container.querySelector<HTMLElement>('.conversation .destination-page')?.dataset.destination,
-  ).toBe('overview');
+  ).toBe('history');
 });
 
 it('closes the sheet when something opens a place in the conversation under it', async () => {
@@ -633,10 +634,10 @@ it('keeps focus where the user put it while a sheet closes', async () => {
 it('gives a destination the whole width beside the thread list, and the whole window in one column', async () => {
   storage.set('river-pilot-left', '240');
   await start();
-  const overview = () => container.querySelector('.destinations [data-destination="overview"]')!;
+  const history = () => container.querySelector('.destinations [data-destination="history"]')!;
   await resizeTo(900);
   await point(button('Show right pane'));
-  await point(overview());
+  await point(history());
   // The sheet closes for the page; nothing is left beside or over it.
   expect(shape()).toEqual({ layout: 'medium', sheet: undefined, left: 'shown', right: 'hidden' });
   expect(columns()).toBe(`minmax(200px,240px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
@@ -646,7 +647,7 @@ it('gives a destination the whole width beside the thread list, and the whole wi
   expect(container.querySelector('.conversation .destination-page')).toBeNull();
   expect(shape()).toMatchObject({ sheet: 'workspace', right: 'shown' });
 
-  await point(overview());
+  await point(history());
   await resizeTo(480);
   expect(shape()).toEqual({ layout: 'narrow', sheet: undefined, left: 'hidden', right: 'hidden' });
   expect(columns()).toBe('0 0 minmax(0px,1fr) 0 0');

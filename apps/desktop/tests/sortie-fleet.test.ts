@@ -30,18 +30,6 @@ afterEach(async () => {
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
 });
 
-test("a linked host's threads are in the fleet, by their state", async () => {
-  const { peerThreadsStore } = await import('../src/rows');
-  const { fleetNow, startFleet } = await import('../src/sortie/fleet');
-  peerThreadsStore.set([peer('remote-run', { status: 'running' }), peer('remote-idle', {})]);
-  startFleet();
-  const agents = fleetNow().flatMap((warp) => warp.agents);
-  expect(agents.map(({ id, state }) => [id, state])).toEqual([
-    ['remote-idle', 'idle'],
-    ['remote-run', 'run'],
-  ]);
-});
-
 test("a linked host's thread that waits, finishes or fails is news, and one found is not", async () => {
   const { peerThreadsStore } = await import('../src/rows');
   const { onFleetNews, startFleet } = await import('../src/sortie/fleet');

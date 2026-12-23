@@ -20,7 +20,7 @@ pub struct NotifyUser {
     /// fyi: transcript and unread badge only. normal (default): an alert unless the user's settings turn it off. urgent: a sounded alert and a time-sensitive push even when settings turn alerts off. Nothing alerts while the user is looking at this thread.
     #[serde(default)]
     pub priority: Priority,
-    /// A decision requires question and blocked_on, and always give context (a short paragraph: the situation, the problem, and the fix you propose); options, multiple, recommendation, and a decision's own priority (p0 to p3) are optional. Answers arrive as human messages without pausing this thread. A decision stays until the user answers or dismisses it or a newer declaration with the same question replaces it. Attach PRs for verified approval/merge chips.
+    /// A decision requires question and blocked_on, and always give context (two or three plain sentences: the situation, the problem, and the fix you propose; link a document or a long list, never paste it); options, multiple, recommendation, and a decision's own priority (p0 to p3) are optional. Answers arrive as human messages without pausing this thread. A decision stays until the user answers or dismisses it or a newer declaration with the same question replaces it. Attach PRs for verified approval/merge chips.
     #[serde(default)]
     pub needs: Vec<crate::needs_human::DeclaredNeed>,
 }

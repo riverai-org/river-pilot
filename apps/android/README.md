@@ -3,7 +3,7 @@
 A native Jetpack Compose client for the River Pilot you pair it with: every thread,
 grouped by warp, with the transcript, Send, Stop, questions and approvals.
 
-It began as a port of the iOS app (`../ios`). It connects straight to your
+It began as a port of the iOS app (`../ios`). It connects to your
 River Pilot with the same pairing, handshake and calls, and decodes the same frames.
 The app checks what each computer supports. For example, a computer can offer
 Plans & Briefs (`documents`) without offering **Build** (`buildPlan`), or let
@@ -244,8 +244,9 @@ debug builds do not auto-update.
 A phone whose policy blocks apps from outside the Play Store cannot install it.
 
 Then pair it with your River Pilot ([docs/phones.md](../../docs/phones.md)). The phone
-must reach your computer over a network you set up: the same Wi-Fi, Tailscale
-or WireGuard. On the computer, click River Pilot's phone icon (or open Settings → Phones) and
+connects end to end encrypted, directly when it can and otherwise through a
+relay. With relays set to **None**, it must reach your computer over the same
+Wi-Fi, Tailscale or WireGuard. On the computer, click River Pilot's phone icon (or open Settings → Phones) and
 choose **Pair a phone**. In the app, follow the welcome and toy desktop steps to
 the full-screen scanner, or paste the link. A
 `river-pilot://pair` link opened from another app asks before it pairs.
@@ -384,7 +385,7 @@ To build a signed APK without the workflow, set `RIVER_PILOT_ANDROID_KEYSTORE_PA
 the keystore's absolute path and the other three variables to the values above,
 then run `scripts/android-release.sh <version code>`.
 
-### Optional usage reporting
+### Usage reporting
 
 Signed, versioned releases use the same `RIVER_PILOT_MIXPANEL_TOKEN` as iOS
 and desktop. Like iOS, a configured release reports [usage](../../docs/privacy.md#mobile-usage-events)

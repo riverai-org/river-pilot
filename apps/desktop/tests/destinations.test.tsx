@@ -241,10 +241,10 @@ it('counts open questions and approvals as waiting, and the rest of the list apa
   expect(inboxSummary(needs)).not.toBe(inboxSummary([]));
 });
 
-it('counts what waits on the Dock badge, and lists the Overview first with no Inbox', async () => {
+it('counts what waits on the Dock badge, and lists Pull requests and History with no Inbox', async () => {
   await start(needs);
   await vi.waitFor(() => expect(badge()).toBe(2));
-  expect(listed()).toEqual(['overview', 'prs', 'history']);
+  expect(listed()).toEqual(['prs', 'history']);
   await act(async () =>
     native.listeners.get('river-pilot-needs-human')!({
       payload: [...needs, need('second', 'question')],
@@ -261,7 +261,7 @@ it('counts what waits on the Dock badge, and lists the Overview first with no In
 it('opens each destination in the main pane and marks it in the sidebar', async () => {
   await start([]);
   expect(page()).toBeUndefined();
-  for (const destination of ['overview', 'prs', 'history']) {
+  for (const destination of ['prs', 'history']) {
     await open(destination);
     expect(page()).toBe(destination);
     expect(
@@ -359,7 +359,7 @@ it('returns to the conversation when a thread is selected, the open one included
   expect(container.querySelector('.destinations [aria-current="page"]')).toBeNull();
   expect(location()).toMatchObject({ thread: 'home' });
   expect(location().destination).toBeUndefined();
-  await open('overview');
+  await open('history');
   await select('other');
   expect(page()).toBeUndefined();
   expect(location().thread).toBe('other');

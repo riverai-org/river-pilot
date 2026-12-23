@@ -2,7 +2,7 @@ import type { NeedsHuman, StatusActivity, Thread } from '../../types';
 import type { WorkReport } from '../../workLog';
 
 /**
- * What the four destinations read, written by hand for the sample project:
+ * What the destinations read, written by hand for the sample project:
  * three things in the Inbox, two of them waiting on the user, and an empty
  * work log and status history. Not recorded from a host.
  */

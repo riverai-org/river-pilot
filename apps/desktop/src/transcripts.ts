@@ -1,5 +1,6 @@
 import { backend } from './api';
 import type { AttachState } from './HostChip';
+import { outboxSnapshot } from './outbox';
 import type { Changes } from './rows';
 import { isControlItem } from './state';
 import type { Item, RuntimeEvent, Thread } from './types';
@@ -60,6 +61,8 @@ export interface TranscriptState {
   forkPreview?: boolean;
   /** Read again from nothing, and no page has landed since: saved turns may hold dropped history. */
   resetPending?: boolean;
+  /** Rows that arrived ahead of the page that puts them in place are kept back (`HOLD_MS`). */
+  holding?: boolean;
   error?: string;
 }
 
@@ -93,6 +96,35 @@ function reopenAbove(state: TranscriptState, removed: readonly number[]): Transc
     item.seq !== undefined && item.seq > top ? [item.seq] : [],
   );
   return { ...state, before: above.length ? Math.min(...above) : top + 1 };
+}
+
+/**
+ * The longest a row is kept back while its thread catches up after its link
+ * dropped. Catching up takes two round trips, the hub's and then the page's,
+ * so this outlasts it on a link with a 2 s round trip. A read that hangs
+ * fails only after 30 s, too long for a message to stay hidden.
+ */
+export const HOLD_MS = 5_000;
+
+/**
+ * `next` without the rows not in `shown`: each may belong below one the link
+ * lost. What asks the user something is never kept back, nor is a message the
+ * outbox does not show meanwhile, which would vanish as its queue row goes.
+ */
+function keepBack(threadId: string, shown: Item[], next: Item[]): Item[] {
+  if (next.length === shown.length && next.every((item, at) => item.id === shown[at].id))
+    return next;
+  const held = new Set(shown.map((item) => item.id));
+  const kept = next.filter(
+    (item) =>
+      held.has(item.id) ||
+      isControlItem(item) ||
+      (item.kind === 'user' && !outboxSnapshot(threadId).some((send) => send.item.id === item.id)),
+  );
+  if (kept.length === next.length) return next;
+  return kept.length === shown.length && kept.every((item, at) => item === shown[at])
+    ? shown
+    : kept;
 }
 
 /** The oldest seq on `page`, or -Infinity when it reaches the start of history. */
@@ -516,9 +548,13 @@ export function createTranscriptCache(
   fetchPage: (threadId: string, before?: number) => Promise<TranscriptPage>,
   budget: TranscriptCacheBudget = DEFAULT_BUDGET,
   isPeerThread: (threadId: string, host?: string) => boolean = () => false,
+  /** Whether the link to the thread's host is down, or up and not caught up yet. */
+  isBehind: (threadId: string) => boolean = () => false,
 ) {
   /** A change to a transcript's items, given the oldest loaded page's cursor. */
   type Update = (items: Item[], before: number | null) => Item[];
+  /** The changes made since the first row kept back, and the timer that shows them. */
+  type Hold = { changes: Update[]; timer: ReturnType<typeof setTimeout> };
   type Entry = {
     state: TranscriptState;
     request?: Promise<void>;
@@ -538,6 +574,11 @@ export function createTranscriptCache(
      * or a selection not yet confirmed missed came after it.
      */
     readThrough?: number;
+    /** Its link came back, and no page read since has landed. */
+    behind?: boolean;
+    hold?: Hold;
+    /** A hold ran out: nothing more is kept back until its link comes back or a page lands. */
+    waited?: boolean;
     /** Monotonic tick of the last visit, for eviction order. */
     used: number;
     /**
@@ -572,7 +613,7 @@ export function createTranscriptCache(
    */
   const renew = (threadId: string, entry: Entry) => {
     const items = entry.state.items.filter((item) => !item.originThreadId);
-    const kept = entry.state.loaded && items.length > 0;
+    const kept = entry.state.loaded && (items.length > 0 || !!entry.hold);
     const shown = listeners.has(threadId);
     if (shown && kept && items.length !== entry.state.items.length) {
       beforeCommits.get(threadId)?.forEach((hook) => hook());
@@ -585,6 +626,9 @@ export function createTranscriptCache(
         used: entry.used,
         stale: 'rebuild',
         needsRefresh: !shown,
+        behind: entry.behind,
+        hold: entry.hold,
+        waited: entry.waited,
       });
     else
       entries.set(threadId, {
@@ -670,6 +714,8 @@ export function createTranscriptCache(
     const before = earlier ? (target.state.before ?? undefined) : undefined;
     if (!mode) target.state = { ...target.state, loading: true, error: undefined };
     target.updates = [];
+    /** Whether the read left nothing to wait for. */
+    let caughtUp = false;
     let reopened = false;
     target.request = fetchPage(threadId, before)
       .then((page) => {
@@ -719,6 +765,16 @@ export function createTranscriptCache(
           }
           items = next;
         }
+        caughtUp = !earlier && !page.stale && !target.again && !isBehind(threadId);
+        if (caughtUp) endHold(target);
+        if (target.hold) {
+          // The page has each row it holds as new as what was kept back before it was
+          // read, or newer: of those changes, only the rows it lacks are still owed.
+          const landed = new Set(items.map((item) => item.id));
+          const owed = withHeld(target, items, nextBefore).filter((item) => !landed.has(item.id));
+          target.hold.changes = [(rows) => mergeItems(rows, owed), ...target.updates];
+          items = keepBack(threadId, [...base, ...target.state.items], items);
+        }
         beforeCommit?.();
         beforeCommits.get(threadId)?.forEach((hook) => hook());
         if (!earlier) {
@@ -734,6 +790,7 @@ export function createTranscriptCache(
           forkPreview: earlier ? target.state.forkPreview : page.forkPreview,
           loaded: true,
           loading: false,
+          holding: !!target.hold,
         };
         const held = new Set(items.map((item) => item.id));
         const removed = [...dropped].flatMap(([id, seq]) => (held.has(id) ? [] : [seq]));
@@ -753,6 +810,7 @@ export function createTranscriptCache(
       .catch((error: unknown) => {
         if (entries.get(threadId) !== target) return;
         if (mode) target.stale = target.stale === 'rebuild' ? 'rebuild' : mode;
+        caughtUp = !earlier && !target.again && !isBehind(threadId);
         target.state = {
           ...target.state,
           loading: false,
@@ -763,6 +821,10 @@ export function createTranscriptCache(
         target.request = undefined;
         target.updates = [];
         if (entries.get(threadId) !== target) return;
+        if (caughtUp) {
+          letGo(threadId, target.hold);
+          target.behind = target.waited = false;
+        }
         notify(threadId);
         if (reopened && !target.again) {
           void load(threadId, [], true, beforeCommit);
@@ -797,6 +859,26 @@ export function createTranscriptCache(
     });
   }
 
+  function endHold(entry: Entry) {
+    clearTimeout(entry.hold?.timer);
+    entry.hold = undefined;
+  }
+
+  /** `items` with the changes `entry` keeps back made too. */
+  const withHeld = (entry: Entry, items: Item[], before: number | null) =>
+    (entry.hold?.changes ?? []).reduce((rows, change) => change(rows, before), items);
+
+  /** Shows the rows `hold` keeps back, in order, by making its changes again. */
+  function letGo(threadId: string, hold: Hold | undefined) {
+    const entry = entries.get(threadId);
+    if (!entry || !hold || entry.hold !== hold) return;
+    endHold(entry);
+    entry.waited = true;
+    entry.state = { ...entry.state, holding: false };
+    for (const change of hold.changes) show(threadId, entry, change);
+    notify(threadId);
+  }
+
   function update(threadId: string, change: Update) {
     const entry = entries.get(threadId);
     if (!entry) return;
@@ -804,8 +886,26 @@ export function createTranscriptCache(
     // Before its first page lands a transcript has no floor; the page
     // applies the change against its own.
     if (entry.request && !entry.state.loaded) return;
-    const items = change(entry.state.items, entry.state.before);
+    entry.hold?.changes.push(change);
+    show(threadId, entry, change);
+  }
+
+  function show(threadId: string, entry: Entry, change: Update) {
+    let items = change(entry.state.items, entry.state.before);
     if (items === entry.state.items) return;
+    if (entry.hold || (!entry.waited && (entry.behind || isBehind(threadId)))) {
+      const shown = keepBack(threadId, entry.state.items, items);
+      if (shown !== items && !entry.hold) {
+        const hold: Hold = {
+          changes: [change],
+          timer: setTimeout(() => letGo(threadId, hold), HOLD_MS),
+        };
+        entry.hold = hold;
+        entry.state = { ...entry.state, holding: true };
+      }
+      items = shown;
+      if (items === entry.state.items) return;
+    }
     // A linked host settles an open row the window missed by discarding it
     // (a `retry` event), even when the window already holds a settled copy;
     // the settled row stays in the store, so the range reopens above it as for
@@ -971,7 +1071,7 @@ export function createTranscriptCache(
         // Only what the cache holds now: a page read in flight may hold an
         // item raised after this snapshot was read.
         const gone = new Set(
-          entry.state.items
+          withHeld(entry, entry.state.items, entry.state.before)
             .filter((item) => isActiveOffPage(item) && !live.has(`${threadId}:${item.id}`))
             .map((item) => item.id),
         );
@@ -992,6 +1092,7 @@ export function createTranscriptCache(
         // Unlike `update`, applied before the first page too: it needs no
         // floor, and the next snapshot's removals must see what this added.
         if (entry.request) entry.updates.push(change);
+        entry.hold?.changes.push(change);
         const items = change(entry.state.items, entry.state.before);
         if (items === entry.state.items) continue;
         const removed = entry.state.items.flatMap((item) =>
@@ -1071,6 +1172,10 @@ export function createTranscriptCache(
           continue;
         }
         if (rebuild) entry.stale = 'rebuild';
+        else if (isPeerThread(threadId)) {
+          entry.behind = true;
+          if (!entry.request) entry.waited = false;
+        }
         const staleGap =
           rebuild ||
           entry.stale === 'rebuild' ||

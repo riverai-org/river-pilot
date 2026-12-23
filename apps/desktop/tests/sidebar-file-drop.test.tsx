@@ -908,12 +908,12 @@ describe('sidebar thread row file drop', () => {
     const threadB = makeThread('thread-b', { title: 'Thread B', position: 1 });
     await mountApp({ threads: [threadA, threadB], selected: threadA.id });
 
-    // Navigate to Overview destination so no ThreadChat is mounted.
-    const overviewButton = container.querySelector<HTMLButtonElement>(
-      'button.destination[data-destination="overview"]',
+    // Navigate to the History destination so no ThreadChat is mounted.
+    const historyButton = container.querySelector<HTMLButtonElement>(
+      'button.destination[data-destination="history"]',
     )!;
-    expect(overviewButton).not.toBeNull();
-    await act(async () => overviewButton.click());
+    expect(historyButton).not.toBeNull();
+    await act(async () => historyButton.click());
     await vi.waitFor(() => {
       expect(container.querySelector('textarea[aria-label="Message"]')).toBeNull();
     });
@@ -922,7 +922,7 @@ describe('sidebar thread row file drop', () => {
       '.thread-row[data-thread="thread-a"] .thread-select',
     )!;
     await act(async () => {
-      drag('drop', rowA, [new File(['from-overview'], 'notes.txt', { type: 'text/plain' })]);
+      drag('drop', rowA, [new File(['from-history'], 'notes.txt', { type: 'text/plain' })]);
     });
 
     await vi.waitFor(() => {

@@ -1,6 +1,7 @@
 import { useContext, type ComponentProps } from 'react';
 import { OpenThread, ThreadTitles, recommendedOptions } from './hooks';
 import { ChatTextDirection, chatDir } from './chatTypography';
+import { DecisionContext } from './DecisionContext';
 import { Markdown } from './Markdown';
 import type { NeedsHuman } from './types';
 
@@ -42,9 +43,9 @@ export function DecisionBrief({
         )}
       </div>
       {need.context && (
-        <div className="markdown" dir={dir}>
+        <DecisionContext className="markdown" dir={dir}>
           <Markdown text={need.context} cwd={cwd} {...references} openDocument={openDocument} />
-        </div>
+        </DecisionContext>
       )}
       {!!recommended.length && !options && (
         <p className="decision-recommendation">

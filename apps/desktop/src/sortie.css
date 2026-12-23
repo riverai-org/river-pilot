@@ -276,7 +276,6 @@
     .inbox-row-kind,
     .inbox-detail-kind,
     .need-kind,
-    .overview-card th,
     .title-warp,
     .dock-heading,
     .decision-priority,
@@ -539,14 +538,6 @@
 }
 :root[data-palette='sortie'] .markdown blockquote {
   border-inline-start-color: var(--accent);
-}
-
-/* A count on Overview is a gauge, in the label face; its size and colour are with the pages' type (sortie/pages.css). */
-:root[data-palette='sortie'] .overview-stat > strong {
-  font-family: var(--sortie-label);
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  text-shadow: var(--sortie-ink-glow);
 }
 
 /*
@@ -891,30 +882,6 @@
   )
   > .status-sound {
   visibility: visible;
-}
-
-/*
- * The Overview's picture of the fleet (sortie/OverviewDisplay.tsx): a canvas
- * the page's own width, under its totals. Its height is the stylesheet's, so
- * the page lays out the same before the picture is drawn as after.
- */
-.sortie-overview {
-  /* Wide, the globe and the feed stand side by side; narrow, the globe stands over the feed. */
-  container-type: inline-size;
-  margin: 4px 0 14px;
-}
-.sortie-overview canvas {
-  display: block;
-  width: 100%;
-  height: 380px;
-  border: 1px solid var(--sortie-rule);
-  border-radius: 4px;
-  background: var(--canvas);
-}
-@container (max-width: 819px) {
-  .sortie-overview canvas {
-    height: 700px;
-  }
 }
 
 /*
@@ -1273,7 +1240,7 @@
 }
 /*
  * The eye is there only where the display is up and has no room for its own picture to press
- * (console.ts says so): not on the Overview or a page, where there is no display to turn to.
+ * (console.ts says so): not on a page, where there is no display to turn to.
  */
 :root:not([data-sortie-eye]) .sortie-versions .sortie-watch {
   display: none;

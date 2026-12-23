@@ -178,8 +178,6 @@ pub fn is_silent_completion_item(item: &Item) -> bool {
     }
 }
 
-/// Bound on context compaction through the model, including its retries.
-pub const COMPACTION_DEADLINE: Duration = Duration::from_secs(120);
 /// Bound on saving a full tool output capture.
 pub const PERSIST_DEADLINE: Duration = Duration::from_secs(30);
 /// How long one history item may take to record before the loop logs that
@@ -2556,33 +2554,27 @@ impl Loop {
                 let previous_items = self.last_request.as_ref().map(|last| last.history.len());
                 let web_search = self.settings.web_search.clone();
                 let (calls_tx, calls_rx) = mpsc::unbounded_channel();
+                // No total deadline: a summary of a large thread can stream
+                // for minutes. Like every model call, it ends when the client's
+                // no-progress timeouts find the stream silent, or on Stop.
                 let task = tokio::spawn(async move {
-                    timeout(
-                        COMPACTION_DEADLINE,
-                        compaction::summarize_reporting(
-                            client.as_ref(),
-                            compaction::Summarize {
-                                model: &model,
-                                instructions: &instructions,
-                                tools: &tools,
-                                scratchpad: &scratchpad,
-                                input: &input,
-                                thread: Some(&thread_id),
-                                previous_items,
-                                web_search: web_search.as_ref(),
-                            },
-                            |call| {
-                                let _ = calls_tx.send(call);
-                            },
-                        ),
+                    compaction::summarize_reporting(
+                        client.as_ref(),
+                        compaction::Summarize {
+                            model: &model,
+                            instructions: &instructions,
+                            tools: &tools,
+                            scratchpad: &scratchpad,
+                            input: &input,
+                            thread: Some(&thread_id),
+                            previous_items,
+                            web_search: web_search.as_ref(),
+                        },
+                        |call| {
+                            let _ = calls_tx.send(call);
+                        },
                     )
                     .await
-                    .with_context(|| {
-                        format!(
-                            "Timed out waiting for context compaction after {} seconds",
-                            COMPACTION_DEADLINE.as_secs()
-                        )
-                    })?
                 });
                 self.phase = Phase::Compacting(CompactionRun {
                     task,

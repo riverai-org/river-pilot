@@ -128,15 +128,15 @@ it('reports the page and the kind of tab moved to, never the thread or the file'
     listeners.forEach((listener) => listener());
   };
   const stop = trackViews(navigation);
-  go({ destination: 'overview' });
-  go({ destination: 'overview' });
+  go({ destination: 'prs' });
+  go({ destination: 'prs' });
   go({ thread: 'thread-2', document: { kind: 'file', path: '/Users/me/secret.txt' } as never });
   go({ thread: 'thread-2', document: { kind: 'file', path: '/Users/me/other.txt' } as never });
   go({ thread: 'thread-3', document: { kind: 'plans' } as never });
   stop();
   go({ destination: 'history' });
   expect(sent()).toEqual([
-    { event: 'view_opened', pane: 'main', view: 'overview' },
+    { event: 'view_opened', pane: 'main', view: 'prs' },
     { event: 'view_opened', pane: 'workspace', view: 'file' },
     { event: 'view_opened', pane: 'workspace', view: 'plans' },
   ]);
