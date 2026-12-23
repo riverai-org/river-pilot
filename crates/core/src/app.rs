@@ -116,6 +116,8 @@ pub struct State {
     pub settings_closed: std::sync::atomic::AtomicBool,
     /// The newest data-sharing state seen for each account (`crate::sharing`).
     pub sharing: crate::sharing::Held,
+    /// The web search each signed-in account has (`crate::account_search`).
+    pub account_search: crate::account_search::Known,
     /// The daemons this one is linked to (`peers.rs`).
     pub peers: crate::peers::Peers,
     /// The commands linked hosts run here (`crate::host_exec`).
@@ -273,6 +275,7 @@ impl State {
             startup_problems: Mutex::new(Vec::new()),
             settings_closed: std::sync::atomic::AtomicBool::new(false),
             sharing: crate::sharing::Held::default(),
+            account_search: crate::account_search::Known::default(),
             peers: crate::peers::Peers::default(),
             host_runs: crate::host_exec::Runs::default(),
             host_installs: crate::host_install::HostInstalls::default(),
@@ -510,6 +513,9 @@ impl Core {
                 );
                 if let Some(core) = weak.upgrade() {
                     invalidate_limits(&core, account, sign_in, ready);
+                    core.state
+                        .account_search
+                        .sign_in_changed(account, sign_in, ready);
                     let signed_out = match core.state.sign_ins.get(account) {
                         Ok(session) => !session.status().signed_in,
                         Err(_) => true,
@@ -760,6 +766,7 @@ pub fn start(core: &Core) {
     crate::artifact_shares::start(core);
     crate::keep_awake::refresh(core);
     crate::process::start(core);
+    crate::account_search::start(core);
     // The Linux daemon's installer follows this host's update setting, also
     // when it was changed while the daemon was stopped.
     crate::update_setting::set(core.state.config.lock().updates.automatic);

@@ -1759,6 +1759,7 @@ mod tests {
                         response_id: "resp_2".into(),
                         truncated: false,
                         paused: false,
+                        account: None,
                     })
                 })
             }
@@ -1896,6 +1897,7 @@ mod tests {
                     response_id: "resp_tool_call".into(),
                     truncated: false,
                     paused: false,
+                    account: None,
                 }),
                 Ok(crate::responses::Completion {
                     items: vec![assistant("## Task\nRecovered cleanly.")],
@@ -1908,6 +1910,7 @@ mod tests {
                     response_id: "resp_retry_summary".into(),
                     truncated: false,
                     paused: false,
+                    account: None,
                 }),
             ]),
             seen: Mutex::new(Vec::new()),
@@ -1956,6 +1959,7 @@ mod tests {
                     response_id: "resp_commentary_tool".into(),
                     truncated: false,
                     paused: false,
+                    account: None,
                 }),
                 Ok(crate::responses::Completion {
                     items: vec![assistant("## Task\nFull summary.")],
@@ -1963,6 +1967,7 @@ mod tests {
                     response_id: "resp_retry_full".into(),
                     truncated: false,
                     paused: false,
+                    account: None,
                 }),
             ]),
             seen: Mutex::new(Vec::new()),
@@ -2002,6 +2007,7 @@ mod tests {
                     response_id: "resp_first_billed".into(),
                     truncated: false,
                     paused: false,
+                    account: None,
                 }),
                 Err(anyhow!("retry failed")),
             ]),

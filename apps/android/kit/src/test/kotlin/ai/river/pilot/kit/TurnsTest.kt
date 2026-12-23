@@ -162,6 +162,7 @@ class TurnsTest {
 
     @Test
     fun anItemsReplyLeavesOutWhatARowShowsNothingFor() {
+        val file = Attachment("/files/report.pdf", "report.pdf", "application/pdf")
         val reply =
             buildJsonObject {
                 put("threadId", Fixtures.SHIP)
@@ -175,11 +176,14 @@ class TurnsTest {
                             FoldedHost.said("e1", "assistant", 3, ""),
                             FoldedHost.said("e2", "assistant", 4, "", state = "running"),
                             FoldedHost.call("t2", 5),
+                            JsonObject(FoldedHost.said("file", "assistant", 6, "") + ("attachments" to listOf(file).toJson())),
                         ),
                     ),
                 )
             }
-        assertEquals(listOf("t1", "e2", "t2"), Turns.headers(reply, Fixtures.SHIP).items.map { it.id })
+        val items = Turns.headers(reply, Fixtures.SHIP).items
+        assertEquals(listOf("t1", "e2", "t2", "file"), items.map { it.id })
+        assertEquals(listOf(file), items.last().attachments)
     }
 
     @Test

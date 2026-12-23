@@ -75,7 +75,7 @@ const offer = (overrides: Partial<SharingOffer> = {}): SharingOffer => ({
   promotion: {
     title: 'Free Kimi',
     label: 'Launch offer',
-    text: 'Up to $50/mo of Kimi at no cost while you share. Limits apply.',
+    text: 'Use Kimi for free while you share. Limits apply.',
     models: ['kimi'],
   },
   ...overrides,
@@ -192,7 +192,7 @@ it('asks for the data sharing a model needs, unchecked, and turns it on only whe
   expect(ask()!.querySelector('.setup-offer-title')?.textContent).toBe('Free Kimi');
   expect(ask()!.querySelector('.setup-offer-badge')?.textContent).toBe('Launch offer');
   expect(ask()!.querySelector('.setup-offer-text')?.textContent).toBe(
-    'Up to $50/mo of Kimi at no cost while you share. Limits apply. How sharing works',
+    'Use Kimi for free while you share. Limits apply. How sharing works',
   );
   expect(ask()!.querySelector('label')?.textContent).toBe('Share your model traces with Hosted');
   // How sharing works opens the rest under the line.

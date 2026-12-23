@@ -136,7 +136,7 @@ const exampleSharing = {
   promotion: {
     title: 'Free Kimi 3.1 Pro',
     label: 'Launch offer',
-    text: 'Up to $200/mo of Kimi 3.1 Pro at no cost while you share your model traces. Rolling 5-hour & 7-day usage limits and terms apply.',
+    text: 'Use Kimi 3.1 Pro for free while you share your model traces. Usage limits and terms apply.',
     models: ['kimi-3.1-pro'],
   },
 };

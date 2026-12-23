@@ -103,7 +103,12 @@ class QuestionDrafts(
     fun answer(
         host: String,
         item: Item,
-    ) = submit(key(host, item)) { draft -> store.answer(host, item.threadId, item.id, draft.answers) }
+    ) = submit(key(host, item)) { draft ->
+        // A revised request can keep its item ID but replace individual questions.
+        val questions = item.request?.questions
+        val answers = if (questions == null) draft.answers else draft.answers.filterKeys { id -> questions.any { it.id == id } }
+        store.answer(host, item.threadId, item.id, answers)
+    }
 
     /** Resolves the batch without sending the agent anything. */
     fun dismiss(

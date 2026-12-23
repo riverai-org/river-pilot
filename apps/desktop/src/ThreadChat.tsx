@@ -208,6 +208,7 @@ import { ActionLine, type LinePart } from './ActionLine';
 import { ActivityTiming } from './ActivityTiming';
 import { ContextRing, ContextUsage, useOwnerStats } from './ContextUsage';
 import { contextSummary, SkillsDialog, type ThreadContext } from './SkillsDialog';
+import { completerPageStep, matchSkills, skillCountLabel } from './skillCompletions';
 import {
   DecisionBriefs,
   Recommendation,
@@ -738,16 +739,13 @@ function ThreadChatInner({
   const completions: CompletionOption[] = !completion
     ? []
     : completion.kind === 'skill'
-      ? skills
-          .filter((skill) => skill.name.startsWith(query))
-          .slice(0, 8)
-          .map((skill): CompletionOption => ({
-            key: skill.path,
-            kind: 'skill',
-            label: `/${skill.name}`,
-            detail: skill.description,
-            text: `/${skill.name} `,
-          }))
+      ? matchSkills(skills, query).map((skill): CompletionOption => ({
+          key: skill.path,
+          kind: 'skill',
+          label: `/${skill.name}`,
+          detail: skill.description,
+          text: `/${skill.name} `,
+        }))
       : [
           ...matchImages(attachments, query).map((image): CompletionOption => ({
             key: `image:${image.path}`,
@@ -798,9 +796,27 @@ function ThreadChatInner({
           })),
         ];
   const completionKinds = new Set(completions.map((option) => option.kind));
+  const activeCursor =
+    completions.length > 0 ? Math.min(completion?.cursor ?? 0, completions.length - 1) : 0;
+  const completerRef = useRef<HTMLDivElement>(null);
+  const completerList = useRef<HTMLUListElement>(null);
+  const completerPointerDown = useRef(false);
+  const clearCompleterPointer = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => clearCompleterPointer.current?.(), []);
+  const completionKind = completion?.kind;
+  const completionCount = completions.length;
+  useEffect(() => {
+    if (!completionKind || completionCount === 0) clearCompleterPointer.current?.();
+  }, [completionKind, completionCount]);
+  useEffect(() => {
+    if (!completionKind || completionCount === 0) return;
+    completerList.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView?.({ block: 'nearest' });
+  }, [completionKind, activeCursor, completionCount, query]);
   function updateCompletion(text: string, caret: number) {
     const before = text.slice(0, caret);
-    const skill = /(^|\s)\/([a-z0-9-]*)$/i.exec(before);
+    const skill = /(^|\s)\/([\p{L}\p{M}\p{N}-]*)$/u.exec(before);
     if (skill) {
       setCompletion({ kind: 'skill', start: caret - skill[2].length - 1, end: caret, cursor: 0 });
       return;
@@ -2224,7 +2240,8 @@ function ThreadChatInner({
           />
           <div className="composer-input">
             {completion && completions.length > 0 && (
-              <ul
+              <div
+                ref={completerRef}
                 className="slash-completer"
                 role="listbox"
                 aria-label={
@@ -2238,43 +2255,120 @@ function ThreadChatInner({
                           ? 'Thread and brief completions'
                           : 'Thread completions'
                 }
+                onMouseDown={(e) => {
+                  // Clicking inside the header, headings, or options keeps focus in the
+                  // composer immediately. A press directly on the scrollable list (such as
+                  // its scrollbar thumb) avoids preventDefault so native dragging works, and
+                  // suppresses the resulting blur until pointer release.
+                  if (e.target !== completerList.current) {
+                    e.preventDefault();
+                    return;
+                  }
+                  if (e.button !== 0) return;
+                  clearCompleterPointer.current?.();
+                  completerPointerDown.current = true;
+                  const origin = e.nativeEvent;
+                  const cleanup = () => {
+                    completerPointerDown.current = false;
+                    window.removeEventListener('mouseup', onRelease, true);
+                    window.removeEventListener('pointerup', onRelease, true);
+                    window.removeEventListener('pointercancel', onRelease, true);
+                    window.removeEventListener('mousemove', onMouseMove, true);
+                    window.removeEventListener('mousedown', onNextMouseDown, true);
+                    window.removeEventListener('focusin', onFocusIn, true);
+                    window.removeEventListener('blur', onWindowBlur);
+                    if (clearCompleterPointer.current === cleanup) {
+                      clearCompleterPointer.current = undefined;
+                    }
+                  };
+                  const onRelease = () => {
+                    cleanup();
+                    if (completerRef.current && document.activeElement !== composer.current) {
+                      composer.current?.focus({ preventScroll: true });
+                    }
+                  };
+                  const onMouseMove = (event: MouseEvent) => {
+                    if ((event.buttons & 1) === 0) onRelease();
+                  };
+                  const onNextMouseDown = (event: MouseEvent) => {
+                    if (event === origin) return;
+                    const inside =
+                      event.target instanceof Node &&
+                      (completerRef.current?.contains(event.target) ||
+                        composer.current?.contains(event.target));
+                    cleanup();
+                    if (!inside) setCompletion(undefined);
+                  };
+                  const onFocusIn = (event: FocusEvent) => {
+                    const inside =
+                      event.target instanceof Node &&
+                      (completerRef.current?.contains(event.target) ||
+                        event.target === composer.current);
+                    if (!inside) {
+                      cleanup();
+                      setCompletion(undefined);
+                    }
+                  };
+                  const onWindowBlur = (event: FocusEvent) => {
+                    if (event.target !== window) return;
+                    cleanup();
+                    setCompletion(undefined);
+                  };
+                  clearCompleterPointer.current = cleanup;
+                  window.addEventListener('mouseup', onRelease, true);
+                  window.addEventListener('pointerup', onRelease, true);
+                  window.addEventListener('pointercancel', onRelease, true);
+                  window.addEventListener('mousemove', onMouseMove, true);
+                  window.addEventListener('mousedown', onNextMouseDown, true);
+                  window.addEventListener('focusin', onFocusIn, true);
+                  window.addEventListener('blur', onWindowBlur);
+                }}
               >
-                {completions.map((option, index) => (
-                  <Fragment key={option.key}>
-                    {completionKinds.size > 1 && option.kind !== completions[index - 1]?.kind && (
-                      <li role="presentation" className="completer-heading">
-                        {option.kind === 'file'
-                          ? 'Files'
-                          : option.kind === 'brief'
-                            ? 'Briefs'
-                            : option.kind === 'image'
-                              ? 'Pictures'
-                              : 'Threads'}
-                      </li>
-                    )}
-                    <li
-                      role="option"
-                      aria-selected={index === completion.cursor}
-                      className={index === completion.cursor ? 'active' : ''}
-                      data-kind={
-                        option.kind === 'file' || option.kind === 'brief' || option.kind === 'image'
-                          ? option.kind
-                          : undefined
-                      }
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        complete(option);
-                      }}
-                    >
-                      {option.picture && (
-                        <PictureThumbnail path={option.picture} className="completer-thumbnail" />
+                {completion.kind === 'skill' && (
+                  <div className="completer-status" aria-hidden="true">
+                    {skillCountLabel(completions.length, skills.length, query)}
+                  </div>
+                )}
+                <ul ref={completerList} className="slash-completer-list" role="presentation">
+                  {completions.map((option, index) => (
+                    <Fragment key={option.key}>
+                      {completionKinds.size > 1 && option.kind !== completions[index - 1]?.kind && (
+                        <li role="presentation" className="completer-heading">
+                          {option.kind === 'file'
+                            ? 'Files'
+                            : option.kind === 'brief'
+                              ? 'Briefs'
+                              : option.kind === 'image'
+                                ? 'Pictures'
+                                : 'Threads'}
+                        </li>
                       )}
-                      <strong>{option.label}</strong>
-                      {option.detail && <small>{option.detail}</small>}
-                    </li>
-                  </Fragment>
-                ))}
-              </ul>
+                      <li
+                        role="option"
+                        aria-selected={index === activeCursor}
+                        className={index === activeCursor ? 'active' : ''}
+                        data-kind={
+                          option.kind === 'file' ||
+                          option.kind === 'brief' ||
+                          option.kind === 'image'
+                            ? option.kind
+                            : undefined
+                        }
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          complete(option);
+                        }}
+                      >
+                        {option.picture && (
+                          <PictureThumbnail path={option.picture} className="completer-thumbnail" />
+                        )}
+                        <strong>{option.label}</strong>
+                        {option.detail && <small>{option.detail}</small>}
+                      </li>
+                    </Fragment>
+                  ))}
+                </ul>
+              </div>
             )}
             <MentionTextarea
               ref={composer}
@@ -2296,7 +2390,15 @@ function ThreadChatInner({
                 setDraft(text);
                 updateCompletion(text, caret);
               }}
-              onBlur={() => setCompletion(undefined)}
+              onBlur={(e) => {
+                if (
+                  completerPointerDown.current ||
+                  (e.relatedTarget instanceof Node &&
+                    completerRef.current?.contains(e.relatedTarget))
+                )
+                  return;
+                setCompletion(undefined);
+              }}
               onCompositionStart={() => setComposing(true)}
               onCompositionEnd={() => setComposing(false)}
               onPaste={(e) => {
@@ -2320,7 +2422,26 @@ function ThreadChatInner({
                     const size = completions.length;
                     setCompletion({
                       ...completion,
-                      cursor: (completion.cursor + (e.key === 'ArrowDown' ? 1 : size - 1)) % size,
+                      cursor: (activeCursor + (e.key === 'ArrowDown' ? 1 : size - 1)) % size,
+                    });
+                    return;
+                  }
+                  if (
+                    (e.key === 'PageDown' || e.key === 'PageUp') &&
+                    !e.metaKey &&
+                    !e.ctrlKey &&
+                    !e.altKey &&
+                    !e.shiftKey
+                  ) {
+                    e.preventDefault();
+                    const step = completerPageStep(completerList.current);
+                    const next =
+                      e.key === 'PageDown'
+                        ? Math.min(completions.length - 1, activeCursor + step)
+                        : Math.max(0, activeCursor - step);
+                    setCompletion({
+                      ...completion,
+                      cursor: next,
                     });
                     return;
                   }
@@ -2331,7 +2452,7 @@ function ThreadChatInner({
                     !e.altKey
                   ) {
                     e.preventDefault();
-                    complete(completions[completion.cursor] ?? completions[0]);
+                    complete(completions[activeCursor] ?? completions[0]);
                     return;
                   }
                   if (e.key === 'Escape') {

@@ -105,6 +105,12 @@ url = "https://services.river.ai/river-pilot/v1/account/sharing"
 phone = true
 url = "https://services.river.ai/river-pilot/v1/account/limits"
 
+# Web search for threads on River's models, on the signed-in account, while
+# this computer has no search key of its own.
+[search]
+url = "https://services.river.ai/river-pilot/v1/search"
+disclosure = "River passes each search to Serper, its search provider."
+
 # Current subscription plan, credit balance, and self-serve plan/billing actions
 # for signed-in accounts.
 [billing]

@@ -74,6 +74,9 @@ pub enum TeamShareOp {
     Revoke,
     PauseWrites,
     List,
+    /// Inspect one local or teammate share's authorized member threads on demand (one targeted
+    /// owner request, populating member thread routes for `read_thread` / `warp send`).
+    Members,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +89,8 @@ pub enum TeamShareScope {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 pub struct TeamShareArgs {
     pub op: TeamShareOp,
+    /// Share ID for `update`, `revoke`, `pause_writes`, or `members` (also accepts `share_id`).
+    #[serde(alias = "share_id")]
     pub id: Option<String>,
     pub target_kind: Option<ShareTargetKind>,
     pub target_id: Option<String>,
@@ -95,9 +100,10 @@ pub struct TeamShareArgs {
     pub host_ids: Option<Vec<String>>,
     #[serde(alias = "writes_paused")]
     pub paused: Option<bool>,
-    /// `list`: case-insensitive substring filter on share ID, target ID, title, or summary.
+    /// `list`: case-insensitive substring filter on share ID, target ID, owner, title, or summary.
     pub query: Option<String>,
-    /// `list`: owner filter (`"me"`, local host ID, or teammate owner substring).
+    /// `list` / `members`: owner filter (`"me"`, local host ID, or teammate owner substring;
+    /// disambiguates `members` when two teammates share the same share ID).
     pub owner: Option<String>,
     /// `list`: scope filter (`all`, `mine`, `direct`, or `company`).
     pub scope: Option<TeamShareScope>,
@@ -246,6 +252,7 @@ pub(crate) async fn execute_tool(c: &Core, thread: &str, input: Value) -> Result
     match a.op {
         Share | Update => upsert_tool(c, thread, a).await,
         List => list_tool(c, thread, a).await,
+        Members => members_tool(c, thread, a).await,
         Revoke => {
             let id = non_empty(a.id.as_deref().context("id")?, "id")?;
             if let Some(s) = ro(c, |d| d.get_share(id))?.flatten() {
@@ -269,18 +276,49 @@ pub(crate) async fn execute_tool(c: &Core, thread: &str, input: Value) -> Result
 }
 
 async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
+    list_tool_with_budget(c, caller, a, std::time::Duration::from_secs(15)).await
+}
+
+#[cfg(test)]
+pub(super) async fn execute_list_with_budget_for_test(
+    c: &Core,
+    caller: &str,
+    input: Value,
+    total_budget: std::time::Duration,
+) -> Result<Value> {
+    let a: TeamShareArgs = serde_json::from_value(input).context("Invalid team_share args")?;
+    list_tool_with_budget(c, caller, a, total_budget).await
+}
+
+/// Lists local, paired-peer (`ListGrants` only), and hosted-directory (`list_shares` only)
+/// shares in deterministic order without per-share `ListWarpThreads` fanout. Call
+/// `team_share(op="members", id=<share_id>)` to inspect one share's member threads on demand.
+async fn list_tool_with_budget(
+    c: &Core,
+    caller: &str,
+    a: TeamShareArgs,
+    total_budget: std::time::Duration,
+) -> Result<Value> {
     use {AudienceKind::*, ShareTargetKind as K, TeamShareScope::*};
     let q = a.query.unwrap_or_default().trim().to_ascii_lowercase();
     let ow = a.owner.unwrap_or_default().trim().to_ascii_lowercase();
     let (sc, cap) = (a.scope.unwrap_or(All), a.limit.unwrap_or(50).clamp(1, 200));
     let hit = |h: &[&str]| q.is_empty() || h.iter().any(|s| s.to_ascii_lowercase().contains(&q));
-    let allowed = crate::modules::readable_threads(&c.state.reader.lock(), caller)?;
-    let (mut shares, mut unreach, mut unreach_peers, mut truncated_warps) =
-        (Vec::new(), Vec::new(), Vec::new(), false);
+    let (allowed, ext_ok) = {
+        let st = c.state.reader.lock();
+        (
+            crate::modules::readable_threads(&st, caller)?,
+            super::routing::caller_may_access_external(&st, caller)?,
+        )
+    };
+    let (mut unreach, mut unreach_peers, mut source_truncated) = (Vec::new(), Vec::new(), false);
+    let mut all_items: Vec<Value> = Vec::new();
     let me = ow.is_empty() || ow == "me" || ow == c.state.host.to_ascii_lowercase();
     if matches!(sc, All | Mine) && me {
         let st = c.state.reader.lock();
-        for s in ro(c, |d| d.list_shares())?.unwrap_or_default() {
+        let mut local = ro(c, |d| d.list_shares())?.unwrap_or_default();
+        local.sort_by(|a, b| a.id.cmp(&b.id));
+        for s in local {
             let (th, tid) = (s.target_kind == K::Thread, &s.target_id);
             if allowed.as_ref().is_some_and(|a| !th || !a.contains(tid)) {
                 continue;
@@ -291,146 +329,224 @@ async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
                 st.warp(tid).ok().map(|w| w.name)
             };
             if hit(&[&s.id, tid, t.as_deref().unwrap_or("")]) {
-                shares.push(json!(s));
+                all_items.push(json!(s));
             }
         }
     }
-    if allowed.is_none() && sc != Mine && ow != "me" && sharing_on(c) {
-        for dir in directories().into_iter().filter(|d| d.is_available(c)) {
-            let list = match dir.list_shares(c).await {
-                Ok(l) => l,
-                Err(e) => {
-                    unreach.push(json!({"directoryId": dir.id(), "label": dir.label(), "error": e.to_string()}));
-                    continue;
-                }
-            };
-            let hosted_on = c.state.config.lock().team_sharing.hosted_directory_enabled;
-            let ns = format!("dir:{}", dir.id());
-            if hosted_on && !list.is_empty() {
-                let exp = chrono::Utc::now()
-                    .timestamp_millis()
-                    .saturating_add(15 * 60 * 1000);
-                let routes = list
-                    .iter()
-                    .map(|s| hosted_share_route(s, &ns, exp))
-                    .collect();
-                let _ = save_remote_routes(&c.state.root, &c.state.host, routes).await;
-            }
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-            let eligible: Vec<DirectoryShare> = list
-                .into_iter()
-                .filter(|s| {
-                    let sc_ok = sc == All
-                        || (sc == Company && s.audience_kind == Some(Org))
-                        || (sc == Direct && matches!(s.audience_kind, Some(Emails | Peers)));
-                    sc_ok && (ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow))
-                })
-                .collect();
-            let tr = shared_transport(c);
-            // Discover member/descendant threads for both Warp and Thread shares; prioritize
-            // explicit query matches and rotate across calls using an independent cursor.
-            let n = eligible.len();
-            let rot = if hosted_on && n > 16 {
-                (tr.next_hosted_share_cursor().saturating_mul(16)) % n
-            } else {
-                0
-            };
-            let mut keyed: Vec<(bool, usize, DirectoryShare)> = eligible
-                .into_iter()
-                .enumerate()
-                .map(|(idx, s)| {
-                    let sum = s.summary.as_deref().unwrap_or("");
-                    let direct_hit = !q.is_empty()
-                        && hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title, sum]);
-                    let order = if n > 0 { (idx + n - rot) % n } else { 0 };
-                    (!direct_hit, order, s)
-                })
-                .collect();
-            keyed.sort_by_key(|(miss, order, _)| (*miss, *order));
-            let to_dial = keyed.len().min(16);
-            let mut dialed = 0usize;
-            for (_, _, s) in keyed {
-                let threads = if hosted_on {
-                    let now = tokio::time::Instant::now();
-                    if dialed >= 16 || now >= deadline {
-                        truncated_warps = true;
-                        Vec::new()
-                    } else {
-                        let left = (to_dial - dialed).max(1) as u32;
-                        let rem = deadline.saturating_duration_since(now);
-                        let slice = (rem / left)
-                            .max(std::time::Duration::from_millis(750))
-                            .min(std::time::Duration::from_secs(4))
-                            .min(rem);
-                        let share_deadline = now + slice;
-                        dialed += 1;
-                        match tr
-                            .discover_hosted_share_threads(&s, &ns, share_deadline)
-                            .await
-                        {
-                            Ok(disc) => {
-                                truncated_warps |= disc.truncated;
-                                for err in disc.errors {
-                                    unreach_peers.push(json!({"ownerId": s.owner_id, "shareId": s.share_id, "error": err}));
-                                }
-                                disc.threads
-                            }
-                            Err(e) => {
-                                truncated_warps = true;
-                                unreach_peers.push(json!({"ownerId": s.owner_id, "shareId": s.share_id, "error": e.to_string()}));
-                                Vec::new()
-                            }
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
-                let sum = s.summary.as_deref().unwrap_or("");
-                if hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title, sum])
-                    || threads.iter().any(|t| hit(&[&t.id, &t.title]))
-                {
-                    shares.push(json!({"external": true, "framedListing": frame_share_listing_with_threads(&s, &threads)?}));
-                }
-            }
-        }
-        if matches!(sc, All | Direct)
+    if ext_ok && sc != Mine && ow != "me" && sharing_on(c) {
+        let mut dirs: Vec<_> = directories()
+            .into_iter()
+            .filter(|d| d.is_available(c))
+            .collect();
+        dirs.sort_by_key(|d| d.id());
+        let query_peers = matches!(sc, All | Direct)
             && TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host)
-                .unwrap_or(false)
-        {
-            match shared_transport(c).list_grants_across_peers().await {
-                Ok(rep) => {
+                .unwrap_or(false);
+        if query_peers {
+            let peer_budget = if dirs.is_empty() {
+                total_budget
+            } else {
+                total_budget / 2
+            };
+            match shared_transport(c)
+                .list_grants_across_peers_with_budget(peer_budget)
+                .await
+            {
+                Ok(mut rep) => {
+                    source_truncated |= rep.truncated;
                     unreach_peers.extend(
                         rep.unreachable
                             .into_iter()
                             .map(|u| json!({"peerId": u.peer_id, "error": u.error})),
                     );
-                    let empty = Vec::new();
+                    rep.grants.sort_by(|a, b| {
+                        (&a.owner_id, &a.share_id).cmp(&(&b.owner_id, &b.share_id))
+                    });
                     for s in rep.grants {
-                        let sc_ok = sc == All || sc == Direct;
                         let o_ok = ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow);
-                        let threads = rep
-                            .member_threads
-                            .get(&(s.owner_id.clone(), s.share_id.clone()))
-                            .unwrap_or(&empty);
-                        let matched = hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title])
-                            || threads.iter().any(|t| hit(&[&t.id, &t.title]));
-                        if sc_ok && o_ok && matched {
-                            let f = frame_share_listing_with_threads(&s, threads)?;
-                            shares.push(json!({"external": true, "framedListing": f}));
+                        if o_ok && hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title]) {
+                            all_items.push(
+                                json!({"external": true, "framedListing": frame_share_listing(&s)?}),
+                            );
                         }
                     }
                 }
                 Err(e) => unreach_peers.push(json!({"error": e.to_string()})),
             }
         }
+        let dir_budget = if query_peers {
+            total_budget / 2
+        } else {
+            total_budget
+        };
+        let list_deadline = tokio::time::Instant::now() + dir_budget;
+        let total_dirs = dirs.len();
+        let mut hosted: Vec<(&'static str, DirectoryShare)> = Vec::new();
+        for (dir_idx, dir) in dirs.into_iter().enumerate() {
+            let remaining_dirs = (total_dirs - dir_idx).max(1) as u32;
+            let now_dir = tokio::time::Instant::now();
+            let rem_list = list_deadline.saturating_duration_since(now_dir);
+            let dir_deadline = now_dir + rem_list / remaining_dirs;
+            let list = match tokio::time::timeout_at(dir_deadline, dir.list_shares(c)).await {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => {
+                    unreach.push(json!({"directoryId": dir.id(), "label": dir.label(), "error": e.to_string()}));
+                    continue;
+                }
+                Err(_) => {
+                    unreach.push(json!({"directoryId": dir.id(), "label": dir.label(), "error": "Directory discovery timed out"}));
+                    source_truncated = true;
+                    continue;
+                }
+            };
+            let ns = format!("dir:{}", dir.id());
+            let hosted_now =
+                sharing_on(c) && c.state.config.lock().team_sharing.hosted_directory_enabled;
+            if hosted_now {
+                let _ = sync_hosted_directory_routes(&c.state.root, &c.state.host, ns, &list).await;
+            }
+            for s in list {
+                let sc_ok = sc == All
+                    || (sc == Company && s.audience_kind == Some(Org))
+                    || (sc == Direct && matches!(s.audience_kind, Some(Emails | Peers)));
+                let sum = s.summary.as_deref().unwrap_or("");
+                if sc_ok
+                    && (ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow))
+                    && hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title, sum])
+                {
+                    hosted.push((dir.id(), s));
+                }
+            }
+        }
+        hosted.sort_by(|a, b| {
+            (a.0, &a.1.share_id, &a.1.target_id).cmp(&(b.0, &b.1.share_id, &b.1.target_id))
+        });
+        for (_, s) in hosted {
+            all_items.push(json!({"external": true, "framedListing": frame_share_listing(&s)?}));
+        }
     }
-    let truncated = truncated_warps || shares.len() > cap;
-    shares.truncate(cap);
+    let capped = all_items.len() > cap;
+    all_items.truncate(cap);
     Ok(json!({
-        "shares": shares,
+        "shares": all_items,
         "unreachableDirectories": unreach,
         "unreachablePeers": unreach_peers,
-        "truncated": truncated
+        "truncated": capped || source_truncated
+    }))
+}
+
+/// Inspects one local or teammate share's member threads on demand (one targeted owner
+/// request, populating member thread routes for subsequent `read_thread` / `warp send`).
+async fn members_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
+    ensure!(sharing_on(c), "Team sharing is turned off");
+    let share_id = non_empty(a.id.as_deref().context("id")?, "id")?;
+    let ow = a.owner.unwrap_or_default().trim().to_ascii_lowercase();
+    let me = ow.is_empty() || ow == "me" || ow == c.state.host.to_ascii_lowercase();
+    if me && let Some(local) = ro(c, |d| d.get_share(share_id))?.flatten() {
+        let st = c.state.reader.lock();
+        check_access(&st, caller, &local)?;
+        let allowed = crate::modules::readable_threads(&st, caller)?;
+        let mut verified = Vec::new();
+        let mut visible_ids = BTreeSet::new();
+        for t in st.threads()? {
+            if allowed.as_ref().is_some_and(|set| !set.contains(&t.id))
+                || crate::modules::allow_thread_read(&st, caller, &t.id).is_err()
+            {
+                continue;
+            }
+            if super::auth::is_shareable_local_thread(&st, &t)?
+                && super::auth::share_covers_thread_with_ancestry(&st, &local, &t)?
+            {
+                visible_ids.insert(t.id.clone());
+                verified.push(t);
+            }
+        }
+        let threads: Vec<ExternalThreadSummary> = verified
+            .into_iter()
+            .map(|t| {
+                let perm = super::auth::effective_permission(&local, &t);
+                let parent = t.parent.clone().filter(|p| visible_ids.contains(p));
+                let warp = super::auth::visible_warp(&local, t.warp.as_deref());
+                ExternalThreadSummary::from_thread(&t, parent, warp, perm)
+            })
+            .collect();
+        return Ok(json!({
+            "external": false,
+            "shareId": local.id,
+            "targetKind": local.target_kind,
+            "targetId": local.target_id,
+            "threads": threads,
+            "truncated": false
+        }));
+    }
+    if ow == "me" {
+        bail!("Team share not found");
+    }
+    ensure!(
+        super::routing::caller_may_access_external(&c.state.reader.lock(), caller)?,
+        "Restricted sessions cannot inspect teammate shares"
+    );
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut routes =
+        ro(c, |d| d.active_remote_routes_for_share(share_id, now))?.unwrap_or_default();
+    routes.retain(|r| {
+        if r.namespace.starts_with("dir:") {
+            // Hosted multi-host shares carry their full host_ids allowlist ONLY on share/warp
+            // root rows; never fall back to single-host member thread rows after root expiry.
+            matches!(r.object_kind.as_str(), "share" | "warp")
+        } else if r.namespace.starts_with("oss:") {
+            r.owner_id
+                .parse::<river_pilot_net::EndpointId>()
+                .ok()
+                .is_some_and(|ep| is_known_peer_in_memory(&c.state.root, &c.state.host, &ep))
+        } else {
+            true
+        }
+    });
+    if !ow.is_empty() {
+        routes.retain(|r| r.owner_id.to_ascii_lowercase().contains(&ow));
+    }
+    let mut seen_owners = BTreeSet::new();
+    let mut unique: Vec<RemoteRoute> = Vec::new();
+    for r in routes {
+        if seen_owners.insert((r.namespace.clone(), r.owner_id.clone())) {
+            unique.push(r);
+        }
+    }
+    if unique.is_empty() {
+        bail!(
+            "Team share \"{share_id}\" not found in local discovery cache; call team_share(op=\"list\") first"
+        );
+    }
+    if unique.len() > 1 {
+        let owners: Vec<&str> = unique.iter().map(|r| r.owner_id.as_str()).collect();
+        bail!(
+            "Multiple teammates share id \"{share_id}\" (owners: {}); pass owner to disambiguate",
+            owners.join(", ")
+        );
+    }
+    let route = unique.into_iter().next().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let disc = shared_transport(c)
+        .discover_share_members(&route, deadline)
+        .await?;
+    let raw = serde_json::to_string(&json!({
+        "shareId": disc.share_id,
+        "ownerId": disc.owner_id,
+        "threads": disc.threads,
+        "truncated": disc.truncated
+    }))?;
+    let framed = frame_external_context(
+        ExternalContextKind::ShareListing,
+        &disc.owner_id,
+        &disc.share_id,
+        &raw,
+    );
+    Ok(json!({
+        "external": true,
+        "framedMembers": framed,
+        "truncated": disc.truncated,
+        "errors": disc.errors
     }))
 }
 

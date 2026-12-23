@@ -3,6 +3,8 @@ package ai.river.pilot.ui
 import ai.river.pilot.R
 import ai.river.pilot.kit.ActionFeedback
 import ai.river.pilot.kit.ModelList
+import ai.river.pilot.kit.Question
+import ai.river.pilot.kit.QuestionDraft
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -135,14 +137,14 @@ private fun JumpToLatest(modifier: Modifier, onClick: () -> Unit) {
 
 // The card and its controls use the same neutral light/dark pair in both entry points.
 @Composable
-internal fun ComposerSurface(focused: Boolean, content: @Composable () -> Unit) {
+internal fun ComposerSurface(focused: Boolean, answering: Boolean = false, content: @Composable () -> Unit) {
     RiverPilotTheme(dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
         Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = ConversationColors.card,
+            shape = RoundedCornerShape(if (answering) 18.dp else 24.dp),
+            color = if (answering) ConversationColors.panel else ConversationColors.card,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = if (focused) 0.20f else 0.11f)),
-            shadowElevation = 1.dp,
+            shadowElevation = if (answering) 0.dp else 1.dp,
             content = content,
         )
     }
@@ -157,9 +159,31 @@ private enum class ComposerSlot {
 }
 
 @Composable
+internal fun AnswerComposer(
+    question: Question,
+    draft: QuestionDraft,
+    online: Boolean,
+    onChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onFocusChange: (Boolean) -> Unit = {},
+    dictation: DictationControls? = null,
+    stop: ActionFeedback? = null,
+    onStop: () -> Unit = {},
+) {
+    val text = draft.answers[question.id]?.text.orEmpty()
+    ConversationComposer(
+        text = text, onChange = onChange, writtenAnswer = true, editable = !draft.sending,
+        hasOptions = !question.options.isNullOrEmpty(), onFocusChange = onFocusChange,
+        canSend = online && !draft.sending && text.isNotBlank(), onSend = onSend,
+        stop = stop, canStop = online, onStop = onStop, dictation = dictation,
+    )
+}
+
+@Composable
 internal fun ConversationComposer(
     text: String, onChange: (String) -> Unit, writtenAnswer: Boolean, editable: Boolean,
     canSend: Boolean, onSend: () -> Unit, stop: ActionFeedback?, canStop: Boolean, onStop: () -> Unit,
+    hasOptions: Boolean = true,
     /** Null on a computer that takes no attachments, and while a question is being answered. */
     attacher: Attacher? = null, canAttach: Boolean = false,
     /** Inline model selector label; null when model selection is unavailable or while answering a question. */
@@ -181,7 +205,7 @@ internal fun ConversationComposer(
         DictationProblem(problem, dictation)
     }
     val placeholder = when {
-        writtenAnswer -> "Or answer in your own words…"
+        writtenAnswer -> stringResource(if (hasOptions) R.string.question_alternative else R.string.question_input)
         onQueueAfterTurn != null -> stringResource(R.string.conversation_hold_to_queue)
         else -> "Message…"
     }
@@ -202,14 +226,20 @@ internal fun ConversationComposer(
             }
         }
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-        val innerMaxHeight = (maxHeight - 8.dp).coerceAtLeast(0.dp)
-        // A docked answer has no model or attachment controls; keep room for the choices above it.
-        val canFitTwoRows = (!writtenAnswer || session != null) && innerMaxHeight >= RiverPilotMetrics.touchTarget * 2
-        val maxHeightPx = with(density) { (maxHeight / 2).roundToPx() }
-        ComposerSurface(focused) {
+    val inset = if (writtenAnswer) 12.dp else 14.dp
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = if (writtenAnswer) 8.dp else 10.dp)) {
+        val paddingY = if (writtenAnswer) 0.dp else 4.dp
+        val innerMaxHeight = (maxHeight - paddingY * 2).coerceAtLeast(0.dp)
+        // Keep the answer and Send on one line when a short keyboard viewport needs the space.
+        val canFitTwoRows = innerMaxHeight >= RiverPilotMetrics.touchTarget * 2 &&
+            (!writtenAnswer || session != null || innerMaxHeight >= 400.dp * density.fontScale)
+        val maxHeightPx = with(density) {
+            // Large text and a tall draft still need room for the question and its actions.
+            (maxHeight / if (writtenAnswer && !canFitTwoRows) 3 else 2).roundToPx()
+        }
+        ComposerSurface(focused, answering = writtenAnswer) {
             Layout(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = paddingY),
                 content = {
                     Column(Modifier.layoutId(ComposerSlot.Attachments)) { attachments() }
                     Box(Modifier.layoutId(ComposerSlot.TextField)) {
@@ -223,6 +253,7 @@ internal fun ConversationComposer(
                             editable = editable,
                             placeholder = placeholder,
                             shortHint = !writtenAnswer && onQueueAfterTurn != null,
+                            hintColor = if (writtenAnswer) RiverPilotPalette.subtle else MaterialTheme.colorScheme.onSurfaceVariant,
                             padding = if (canFitTwoRows) composerPadding else PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                             onFocusChange = { nowFocused ->
                                 val changed = nowFocused != focused
@@ -261,8 +292,9 @@ internal fun ConversationComposer(
                                 Spacer(Modifier.size(RiverPilotMetrics.touchTarget))
                             }
                             ComposerSendButton(
-                                if (writtenAnswer) "Send written answer" else stringResource(R.string.common_send),
+                                stringResource(if (writtenAnswer) R.string.question_send_written else R.string.common_send),
                                 canSend && session == null, onSend, onQueueAfterTurn, sendOptionsOpen,
+                                answering = writtenAnswer,
                             )
                         }
                     }
@@ -335,6 +367,7 @@ internal fun ComposerTextField(
     onFocusChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     shortHint: Boolean = false,
+    hintColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     padding: PaddingValues = composerPadding,
     tag: String = "composer",
     maxLines: Int = 6,
@@ -368,7 +401,7 @@ internal fun ComposerTextField(
                     if (shortHint) {
                         SteerHint(placeholder)
                     } else {
-                        Text(placeholder, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+                        Text(placeholder, color = hintColor, style = MaterialTheme.typography.bodyLarge)
                     }
                 }
                 field()
@@ -572,6 +605,7 @@ internal fun ComposerSendButton(
     initiallyOpen: Boolean = false,
     tag: String = "send",
     starting: Boolean = false,
+    answering: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     Box {
@@ -592,12 +626,14 @@ internal fun ComposerSendButton(
                 .testTag(tag)
                 .semantics { contentDescription = sendLabel }
         Box(sendModifier, contentAlignment = Alignment.Center) {
+            val quiet = answering && !canSend
+            val fill = if (quiet) RiverPilotPalette.inset else ConversationColors.send.copy(alpha = if (canSend) 1f else 0.48f)
             Box(
-                Modifier.size(40.dp).background(ConversationColors.send.copy(alpha = if (canSend) 1f else 0.48f), CircleShape),
+                Modifier.size(if (answering) 34.dp else 40.dp).background(fill, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 if (starting) CircularProgressIndicator(Modifier.size(18.dp), color = colors.onPrimary, strokeWidth = 2.dp)
-                else Icon(painterResource(R.drawable.ic_thread_arrow_up), null, Modifier.size(20.dp), tint = colors.onPrimary)
+                else Icon(painterResource(R.drawable.ic_thread_arrow_up), null, Modifier.size(20.dp), tint = if (quiet) RiverPilotPalette.subtle else colors.onPrimary)
             }
         }
         if (onQueueAfterTurn != null && canSend) {

@@ -72,7 +72,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         row.performClick()
 
         fun checkQuestionActions() {
-            for (tag in listOf("answer", "snooze", "skip", "dismiss")) {
+            for (tag in listOf("answer", "skip", "explain")) {
                 accessibleTarget(compose.onNodeWithTag(tag))
             }
         }
@@ -93,8 +93,8 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val card = compose.onNodeWithTag("docked-question").getBoundsInRoot()
         val cardHeight = card.bottom - card.top
         assertTrue(
-            "Two choices with inline answer field took $cardHeight",
-            cardHeight.value in 260f..370f,
+            "Two choices without an inline answer field took $cardHeight",
+            cardHeight.value in 200f..310f,
         )
 
         val field = compose.onNodeWithTag("composer")
@@ -242,7 +242,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         row.performScrollTo()
         accessibleTarget(row)
         row.performClick()
-        for (tag in listOf("skip", "snooze", "dismiss")) {
+        for (tag in listOf("skip", "explain")) {
             val action = compose.onNodeWithTag(tag)
             action.performScrollTo()
             accessibleTarget(action)
@@ -253,7 +253,8 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val send = compose.onNodeWithTag("send")
         accessibleTarget(send)
         send.performClick()
-        settled { host.sends.isNotEmpty() }
+        settled { host.answers.size == 1 }
+        assertTrue(host.sends.isEmpty())
     }
 
     @Test
@@ -273,7 +274,8 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val send = compose.onNodeWithTag("send")
         accessibleTarget(send)
         send.performClick()
-        settled { host.sends.isNotEmpty() }
+        settled { host.answers.size == 1 }
+        assertTrue(host.sends.isEmpty())
     }
 
     @Test
@@ -286,8 +288,8 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         assertEquals(Role.RadioButton, option.fetchSemanticsNode().config[SemanticsProperties.Role])
         option.performClick()
         option.performClick()
-        compose.onNodeWithTag("answer-text-q1").performScrollTo().performTextInput("Use the roots")
-        compose.onNodeWithTag("answer").performClick()
+        compose.onNodeWithTag("composer").performTextInput("Use the roots")
+        compose.onNodeWithContentDescription("Send written answer").performClick()
 
         settled { host.answers.isNotEmpty() }
         val frame = host.answers.element()
@@ -380,8 +382,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         accessibleTarget(compose.onNodeWithTag("needs-inbox-open"))
         compose.onNodeWithTag("thread-${host.waitingThread}").performScrollTo().performClick()
         compose
-            .onNodeWithTag("answer-text-q1")
-            .performScrollTo()
+            .onNodeWithTag("composer")
             .assertIsDisplayed()
             .performClick()
             .performTextInput("Readable")

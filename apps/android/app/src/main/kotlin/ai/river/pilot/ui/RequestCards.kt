@@ -10,6 +10,7 @@ import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.MarkdownBlock
 import ai.river.pilot.kit.MarkdownParser
+import ai.river.pilot.kit.Question
 import ai.river.pilot.kit.QuestionDraft
 import ai.river.pilot.kit.QuestionDrafts
 import ai.river.pilot.kit.SnoozePreset
@@ -27,7 +28,9 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,6 +47,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -58,8 +62,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -91,6 +93,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -109,7 +112,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
 private val requestSurface: Color
-    @Composable get() = lerp(ConversationColors.card, RiverPilotPalette.needsYou, 0.09f)
+    @Composable get() = lerp(ConversationColors.panel, RiverPilotPalette.needsYou, 0.14f)
 
 @Composable
 internal fun RequestPanel(question: Boolean, content: @Composable () -> Unit) {
@@ -120,7 +123,7 @@ internal fun RequestPanel(question: Boolean, content: @Composable () -> Unit) {
             .then(if (question) Modifier.testTag("docked-question") else Modifier)
             .clip(shape)
             .background(requestSurface)
-            .border(1.dp, RiverPilotPalette.needsYou.copy(alpha = 0.35f), shape)
+            .border(1.dp, RiverPilotPalette.needsYou.copy(alpha = 0.5f), shape)
     ) {
         content()
     }
@@ -175,8 +178,8 @@ internal fun RequestToggle(
                 )
             }
             .clickable(role = Role.Button, onClickLabel = label, onClick = onToggle)
-            .heightIn(min = RiverPilotMetrics.touchTarget)
-            .padding(horizontal = 12.dp)
+            .heightIn(min = if (minimized) RiverPilotMetrics.touchTarget else 60.dp)
+            .padding(horizontal = if (minimized) 12.dp else 16.dp)
             .testTag("request-toggle-${item.id}"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -214,10 +217,35 @@ internal fun RequestToggle(
         Icon(
             if (minimized) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
             label,
+            modifier =
+                if (minimized) Modifier
+                else
+                    Modifier.size(30.dp)
+                        .background(RiverPilotPalette.page.copy(alpha = 0.65f), CircleShape)
+                        .border(0.5.dp, RiverPilotPalette.border, CircleShape)
+                        .padding(5.dp),
+            tint = RiverPilotPalette.muted,
         )
     }
 }
 
+internal val Item.singleQuestion: Question?
+    get() =
+        if (kind == ItemKind.Question && isPendingRequest) request?.questions?.singleOrNull()
+        else null
+
+// Options, the keyboard and dictation can all edit the same answer before the next frame.
+internal fun QuestionDrafts.editAnswer(
+    host: String,
+    item: Item,
+    id: String,
+    change: (Answer) -> Answer,
+) {
+    val draft = drafts.value[key(host, item)]
+    if (draft?.sending != true) set(host, item, id, change(draft?.answers?.get(id) ?: Answer()))
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun QuestionCard(
     item: Item,
@@ -226,6 +254,8 @@ fun QuestionCard(
     drafts: QuestionDrafts,
     docked: Boolean = false,
     dictatingAnswer: Boolean = false,
+    answerFocused: Boolean = false,
+    stillTargeted: () -> Boolean = { true },
     onSnooze: ((SnoozePreset) -> Unit)? = null,
 ) {
     val key = ThreadKey(hostId, item.threadId)
@@ -235,6 +265,43 @@ fun QuestionCard(
     val all by drafts.drafts.collectAsStateWithLifecycle()
     // The draft lives in `drafts`, not here: this card leaves composition when it scrolls away.
     val draft = all[drafts.key(hostId, item)] ?: QuestionDraft()
+    // Back hides the keyboard without necessarily clearing focus on Android.
+    val question = item.singleQuestion
+    if (answerFocused && question != null && WindowInsets.isImeVisible) {
+        val focus = LocalFocusManager.current
+        val selected = draft.answers[question.id]?.selected.orEmpty()
+        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    remember(item) { requestPreviewLine(item) } ?: question.question,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = RiverPilotPalette.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                OutlinedButton(
+                    onClick = { focus.clearFocus() },
+                    modifier = Modifier.testTag("answer-options"),
+                ) {
+                    Text(stringResource(R.string.question_options))
+                }
+            }
+            if (selected.isNotEmpty())
+                Text(
+                    selected.joinToString(" · "),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            if (draft.error != null)
+                Text(
+                    stringResource(R.string.question_send_failed),
+                    color = MaterialTheme.colorScheme.error,
+                )
+        }
+        return
+    }
     val connection by store.connection.collectAsStateWithLifecycle()
     QuestionContent(
         item,
@@ -243,11 +310,16 @@ fun QuestionCard(
         allowSkip = host?.questionBatches == true,
         placement = if (docked) QuestionPlacement.Docked else QuestionPlacement.Inline,
         dictatingAnswer = dictatingAnswer,
-        onChange = { id, answer -> drafts.set(hostId, item, id, answer) },
-        onAnswer = { drafts.answer(hostId, item) },
-        onDismiss = if (host?.questionDismiss == true) ({ drafts.dismiss(hostId, item) }) else null,
-        onSnooze = onSnooze,
-        onExplain = { id, prompt -> drafts.explain(hostId, item, id, prompt) },
+        onChange = { id, change ->
+            if (stillTargeted()) drafts.editAnswer(hostId, item, id, change)
+        },
+        onAnswer = { if (stillTargeted()) drafts.answer(hostId, item) },
+        onDismiss =
+            if (host?.questionDismiss == true)
+                ({ if (stillTargeted()) drafts.dismiss(hostId, item) })
+            else null,
+        onSnooze = onSnooze?.let { snooze -> { preset -> if (stillTargeted()) snooze(preset) } },
+        onExplain = { id, prompt -> if (stillTargeted()) drafts.explain(hostId, item, id, prompt) },
         explanation = { request ->
             val pending by
                 remember(store, key) { store.observePending(key) }
@@ -292,7 +364,7 @@ internal fun QuestionContent(
     allowSkip: Boolean,
     placement: QuestionPlacement,
     dictatingAnswer: Boolean,
-    onChange: (String, Answer) -> Unit,
+    onChange: (String, (Answer) -> Answer) -> Unit,
     onAnswer: () -> Unit,
     onDismiss: (() -> Unit)?,
     onExplain: (String, String) -> Unit,
@@ -360,7 +432,7 @@ internal fun QuestionContent(
                 else Modifier
             )
             .then(
-                if (docked) Modifier.padding(horizontal = 14.dp).padding(bottom = 12.dp)
+                if (docked) Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp)
                 else if (sheet)
                     Modifier.padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 8.dp)
                 else
@@ -425,16 +497,16 @@ internal fun QuestionContent(
                                     )
                                 val selected = option in answer.selected
                                 val choose = {
-                                    val next =
-                                        when {
-                                            selected -> answer.selected - option
-                                            multiple -> answer.selected + option
-                                            else -> listOf(option)
-                                        }
-                                    onChange(
-                                        question.id,
-                                        answer.copy(selected = next, skipped = null),
-                                    )
+                                    onChange(question.id) { current ->
+                                        val next =
+                                            when {
+                                                option in current.selected ->
+                                                    current.selected - option
+                                                multiple -> current.selected + option
+                                                else -> listOf(option)
+                                            }
+                                        current.copy(selected = next, skipped = null)
+                                    }
                                 }
                                 val action =
                                     if (multiple)
@@ -489,6 +561,7 @@ internal fun QuestionContent(
                             }
                         }
                     }
+                    if (docked && item.singleQuestion != null) return@AnswerGroup
                     if (options.isNotEmpty()) {
                         if (sheet) SettingsDivider()
                         else if (docked)
@@ -505,7 +578,9 @@ internal fun QuestionContent(
                         )
                     BasicTextField(
                         value = answer.text,
-                        onValueChange = { onChange(question.id, Answer(answer.selected, it)) },
+                        onValueChange = { text ->
+                            onChange(question.id) { it.copy(text = text, skipped = null) }
+                        },
                         enabled = !sending,
                         maxLines = 5,
                         textStyle =
@@ -554,72 +629,101 @@ internal fun QuestionContent(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        val compact = docked && item.singleQuestion != null
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = if (compact) Arrangement.End else Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             val last = shown == questions.lastIndex
             val prompt = stringResource(R.string.question_explain_prompt, question.question)
-            TextButton(
-                onClick = { onExplain(question.id, prompt) },
-                enabled = online && !sending && question.id !in draft.explanations,
-                modifier = Modifier.testTag("explain"),
-            ) {
-                Text(stringResource(R.string.question_explain))
-            }
+            val actionSize =
+                if (compact) Modifier.widthIn(min = RiverPilotMetrics.touchTarget) else Modifier
+            val actionPadding =
+                if (compact) PaddingValues(horizontal = 4.dp)
+                else ButtonDefaults.TextButtonContentPadding
+            val actionColors =
+                ButtonDefaults.textButtonColors(
+                    contentColor =
+                        if (compact) RiverPilotPalette.muted else MaterialTheme.colorScheme.primary
+                )
             if (allowSkip) {
                 TextButton(
                     onClick = {
-                        onChange(question.id, Answer(skipped = true))
+                        onChange(question.id) { Answer(skipped = true) }
                         val next =
                             questions.indexOfFirst { it.id != question.id && !settled(it.id) }
                         if (next < 0) onAnswer() else step = next
                     },
-                    enabled = online && !sending,
-                    modifier = Modifier.testTag("skip"),
+                    enabled = online && !sending && !dictatingAnswer,
+                    modifier = actionSize.testTag("skip"),
+                    contentPadding = actionPadding,
+                    colors = actionColors,
                 ) {
                     Text(stringResource(R.string.question_skip))
                 }
             }
-            if (onSnooze != null) {
-                var snoozeMenu by remember(item.id) { mutableStateOf(false) }
-                Box {
-                    TextButton(
-                        onClick = { snoozeMenu = true },
-                        enabled = !sending,
-                        modifier = Modifier.testTag("snooze"),
+            TextButton(
+                onClick = { onExplain(question.id, prompt) },
+                enabled = online && !sending && question.id !in draft.explanations,
+                modifier = actionSize.testTag("explain"),
+                contentPadding = actionPadding,
+                colors = actionColors,
+            ) {
+                Text(stringResource(R.string.question_explain))
+            }
+            if (!compact && onSnooze != null)
+                androidx.compose.runtime.key(item.id, question.id) {
+                    var menu by remember { mutableStateOf(false) }
+                    PilotMenu(
+                        menu,
+                        { menu = false },
+                        width = 220.dp,
+                        button = {
+                            TextButton(
+                                { menu = true },
+                                Modifier.testTag("snooze"),
+                                enabled = !sending,
+                            ) {
+                                Text(stringResource(R.string.question_snooze))
+                            }
+                        },
                     ) {
-                        Text(stringResource(R.string.question_snooze))
-                    }
-                    DropdownMenu(expanded = snoozeMenu, onDismissRequest = { snoozeMenu = false }) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.question_snooze_1h)) },
-                            onClick = {
-                                snoozeMenu = false
-                                onSnooze(SnoozePreset.OneHour)
-                            },
-                            modifier = Modifier.testTag("snooze-1h"),
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.question_snooze_3h)) },
-                            onClick = {
-                                snoozeMenu = false
-                                onSnooze(SnoozePreset.ThreeHours)
-                            },
-                            modifier = Modifier.testTag("snooze-3h"),
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.question_snooze_tomorrow)) },
-                            onClick = {
-                                snoozeMenu = false
-                                onSnooze(SnoozePreset.TomorrowMorning)
-                            },
-                            modifier = Modifier.testTag("snooze-tomorrow"),
-                        )
+                        fun snooze(preset: SnoozePreset) {
+                            menu = false
+                            onSnooze(preset)
+                        }
+                        PilotMenuItem(
+                            null,
+                            stringResource(R.string.question_snooze_1h),
+                            Modifier.testTag("snooze-1h"),
+                            enabled = !sending,
+                        ) {
+                            snooze(SnoozePreset.OneHour)
+                        }
+                        PilotMenuItem(
+                            null,
+                            stringResource(R.string.question_snooze_3h),
+                            Modifier.testTag("snooze-3h"),
+                            enabled = !sending,
+                        ) {
+                            snooze(SnoozePreset.ThreeHours)
+                        }
+                        PilotMenuItem(
+                            null,
+                            stringResource(R.string.question_snooze_tomorrow),
+                            Modifier.testTag("snooze-tomorrow"),
+                            enabled = !sending,
+                        ) {
+                            snooze(SnoozePreset.TomorrowMorning)
+                        }
                     }
                 }
-            }
-            if (onDismiss != null) {
+            if (compact) Spacer(Modifier.weight(1f))
+            else if (onDismiss != null) {
                 TextButton(
                     onClick = onDismiss,
-                    enabled = online && !sending,
+                    enabled = online && !sending && !dictatingAnswer,
                     modifier = Modifier.testTag("dismiss"),
                 ) {
                     Text(stringResource(R.string.question_dismiss))
@@ -636,10 +740,17 @@ internal fun QuestionContent(
                 modifier =
                     (if (sheet)
                             Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget)
+                        else if (compact) Modifier.widthIn(min = 108.dp).heightIn(min = 44.dp)
                         else Modifier.widthIn(min = 112.dp))
                         .testTag(if (last) "answer" else "next"),
                 colors =
                     ButtonDefaults.buttonColors(
+                        containerColor =
+                            if (compact) RiverPilotPalette.needsYou
+                            else MaterialTheme.colorScheme.primary,
+                        contentColor =
+                            if (compact) RiverPilotPalette.needsYouInk
+                            else MaterialTheme.colorScheme.onPrimary,
                         disabledContainerColor = Color.Transparent,
                         disabledContentColor = RiverPilotPalette.muted,
                     ),
@@ -749,7 +860,7 @@ internal fun ApprovalContent(
             Modifier.fillMaxWidth()
                 .clip(shape)
                 .background(requestSurface)
-                .border(1.dp, RiverPilotPalette.needsYou.copy(alpha = 0.35f), shape)
+                .border(1.dp, RiverPilotPalette.needsYou.copy(alpha = 0.5f), shape)
                 .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {

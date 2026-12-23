@@ -1,9 +1,13 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.kit.AnswerLink
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.Capabilities
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.HostInfo
+import ai.river.pilot.kit.Item
+import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.RelayTransport
 import ai.river.pilot.kit.RelayUpdate
 import ai.river.pilot.kit.Snapshot
@@ -25,7 +29,6 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
@@ -86,7 +89,58 @@ class AttachmentCardsTest {
     }
 
     @Test
-    fun attachmentTagsKeepDesktopLabelsAndDoNotReplaceProse() {
+    fun metadataOnlyPdfAppearsOncePerMessageIncludingLinkedReplies() {
+        val pdf = Attachment("/fixture/Report.pdf", "Report.pdf", "application/pdf")
+        val reply =
+            Item(
+                "a",
+                threadId = "t",
+                kind = ItemKind.Assistant,
+                text = "Here is the report.",
+                state = ItemState.Complete,
+                attachments = listOf(pdf),
+            )
+        val user = reply.copy(id = "u", kind = ItemKind.User, text = "Please review this file.")
+        val linked = reply.copy(id = "b", answers = user.id)
+        compose.setContent {
+            RiverPilotTheme {
+                androidx.compose.foundation.layout.Column {
+                    for (message in listOf(user, reply, linked)) {
+                        val place =
+                            if (message == linked)
+                                TurnPlace(answer = AnswerLink(linked, user, true))
+                            else TurnPlace()
+                        TextMessage(message, null, place, false, null, {}, {}, {})
+                    }
+                }
+            }
+        }
+        compose.onAllNodesWithTag("attachment-card").assertCountEquals(3)
+        compose.onAllNodesWithText(pdf.name, useUnmergedTree = true).assertCountEquals(3)
+        val replyFile = compose.onAllNodesWithTag("attachment-card")[1].getUnclippedBoundsInRoot()
+        assertTrue(
+            replyFile.top >= compose.onNodeWithTag("assistant-a").getUnclippedBoundsInRoot().bottom
+        )
+        compose
+            .onNode(hasTestTag("attachment-card") and hasAnyAncestor(hasTestTag("answer-card-b")))
+            .assertExists()
+    }
+
+    @Test
+    fun fileOnlyUserMessageShowsOneTileAndNoDuplicateTag() {
+        val pdf = Attachment("/fixture/Report.pdf", "Report.pdf", "application/pdf")
+        compose.setContent { RiverPilotTheme { UserBubble("", attachments = listOf(pdf, pdf)) } }
+        compose.onNodeWithTag("attachment-card").assertIsDisplayed()
+        compose.onAllNodesWithText(pdf.name, useUnmergedTree = true).assertCountEquals(1)
+        assertEquals(
+            0f,
+            compose.onNodeWithTag("attachments").getUnclippedBoundsInRoot().top.value,
+            1f,
+        )
+    }
+
+    @Test
+    fun attachmentTilesKeepDesktopLabelsAndDoNotReplaceProse() {
         val files =
             listOf(
                 Attachment("/att/p.png", "original.png", "image/png"),
@@ -95,16 +149,57 @@ class AttachmentCardsTest {
             )
         compose.setContent {
             RiverPilotTheme {
-                MarkdownView(
+                UserBubble(
                     "See [the memo](</att/memo.md>).\n\n[Image 1](</att/p.png>)",
                     attachments = files,
                 )
             }
         }
         compose.onNodeWithText("See the memo.").assertIsDisplayed()
-        compose.onAllNodesWithContentDescription("Image 1").assertCountEquals(1)
-        compose.onAllNodesWithContentDescription("notes").assertCountEquals(1)
+        compose.onAllNodesWithTag("attachment-card").assertCountEquals(3)
+        compose.onAllNodesWithText("Image 1", useUnmergedTree = true).assertCountEquals(1)
+        compose.onAllNodesWithText("notes", useUnmergedTree = true).assertCountEquals(1)
         compose.onNodeWithText("original.png").assertDoesNotExist()
+    }
+
+    @Test
+    fun receivedInlineImageUsesTheThreadFolderWithoutHidingSameNamedFilesElsewhere() {
+        val scope = MainScope()
+        val relay =
+            ai.river.pilot.kit.RelayClient(
+                "wss://pic.invalid/client",
+                { error("offline") },
+                Dispatchers.Default.limitedParallelism(1),
+            )
+        val store = ThreadStore(relay, scope, Dispatchers.Main.immediate)
+        val links = MarkdownLinks(pictures = PictureSource(store, "mac", "/repo/docs"))
+        val chart = Attachment("/repo/chart.png", "chart.png", "image/png")
+        val other = chart.copy(path = "/other/chart.png")
+        val inline = chart.copy(path = ".././chart.png")
+        listOf(chart, other, inline).forEach { primePickedAttachment("mac", it, samplePngBytes()) }
+        try {
+            val row =
+                Item(
+                    "a",
+                    threadId = "t",
+                    kind = ItemKind.Assistant,
+                    text = "> - ![Inline](.././chart.png)",
+                    state = ItemState.Complete,
+                    attachments = listOf(chart, other),
+                )
+            compose.setContent {
+                RiverPilotTheme {
+                    CompositionLocalProvider(LocalMarkdownLinks provides links) {
+                        TextMessage(row, null, TurnPlace(), false, null, {}, {}, {})
+                    }
+                }
+            }
+            compose.onAllNodesWithTag("picture").assertCountEquals(2)
+            compose.onNodeWithContentDescription("Inline").assertIsDisplayed()
+            compose.onNodeWithContentDescription("chart.png").assertIsDisplayed()
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test
@@ -297,7 +392,19 @@ class AttachmentCardsTest {
             compose.runOnUiThread { store.start() }
             compose.setContent {
                 RiverPilotTheme {
-                    AttachmentFileCard(file, PictureSource(store, "mac", "/repo"), compact = false)
+                    val links = MarkdownLinks(pictures = PictureSource(store, "mac", "/repo"))
+                    CompositionLocalProvider(LocalMarkdownLinks provides links) {
+                        val reply =
+                            Item(
+                                "a",
+                                threadId = "t",
+                                kind = ItemKind.Assistant,
+                                text = "",
+                                state = ItemState.Complete,
+                                attachments = listOf(file),
+                            )
+                        TextMessage(reply, null, TurnPlace(), false, null, {}, {}, {})
+                    }
                 }
             }
             val tile = compose.onNodeWithTag("attachment-card")

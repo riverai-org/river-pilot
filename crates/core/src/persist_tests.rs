@@ -2362,6 +2362,7 @@ fn harness_allows_silent_notices_but_requires_answers_to_work_requests() -> Resu
                     response_id: Uuid::new_v4().to_string(),
                     truncated: false,
                     paused: false,
+                    account: None,
                 })
             })
         }

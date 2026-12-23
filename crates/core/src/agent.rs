@@ -136,10 +136,12 @@ impl TurnShape {
 }
 
 /// The web search a session offers: the provider-hosted search's options,
-/// and whether the Serper `web_search` tool is listed. With both, the
-/// hosted search replaces the Serper tool for OpenAI and Claude
+/// and whether the `web_search` tool is listed, through the user's Serper
+/// key or, without one, the account the model signs in with
+/// (`crate::account_search`). With both, the hosted search replaces the tool
+/// for OpenAI and Claude
 /// (`river_pilot_harness::hosted_search::without_replaced`), and the other
-/// providers use the Serper tool.
+/// providers use the tool.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SearchOffer {
     pub hosted: Option<river_pilot_harness::HostedSearch>,
@@ -161,16 +163,17 @@ impl SearchOffer {
 pub(crate) fn search_offer(
     setting: &crate::config::WebSearchMode,
     serper_key: bool,
+    account: bool,
 ) -> SearchOffer {
     use crate::config::SearchMode;
     match setting.resolved() {
         SearchMode::Hosted => SearchOffer {
             hosted: Some(setting.hosted.clone()),
-            serper: setting.serper_fallback && serper_key,
+            serper: account || (setting.serper_fallback && serper_key),
         },
         SearchMode::Serper => SearchOffer {
             hosted: None,
-            serper: serper_key,
+            serper: account || serper_key,
         },
         SearchMode::None => SearchOffer::default(),
     }
@@ -758,11 +761,13 @@ impl Agent {
                 store.memory_choice(&thread.id)?,
             )
         };
-        let shape = TurnShape::of(thread, &config)
-            .with_catalog(&config, &core.state.catalog)
+        let shape = TurnShape::of(thread, &config).with_catalog(&config, &core.state.catalog);
+        let account_search = crate::account_search::offered(core, &shape.model);
+        let shape = shape
             .with_search(search_offer(
                 &config.web_search_mode,
                 core.state.web_search.configured(),
+                account_search,
             ))
             .with_memory(memory)
             .with_external_team(external_team);
@@ -3442,7 +3447,7 @@ pub(crate) struct RiverPilotHost {
     memory: crate::memory::Participation,
     /// `Thread::delegate` when this session started.
     delegate: bool,
-    /// The Serper `web_search` tool is listed (`SearchOffer::serper`).
+    /// The `web_search` tool is listed (`SearchOffer::serper`).
     serper: bool,
 }
 
@@ -3883,6 +3888,20 @@ impl Host for RiverPilotHost {
                 .await
             }),
         ))
+    }
+
+    fn call_on_account<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        input_id: Option<&'a str>,
+        account: Option<river_pilot_harness::responses::SignedIn>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        let call = self.call(name, arguments, input_id);
+        if name != crate::web_search::TOOL {
+            return call;
+        }
+        Box::pin(crate::account_search::ANSWERED_BY.scope(account, call))
     }
 
     fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool> {

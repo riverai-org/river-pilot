@@ -82,10 +82,15 @@ request and thread IDs. Changing the draft or destination starts a new request.
 
 Inside a thread, pending questions and approvals appear above the composer,
 oldest first. Use the arrows or swipe horizontally to roll through requests in
-any order without answering them first. Each question carries its own answer
-field inside the card so the bottom message box always stays ready to message
-the thread; tapping the message box or the card header minimizes the card
-without losing your answer. **Snooze** defers a question on this phone for
+any order without answering them first. When a single question is open, type
+or dictate your answer in the bottom box. Send submits it with any selected
+options. When the keyboard is open, tap **Options** to see the full card.
+To send just a choice, tap **Answer**. Tap the card header to switch
+back to your message and attachments. Reopen it to continue your answer.
+Batches keep their own fields. Approvals always require **Allow** or **Deny**.
+
+For a single question, open **Needs you** for **Snooze** and **Don’t answer**.
+**Snooze** defers a question on this phone for
 1 hour, 3 hours, or until tomorrow morning without dismissing it, and keeps it
 accessible under **Snoozed**. **Explain** asks for clarification in the thread
 and leaves the question open. **Don’t answer** dismisses it on supported
@@ -146,6 +151,9 @@ computers. Stop is available during a running turn on a connected computer.
   the connection and releases them. The message then
   names the file there: the agent gets a picture as a picture and any other
   file as a path it can read.
+- **Open attachments.** Files sent with a reply appear below it, even when the
+  message has no link. Tap a tile to open its preview. Pictures already shown
+  inline do not get a second tile.
 - **Pictures show.** A picture attached to a message, or one a reply names
   with `![…](path)`, is read from the thread's computer when it scrolls into
   view. A path in a reply starts in the thread's working folder. A tap shows

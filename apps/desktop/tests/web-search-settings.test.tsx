@@ -126,3 +126,17 @@ it('keeps the typed key and shows the error inline when saving fails', async () 
   expect(field()!.value).toBe('bad key');
   expect(statusText()).toBe('No API key saved');
 });
+
+it('says an account searches, where its queries go and what is left, until a key is saved', async () => {
+  const acme = { name: 'Acme', disclosure: 'Acme passes each search to Serper.' };
+  status.accounts = [{ ...acme, usedToday: 12, dailyLimit: 2000 }];
+  await render();
+  const limit = new Intl.NumberFormat().format(2000);
+  expect(container.textContent).toContain('Threads on Acme’s models search with your Acme account.');
+  expect(container.textContent).toContain('Each search goes to Acme. Acme passes each search to Serper.');
+  expect(container.textContent).toContain(`Searches today: 12 of ${limit}.`);
+
+  await type(KEY);
+  await click('Save key');
+  expect(container.textContent).not.toContain('search with your Acme account');
+});

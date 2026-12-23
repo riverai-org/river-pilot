@@ -28,6 +28,8 @@
     <string name="question_answered">Answered</string>
     <string name="question_write_answer">Write an answer</string>
     <string name="question_input">Your answer</string>
+    <string name="question_alternative">Or answer in your own words…</string>
+    <string name="question_send_written">Send written answer</string>
     <string name="question_select_multiple">Select all that apply</string>
     <string name="question_next">Next</string>
     <string name="question_skip">Skip</string>
@@ -36,6 +38,7 @@
     <string name="question_read_full">Read the whole question</string>
     <string name="question_unanswered">Not answered</string>
     <string name="question_answered_for_you">Answered by another thread on your behalf</string>
+    <string name="question_options">Options</string>
     <string name="question_send_failed">Answer not sent. Try again.</string>
     <plurals name="needs_dismissed">
         <item quantity="one">Dismissed (%1$d)</item>

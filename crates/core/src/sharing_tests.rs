@@ -294,7 +294,7 @@ async fn a_promotion_is_the_service_s_own_and_absent_when_it_sends_none() {
     answer["offer"] = json!({
         "title": "Free model",
         "label": "Launch offer",
-        "text": "Up to $50/mo at no cost while you share.",
+        "text": "Use Kimi for free while you share.",
         "models": ["vendor/model-1"],
     });
     stand.service.lock().sharing = Some(answer.clone());
@@ -305,7 +305,7 @@ async fn a_promotion_is_the_service_s_own_and_absent_when_it_sends_none() {
     let window = serde_json::to_value(&offer).unwrap();
     assert_eq!(
         window["promotion"]["text"],
-        json!("Up to $50/mo at no cost while you share.")
+        json!("Use Kimi for free while you share.")
     );
 
     for broken in [

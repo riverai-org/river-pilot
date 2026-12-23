@@ -229,6 +229,25 @@ class ChatInteractionTest {
     }
 
     @Test
+    fun writtenAnswerUsesTheComposerAndLeavesTheMessageAlone() {
+        show("question-collapsed")
+        val toggle = tag("request-toggle-restart-question")
+        tag("composer").performTextReplacement("Message draft")
+        toggle.performClick()
+        tag("answer-text-checkpoint").assertDoesNotExist()
+        tag("attach").assertDoesNotExist()
+        tag("composer").performTextReplacement("Keep both checkpoints")
+        tag("docked-question").assertIsDisplayed()
+        toggle.performClick()
+        tag("composer").assertTextContains("Message draft")
+        toggle.performClick()
+        tag("composer").assertTextContains("Keep both checkpoints")
+        tag("send").performClick()
+        tag("answered-restart-question").assertIsDisplayed()
+        tag("composer").assertTextContains("Message draft")
+    }
+
+    @Test
     fun waitingQuestionBecomesRecordedAnswer() {
         show("question")
         tag("option-Step 48,000").performClick()

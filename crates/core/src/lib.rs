@@ -20,6 +20,9 @@
     )
 )]
 
+pub mod account_search;
+#[cfg(test)]
+mod account_search_tests;
 pub mod action;
 #[cfg(test)]
 mod action_tests;

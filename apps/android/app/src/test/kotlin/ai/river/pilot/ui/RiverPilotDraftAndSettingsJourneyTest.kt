@@ -563,12 +563,14 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun composerModelPillStaysAvailableAndMinimizesDockedQuestion() {
+    fun composerModelPillReturnsOnlyAfterMinimizingTheQuestion() {
         connect()
         open(host.waitingThread)
         compose.onNodeWithTag("docked-question").assertIsDisplayed()
         compose.onNodeWithTag("composer").performClick()
-        compose.waitForIdle()
+        compose.onNodeWithTag("docked-question").assertIsDisplayed()
+        compose.onNodeWithTag("composer-model").assertDoesNotExist()
+        compose.onNodeWithTag("request-toggle-q1").performClick()
         compose.onNodeWithTag("docked-question").assertDoesNotExist()
         compose.onNodeWithTag("composer-model").assertIsDisplayed().assertIsEnabled()
         compose.runOnIdle { model.back() }

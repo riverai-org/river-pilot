@@ -422,45 +422,90 @@ fun MarkdownView(
     text: String,
     modifier: Modifier = Modifier,
     bodyStyle: TextStyle = MaterialTheme.typography.bodyMedium,
-    attachments: List<Attachment> = emptyList(),
-) {
-    val links = LocalMarkdownLinks.current
-    val parser = remember(links.repository) { StreamingMarkdownParser(links.repository) }
-    val blocks = remember(parser, text) { parser.parse(text) }
+) = MarkdownBody(markdownBlocks(text), modifier, bodyStyle)
+
+@Composable
+private fun markdownBlocks(text: String): List<MarkdownBlock> {
+    val repository = LocalMarkdownLinks.current.repository
+    val parser = remember(repository) { StreamingMarkdownParser(repository) }
+    return remember(parser, text) { parser.parse(text) }
+}
+
+@Composable
+internal fun MarkdownBody(blocks: List<MarkdownBlock>, modifier: Modifier = Modifier, bodyStyle: TextStyle) {
     ProvideTextStyle(bodyStyle) {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            WithFindMarks(blocks) {
-                if (attachments.isEmpty()) {
-                    for (block in blocks) MarkdownBlockView(block)
-                } else {
-                    // Desktop inserts Markdown links for pasted files. Replace only file-only paragraphs;
-                    // keep references embedded in prose in their original reading order.
-                    val files = remember(attachments) { attachments.associateBy { it.path.replace('\\', '/') } }
-                    for (block in blocks) {
-                        val labels = remember(block, files) { attachmentLabels(block, files) }
-                        if (labels == null) MarkdownBlockView(block) else AttachmentTags(labels)
-                    }
-                    val missing = remember(files, blocks) {
-                        val referenced = blocks.filterIsInstance<MarkdownBlock.Paragraph>()
-                            .flatMap { it.inline.filterIsInstance<Inline.Linked>() }.map { it.destination }.toSet()
-                        files.filterKeys { it !in referenced }.values.map { it.name }
-                    }
-                    if (missing.isNotEmpty()) AttachmentTags(missing)
-                }
-            }
+            WithFindMarks(blocks) { for (block in blocks) MarkdownBlockView(block) }
         }
     }
 }
 
-private fun attachmentLabels(block: MarkdownBlock, files: Map<String, Attachment>): List<String>? {
-    if (block !is MarkdownBlock.Paragraph) return null
-    return block.inline.mapNotNull { part ->
-        when {
-            part is Inline.Plain && part.text.isBlank() -> null
-            part is Inline.Linked && part.destination in files -> MarkdownParser.plain(part.children)
-            else -> return null
+/** Share one parse between the selectable text and its file previews, outside the text bubble. */
+@Composable
+internal fun MessageBody(
+    text: String,
+    attachments: List<Attachment>,
+    received: Boolean,
+    body: @Composable (List<MarkdownBlock>) -> Unit,
+) {
+    val blocks = markdownBlocks(text)
+    if (attachments.isEmpty()) {
+        body(blocks)
+        return
+    }
+    val source = LocalMarkdownLinks.current.pictures
+    val (prose, files, labels) = remember(blocks, attachments, source) {
+        val byPath = attachments.associateBy { attachmentKey(it.path, source?.cwd) }
+        val labels = mutableMapOf<String, String>()
+        // Desktop adds stand-alone file links. Keep their labels on the tiles, but leave
+        // links in sentences and paragraphs containing inline pictures exactly where they are.
+        val prose = blocks.filterNot { block ->
+            if (block !is MarkdownBlock.Paragraph) return@filterNot false
+            val links = block.inline.mapNotNull { part ->
+                when {
+                    part is Inline.Plain && part.text.isBlank() -> null
+                    part is Inline.Linked && MarkdownParser.pictures(part.children).isEmpty() -> {
+                        val file = byPath[attachmentKey(part.destination, source?.cwd)] ?: return@filterNot false
+                        file.path to MarkdownParser.plain(part.children).ifBlank { file.name }
+                    }
+                    else -> return@filterNot false
+                }
+            }
+            labels.putAll(links)
+            links.isNotEmpty()
         }
-    }.ifEmpty { null }
+        val drawn = mutableSetOf<String>()
+        if (source != null) prose.collectShownPictures(source, drawn)
+        val remaining = byPath.entries.mapNotNull { (path, file) -> file.takeUnless { it.isImage && path in drawn } }
+        Triple(prose, remaining, labels)
+    }
+    if (prose.isNotEmpty()) body(prose)
+    AttachmentsRow(files, received = received, labels = labels)
+}
+
+// Compare paths on the thread's computer, never on the phone. Keep the original path for reads.
+private fun attachmentKey(path: String, cwd: String?): String {
+    val name = path.replace('\\', '/')
+    val relative = !name.startsWith('/') && !name.startsWith("~/") && name != "~" && name.getOrNull(1) != ':'
+    val full = if (relative && !cwd.isNullOrEmpty()) "${cwd.replace('\\', '/').trimEnd('/')}/$name" else name
+    if ('.' !in full || '\u0000' in full || full.startsWith("//") || "://" in full) return full
+    val root = when {
+        full.startsWith("~/") -> "~"
+        full.getOrNull(1) == ':' && full.getOrNull(2) == '/' -> full.take(2)
+        else -> ""
+    }
+    return root + java.nio.file.Paths.get(full.removePrefix(root)).normalize().toString()
+}
+
+private fun List<MarkdownBlock>.collectShownPictures(source: PictureSource, drawn: MutableSet<String>) {
+    for (block in this) when (block) {
+        is MarkdownBlock.Paragraph -> for (image in MarkdownParser.pictures(block.inline)) {
+            if (!image.isRemote && source.reads(image.destination)) drawn += attachmentKey(image.destination, source.cwd)
+        }
+        is MarkdownBlock.Quote -> block.blocks.collectShownPictures(source, drawn)
+        is MarkdownBlock.Listing -> block.items.forEach { it.collectShownPictures(source, drawn) }
+        else -> Unit
+    }
 }
 
 @Composable

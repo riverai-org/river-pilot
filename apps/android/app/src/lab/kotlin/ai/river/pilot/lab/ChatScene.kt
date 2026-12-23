@@ -485,7 +485,8 @@ private fun ColumnScope.ChatTranscript(
                                             if (chat.request != null) chat.minimized = true
                                             scope.launch {
                                                 withFrameNanos {}
-                                                focus.requestFocus()
+                                                if (chat.request == null || chat.minimized)
+                                                    focus.requestFocus()
                                             }
                                         },
                                         onOpenThread = { open("threads") },
@@ -621,12 +622,29 @@ private fun ColumnScope.ChatTranscript(
 private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
     val manager = LocalFocusManager.current
     val thread = chat.thread
+    val question = chat.request?.singleQuestion
+    if (question != null && !chat.minimized) {
+        AnswerComposer(
+            question,
+            chat.answers.draft,
+            chat.online,
+            onChange = { text ->
+                chat.answers.change(question.id) { it.copy(text = text, skipped = null) }
+            },
+            onSend = {
+                chat.answer(chat.answers.draft.answers.getValue(question.id))
+                manager.clearFocus()
+            },
+        )
+        return
+    }
     val text = chat.draft
     val canAttach = chat.sample.capabilities.attachments == true
     val canSend = text.isNotBlank() || chat.attachments.isNotEmpty()
     val attacher =
         Attacher(
-            error = if (chat.pasteFailed) stringResource(R.string.attach_paste_unavailable) else null,
+            error =
+                if (chat.pasteFailed) stringResource(R.string.attach_paste_unavailable) else null,
             initiallyOpen = chat.id == "attach",
             hasImage = { true },
         ) { source ->

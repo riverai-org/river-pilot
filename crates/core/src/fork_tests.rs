@@ -5320,3 +5320,47 @@ fn sync_replica_preserves_inherited_item_invalidations_across_paginated_boundari
     );
     Ok(())
 }
+
+/// Materializing a fork renumbers its events and replies; a watcher that
+/// heard a reply before must not hear it again on the fork's next silent turn.
+#[test]
+fn materializing_a_fork_keeps_a_heard_reply_heard() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let cwd = root.path().to_str().unwrap();
+    let parent = create(&mut store, cwd)?;
+    message(&mut store, &parent, "before")?;
+    store.event(&json!({
+        "kind": "compaction",
+        "threadId": parent,
+        "items": [river_pilot_harness::Item::user_text("summary")]
+    }))?;
+    message(&mut store, &parent, "after")?;
+    let fork = store.fork(&parent, None)?.id;
+    let watcher = create(&mut store, cwd)?;
+    store.subscribe(&watcher, crate::delegation::WatchScope::Thread, Some(&fork))?;
+    let turn = |store: &mut Store, reply: Option<&str>| -> Result<usize> {
+        store.event(&json!({"kind":"status","threadId":fork,"status":"running","turn":true}))?;
+        if let Some(text) = reply {
+            store.event(&json!({"kind":"item","threadId":fork,"item":{
+                "id":Uuid::new_v4().to_string(),"threadId":fork,"kind":"assistant","state":"complete","text":text
+            }}))?;
+        }
+        store.event(&json!({"kind":"status","threadId":fork,"status":"idle"}))?;
+        let status = crate::model::RuntimeEvent::Status {
+            status: Status::Idle,
+            turn: false,
+            failed_on: None,
+        };
+        Ok(store.watch_event(&fork, Status::Running, &status)?.len())
+    };
+    assert_eq!(turn(&mut store, Some("Done"))?, 1);
+    store.materialize_fork_inheritance(&fork)?;
+    assert_eq!(
+        turn(&mut store, None)?,
+        0,
+        "a silent turn after materializing does not repeat the reply"
+    );
+    assert_eq!(turn(&mut store, Some("Done again"))?, 1);
+    Ok(())
+}

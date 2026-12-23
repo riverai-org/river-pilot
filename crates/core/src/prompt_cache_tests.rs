@@ -455,6 +455,7 @@ impl ResponsesClient for Model {
                 response_id: "resp".into(),
                 truncated: false,
                 paused: false,
+                account: None,
             })
         })
     }

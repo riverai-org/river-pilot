@@ -2990,11 +2990,11 @@ impl Store {
 
     /// The digests a runtime event on `id` owes its watchers, given the
     /// status the thread had before it. Running and a repeated status never
-    /// fire; idle fires only after a reply in the turn that just ended;
-    /// delegating fires unless the thread last settled as delegating too and
-    /// neither replied nor asked a question since; a failure the gateway
-    /// probe will recover from (`gateway.rs`) is reported by that probe,
-    /// coalesced across threads.
+    /// fire; idle fires only after a reply since the thread last settled
+    /// idle or delegating (`previous_settle`); delegating fires unless the
+    /// thread last settled as delegating too and neither replied nor asked a
+    /// question since; a failure the gateway probe will recover from
+    /// (`gateway.rs`) is reported by that probe, coalesced across threads.
     pub fn watch_event(
         &mut self,
         id: &str,
@@ -3022,7 +3022,7 @@ impl Store {
                         return self.digest(id, Settled::Stalled, recipients);
                     }
                     let watchers = self.watchers(id)?;
-                    if watchers.is_empty() || !self.replied_this_turn(id)? {
+                    if watchers.is_empty() || !self.replied_after(id, self.previous_settle(id)?)? {
                         return Ok(Vec::new());
                     }
                     return self.digest(id, Settled::Replied, watchers);
@@ -3156,13 +3156,26 @@ impl Store {
         )?)
     }
 
-    fn replied_this_turn(&self, id: &str) -> Result<bool> {
-        let turn_seq: i64 = self.conn.query_row(
-            "SELECT coalesce((SELECT seq FROM events WHERE thread_id=?1 AND json_extract(body,'$.turn')=1 ORDER BY seq DESC LIMIT 1), 0)",
-            [id],
-            |row| row.get(0),
-        )?;
-        self.replied_after(id, turn_seq)
+    /// The seq of the status before the one just recorded in which `id`
+    /// last settled idle or delegating, or 0: the last point at which a
+    /// digest could carry its latest reply to its watchers. A message
+    /// steered into a turn records a turn start (`Event::Accepted` in
+    /// `agent.rs`) but settles nothing, and a failure, kill, disconnect, or
+    /// approval wait sends no reply, so none of them moves it past a reply
+    /// its watchers have not heard.
+    fn previous_settle(&self, id: &str) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq FROM events
+                 WHERE thread_id=?1 AND json_extract(body,'$.kind')='status'
+                   AND json_extract(body,'$.status') IN ('idle','delegating')
+                 ORDER BY seq DESC LIMIT 1 OFFSET 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
     }
 
     fn replied_after(&self, id: &str, seq: i64) -> Result<bool> {

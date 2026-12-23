@@ -2056,6 +2056,103 @@ fn a_silent_turn_of_a_delegating_thread_does_not_repeat_its_last_reply() -> Resu
     Ok(())
 }
 
+/// A message steered into a running turn records a new turn start
+/// (`Event::Accepted` in `agent.rs`) without ending the turn, so a reply
+/// written before it still belongs to the turn its watchers hear about.
+#[test]
+fn a_reply_before_a_message_steered_into_the_turn_reaches_watchers() -> Result<()> {
+    for delegating in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let (worker, child) = if delegating {
+            family(&mut store)?
+        } else {
+            (thread(&mut store)?, String::new())
+        };
+        let watcher = thread(&mut store)?;
+        store.subscribe(&watcher, WatchScope::Thread, Some(&worker))?;
+        if delegating {
+            accept(
+                &mut store,
+                &child,
+                Caller::Thread {
+                    thread: worker.clone(),
+                },
+            )?;
+            accept(&mut store, &worker, Caller::User)?;
+            assert_eq!(end_turn(&mut store, &worker)?.len(), 1);
+            store.take_peers(&watcher, None)?;
+        }
+
+        turn_with_reply(&mut store, &worker, "Found the cause")?;
+        accept(&mut store, &worker, Caller::User)?;
+        let digests = end_turn(&mut store, &worker)?;
+        let expected = if delegating {
+            Status::Delegating
+        } else {
+            Status::Idle
+        };
+        assert_eq!(store.thread(&worker)?.status, expected);
+        assert_eq!(digests.len(), 1, "delegating={delegating}");
+        assert!(
+            digests[0].1.text.contains(": Found the cause"),
+            "delegating={delegating}: {}",
+            digests[0].1.text
+        );
+
+        accept(&mut store, &worker, Caller::User)?;
+        accept(&mut store, &worker, Caller::User)?;
+        assert!(
+            end_turn(&mut store, &worker)?.is_empty(),
+            "delegating={delegating}: a silent steered turn does not repeat the reply"
+        );
+
+        turn_with_reply(&mut store, &worker, "Fixed it")?;
+        accept(&mut store, &worker, Caller::User)?;
+        assert_eq!(
+            end_turn(&mut store, &worker)?.len(),
+            1,
+            "delegating={delegating}: a later steered reply fires too"
+        );
+
+        if delegating {
+            reply_and_idle(&mut store, &child, "Child done")?;
+            store.finish_delegation(&child, Some(&worker))?;
+            accept(&mut store, &worker, Caller::User)?;
+            assert!(end_turn(&mut store, &worker)?.is_empty());
+            assert_eq!(store.thread(&worker)?.status, Status::Idle);
+        }
+    }
+    Ok(())
+}
+
+/// A failure sends no reply, so a reply it cut off reaches the watchers when
+/// the next turn ends, and only then.
+#[test]
+fn a_reply_a_failure_cut_off_reaches_watchers_once() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let watcher = thread(&mut store)?;
+    let worker = thread(&mut store)?;
+    store.subscribe(&watcher, WatchScope::Thread, Some(&worker))?;
+    turn_with_reply(&mut store, &worker, "Half done")?;
+    let failed = settle(&mut store, &worker, "failed")?;
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].1.text.contains("failed"), "{}", failed[0].1.text);
+
+    accept(&mut store, &worker, Caller::User)?;
+    let digests = end_turn(&mut store, &worker)?;
+    assert_eq!(digests.len(), 1);
+    assert!(
+        digests[0].1.text.contains("replied: Half done"),
+        "{}",
+        digests[0].1.text
+    );
+    accept(&mut store, &worker, Caller::User)?;
+    assert!(end_turn(&mut store, &worker)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn watch_scopes_cover_a_warp_or_everything_and_unsubscribe_stops_them() -> Result<()> {
     let root = tempfile::tempdir()?;

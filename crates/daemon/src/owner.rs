@@ -299,9 +299,10 @@ pub fn holder(root: &Path) -> Holder {
 }
 
 /// Whether process `pid` is exiting, as only the kernel can show it: on
-/// Linux its executable gone (its memory released) while it is not yet a
-/// zombie, on macOS `ps` marking it exiting. A process that merely cannot
-/// be inspected, or a zombie, which has already closed its files, is not.
+/// Linux its executable gone (its memory released) while its threads are
+/// not all done, on macOS `ps` marking it exiting. A process that merely
+/// cannot be inspected, or a zombie whose threads are all done, which has
+/// closed its files, is not.
 pub fn exiting(pid: u32) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -334,15 +335,32 @@ pub fn exiting(pid: u32) -> bool {
 
 /// `exiting` from what Linux's `/proc/<pid>/stat` says and how reading
 /// `/proc/<pid>/exe` failed, if it did: exiting while its executable is
-/// gone (`NotFound`) and it is not yet a zombie (`Z`) or dead (`X`).
+/// gone (`NotFound`) and it is not yet a zombie (`Z`) or dead (`X`), or is
+/// a zombie whose other threads the kernel still counts. The main thread of
+/// a process with several finishes its exit first and turns zombie while
+/// the others still tear its memory down and hold its files, its locks
+/// among them; the last of them closes those before it is counted out.
+/// That a zombie main thread means the whole process is leaving holds for
+/// the processes that take a store's lock, all River Pilot's own: their
+/// main thread ends only by ending the process, never alone (as a C
+/// program's `pthread_exit` would leave its other threads running).
 #[cfg(any(unix, test))]
 pub(crate) fn exiting_by_proc(stat: &str, exe_error: Option<std::io::ErrorKind>) -> bool {
-    // The state follows the command's closing parenthesis, which may itself
-    // hold parentheses and spaces.
-    let state = stat
+    // The fields follow the command's closing parenthesis, which may itself
+    // hold parentheses and spaces: the state first, the thread count 18th.
+    let mut fields = stat
         .rsplit_once(')')
-        .and_then(|(_, rest)| rest.trim_start().chars().next());
-    exe_error == Some(std::io::ErrorKind::NotFound) && !matches!(state, None | Some('Z' | 'X'))
+        .map(|(_, rest)| rest.split_whitespace())
+        .into_iter()
+        .flatten();
+    let state = fields.next().and_then(|state| state.chars().next());
+    let threads = fields.nth(16).and_then(|count| count.parse::<u64>().ok());
+    exe_error == Some(std::io::ErrorKind::NotFound)
+        && match state {
+            None | Some('X') => false,
+            Some('Z') => threads.is_some_and(|count| count > 1),
+            Some(_) => true,
+        }
 }
 
 /// `exiting` from the state `ps -o stat=` gives on macOS: `E`, trying to
@@ -695,14 +713,51 @@ mod tests {
     }
 
     /// Only the kernel's own signs of an exit count: a process that cannot
-    /// be inspected, or a zombie, is not exiting.
+    /// be inspected, or a zombie whose threads are all done, is not exiting;
+    /// one whose main thread is a zombie while others still run is.
     #[test]
     fn only_a_process_on_its_way_out_is_exiting() {
         use std::io::ErrorKind::{NotFound, PermissionDenied};
-        let stat = |state: char| format!("1234 (river-pilot (dae) mon) {state} 1 1234 1234 0 -1");
+        let stats = |state: char, threads: u32| {
+            format!(
+                "1234 (river-pilot (dae) mon) {state} 1 1234 1234 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 100"
+            )
+        };
+        let stat = |state: char| stats(state, 1);
         assert!(exiting_by_proc(&stat('R'), Some(NotFound)), "memory gone");
         assert!(exiting_by_proc(&stat('D'), Some(NotFound)), "memory gone");
         assert!(!exiting_by_proc(&stat('Z'), Some(NotFound)), "a zombie");
+        assert!(
+            exiting_by_proc(&stats('Z', 3), Some(NotFound)),
+            "a zombie main thread, its other threads still exiting"
+        );
+        assert!(
+            exiting_by_proc(&stats('Z', 2), Some(NotFound)),
+            "one thread left"
+        );
+        assert!(
+            !exiting_by_proc(&stats('Z', 0), Some(NotFound)),
+            "none counted"
+        );
+        assert!(
+            !exiting_by_proc(&stats('Z', 3), None),
+            "its executable shown"
+        );
+        assert!(
+            !exiting_by_proc(&stats('Z', 3), Some(PermissionDenied)),
+            "not inspectable"
+        );
+        assert!(
+            !exiting_by_proc("1234 (river-pilot) Z 1 1234", Some(NotFound)),
+            "a zombie, no thread count"
+        );
+        assert!(
+            !exiting_by_proc(
+                &stats('Z', 3).replace(" 3 0 100", " x 0 100"),
+                Some(NotFound)
+            ),
+            "a zombie, a thread count that is no number"
+        );
         assert!(!exiting_by_proc(&stat('X'), Some(NotFound)), "dead");
         assert!(
             !exiting_by_proc(&stat('S'), Some(PermissionDenied)),

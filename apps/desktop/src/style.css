@@ -3986,15 +3986,27 @@ a.pr-status-token:hover {
   left: 12px;
   bottom: 100%;
   z-index: 5;
-  list-style: none;
+  display: flex;
+  flex-direction: column;
   margin: 0 0 4px;
-  padding: 4px;
-  min-width: 280px;
-  max-width: 480px;
+  min-width: min(280px, calc(100% - 24px));
+  max-width: min(480px, calc(100% - 24px));
+  max-height: min(320px, 45vh);
+  overflow: hidden;
   background: var(--canvas);
   border: 1px solid var(--border);
   border-radius: 8px;
   box-shadow: 0 8px 24px #00000033;
+}
+.slash-completer-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .slash-completer li {
   display: grid;
@@ -12695,7 +12707,8 @@ button.attachment-file:hover .attachment-file-footer {
     .message-from,
     .created-plan-label,
     .slash-completer strong,
-    .slash-completer small
+    .slash-completer small,
+    .slash-completer .completer-status
   ) {
   font-size: calc(11 * var(--chat-unit));
 }

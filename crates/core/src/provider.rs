@@ -653,6 +653,10 @@ pub struct Preset {
     /// sign-in preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// The web search its service runs for a signed-in account's threads on
+    /// its models (`crate::account_search`), for a sign-in preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Search>,
     /// Pay-as-you-go wallet balance and credit top-up endpoints exposed by a
     /// sign-in preset's service (`crate::provider_wallet`). Kept separate from
     /// `limits` so percentage-only usage meters never carry dollar amounts.
@@ -740,6 +744,18 @@ pub struct Limits {
     /// Allow paired phones to read the hosted account's percentage windows.
     #[serde(default, skip_serializing)]
     pub phone: bool,
+}
+
+/// Where a sign-in preset's service searches the web for a signed-in account
+/// (`crate::account_search`): `GET` says whether it does now and what the
+/// account used today, and `POST` runs one search, both with the account's
+/// session.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Search {
+    pub url: String,
+    /// Who else gets a query, in a sentence Settings shows.
+    pub disclosure: String,
 }
 
 /// Where a sign-in preset's service exposes pay-as-you-go wallet balance and
@@ -1032,6 +1048,22 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
         ensure!(
             url.scheme() == "https",
             "presets/{file}.toml: limits.url must be https"
+        );
+    }
+    if let Some(search) = &preset.search {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only a preset that signs in through [oauth] offers web search"
+        );
+        let url = reqwest::Url::parse(&search.url)
+            .with_context(|| format!("presets/{file}.toml: search.url is not a URL"))?;
+        ensure!(
+            url.scheme() == "https",
+            "presets/{file}.toml: search.url must be https"
+        );
+        ensure!(
+            !search.disclosure.trim().is_empty(),
+            "presets/{file}.toml: search.disclosure says who else gets a query"
         );
     }
     if let Some(wallet) = &preset.wallet {

@@ -2958,18 +2958,113 @@ async fn p3_list_readable_threads_schema_completed_sql_and_atomic_tx() -> Result
         allowed: [caller.clone(), allowed_t.clone()].into_iter().collect(),
     }))?;
 
+    // Give `allowed_t` an unauthorized parent thread and private warp to verify restricted
+    // `op="members"` filters both out (never leaking unauthorized parent/warp IDs).
+    let priv_warp = core.state.store.lock().create_warp("Secret Priv Warp")?.id;
+    {
+        let st = core.state.store.lock();
+        let mut t = st.thread(&allowed_t)?;
+        t.parent = Some(hidden_t.clone());
+        t.warp = Some(priv_warp);
+        st.save_thread(&t)?;
+    }
+
     let res = run_team_share(&core, &caller, json!({"op": "list"})).await?;
     let listed = res["shares"].as_array().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["targetId"], allowed_t);
+    let allowed_sid = listed[0]["id"].as_str().unwrap().to_owned();
+    let loc_m = run_team_share(&core, &caller, json!({"op": "members", "id": allowed_sid})).await?;
+    assert_eq!(loc_m["external"], false);
+    let loc_t = loc_m["threads"].as_array().unwrap();
+    assert_eq!(loc_t.len(), 1);
+    assert!(
+        loc_t[0]["parent"].is_null(),
+        "restricted op=members must omit unauthorized parent thread ID"
+    );
+    assert!(
+        loc_t[0]["warp"].is_null(),
+        "restricted op=members on Thread share must omit private warp ID"
+    );
+    let restr_ext = run_team_share(
+        &core,
+        &caller,
+        json!({"op": "members", "id": "some-external-share"}),
+    )
+    .await
+    .expect_err("restricted session must not inspect external teammate shares");
+    assert!(
+        restr_ext
+            .to_string()
+            .contains("Restricted sessions cannot inspect teammate shares")
+    );
+    // Published thread (`t.published = Some(...)`) MUST ALSO be blocked from external teammate
+    // shares in both `op=list` and `op=members` (defense-in-depth parity with `routing.rs`),
+    // even when no module restricts `readable_threads`!
+    let pub_caller = create_thread(&mut core.state.store.lock(), dir.path(), "Published Caller")?;
+    {
+        let st = core.state.store.lock();
+        let mut pt = st.thread(&pub_caller)?;
+        pt.published = Some(crate::model::Published {
+            agent: "helper".into(),
+            conversation: "c-pub".into(),
+            caller: crate::model::Caller {
+                login: "teammate@example.test".into(),
+                host: "peer-h".into(),
+                host_name: "Peer".into(),
+            },
+        });
+        st.save_thread(&pt)?;
+    }
+    {
+        let now_p = chrono::Utc::now().timestamp_millis();
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.upsert_remote_route(&RemoteRoute {
+            namespace: "dir:mock-pub".into(),
+            root_share_id: "pub-ext-share".into(),
+            version: 1,
+            object_kind: "share".into(),
+            object_id: "pub-ext-share".into(),
+            owner_id: "alice@example.test".into(),
+            host_id: "h1".into(),
+            expires_at_ms: now_p + 600_000,
+        })?;
+    }
+    let pub_list = super::tool::execute_tool(&core, &pub_caller, json!({"op": "list"})).await?;
+    assert!(
+        pub_list["shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.get("external").is_none()),
+        "published caller must never receive external teammate shares from op=list"
+    );
+    let pub_members_err = super::tool::execute_tool(
+        &core,
+        &pub_caller,
+        json!({"op": "members", "id": "pub-ext-share"}),
+    )
+    .await
+    .expect_err("published caller must not inspect external teammate shares via op=members");
+    assert!(
+        pub_members_err
+            .to_string()
+            .contains("Restricted sessions cannot inspect teammate shares")
+    );
 
-    // Typed scope enum + concise field doc comments in TeamShareArgs JSON schema.
+    // Typed scope + op enums and concise field doc comments in TeamShareArgs JSON schema.
     let schema = (crate::tools::definition(crate::tools::TEAM_SHARE)?.schema)();
     let schema_str = serde_json::to_string(&schema)?;
-    for variant in ["\"all\"", "\"mine\"", "\"direct\"", "\"company\""] {
+    for variant in [
+        "\"all\"",
+        "\"mine\"",
+        "\"direct\"",
+        "\"company\"",
+        "\"members\"",
+    ] {
         assert!(schema_str.contains(variant), "schema missing {variant}");
     }
-    for field in ["query", "owner", "scope", "limit"] {
+    for field in ["id", "query", "owner", "scope", "limit"] {
         assert!(
             schema["properties"][field]["description"]
                 .as_str()

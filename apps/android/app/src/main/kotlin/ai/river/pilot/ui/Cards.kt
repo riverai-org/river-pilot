@@ -19,7 +19,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -59,6 +58,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -172,15 +172,16 @@ fun UserBubble(
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(if (attachments.isNotEmpty()) 6.dp else 4.dp),
     ) {
-        Column(
-            Modifier.clip(RoundedCornerShape(12.dp, 12.dp, 3.dp, 12.dp)).background(ConversationColors.bubble)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            SelectionContainer {
-                MarkdownView(text, bodyStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp), attachments = attachments)
+        MessageBody(text, attachments, received = false) { blocks ->
+            Column(
+                Modifier.clip(RoundedCornerShape(12.dp, 12.dp, 3.dp, 12.dp)).background(ConversationColors.bubble)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                SelectionContainer {
+                    MarkdownBody(blocks, bodyStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp))
+                }
             }
         }
-        AttachmentsRow(attachments)
         if (note != null) {
             Text(note, style = MaterialTheme.typography.labelSmall, color = RiverPilotPalette.subtle)
         }
@@ -188,20 +189,10 @@ fun UserBubble(
 }
 
 @Composable
-internal fun AttachmentTags(labels: List<String>) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        for (label in labels) {
-            val shape = RoundedCornerShape(6.dp)
-            Row(
-                Modifier.background(ConversationColors.card, shape).border(1.dp, ConversationColors.controlBorder, shape)
-                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                    .clearAndSetSemantics { contentDescription = label },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(painterResource(R.drawable.ic_tool_document), null, Modifier.size(14.dp))
-                Text(label, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+private fun AssistantBody(item: Item, style: TextStyle) {
+    MessageBody(item.shownText, item.attachments.orEmpty(), received = true) { blocks ->
+        SelectionContainer {
+            MarkdownBody(blocks, Modifier.fillMaxWidth().testTag("assistant-${item.id}"), style)
         }
     }
 }
@@ -281,19 +272,13 @@ internal fun TextMessage(
                 when {
                     item.isQuestionReply -> recorded()
                     item.kind == ItemKind.Assistant && answer != null -> AnswerCard(item, answer, place, age)
-                    item.kind == ItemKind.Assistant -> {
-                        SelectionContainer {
-                            MarkdownView(
-                                item.shownText,
-                                Modifier.fillMaxWidth().testTag("assistant-${item.id}"),
-                                MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
-                            )
-                        }
-                    }
+                    item.kind == ItemKind.Assistant -> AssistantBody(item, MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp))
                     from != null || item.kind == ItemKind.Peer ->
-                        Surface(shape = RoundedCornerShape(20.dp), color = ConversationColors.card, contentColor = MaterialTheme.colorScheme.onSurface,
-                            border = androidx.compose.foundation.BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)) {
-                            SelectionContainer { MarkdownView(item.shownText, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), bodyStyle = MaterialTheme.typography.bodyLarge) }
+                        MessageBody(item.shownText, item.attachments.orEmpty(), received = true) { blocks ->
+                            Surface(shape = RoundedCornerShape(20.dp), color = ConversationColors.card, contentColor = MaterialTheme.colorScheme.onSurface,
+                                border = androidx.compose.foundation.BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)) {
+                                SelectionContainer { MarkdownBody(blocks, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), bodyStyle = MaterialTheme.typography.bodyLarge) }
+                            }
                         }
                     else -> {
                         val page = item.message?.page
@@ -505,13 +490,7 @@ private fun AnswerCard(
                 )
             }
         }
-        SelectionContainer {
-            MarkdownView(
-                item.shownText,
-                Modifier.fillMaxWidth().testTag("assistant-${item.id}"),
-                MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 21.sp),
-            )
-        }
+        AssistantBody(item, MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 21.sp))
         val time = age ?: answerClock(item.at)
         if (time != null) {
             Text(

@@ -375,7 +375,7 @@ fn the_mode_decides_which_search_a_session_offers() {
     let hosted = river_pilot_harness::HostedSearch::default();
     let unset = WebSearchMode::default();
     assert_eq!(
-        search_offer(&unset, false),
+        search_offer(&unset, false, false),
         SearchOffer {
             hosted: Some(hosted.clone()),
             serper: false
@@ -383,7 +383,7 @@ fn the_mode_decides_which_search_a_session_offers() {
         "with no saved mode, provider-hosted search is on"
     );
     assert_eq!(
-        search_offer(&unset, true),
+        search_offer(&unset, true, false),
         SearchOffer {
             hosted: Some(hosted.clone()),
             serper: true
@@ -397,7 +397,7 @@ fn the_mode_decides_which_search_a_session_offers() {
         ..WebSearchMode::default()
     };
     assert_eq!(
-        search_offer(&mode(SearchMode::Hosted, true), true),
+        search_offer(&mode(SearchMode::Hosted, true), true, false),
         SearchOffer {
             hosted: Some(hosted.clone()),
             serper: true
@@ -405,7 +405,7 @@ fn the_mode_decides_which_search_a_session_offers() {
         "hosted with fallback lists Serper for models without hosted search"
     );
     assert_eq!(
-        search_offer(&mode(SearchMode::Hosted, true), false),
+        search_offer(&mode(SearchMode::Hosted, true), false, false),
         SearchOffer {
             hosted: Some(hosted.clone()),
             serper: false
@@ -413,27 +413,37 @@ fn the_mode_decides_which_search_a_session_offers() {
         "no key, no fallback"
     );
     assert_eq!(
-        search_offer(&mode(SearchMode::Hosted, false), true),
+        search_offer(&mode(SearchMode::Hosted, false), true, false),
         SearchOffer {
             hosted: Some(hosted),
             serper: false
         }
     );
     assert_eq!(
-        search_offer(&mode(SearchMode::Serper, true), true),
+        search_offer(&mode(SearchMode::Serper, true), true, false),
         SearchOffer {
             hosted: None,
             serper: true
         }
     );
     assert_eq!(
-        search_offer(&mode(SearchMode::Serper, true), false),
+        search_offer(&mode(SearchMode::Serper, true), false, false),
         SearchOffer::default(),
         "Serper without a key offers nothing"
     );
     assert_eq!(
-        search_offer(&mode(SearchMode::None, true), true),
+        search_offer(&mode(SearchMode::None, true), true, false),
         SearchOffer::default()
+    );
+
+    // A signed-in account's search, offered only without a key.
+    assert!(search_offer(&unset, false, true).serper);
+    assert!(search_offer(&mode(SearchMode::Hosted, false), false, true).serper);
+    assert!(search_offer(&mode(SearchMode::Serper, true), false, true).serper);
+    assert_eq!(
+        search_offer(&mode(SearchMode::None, true), false, true),
+        SearchOffer::default(),
+        "None turns every search off"
     );
 }
 

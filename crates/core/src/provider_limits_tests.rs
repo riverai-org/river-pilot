@@ -25,7 +25,7 @@ impl Events for Silent {
     }
 }
 
-async fn core_with_preset(stand: &Stand, root: &Path, sign_in: bool) -> Core {
+pub(crate) async fn core_with_preset(stand: &Stand, root: &Path, sign_in: bool) -> Core {
     if sign_in {
         signed_in_as(stand, root, &stand.preset.sign_in).await;
     }

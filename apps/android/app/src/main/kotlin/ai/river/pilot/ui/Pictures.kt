@@ -421,7 +421,7 @@ private fun HostPictureAt(
 
 /**
  * The files attached to a message or held in the composer:
- * - Sent messages (`onRemove == null`): wrapped right-aligned below the chat bubble, with pure
+ * - Messages: wrap below the text, leading for replies and trailing for sent files, with pure
  *   `120.dp`-tall image previews and `128.dp × 120.dp` file preview cards.
  * - Drafts (`onRemove != null`): removable tiles in a horizontal row. Thread composers
  *   have room for larger picture previews above the message field.
@@ -432,6 +432,8 @@ internal fun AttachmentsRow(
     modifier: Modifier = Modifier,
     insideComposer: Boolean = false,
     pending: List<DraftUploads.Pending> = emptyList(),
+    received: Boolean = false,
+    labels: Map<String, String> = emptyMap(),
     onRemove: ((Attachment) -> Unit)? = null,
 ) {
     if (attachments.isEmpty() && pending.isEmpty()) return
@@ -453,17 +455,18 @@ internal fun AttachmentsRow(
     }
     FlowRow(
         modifier.fillMaxWidth().testTag("attachments"),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, if (received) Alignment.Start else Alignment.End),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         for (attachment in attachments) {
             key(attachment.path) {
+                val label = labels[attachment.path] ?: attachment.name
                 if (attachment.isImage && source != null && source.reads(attachment.path)) {
-                    SentPicturePreview(source, attachment)
+                    SentPicturePreview(source, attachment, label)
                 } else if (attachment.isVideo && source != null && source.reads(attachment.path)) {
-                    SentVideoPreview(source, attachment)
+                    SentVideoPreview(source, attachment, label)
                 } else {
-                    AttachmentFileCard(attachment, source, compact = false)
+                    AttachmentFileCard(attachment, source, compact = false, label = label)
                 }
             }
         }
@@ -698,6 +701,7 @@ private fun ComposerPictureTile(
 private fun SentPicturePreview(
     source: PictureSource,
     attachment: Attachment,
+    label: String,
 ) {
     var fullOverride by remember(source.host, source.cwd, attachment.path) { mutableStateOf<Picture.Ready?>(null) }
     val state = rememberInlinePictureThumbnail(source, attachment, fullOverride)
@@ -711,7 +715,7 @@ private fun SentPicturePreview(
                     .clip(shape)
                     .background(MaterialTheme.colorScheme.surfaceContainer)
                     .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
-                    .clickable(onClickLabel = "Open ${attachment.name}", role = Role.Image) { opened = true }
+                    .clickable(onClickLabel = "Open $label", role = Role.Image) { opened = true }
                     .testTag("picture-loading"),
             )
         Picture.Failed ->
@@ -719,7 +723,8 @@ private fun SentPicturePreview(
                 attachment = attachment,
                 source = null,
                 compact = false,
-                modifier = Modifier.clickable(onClickLabel = "Open ${attachment.name}", role = Role.Image) { opened = true },
+                label = label,
+                modifier = Modifier.clickable(onClickLabel = "Open $label", role = Role.Image) { opened = true },
             )
         is Picture.Ready -> {
             val rawRatio =
@@ -730,7 +735,7 @@ private fun SentPicturePreview(
                 }
             PictureImage(
                 shown.bitmap, shown.original.takeUnless { opened },
-                contentDescription = attachment.name.ifEmpty { attachment.path.substringAfterLast('/') },
+                contentDescription = label.ifEmpty { attachment.path.substringAfterLast('/') },
                 modifier =
                     Modifier
                         .height(120.dp)
@@ -738,7 +743,7 @@ private fun SentPicturePreview(
                         .aspectRatio(rawRatio, matchHeightConstraintsFirst = true)
                         .clip(shape)
                         .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
-                        .clickable(onClickLabel = "Open ${attachment.name}", role = Role.Image) { opened = true }
+                        .clickable(onClickLabel = "Open $label", role = Role.Image) { opened = true }
                         .testTag("picture"),
                 contentScale = ContentScale.Crop,
             )
@@ -904,6 +909,7 @@ private fun ComposerVideoTile(
 private fun SentVideoPreview(
     source: PictureSource,
     attachment: Attachment,
+    label: String,
 ) {
     var loaded by remember(source.host, source.cwd, attachment.path) {
         mutableStateOf<ShownFilePreview.Video?>(null)
@@ -933,10 +939,10 @@ private fun SentVideoPreview(
                 ),
             )
             .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
-            .clickable(onClickLabel = "Play video ${attachment.name}", role = Role.Button) {
+            .clickable(onClickLabel = "Play video $label", role = Role.Button) {
                 playing = true
             }
-            .semantics { contentDescription = "Play video ${attachment.name}" }
+            .semantics { contentDescription = "Play video $label" }
             .testTag("sent-video"),
     ) {
         videoMeta?.poster?.let { bmp ->
@@ -1051,6 +1057,7 @@ internal fun AttachmentFileCard(
     source: PictureSource?,
     compact: Boolean,
     modifier: Modifier = Modifier,
+    label: String = attachment.name,
 ) {
     val readiness = rememberHostPreviewReadiness(source)
     val cacheKey = if (source != null) "${source.host}\n${source.cwd.orEmpty()}\n${attachment.path}" else attachment.path
@@ -1096,7 +1103,7 @@ internal fun AttachmentFileCard(
     val preview = loaded ?: autoPreview ?: cached?.preview
     var opened by remember { mutableStateOf(false) }
     val canOpen = source != null && source.reads(attachment.path) && attachment.path.isNotEmpty()
-    AttachmentFileTile(attachment, preview, compact, modifier, onOpen = if (canOpen) ({ opened = true }) else null)
+    AttachmentFileTile(attachment, preview, compact, modifier, label, onOpen = if (canOpen) ({ opened = true }) else null)
     if (opened && source != null) {
         if (attachment.isImage) FullPictureDialog(source, attachment, null, onLoaded = {}, onDismiss = { opened = false })
         else AttachmentFilePreviewSheet(
@@ -1115,6 +1122,7 @@ internal fun AttachmentFileTile(
     preview: ShownFilePreview?,
     compact: Boolean,
     modifier: Modifier = Modifier,
+    label: String = attachment.name,
     onOpen: (() -> Unit)? = null,
 ) {
     val category = attachment.visualCategory
@@ -1130,7 +1138,7 @@ internal fun AttachmentFileTile(
                 .size(width = cardWidth, height = cardHeight)
                 .then(
                     if (onOpen != null) {
-                        Modifier.clickable(onClickLabel = "Open ${attachment.name}", role = Role.Button, onClick = onOpen)
+                        Modifier.clickable(onClickLabel = "Open $label", role = Role.Button, onClick = onOpen)
                     } else {
                         Modifier
                     },
@@ -1166,7 +1174,7 @@ internal fun AttachmentFileTile(
             ) {
                 FileTypeIcon(category = category, size = if (compact) 12.dp else 14.dp)
                 Text(
-                    attachment.name,
+                    label,
                     Modifier.weight(1f),
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = if (compact) 9.5.sp else 10.5.sp),
                     fontWeight = FontWeight.Medium,

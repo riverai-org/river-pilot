@@ -1398,6 +1398,7 @@ impl Steps {
                     response_id: self.id.clone(),
                     truncated,
                     paused: false,
+                    account: None,
                 }));
             }
             Some("interaction.status_update") => match event["status"].as_str() {

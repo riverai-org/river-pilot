@@ -2547,6 +2547,19 @@ pub fn sign_endpoint_proof(
     Ok((ep, hex::encode(secret.sign(msg.as_bytes()).to_bytes())))
 }
 
+/// Typed error returned by [`verify_team_attest_jwt`] when an otherwise valid,
+/// signature-verified EdDSA team attestation JWT failed only its `exp` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamAttestationExpired;
+
+impl std::fmt::Display for TeamAttestationExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Team attestation expired")
+    }
+}
+
+impl std::error::Error for TeamAttestationExpired {}
+
 /// Verifies a team directory coordinator attestation EdDSA JWT (`typ = river-pilot-team-attest+jwt`,
 /// `aud = river-pilot-team-v1`) against a cached JWKS document, binding `claims.endpoint_id`
 /// strictly to the QUIC-authenticated `expected_endpoint_id`.
@@ -2598,7 +2611,6 @@ pub fn verify_team_attest_jwt(
     v.set_required_spec_claims(&["iss", "aud", "sub", "exp"]);
     (v.validate_exp, v.leeway) = (false, 0);
     let c = jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_ed_der(&raw), &v)?.claims;
-    anyhow::ensure!(c.exp > now_s, "Team attestation expired");
     anyhow::ensure!(
         c.exp.saturating_sub(now_s) <= 3660,
         "Team attestation lifetime too long"
@@ -2619,6 +2631,9 @@ pub fn verify_team_attest_jwt(
         !email.is_empty() && !domain.is_empty(),
         "Attestation missing identity claims"
     );
+    if c.exp <= now_s {
+        return Err(anyhow::Error::new(TeamAttestationExpired));
+    }
     Ok(VerifiedAttestation {
         caller: ExternalCallerIdentity::hosted_staff(
             expected_endpoint_id.to_owned(),

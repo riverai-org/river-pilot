@@ -329,7 +329,9 @@ in the workspace views, bind `open_analytics`, or have an agent call
   it completed.
 - **Web searches**: searches per bucket, stacked by warp, and the threads that
   searched most in the window (up to 20, with their warp color, count, and
-  newest search; a title opens its thread). Both kinds count:
+  newest search; a title opens its thread). Every kind counts:
+  - A `web_search` query through a signed-in account counts just before it is
+    sent.
   - A Serper `web_search` query counts the moment it counts against the daily
     limits, just before it goes to Serper, so a query Serper then rejects still
     counts and one refused over a limit does not, as in Settings. The daemon

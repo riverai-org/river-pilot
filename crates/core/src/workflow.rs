@@ -1945,10 +1945,15 @@ async fn execute_inner(
                     warn!(error = %format!("{error:#}"), "recording a web search failed");
                 }
             };
-            state
-                .web_search
-                .search(&settings, id, input.clone(), record)
-                .await?
+            if state.web_search.configured() {
+                state
+                    .web_search
+                    .search(&settings, id, input.clone(), record)
+                    .await?
+            } else {
+                let query = crate::web_search::Query::parse(input.clone())?;
+                crate::account_search::search_in_turn(core, &query, record).await?
+            }
         }
         crate::tools::STYLE_WARP | crate::tools::STYLE_THREAD
             if !state.config.lock().warp_styling =>

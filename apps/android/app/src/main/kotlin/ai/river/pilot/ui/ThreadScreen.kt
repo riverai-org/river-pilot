@@ -9,7 +9,6 @@ import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.AnswerLinks
 import ai.river.pilot.kit.Delivery
 import ai.river.pilot.kit.ConnectionState
-import ai.river.pilot.kit.SnoozePreset
 import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.ActionFeedback
 import ai.river.pilot.kit.ActionSubmission
@@ -20,6 +19,7 @@ import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.PendingSend
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PullUpRefresh
+import ai.river.pilot.kit.QuestionDraft
 import ai.river.pilot.kit.QueuedChange
 import ai.river.pilot.kit.QueuedMessage
 import ai.river.pilot.kit.SendReceipt
@@ -150,6 +150,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private const val BOTTOM = "bottom"
@@ -999,7 +1000,8 @@ private fun ColumnScope.Conversation(
     val titles = remember(snapshot.threads, snapshot.retiredTitles) { snapshot.titles }
     val queuedIds = remember(queued) { queued.mapTo(HashSet()) { it.id } }
     val derived = remember(key) { TranscriptDerivedCache() }
-    val requests = derived.updateDocked(key.thread, snapshot.items, transcript.items)
+    val transcriptItems = transcript.items
+    val requests = derived.updateDocked(key.thread, snapshot.items, transcriptItems)
     val snoozedState by model.snoozes.state.collectAsStateWithLifecycle()
     val snoozeNow = remember(snoozedState) { model.snoozeNowMillis() }
     val activeRequests = remember(requests, snoozedState, snoozeNow, key) {
@@ -1016,8 +1018,29 @@ private fun ColumnScope.Conversation(
     var showSnoozedSheet by rememberSaveable(key.host, key.thread) { mutableStateOf(false) }
     val activeIds = remember(activeRequests) { activeRequests.map { it.id } }
     var previousActiveIds by remember(key) { mutableStateOf(activeIds) }
-    val selected = ThreadTriage.advanceRequest(selectedId, previousActiveIds, activeIds)
+    fun selectedIndex() = ThreadTriage.advanceRequest(selectedId, previousActiveIds, activeIds)
+    val selected = selectedIndex()
     val request = activeRequests.getOrNull(selected)
+    // Recheck on input: a toggle or swipe may already have changed the destination this frame.
+    fun answerTarget(index: Int = selectedIndex()) =
+        activeRequests.getOrNull(index)?.takeIf { !minimized && it.singleQuestion != null }
+    val answering = answerTarget(selected)
+    var answerFocused by remember(key, answering?.id, answering?.singleQuestion?.id) { mutableStateOf(false) }
+    fun stillTargeted(): Boolean {
+        if (answerTarget()?.id != answering?.id) return false
+        if (answering == null) return true
+        if (model.snoozes.state.value.isSnoozed(key.host, key.thread, answering.id, model.snoozeNowMillis())) return false
+        // A resolution can prune the draft before Compose disposes the old IME or speech listener.
+        // Either source can change first. Don't rescan unchanged lists on each keystroke.
+        fun matches(current: List<Item>, shown: List<Item>): Boolean {
+            if (current === shown) return true
+            fun sameItem(item: Item) = item.threadId == key.thread && item.id == answering.id
+            val live = current.lastOrNull(::sameItem) ?: return shown.none(::sameItem)
+            return live.singleQuestion?.id == answering.singleQuestion?.id
+        }
+        val liveSnapshot = store.host(key.host)?.snapshot ?: return false
+        return matches(liveSnapshot.items, snapshot.items) && matches(store.transcript(key).items, transcriptItems)
+    }
     SideEffect { previousActiveIds = activeIds }
     LaunchedEffect(request?.id) {
         selectedId = request?.id
@@ -1237,7 +1260,7 @@ private fun ColumnScope.Conversation(
         remember(model, store, key.host) {
             { threadId -> model.open(ThreadKey(store.hosts.value.owner(threadId, key.host), threadId)) }
         }
-    val dictationCallback = remember(key) { DictationCallbackHolder() }
+    val dictationCallback = remember(key, answering?.id, answering?.singleQuestion?.id) { DictationCallbackHolder() }
     val dictation = rememberDictation(model.dictationSupport, onStarted = {
         model.usage?.track(UsageEvent.DictationStarted)
     }) { words -> dictationCallback.onWords(words) }
@@ -1245,6 +1268,10 @@ private fun ColumnScope.Conversation(
 
     val composerFocus = remember(key) { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
+    val onRestored: () -> Unit = {
+        if (finding) onCloseFind()
+        if (answering != null) minimized = true
+    }
     var focusQuote by remember(key) { mutableStateOf(false) }
     val quote: ((String, String) -> Unit)? = if (!draftState.ready || dictation?.session != null) null else {
         { text, header ->
@@ -1259,8 +1286,10 @@ private fun ColumnScope.Conversation(
     LaunchedEffect(focusQuote, finding) {
         if (focusQuote && !finding) {
             focusQuote = false
-            composerFocus.requestFocus()
-            keyboard?.show()
+            if (answerTarget() == null && dictation?.session == null) {
+                composerFocus.requestFocus()
+                keyboard?.show()
+            }
         }
     }
     var highlight by remember(key, finding) { mutableStateOf<FindHighlight?>(null) }
@@ -1407,7 +1436,7 @@ private fun ColumnScope.Conversation(
                 }
             }
             items(pendingSteers, key = { "pending-${it.id}" }) { send ->
-                PendingSendRow(send, key, online, draftState, store, snapshot.capabilities)
+                PendingSendRow(send, key, online, draftState, store, snapshot.capabilities, onRestored)
             }
             items(afterTurn, key = { "queued-${it.id}" }) { message ->
                 QueuedBubble(
@@ -1424,7 +1453,7 @@ private fun ColumnScope.Conversation(
             }
             item(key = "recovered-queue") { DraftRecovery(model, key, queuedIds) }
             items(pendingQueued, key = { "pending-${it.id}" }) { send ->
-                PendingSendRow(send, key, online, draftState, store, snapshot.capabilities)
+                PendingSendRow(send, key, online, draftState, store, snapshot.capabilities, onRestored)
             }
             items(alerts, key = { "alert-${it.id}" }) { alert ->
                 AlertCard(alert, enabled = online) { store.act(key.host, Action.DismissAlert(key.thread, alert.id)) }
@@ -1485,8 +1514,11 @@ private fun ColumnScope.Conversation(
                 hasHistory = entries.isNotEmpty() || pending.isNotEmpty() || queued.isNotEmpty(),
                 onStep = { selectedId = activeRequests[it].id }, onToggle = { minimized = !minimized },
             ) { shown ->
-                if (shown.kind == ItemKind.Question) DockedQuestionCard(
-                    shown, key.host, store, model.drafts,
+                if (shown.kind == ItemKind.Question) QuestionCard(
+                    shown, key.host, store, model.drafts, docked = true,
+                    dictatingAnswer = answering != null && dictation?.session != null,
+                    answerFocused = answerFocused,
+                    stillTargeted = ::stillTargeted,
                     onSnooze = { preset -> model.snoozes.snooze(key.host, key.thread, shown.id, preset) },
                 )
                 else ApprovalCard(shown, key.host, store, docked = true)
@@ -1538,7 +1570,10 @@ private fun ColumnScope.Conversation(
             choosingModel = choosingModel,
             dictation = dictation,
             dictationCallback = dictationCallback,
+            answering = answering,
+            stillTargeted = ::stillTargeted,
             composerFocus = composerFocus,
+            onAnswerFocus = { answerFocused = it },
             onComposerFocused = { if (request != null && !minimized) minimized = true },
             onFollow = onFollow,
             onChooseModel = onChooseModel,
@@ -1600,11 +1635,14 @@ internal fun RequestDock(
             if (!minimized) key(request.id) {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val preferredHeight = if (question) 440.dp else 340.dp
-                    val dockHeight = minOf(preferredHeight, if (hasHistory) maxHeight * 0.7f else maxHeight)
+                    val minCardHeight = with(LocalDensity.current) { 200.sp.toDp() }
+                    // Allow the dock to borrow space from history before clipping a wrapped action row.
+                    val limit = if (hasHistory) maxHeight * 0.7f else maxHeight
+                    val available = if (question) maxOf(limit, minCardHeight.coerceAtMost(maxHeight)) else limit
+                    val dockHeight = minOf(preferredHeight, available)
                     Column(Modifier.heightIn(max = dockHeight).verticalScroll(rememberScrollState())) {
                         if (question) {
-                            // Keep the actions below the scrolling options. In a shorter window the whole card can scroll too.
-                            val minCardHeight = with(LocalDensity.current) { 200.sp.toDp() }
+                            // In a shorter window the whole card can scroll too.
                             Box(Modifier.heightIn(max = maxOf(dockHeight, minCardHeight))) { content(request) }
                         } else content(request)
                     }
@@ -1617,20 +1655,6 @@ internal fun RequestDock(
 @Stable
 private class DictationCallbackHolder {
     var onWords: (String) -> Unit = {}
-}
-
-@Composable
-private fun DockedQuestionCard(
-    item: Item,
-    hostId: String,
-    store: ai.river.pilot.kit.ThreadStore,
-    drafts: ai.river.pilot.kit.QuestionDrafts,
-    onSnooze: (SnoozePreset) -> Unit,
-) {
-    QuestionCard(
-        item, hostId, store, drafts, docked = true,
-        onSnooze = onSnooze,
-    )
 }
 
 @Composable
@@ -1648,28 +1672,20 @@ private fun ConversationComposerBar(
     choosingModel: Boolean,
     dictation: Dictation?,
     dictationCallback: DictationCallbackHolder,
+    answering: Item?,
+    stillTargeted: () -> Boolean,
     composerFocus: FocusRequester,
+    onAnswerFocus: (Boolean) -> Unit,
     onComposerFocused: () -> Unit,
     onFollow: () -> Unit,
     onChooseModel: () -> Unit,
     onStop: () -> Unit,
 ) {
     val store = model.store
-    val draft = draftState.text
-    val attached = draftState.attachments
     var queueFailed by remember(draftState) { mutableStateOf(false) }
-    fun change(text: String) {
-        draftState.text = text
-        queueFailed = false
-    }
-    dictationCallback.onWords = { words ->
-        val current = draftState.text
-        change(current + (if (current.isEmpty() || current.last().isWhitespace()) "" else " ") + words)
-    }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    if (queueFailed) Text(stringResource(R.string.send_storage_failed), Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
-    MessageDraftProblem(draftState)
+    // Keep picker results and uploads bound to the message even while its controls are hidden.
     val canAttach = snapshot.capabilities?.attachments == true
     val attacher = rememberAttacher(store, key.host, draftState, enabled = canAttach && draftState.ready && online)
     // A move closes the composer. Uploads and unaccepted dictation aren't in the saved draft yet.
@@ -1679,10 +1695,63 @@ private fun ConversationComposerBar(
             onDispose { transientInput.value = false }
         }
     }
+    val editable = answering != null || draftState.ready
+    val lifetime = key(dictationCallback) { rememberCoroutineScope() }
+    fun active() = lifetime.isActive && stillTargeted()
+    // End the gesture, not the support check, when the destination changes or is covered.
+    DisposableEffect(dictation, dictationCallback, draftState, editable, readingWork, choosingModel) {
+        onDispose {
+            dictation?.session?.cancel()
+            dictation?.problem = null
+        }
+    }
+    fun String.appendWords(words: String) = this + (if (isEmpty() || last().isWhitespace()) "" else " ") + words
+
+    if (answering != null) {
+        val question = checkNotNull(answering.singleQuestion)
+        // Recreate the IME connection, focus and send gesture for each distinct answer.
+        key(key, answering.id, question.id) {
+            val drafts = model.drafts
+            val draftKey = drafts.key(key.host, answering)
+            val answers by drafts.drafts.collectAsStateWithLifecycle()
+            val answer = answers[draftKey] ?: QuestionDraft()
+            fun change(edit: (String) -> String) {
+                if (!active()) return
+                drafts.editAnswer(key.host, answering, question.id) { it.copy(text = edit(it.text), skipped = null) }
+            }
+            dictationCallback.onWords = { words -> change { it.appendWords(words) } }
+            AnswerComposer(
+                question, answer, online && host.hasCurrentSnapshot,
+                onFocusChange = onAnswerFocus,
+                onChange = { text -> change { text } },
+                onSend = send@{
+                    if (!active() || dictation?.session != null) return@send
+                    if (store.connection.value != ConnectionState.Open || store.host(key.host)?.hasCurrentSnapshot != true) return@send
+                    if (drafts.drafts.value[draftKey]?.answers?.get(question.id)?.text.isNullOrBlank()) return@send
+                    drafts.answer(key.host, answering)
+                    focus.clearFocus()
+                    keyboard?.hide()
+                },
+                dictation = dictation, stop = stop.takeIf { thread.isRunning }, onStop = onStop,
+            )
+        }
+        return
+    }
+    val draft = draftState.text
+    val attached = draftState.attachments
+    fun change(text: String) {
+        if (!active()) return
+        draftState.text = text
+        queueFailed = false
+    }
+    dictationCallback.onWords = { words -> change(draftState.text.appendWords(words)) }
+    if (queueFailed) Text(stringResource(R.string.send_storage_failed), Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
+    MessageDraftProblem(draftState)
     val sendable = draftState.canSubmit && (draft.isNotBlank() || attached.isNotEmpty()) && !attacher.busy && (online || store.queuesSends(key))
 
     fun sendMessage(delivery: Delivery) {
-        if (!draftState.canSubmit || attached != draftState.attachments) return
+        if (!active() || dictation?.session != null) return
+        if (!draftState.canSubmit || draft != draftState.text || attached != draftState.attachments) return
         val finish = draftState.submit()
         store.send(key.host, key.thread, draft.trim(), draftState.requestId, delivery = delivery, attachments = attached) { receipt ->
             val accepted = receipt != SendReceipt.StorageUnavailable
@@ -1699,14 +1768,6 @@ private fun ConversationComposerBar(
     val defaultModelLabel = stringResource(R.string.conversation_model_default)
     val modelLabel = remember(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel) {
         composerModelLabel(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel)
-    }
-    val editable = draftState.ready
-    // Changing the destination or covering the composer ends the gesture, not the support check.
-    DisposableEffect(dictation, draftState, editable, readingWork, choosingModel) {
-        onDispose {
-            dictation?.session?.cancel()
-            dictation?.problem = null
-        }
     }
     ConversationComposer(
         text = draft, writtenAnswer = false, editable = editable, dictation = dictation,
@@ -1807,6 +1868,7 @@ private fun PendingSendRow(
     draftState: MessageDraft,
     store: ai.river.pilot.kit.ThreadStore,
     capabilities: ai.river.pilot.kit.Capabilities?,
+    onRestored: () -> Unit,
 ) {
     val afterTurn = send.delivery == Delivery.QueueAfterTurn
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1848,8 +1910,11 @@ private fun PendingSendRow(
                     TextButton(
                         enabled = canRestore,
                         onClick = {
-                            draftState.replace(send.item.text, send.item.attachments.orEmpty())
-                            store.discardPending(key, send.id)
+                            if (canRestore) {
+                                draftState.replace(send.item.text, send.item.attachments.orEmpty())
+                                store.discardPending(key, send.id)
+                                onRestored()
+                            }
                         },
                     ) { Text(stringResource(R.string.conversation_restore)) }
                 }

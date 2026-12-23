@@ -1,5 +1,6 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.kit.Answer
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.ItemRequest
@@ -147,7 +148,8 @@ class ReviewSheetTest {
                         allowSkip = true,
                         placement = QuestionPlacement.Docked,
                         dictatingAnswer = false,
-                        onChange = { id, answer ->
+                        onChange = { id, change ->
+                            val answer = change(draft.value.answers[id] ?: Answer())
                             draft.value = draft.value.copy(answers = mapOf(id to answer))
                         },
                         onAnswer = {

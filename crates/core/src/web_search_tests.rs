@@ -326,7 +326,7 @@ async fn serper_errors_are_reported_without_the_key() {
     );
     assert!(admitted);
     assert!(error.contains("HTTP 403"), "{error}");
-    assert!(error.contains("Settings → Web search"), "{error}");
+    assert!(error.contains("Settings → Agent → Serper"), "{error}");
     assert!(!error.contains(KEY), "{error}");
 
     let garbage = Serper::start(|_| (StatusCode::OK, "not json".to_owned(), Duration::ZERO)).await;
@@ -487,7 +487,7 @@ async fn without_a_key_the_tool_is_absent_and_a_call_sends_nothing() {
             .await
             .unwrap_err()
     );
-    assert!(error.contains("Settings → Web search"), "{error}");
+    assert!(error.contains("Settings → Agent → Serper"), "{error}");
     assert!(serper.seen().is_empty());
 
     search.set_key(KEY).unwrap();

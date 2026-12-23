@@ -28,7 +28,8 @@ internal class SampleAnswers(initial: QuestionDraft = QuestionDraft()) {
     var draft by mutableStateOf(initial)
         private set
 
-    fun change(id: String, answer: Answer) {
+    fun change(id: String, update: (Answer) -> Answer) {
+        val answer = update(draft.answers[id] ?: Answer())
         draft = draft.copy(answers = draft.answers + (id to answer))
     }
 

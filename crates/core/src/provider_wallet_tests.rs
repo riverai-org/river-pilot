@@ -24,7 +24,7 @@ use axum::{
 use parking_lot::Mutex;
 use river_pilot_harness::{
     ResponsesClient,
-    responses::{Request as ModelRequest, RequestError},
+    responses::{Request as ModelRequest, RequestError, SignedIn},
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -64,6 +64,8 @@ struct WalletBackend {
     models_list: Vec<Value>,
     inference_hits: Vec<String>,
     inference_answer: Option<(u16, Value)>,
+    /// Runs once, as the next model request arrives.
+    on_inference: Option<Box<dyn FnOnce() + Send>>,
     last_checkout_body: Option<Value>,
     last_saved_card_body: Option<Value>,
     last_poll_id: Option<String>,
@@ -232,6 +234,9 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
                             .unwrap_or_default()
                             .to_owned(),
                     );
+                    if let Some(act) = guard.on_inference.take() {
+                        act();
+                    }
                     if let Some((status, ans)) = &guard.inference_answer {
                         return (StatusCode::from_u16(*status).unwrap(), Json(ans.clone()))
                             .into_response();
@@ -301,6 +306,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
         ios_app_url: String::new(),
         sharing: None,
         limits: None,
+        search: None,
         wallet: Some(Wallet {
             url: format!("{origin}/api/oauth/river-pilot/wallet"),
             checkout_url: format!("{origin}/api/oauth/river-pilot/topup/checkout"),
@@ -1492,6 +1498,90 @@ async fn auto_overflow_opt_in_switches_thread_and_privacy_lock_prevents_silent_r
         );
         assert_eq!(notices[0].overflow_target, None);
         api_stand.backend.lock().inference_answer = None;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_from_wallet_credits_never_searches_through_the_plan() -> Result<()> {
+    let hosted_stand = stand().await;
+    let api_stand = start_wallet_stand("hosted-api").await;
+    api_stand.backend.lock().wallet_answer = Some((200, sample_wallet_json()));
+    hosted_stand.service.lock().search = Some((
+        (
+            200,
+            Vec::new(),
+            json!({"available": true, "used_today": 0, "daily_limit": 2000}),
+        ),
+        (200, Vec::new(), json!({"results": []})),
+    ));
+    let plan = &hosted_stand.preset.providers[0].id;
+    let model = format!("{plan}/kimi-3.1-pro");
+    let query = crate::web_search::Query::parse(json!({"query": "rust"}))?;
+
+    // The user may pick another model while the wallet's first answer is on
+    // its way. The thread then keeps that one and is not locked, but this
+    // turn's answer still came from the wallet.
+    for picked in [None, Some(format!("{plan}/glm-fixture"))] {
+        let root = tempfile::tempdir()?;
+        hosted_stand.service.lock().inference_answer = None;
+        hosted_stand.service.lock().searches.clear();
+        api_stand.backend.lock().inference_hits.clear();
+        let (core, presets, tid) =
+            setup_hosted_and_api(root.path(), &hosted_stand, &api_stand, true).await;
+        crate::account_search::refresh(&core, &presets).await;
+        *core.state.account_search.presets.lock() = Some(presets.clone());
+        let client = RoutedClient::new(core.clone())
+            .with_thread(tid.clone())
+            .with_thread_overflow()
+            .with_presets(presets.clone());
+        let request = minimal_request(&model);
+        let send = async || {
+            let (tx, mut rx) = mpsc::channel(32);
+            let (result, ()) = tokio::join!(client.stream(&request, tx), async {
+                while rx.recv().await.is_some() {}
+            });
+            result.map(|completion| completion.account)
+        };
+        let search = |by: Option<SignedIn>| {
+            let search = crate::account_search::search_in_turn(&core, &query, || {});
+            crate::account_search::ANSWERED_BY.scope(by, search)
+        };
+
+        let plan_account = send().await?;
+        search(plan_account.clone()).await?;
+        assert_eq!(hosted_stand.service.lock().searches.len(), 1);
+
+        hosted_stand.service.lock().inference_answer = Some((
+            429,
+            Vec::new(),
+            json!({"error": {
+                "code": "quota_exhausted",
+                "message": "5-hour usage limit reached.",
+                "retryable": false
+            }}),
+        ));
+        if let Some(model) = picked.clone() {
+            let (core, id) = (core.clone(), tid.clone());
+            api_stand.backend.lock().on_inference = Some(Box::new(move || {
+                let mut store = core.state.store.lock();
+                store.patch(json!({"id": id, "model": model})).unwrap();
+            }));
+        }
+        let wallet_account = send().await?;
+        assert_eq!(wallet_account.as_ref().unwrap().account, "hosted-api");
+        assert_eq!(api_stand.backend.lock().inference_hits.len(), 1);
+        let thread = core.state.store.lock().thread(&tid)?;
+        assert_eq!(thread.privacy_locked, picked.is_none());
+        if let Some(picked) = picked {
+            assert_eq!(thread.model, picked);
+        }
+        let error = search(wallet_account).await.unwrap_err();
+        assert!(error.to_string().contains("not available"), "{error}");
+        assert_eq!(hosted_stand.service.lock().searches.len(), 1);
+        // One that the plan's earlier answer asked for still goes to the plan.
+        search(plan_account).await?;
+        assert_eq!(hosted_stand.service.lock().searches.len(), 2);
     }
     Ok(())
 }

@@ -696,6 +696,16 @@ pub struct Completion {
     /// The provider paused a long server-side tool turn (Anthropic
     /// `pause_turn`); the next request resumes it with no new input.
     pub paused: bool,
+    /// Whose sign-in the provider answered, if a client that routes requests
+    /// set it. The answer's tool calls carry it (`Host::call_on_account`).
+    pub account: Option<SignedIn>,
+}
+
+/// An account at one of its sign-ins: another user may sign in to it later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    pub account: String,
+    pub sign_in: u64,
 }
 
 impl Completion {

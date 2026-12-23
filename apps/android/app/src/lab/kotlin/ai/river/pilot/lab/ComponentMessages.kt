@@ -6,9 +6,8 @@ import ai.river.pilot.lab.fixtures.componentFiles
 import ai.river.pilot.lab.fixtures.notesFile
 import ai.river.pilot.ui.Attacher
 import ai.river.pilot.ui.AttachmentFileTile
-import ai.river.pilot.ui.AttachmentSource
 import ai.river.pilot.ui.AttachmentPreviewSheet
-import ai.river.pilot.ui.AttachmentTags
+import ai.river.pilot.ui.AttachmentSource
 import ai.river.pilot.ui.AttachmentsRow
 import ai.river.pilot.ui.Caption
 import ai.river.pilot.ui.ComposerModelLabel
@@ -70,9 +69,13 @@ internal fun ComposerSamples() {
             stop = if (running) ActionFeedback.Ready else null,
             canStop = running,
             onStop = { running = false },
-            attacher = Attacher { source ->
-                files = listOf(if (source == AttachmentSource.Files) notesFile else samplePastedImage)
-            },
+            attacher =
+                Attacher { source ->
+                    files =
+                        listOf(
+                            if (source == AttachmentSource.Files) notesFile else samplePastedImage
+                        )
+                },
             canAttach = files.isEmpty(),
             modelLabel =
                 if (fast) ComposerModelLabel("Fast")
@@ -130,7 +133,6 @@ internal fun AttachmentSamples() {
     if (removed.isNotEmpty())
         TextButton(onClick = { removed = emptySet() }) { Text("Restore attachments") }
     Caption("Sent · tap to preview")
-    AttachmentTags(files.keys.map { it.name })
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),

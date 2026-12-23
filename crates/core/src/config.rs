@@ -5067,7 +5067,13 @@ fn apply_published_with_secrets(
     state.memory.set_ceiling(crate::memory::ceiling_bytes(
         config.smallest_context_window(),
     ));
-    let (cleanup_changed, shared_changed, changed_standalone_providers, changed_endpoint_api_keys) = {
+    let (
+        providers_changed,
+        cleanup_changed,
+        shared_changed,
+        changed_standalone_providers,
+        changed_endpoint_api_keys,
+    ) = {
         let current = state.config.lock();
         let mut changed_standalone = Vec::new();
         let mut changed_keys = Vec::new();
@@ -5102,6 +5108,7 @@ fn apply_published_with_secrets(
             }
         }
         (
+            current.providers != config.providers,
             current.worktree_cleanup != config.worktree_cleanup,
             current.shared_daemon.enabled != config.shared_daemon.enabled,
             changed_standalone,
@@ -5121,6 +5128,9 @@ fn apply_published_with_secrets(
         .catalog
         .forget_keys(config_path, &changed_api_accounts);
     *state.config.lock() = config.clone();
+    if providers_changed {
+        state.account_search.ask_now();
+    }
     for account in changed_api_accounts {
         crate::providers::credential_changed(core, account);
     }

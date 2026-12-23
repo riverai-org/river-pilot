@@ -154,11 +154,12 @@ object Turns {
     }
 
     /**
-     * A reply that ended with no text. A row counts it and shows nothing for it, without ending
+     * A reply that ended with no text or files. A row counts it and shows nothing for it, without ending
      * the run of work around it, so a run's range can hold one; as a message it would be a blank
      * row that splits the run. One still being written is kept: its text follows.
      */
-    private fun isEmpty(item: Item): Boolean = item.kind == ItemKind.Assistant && item.state != ItemState.Running && item.text.isBlank()
+    private fun isEmpty(item: Item): Boolean =
+        item.kind == ItemKind.Assistant && item.state != ItemState.Running && item.attachments.isNullOrEmpty() && item.text.isBlank()
 
     private fun item(
         fields: JsonObject,

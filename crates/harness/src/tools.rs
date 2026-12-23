@@ -212,6 +212,19 @@ pub trait Host: Send + Sync {
         arguments: Value,
         input_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Value>>;
+    /// `call` for a tool that an answer from `account` asked for
+    /// (`Completion::account`). A host whose tools act for that account takes
+    /// it from here: by the time the tool runs, the session may have sent
+    /// other requests, to other accounts, or another user may have signed in.
+    fn call_on_account<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        input_id: Option<&'a str>,
+        _: Option<crate::responses::SignedIn>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        self.call(name, arguments, input_id)
+    }
     fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool>;
 
     /// The approval policy now; read before every tool call so a change

@@ -8,6 +8,18 @@ export interface WebSearchStatus {
   today: number;
   dailyLimit: number;
   threadDailyLimit: number;
+  /** The signed-in accounts whose service searches for threads on its models
+   * while no key is saved; absent from an older host. */
+  accounts?: AccountSearch[];
+}
+
+export interface AccountSearch {
+  name: string;
+  /** Who else the service gives a query to, in a sentence of its own. */
+  disclosure: string;
+  usedToday: number;
+  /** `null` for no limit. */
+  dailyLimit: number | null;
 }
 
 const count = new Intl.NumberFormat();
@@ -70,7 +82,8 @@ export function WebSearchSettings() {
     >
       <p className="muted">
         A serper.dev key gives agents on this computer a <code>web_search</code> tool. It stays in a
-        private file here and is never shown again; a linked host needs its own key.
+        private file here and is never shown again; a linked host needs its own key. While a key is
+        saved, agents search only with it, never with an account.
       </p>
       <p role="status">
         {busy === 'save'
@@ -85,6 +98,18 @@ export function WebSearchSettings() {
                 ? 'API key saved'
                 : 'No API key saved'}
       </p>
+      {status &&
+        !status.configured &&
+        status.accounts?.map((account) => (
+          <p key={account.name}>
+            Threads on {account.name}’s models search with your {account.name} account. Each search
+            goes to {account.name}. {account.disclosure}{' '}
+            {account.dailyLimit === null
+              ? `Searches today: ${count.format(account.usedToday)}.`
+              : `Searches today: ${count.format(account.usedToday)} of ${count.format(account.dailyLimit)}.`}{' '}
+            This count resets at midnight UTC.
+          </p>
+        ))}
       {status?.configured && !replacing && (
         <div className="row">
           <span aria-label="Saved API key" className="web-search-mask">
@@ -149,7 +174,7 @@ export function WebSearchSettings() {
       {error && <p role="alert">{error}</p>}
       {status && (
         <p className="muted">
-          Queries today on this computer: {count.format(status.today)} of{' '}
+          Queries with your own key today on this computer: {count.format(status.today)} of{' '}
           {count.format(status.dailyLimit)}. Each thread may send{' '}
           {count.format(status.threadDailyLimit)} a day; counts reset at local midnight.
         </p>

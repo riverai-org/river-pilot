@@ -181,27 +181,38 @@ async fn two_daemon_oss_discovery_briefs_ambiguity_message_and_request_gate() ->
         (s1, s2)
     };
 
-    // 1. `list_grants_across_peers`: discovers Alice's warp + T1 + T_child AND Thread-share
-    //    `t_root` + descendant `t_desc`, excludes T_secret, populates `member_threads`,
-    //    reports OfflineCarol with fixed safe reason, and preserves Carol's existing route!
+    // 1. `list_grants_across_peers`: discovers Alice's warp & thread share grants ONLY (no
+    //    `ListWarpThreads` fanout), reports OfflineCarol with fixed safe reason, and preserves
+    //    Carol's existing route; on-demand `discover_share_members` then populates Alice's
+    //    authorized member & descendant thread routes while excluding T_secret!
     let report = transport_b.list_grants_across_peers().await?;
     assert_eq!(report.grants.len(), 2);
     assert!(report.grants.iter().any(|g| g.share_id == share.id));
     assert!(report.grants.iter().any(|g| g.share_id == thread_share.id));
-    let warp_members = report
-        .member_threads
-        .get(&(ep_a.id().to_string(), share.id.clone()))
-        .expect("warp member_threads exposed");
-    assert!(warp_members.iter().any(|t| t.id == t1));
-    assert!(warp_members.iter().any(|t| t.id == t_child));
-    let thread_members = report
-        .member_threads
-        .get(&(ep_a.id().to_string(), thread_share.id.clone()))
-        .expect("thread-share descendant threads exposed");
-    assert!(thread_members.iter().any(|t| t.id == t_desc));
     assert_eq!(report.unreachable.len(), 1);
     assert_eq!(report.unreachable[0].peer_id, peer_c.to_string());
     assert_eq!(report.unreachable[0].error, "Teammate unreachable");
+
+    let db_b0 = TeamSharingDb::open_if_exists_read_only(dir_b.path())?.expect("routes db");
+    let warp_route = db_b0
+        .active_remote_routes("share", &share.id, now)?
+        .into_iter()
+        .next()
+        .expect("warp share root route cached");
+    let thread_route = db_b0
+        .active_remote_routes("share", &thread_share.id, now)?
+        .into_iter()
+        .next()
+        .expect("thread share root route cached");
+    drop(db_b0);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+    let warp_members = transport_b.discover_share_members(&warp_route, dl).await?;
+    assert!(warp_members.threads.iter().any(|t| t.id == t1));
+    assert!(warp_members.threads.iter().any(|t| t.id == t_child));
+    let thread_members = transport_b
+        .discover_share_members(&thread_route, dl)
+        .await?;
+    assert!(thread_members.threads.iter().any(|t| t.id == t_desc));
 
     let db_b = TeamSharingDb::open_if_exists_read_only(dir_b.path())?.expect("routes db");
     assert!(
@@ -218,7 +229,7 @@ async fn two_daemon_oss_discovery_briefs_ambiguity_message_and_request_gate() ->
         !db_b
             .active_remote_routes("thread", &t_desc, now)?
             .is_empty(),
-        "descendant of Thread share must be discovered and cached"
+        "descendant of Thread share must be discovered and cached via discover_share_members"
     );
     assert!(
         db_b.active_remote_routes("thread", &t_secret, now)?
@@ -731,7 +742,9 @@ async fn sanitized_errors_cross_version_hello_and_truncated_discovery() -> Resul
         ])?;
     }
 
-    // 1. Truncated ListGrants + ListWarpThreads preserves unexpired omitted routes & prunes expired.
+    // 1. Truncated ListGrants preserves unexpired omitted share routes & prunes expired;
+    //    truncated on-demand `discover_share_members` (ListWarpThreads) caches `t-page-1`
+    //    while preserving unexpired `t-page-2`!
     let rep = tr_b.list_grants_across_peers().await?;
     assert_eq!(rep.grants.len(), 1);
     assert!(
@@ -739,6 +752,20 @@ async fn sanitized_errors_cross_version_hello_and_truncated_discovery() -> Resul
             .iter()
             .any(|u| u.peer_id == ep_old.id().to_string() && u.error.contains("truncated"))
     );
+    let trunc_route = TeamSharingDb::open_if_exists_read_only(dir_b.path())?
+        .unwrap()
+        .active_remote_routes("share", "s-warp-1", now)?
+        .into_iter()
+        .next()
+        .expect("s-warp-1 root route cached");
+    let trunc_m = tr_b
+        .discover_share_members(
+            &trunc_route,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await?;
+    assert!(trunc_m.truncated);
+    assert!(trunc_m.threads.iter().any(|t| t.id == "t-page-1"));
     let db_b = TeamSharingDb::open_if_exists_read_only(dir_b.path())?.unwrap();
     assert!(
         !db_b
@@ -885,22 +912,26 @@ async fn sanitized_errors_cross_version_hello_and_truncated_discovery() -> Resul
         cfg.save(dir_b.path(), &core_b.state.host)?;
     }
     let rot_rep1 = tr_b.list_grants_across_peers().await?;
-    assert!(
-        rot_rep1
-            .member_threads
-            .contains_key(&(ep_rot.id().to_string(), "rot-s-0".into()))
+    assert_eq!(
+        rot_rep1.grants.len(),
+        35,
+        "share-only list_grants_across_peers must return all 35 grants without a 32-share cap"
     );
+    let rot_route_34 = TeamSharingDb::open_if_exists_read_only(dir_b.path())?
+        .unwrap()
+        .active_remote_routes("share", "rot-s-34", now)?
+        .into_iter()
+        .next()
+        .expect("rot-s-34 root route cached");
+    let rot_m34 = tr_b
+        .discover_share_members(
+            &rot_route_34,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await?;
     assert!(
-        !rot_rep1
-            .member_threads
-            .contains_key(&(ep_rot.id().to_string(), "rot-s-34".into()))
-    );
-    let rot_rep2 = tr_b.list_grants_across_peers().await?;
-    assert!(
-        rot_rep2
-            .member_threads
-            .contains_key(&(ep_rot.id().to_string(), "rot-s-34".into())),
-        "second discovery call must rotate per-peer share cursor past index 32"
+        rot_m34.threads.iter().any(|t| t.id == "th-for-rot-s-34"),
+        "on-demand discover_share_members must fetch share #34 directly"
     );
     let rot_route = RemoteRoute {
         namespace: oss_namespace(&ep_rot.id().to_string()),
@@ -1159,9 +1190,9 @@ async fn supervised_production_wiring_peer_eviction_and_endpoint_shutdown_draini
         md.parent = Some(t_root.clone());
         st.save_thread(&md)?;
     }
-    {
+    let (s_warp_id, s_thread_id) = {
         let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
-        db.upsert_share(UpsertShareInput {
+        let s1 = db.upsert_share(UpsertShareInput {
             id: None,
             target_kind: ShareTargetKind::Warp,
             target_id: warp_id,
@@ -1174,7 +1205,7 @@ async fn supervised_production_wiring_peer_eviction_and_endpoint_shutdown_draini
                 id: ep_b_id.to_string(),
             }],
         })?;
-        db.upsert_share(UpsertShareInput {
+        let s2 = db.upsert_share(UpsertShareInput {
             id: None,
             target_kind: ShareTargetKind::Thread,
             target_id: t_root.clone(),
@@ -1187,11 +1218,13 @@ async fn supervised_production_wiring_peer_eviction_and_endpoint_shutdown_draini
                 id: ep_b_id.to_string(),
             }],
         })?;
-    }
+        (s1.id, s2.id)
+    };
 
     // 1. Real production `team_share(op=list)` via `shared_transport(&core_b)` + `dialer_for_team()`:
-    //    exposes Alice's warp & thread shares + member thread IDs inside `framedListing`,
+    //    exposes Alice's warp & thread shares inside `framedListing` (share-level metadata only)
     //    and lists ONLY OfflineCarol (NOT Alice!) in `unreachablePeers` with NO `name`!
+    //    Then `team_share(op=members)` inspects each share on demand and caches `t1` / `t_desc`.
     let caller_b = create_thread(&core_b, "Prod Bob caller")?;
     let tool_list = super::tool::execute_tool(&core_b, &caller_b, json!({"op": "list"})).await?;
     let shares_arr = tool_list["shares"].as_array().expect("shares array");
@@ -1206,13 +1239,38 @@ async fn supervised_production_wiring_peer_eviction_and_endpoint_shutdown_draini
         .collect::<Vec<_>>()
         .join("\n");
     assert!(all_framed.contains("<external-team-context kind=\"share_listing\""));
+    assert!(all_framed.contains(&s_warp_id));
+    assert!(all_framed.contains(&s_thread_id));
     assert!(
-        all_framed.contains(&t1),
-        "warp member thread ID must appear in framedListing"
+        !all_framed.contains(&t1),
+        "share-level op=list must not fan out ListWarpThreads for warp member IDs"
     );
+    let warp_m = super::tool::execute_tool(
+        &core_b,
+        &caller_b,
+        json!({"op": "members", "id": s_warp_id}),
+    )
+    .await?;
+    assert_eq!(warp_m["external"], true);
     assert!(
-        all_framed.contains(&t_desc),
-        "thread-share descendant ID must appear in framedListing"
+        warp_m["framedMembers"]
+            .as_str()
+            .expect("framedMembers")
+            .contains(&t1),
+        "op=members must expose warp member thread ID"
+    );
+    let thread_m = super::tool::execute_tool(
+        &core_b,
+        &caller_b,
+        json!({"op": "members", "share_id": s_thread_id}),
+    )
+    .await?;
+    assert!(
+        thread_m["framedMembers"]
+            .as_str()
+            .expect("framedMembers")
+            .contains(&t_desc),
+        "op=members (accepting share_id alias) must expose thread-share descendant ID"
     );
     let unreach = tool_list["unreachablePeers"]
         .as_array()
@@ -7725,9 +7783,25 @@ fn endpoint_proof_ed25519_and_attestation_jwt_verification_reject_invalid_tokens
         now_s - 1,
         None,
     );
-    assert!(
+    let exp_err =
         super::verify_team_attest_jwt(&expired, &jwks, &[iss], &ep_hex, Some("example.com"), now_s)
-            .is_err()
+            .unwrap_err();
+    assert!(
+        exp_err.is::<super::TeamAttestationExpired>(),
+        "valid signature + matching endpoint expired token must return typed TeamAttestationExpired, got: {exp_err}"
+    );
+    let exp_wrong_ep = super::verify_team_attest_jwt(
+        &expired,
+        &jwks,
+        &[iss],
+        &"00".repeat(32),
+        Some("example.com"),
+        now_s,
+    )
+    .unwrap_err();
+    assert!(
+        !exp_wrong_ep.is::<super::TeamAttestationExpired>(),
+        "expired token bound to a DIFFERENT endpoint must NOT be classified as TeamAttestationExpired"
     );
     let future_nbf = sign_test_attest(
         &enc,
@@ -9106,8 +9180,14 @@ async fn hosted_multi_host_warp_aggregation_stale_failover_internal_route_preser
         let db_bob = TeamSharingDb::open_if_exists_read_only(dir_bob.path())?.unwrap();
         let r_t1 = db_bob.active_remote_routes("thread", &t_h1, now_ms)?;
         let r_t2 = db_bob.active_remote_routes("thread", &t_h2, now_ms)?;
-        assert_eq!(r_t1[0].host_id, core_h1.state.host);
-        assert_eq!(r_t2[0].host_id, core_h2.state.host);
+        assert_eq!(
+            r_t1.first().expect("r_t1 route").host_id,
+            core_h1.state.host
+        );
+        assert_eq!(
+            r_t2.first().expect("r_t2 route").host_id,
+            core_h2.state.host
+        );
     }
 
     // 4a. Brief fallback past empty `Brief { brief: None }` + serving-host route caching:
@@ -9128,7 +9208,11 @@ async fn hosted_multi_host_warp_aggregation_stale_failover_internal_route_preser
         .unwrap()
         .active_remote_routes("brief", &brief_h2_id, now_ms)?;
     assert_eq!(
-        cached_brief_routes[0].host_id, core_h2.state.host,
+        cached_brief_routes
+            .first()
+            .expect("cached brief route")
+            .host_id,
+        core_h2.state.host,
         "read_thread must cache discovered brief route bound to the exact serving host"
     );
     let multi_brief_route = super::RemoteRoute {
@@ -9266,8 +9350,18 @@ async fn hosted_multi_host_warp_aggregation_stale_failover_internal_route_preser
     )
     .await?;
     assert!(
-        t_list.to_string().contains(&t_child),
-        "listing hosted Thread share must discover its authorized descendant thread"
+        t_list.to_string().contains(&thread_share.id),
+        "listing hosted Thread share must return share metadata"
+    );
+    let t_members = super::tool::execute_tool(
+        &core_bob,
+        &bob_caller,
+        json!({"op": "members", "id": thread_share.id}),
+    )
+    .await?;
+    assert!(
+        t_members.to_string().contains(&t_child),
+        "op=members on hosted Thread share must discover its authorized descendant thread"
     );
     let child_read = try_read_ext_thread(
         &core_bob,
@@ -9850,9 +9944,8 @@ async fn hosted_multi_host_warp_aggregation_stale_failover_internal_route_preser
         );
     }
 
-    // 6. >16 hosted shares + paired peer (`scope: "all"`): independent `hosted_share_cursor`
-    //    ensures paired-peer `discovery_cursor` (+8 per call) never starves shares 16..18,
-    //    sets `truncated: true`, and explicit query prioritizes matching share 17!
+    // 6. >16 hosted shares + paired peer (`scope: "all"`): share-only `op=list` returns all 18
+    //    shares in one call with ZERO per-share P2P dials; targeted `op=members` dials ONLY warp 17!
     {
         let mut peers = TeamPeersConfig::default();
         peers.upsert(
@@ -9885,34 +9978,28 @@ async fn hosted_multi_host_warp_aggregation_stale_failover_internal_route_preser
     )
     .await?;
     assert_eq!(
-        list1["truncated"], true,
-        "listing >16 hosted shares must report truncated=true"
+        list1["shares"].as_array().unwrap().len(),
+        18,
+        "share-only list must return all 18 hosted shares in one call without a 16-dial cap"
     );
+    assert_eq!(list1["truncated"], false);
+    assert!(list1.get("nextCursor").is_none());
     let batch1 = std::mem::take(&mut *mdir.dialed_warps.lock());
-    assert_eq!(batch1.len(), 16);
-    assert!(!batch1.iter().any(|w| w == "17"));
-    let _list2 = super::tool::execute_tool(
-        &core_bob,
-        &bob_caller,
-        json!({"op": "list", "scope": "all"}),
-    )
-    .await?;
-    let batch2 = std::mem::take(&mut *mdir.dialed_warps.lock());
     assert!(
-        batch2.iter().any(|w| w == "17"),
-        "second scope=all listing with paired peer must rotate past first 16 shares and dial 17, got {batch2:?}"
+        batch1.is_empty(),
+        "op=list must perform zero P2P ListWarpThreads dials, got {batch1:?}"
     );
-    let _list_q = super::tool::execute_tool(
+    let _m17 = super::tool::execute_tool(
         &core_bob,
         &bob_caller,
-        json!({"op": "list", "scope": "company", "query": "warp-id-17"}),
+        json!({"op": "members", "id": "warp-share-17"}),
     )
-    .await?;
+    .await;
     let batch_q = std::mem::take(&mut *mdir.dialed_warps.lock());
     assert_eq!(
-        batch_q.first().map(String::as_str),
-        Some("17"),
-        "explicit query must prioritize matching warp 17 first"
+        batch_q,
+        vec!["17"],
+        "op=members(id=warp-share-17) must dial ONLY warp 17"
     );
 
     super::iroh_transport::TRANSPORTS
@@ -9926,5 +10013,2418 @@ async fn hosted_multi_host_warp_aggregation_stale_failover_internal_route_preser
     ep_bob.shut(Close::restarting()).await;
     ep_h2.shut(Close::restarting()).await;
     ep_h1.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_core_hardening_relay_tiebreak_expired_hello_and_outbox_toggle() -> Result<()> {
+    // 1. Deterministic `hosted_peer_relays` eviction tiebreak (`updated_at_ms DESC, peer_id ASC`).
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+    {
+        let mut raw_conn = rusqlite::Connection::open(dir.path().join("team-sharing.sqlite"))?;
+        let tx = raw_conn.transaction()?;
+        for i in 0..260u32 {
+            tx.execute(
+                "INSERT INTO hosted_peer_relays(peer_id,relays_json,updated_at_ms) VALUES(?1,?2,?3)",
+                rusqlite::params![
+                    format!("peer-{i:04}"),
+                    "[\"https://relay.example\"]",
+                    1_000_000_i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+    }
+    db.upsert_hosted_peer_relays("peer-0000", &["https://relay.example".into()])?;
+    assert!(!db.hosted_peer_relays("peer-0000")?.is_empty());
+    assert!(
+        !db.hosted_peer_relays("peer-0001")?.is_empty(),
+        "lowest peer_id tiebreak must survive same-ms prune"
+    );
+    assert!(
+        db.hosted_peer_relays("peer-0259")?.is_empty(),
+        "highest peer_id tiebreak must be pruned deterministically"
+    );
+
+    // 2. Handshake-time expired attestation JWT returns retryable `attestation_expired` frame
+    //    (not `revoked`), and toggling `hosted_directory_enabled=false` keeps outbox replies retryable.
+    struct ExpDir {
+        root: std::path::PathBuf,
+    }
+    impl super::TeamDirectory for ExpDir {
+        fn id(&self) -> &'static str {
+            "mock-exp-3b2c1"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.root
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn verify_attestation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: super::EndpointId,
+            _: &'a str,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<super::VerifiedAttestation>>>
+        {
+            Box::pin(async { Err(anyhow::Error::new(super::TeamAttestationExpired)) })
+        }
+    }
+    struct ExpMod(Arc<ExpDir>);
+    impl crate::modules::ExtensionModule for ExpMod {
+        fn id(&self) -> &'static str {
+            "mock-exp-3b2c1-mod"
+        }
+        fn label(&self) -> &'static str {
+            "Mock Exp 3b-2c-1"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let _ = crate::modules::register(Arc::new(ExpMod(Arc::new(ExpDir {
+        root: dir.path().to_path_buf(),
+    }))));
+    let ep_srv = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core)),
+    )
+    .await?;
+    let ep_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let conn = timeout(
+        WAIT,
+        ep_cli.dialer().connect(
+            river_pilot_net::iroh::EndpointAddr::new(ep_srv.id())
+                .with_ip_addr(ep_addr_str(&ep_srv).parse()?),
+            TEAM_ALPN,
+        ),
+    )
+    .await
+    .expect("connect timed out")?;
+    let (mut s, mut r) = timeout(WAIT, conn.open_bi()).await.unwrap()?;
+    write_frame(
+        &mut s,
+        &TeamRequest::Hello {
+            version: TEAM_WIRE_VERSION,
+            host_id: Some("cli".into()),
+            attestation: Some("expired.jwt.sig".into()),
+            relays: vec![],
+        },
+    )
+    .await?;
+    let resp: TeamResponse = timeout(WAIT, read_frame(&mut r)).await.unwrap()?;
+    assert!(
+        matches!(resp, TeamResponse::Error { ref code, .. } if code == "attestation_expired"),
+        "expired handshake JWT must return attestation_expired, got {resp:?}"
+    );
+    let closed = timeout(WAIT, conn.closed()).await?;
+    assert_eq!(
+        river_pilot_net::CloseCode::of(&closed),
+        Some(river_pilot_net::CloseCode::RETRY),
+        "expired handshake JWT must close with CloseCode::RETRY"
+    );
+    assert_eq!(
+        super::iroh_transport::map_remote_error("attestation_expired"),
+        "Team attestation expired"
+    );
+
+    // 4. Outbox flush with `hosted_directory_enabled=false` keeps the reply row retryable (not deleted!).
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = false;
+    let mut db_ob = TeamSharingDb::open(dir.path(), &core.state.host)?;
+    db_ob.enqueue_reply(&super::TeamReplyOutboxEntry {
+        request_id: "req-toggle-off".into(),
+        peer_id: ep_cli.id().to_string(),
+        payload_json: json!({
+            "externalRequestId": "ext-toggle-off",
+            "shareId": "srv-toggle",
+            "threadId": "t-toggle",
+            "callerEmail": "bob@example.com",
+            "callerCompanyDomain": "example.com",
+            "callerVerifiedOrg": true,
+            "ok": true,
+        })
+        .to_string(),
+        attempts: 0,
+        next_retry_ms: 0,
+        deadline_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+    })?;
+    drop(db_ob);
+    let dialer_srv = ep_srv.dialer();
+    let tr = IrohTeamTransport::new(
+        dir.path().to_path_buf(),
+        core.state.host.clone(),
+        Arc::new(move || Some(dialer_srv.clone())),
+    );
+    let _ = super::iroh_transport::flush_reply_outbox_with(&core, &tr).await?;
+    let still_queued = TeamSharingDb::open(dir.path(), &core.state.host)?
+        .due_replies(i64::MAX)?
+        .into_iter()
+        .any(|r| r.request_id == "req-toggle-off");
+    assert!(
+        still_queued,
+        "temporarily disabling hosted directory must keep outbox replies retryable instead of deleting them"
+    );
+    // Turning OFF global team sharing (`iroh_enabled = Some(false)`) while
+    // `hosted_directory_enabled == false` MUST permanently reject & drop queued hosted replies!
+    TeamSharingDb::open(dir.path(), &core.state.host)?.mark_reply_attempt("req-toggle-off", 0)?;
+    core.state.config.lock().team_sharing.iroh_enabled = Some(false);
+    let _ = super::iroh_transport::flush_reply_outbox_with(&core, &tr).await?;
+    let after_global_off = TeamSharingDb::open(dir.path(), &core.state.host)?
+        .due_replies(i64::MAX)?
+        .into_iter()
+        .any(|r| r.request_id == "req-toggle-off");
+    assert!(
+        !after_global_off,
+        "global kill switch (iroh_enabled=false) must permanently drop hosted outbox replies even when hosted_directory_enabled=false"
+    );
+    core.state.config.lock().team_sharing.iroh_enabled = None;
+
+    // 5. Two-step `op=list` (share-level metadata only, zero per-share P2P dials) + on-demand
+    //    single-owner `op=members` inspection, `limit`/`query` filtering, provider timeout
+    //    isolation, stalled-peer resilience, 33-peer (>32) batch rotation, and cross-version compat.
+    struct PageDir {
+        id: &'static str,
+        root: std::path::PathBuf,
+        n_shares: usize,
+        list_delay: Duration,
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl super::TeamDirectory for PageDir {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.root
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            let delay = self.list_delay;
+            // Return shares in deliberately reversed order so tests prove deterministic sorting!
+            let shares = (0..self.n_shares)
+                .rev()
+                .map(|i| super::DirectoryShare {
+                    share_id: format!("{}-s-{i:02}", self.id),
+                    owner_id: format!("{}-owner-{i:02}", self.id),
+                    target_kind: ShareTargetKind::Warp,
+                    target_id: format!("{}-w-{i:02}", self.id),
+                    title: format!("{} warp {i:02}", self.id),
+                    summary: None,
+                    audience_kind: Some(AudienceKind::Org),
+                    host_ids: vec!["h1".into()],
+                    permission: SharePermission::Read,
+                    version: 1,
+                })
+                .collect();
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(shares)
+            })
+        }
+        fn resolve_owner_hosts<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryHost>>> {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+    struct PagePairMod(&'static str, Vec<Arc<PageDir>>);
+    impl crate::modules::ExtensionModule for PagePairMod {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn label(&self) -> &'static str {
+            "Mock Page 3b-2c-1"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            self.1
+                .iter()
+                .map(|d| d.clone() as Arc<dyn super::TeamDirectory>)
+                .collect()
+        }
+    }
+    let dir_pg = tempfile::tempdir()?;
+    let core_pg = core_at(dir_pg.path())?;
+    core_pg
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    // Create 1 local share + register Provider B BEFORE Provider A so deterministic sorting by
+    // `dir.id()` + `share_id` is explicitly verified!
+    let t_local = create_thread(&core_pg, "Local paginated thread")?;
+    let _ = super::rpcs::upsert_live(
+        &core_pg,
+        None,
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_local,
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+            host_ids: vec![core_pg.state.host.clone()],
+        },
+        None,
+    )
+    .await?;
+    let dials_pg = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _ = crate::modules::register(Arc::new(PagePairMod(
+        "mock-page-pair-3b2c1-mod",
+        vec![
+            Arc::new(PageDir {
+                id: "page-b",
+                root: dir_pg.path().to_path_buf(),
+                n_shares: 18,
+                list_delay: Duration::ZERO,
+                dials: dials_pg.clone(),
+            }),
+            Arc::new(PageDir {
+                id: "page-a",
+                root: dir_pg.path().to_path_buf(),
+                n_shares: 18,
+                list_delay: Duration::ZERO,
+                dials: dials_pg.clone(),
+            }),
+        ],
+    )));
+    let caller_pg = create_thread(&core_pg, "Pagination caller")?;
+
+    // (a) Deterministic share-only listing with ZERO P2P dials: 1 local + 18 page-a + 18 page-b
+    //     = all 37 shares returned cleanly in ONE call, identical across repeated invocations!
+    dials_pg.store(0, std::sync::atomic::Ordering::SeqCst);
+    let first_a =
+        super::tool::execute_tool(&core_pg, &caller_pg, json!({"op": "list", "scope": "all"}))
+            .await?;
+    let first_b =
+        super::tool::execute_tool(&core_pg, &caller_pg, json!({"op": "list", "scope": "all"}))
+            .await?;
+    assert_eq!(
+        first_a["shares"], first_b["shares"],
+        "repeated listings must be 100% deterministic"
+    );
+    let all_arr = first_a["shares"].as_array().unwrap();
+    assert_eq!(
+        all_arr.len(),
+        37,
+        "all 37 shares must return in one list call without a 16-dial cap"
+    );
+    assert_eq!(first_a["truncated"], false);
+    assert!(all_arr[0].get("id").is_some());
+    assert!(
+        all_arr[1]["framedListing"]
+            .as_str()
+            .unwrap()
+            .contains("page-a-s-00")
+    );
+    assert!(
+        all_arr[18]["framedListing"]
+            .as_str()
+            .unwrap()
+            .contains("page-a-s-17")
+    );
+    assert!(
+        all_arr[19]["framedListing"]
+            .as_str()
+            .unwrap()
+            .contains("page-b-s-00")
+    );
+    assert!(
+        all_arr[36]["framedListing"]
+            .as_str()
+            .unwrap()
+            .contains("page-b-s-17")
+    );
+    assert_eq!(
+        dials_pg.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "op=list must perform zero per-share P2P dials"
+    );
+
+    // (b) `limit` truncation (`limit=10` returns deterministic first 10 with `truncated: true`)
+    //     and `query` narrowing (`query="page-b-s-17"` returns exact match with `truncated: false`),
+    //     all with zero P2P dials!
+    let lim = super::tool::execute_tool(
+        &core_pg,
+        &caller_pg,
+        json!({"op": "list", "scope": "all", "limit": 10}),
+    )
+    .await?;
+    assert_eq!(lim["shares"].as_array().unwrap().len(), 10);
+    assert_eq!(lim["truncated"], true);
+    assert_eq!(lim["shares"].as_array().unwrap(), &all_arr[..10]);
+    let q_only = super::tool::execute_tool(
+        &core_pg,
+        &caller_pg,
+        json!({"op": "list", "scope": "company", "query": "page-b-s-17"}),
+    )
+    .await?;
+    assert_eq!(q_only["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(q_only["truncated"], false);
+    assert!(
+        q_only["shares"][0]["framedListing"]
+            .as_str()
+            .unwrap()
+            .contains("page-b-s-17")
+    );
+    assert_eq!(dials_pg.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // (d) Hanging Provider A on `list_shares` bounded by `dir_deadline` never blocks Provider B!
+    let dir_hang = tempfile::tempdir()?;
+    let core_hang = core_at(dir_hang.path())?;
+    core_hang
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let dials_h = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _ = crate::modules::register(Arc::new(PagePairMod(
+        "mock-page-hang-3b2c1-mod",
+        vec![
+            Arc::new(PageDir {
+                id: "hang-a",
+                root: dir_hang.path().to_path_buf(),
+                n_shares: 8,
+                list_delay: Duration::from_secs(10),
+                dials: dials_h.clone(),
+            }),
+            Arc::new(PageDir {
+                id: "hang-b",
+                root: dir_hang.path().to_path_buf(),
+                n_shares: 4,
+                list_delay: Duration::ZERO,
+                dials: dials_h.clone(),
+            }),
+        ],
+    )));
+    let caller_hang = create_thread(&core_hang, "Hang caller")?;
+    let hang_resp = super::tool::execute_list_with_budget_for_test(
+        &core_hang,
+        &caller_hang,
+        json!({"op": "list", "scope": "company"}),
+        Duration::from_millis(1200),
+    )
+    .await?;
+    assert_eq!(
+        hang_resp["shares"].as_array().unwrap().len(),
+        4,
+        "Provider B's 4 shares must still be returned when Provider A hangs on list_shares"
+    );
+    assert_eq!(hang_resp["truncated"], true);
+
+    // (e) Stalled paired P2P peer alongside a healthy hosted directory: paired-peer timeout MUST
+    //     NOT starve the hosted directory's budget — all 18 hosted shares return in ONE call!
+    #[derive(Debug)]
+    struct StallTeamServer;
+    impl river_pilot_net::Protocol for StallTeamServer {
+        fn alpn(&self) -> &[u8] {
+            TEAM_ALPN
+        }
+        fn knows(&self, _: &river_pilot_net::iroh::PublicKey) -> bool {
+            true
+        }
+        fn pool_for(&self, _: &river_pilot_net::EndpointId) -> river_pilot_net::Pool {
+            river_pilot_net::Pool::Team
+        }
+        fn after_welcome_bidi_streams(&self) -> u32 {
+            4
+        }
+        fn after_welcome_uni_streams(&self) -> u32 {
+            0
+        }
+        fn serve(
+            &self,
+            unwelcomed: river_pilot_net::Unwelcomed,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            Box::pin(async move {
+                let Ok((mut s, mut r)) = unwelcomed.accept_stream().await else {
+                    return;
+                };
+                let Ok(_first) = read_frame::<_, serde_json::Value>(&mut r).await else {
+                    return;
+                };
+                let Ok(w) = unwelcomed.welcome("stall-client") else {
+                    return;
+                };
+                let ack = json!({
+                    "kind": "helloAck",
+                    "version": TEAM_WIRE_VERSION,
+                    "host_id": "stall-host",
+                    "share_set_version": 1,
+                    "supports_reply_delivery": true
+                });
+                let _ = write_frame(&mut s, &ack).await;
+                let _ = s.finish();
+                let Ok((_tx, _rx)) = w.connection().accept_bi().await else {
+                    return;
+                };
+                // Truly stall mid-ListGrants past `per_peer` timeout!
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            })
+        }
+    }
+    let ep_stall_srv =
+        Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(StallTeamServer)))
+            .await?;
+    let ep_stall_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dir_stall = tempfile::tempdir()?;
+    let core_stall = core_at(dir_stall.path())?;
+    core_stall
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    {
+        let mut peers = TeamPeersConfig::default();
+        peers.upsert(
+            ep_stall_srv.id(),
+            "StalledPeer",
+            vec![],
+            vec![ep_addr_str(&ep_stall_srv)],
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        peers.save(dir_stall.path(), &core_stall.state.host)?;
+    }
+    let dialer_stall = ep_stall_cli.dialer();
+    let tr_stall = IrohTeamTransport::new(
+        dir_stall.path().to_path_buf(),
+        core_stall.state.host.clone(),
+        Arc::new(move || Some(dialer_stall.clone())),
+    );
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (
+            dir_stall.path().to_path_buf(),
+            core_stall.state.host.clone(),
+        ),
+        tr_stall.clone(),
+    );
+    let dials_st = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _ = crate::modules::register(Arc::new(PagePairMod(
+        "mock-page-stall-3b2c1-mod",
+        vec![Arc::new(PageDir {
+            id: "healthy-with-stall-peer",
+            root: dir_stall.path().to_path_buf(),
+            n_shares: 18,
+            list_delay: Duration::ZERO,
+            dials: dials_st.clone(),
+        })],
+    )));
+    let caller_stall = create_thread(&core_stall, "Stall peer caller")?;
+    let st1 = super::tool::execute_list_with_budget_for_test(
+        &core_stall,
+        &caller_stall,
+        json!({"op": "list", "scope": "all"}),
+        Duration::from_millis(1200),
+    )
+    .await?;
+    assert_eq!(
+        st1["shares"].as_array().unwrap().len(),
+        18,
+        "healthy hosted directory must return all 18 shares immediately despite stalled paired peer"
+    );
+    assert!(
+        !st1["unreachablePeers"].as_array().unwrap().is_empty(),
+        "stalled paired peer must be reported in unreachablePeers"
+    );
+    assert_eq!(dials_st.load(std::sync::atomic::Ordering::SeqCst), 0);
+    super::iroh_transport::TRANSPORTS.lock().remove(&(
+        dir_stall.path().to_path_buf(),
+        core_stall.state.host.clone(),
+    ));
+    tr_stall.clear();
+    ep_stall_cli.shut(Close::restarting()).await;
+    ep_stall_srv.shut(Close::restarting()).await;
+
+    // (f) Stalled `ListWarpThreads` regression (FAILS on old fanout design `0b58e211`, PASSES
+    //     on Option 1!): 40 paired-peer grants where `ListWarpThreads` for grants 0..7 blocks
+    //     without cancelling on an 8-stream-capped server while grants 8..39 are healthy.
+    //     Two overlapping `team_share(op="list")` calls make ZERO `ListWarpThreads` RPCs, never
+    //     stall or skip a single grant, and return all 40 shares on a single pooled connection;
+    //     then `team_share(op="members", id="cap40-39")` makes EXACTLY ONE targeted
+    //     `ListWarpThreads` RPC to inspect grant 39 and cache its member thread route!
+    #[derive(Debug)]
+    struct CappedStallMemberServer {
+        hellos: Arc<std::sync::atomic::AtomicUsize>,
+        member_calls: Arc<std::sync::atomic::AtomicUsize>,
+        removed_second: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl river_pilot_net::Protocol for CappedStallMemberServer {
+        fn alpn(&self) -> &[u8] {
+            TEAM_ALPN
+        }
+        fn knows(&self, _: &river_pilot_net::EndpointId) -> bool {
+            true
+        }
+        fn pool_for(&self, _: &river_pilot_net::EndpointId) -> river_pilot_net::Pool {
+            river_pilot_net::Pool::Team
+        }
+        fn after_welcome_bidi_streams(&self) -> u32 {
+            8
+        }
+        fn after_welcome_uni_streams(&self) -> u32 {
+            0
+        }
+        fn serve(
+            &self,
+            conn: river_pilot_net::Unwelcomed,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            let hellos = self.hellos.clone();
+            let member_calls = self.member_calls.clone();
+            let removed_second = self.removed_second.clone();
+            Box::pin(async move {
+                let Ok((mut s, mut r)) = conn.accept_stream().await else {
+                    return;
+                };
+                let Ok(_first) = read_frame::<_, serde_json::Value>(&mut r).await else {
+                    return;
+                };
+                hellos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Ok(w) = conn.welcome("cap40-client") else {
+                    return;
+                };
+                let ack = json!({
+                    "kind": "helloAck",
+                    "version": TEAM_WIRE_VERSION,
+                    "host_id": "cap40-host",
+                    "share_set_version": 1,
+                    "supports_reply_delivery": true
+                });
+                let _ = write_frame(&mut s, &ack).await;
+                let _ = s.finish();
+                let sem = Arc::new(tokio::sync::Semaphore::new(8));
+                while let Ok((mut send, mut recv)) = w.connection().accept_bi().await {
+                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let member_calls = member_calls.clone();
+                    let removed_second = removed_second.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let Ok(req) = read_frame::<_, serde_json::Value>(&mut recv).await else {
+                            return;
+                        };
+                        let resp = match req["op"].as_str().unwrap_or("") {
+                            "listGrants" => {
+                                let grants: Vec<_> = (0..40)
+                                    .map(|i| {
+                                        json!({
+                                            "shareId": format!("cap40-{i:02}"),
+                                            "targetKind": "warp",
+                                            "targetId": format!("w40-{i:02}"),
+                                            "title": format!("Cap40 Warp {i:02}"),
+                                            "hostIds": ["cap40-host"],
+                                            "permission": "read",
+                                            "version": 1
+                                        })
+                                    })
+                                    .collect();
+                                json!({
+                                    "kind": "grants",
+                                    "version": 1,
+                                    "shareSetVersion": 1,
+                                    "truncated": false,
+                                    "grants": grants
+                                })
+                            }
+                            "listWarpThreads" => {
+                                member_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let sid = req["share_id"].as_str().unwrap_or("");
+                                if sid == "cap40-revoked" {
+                                    json!({"kind": "error", "code": "not_found", "message": "gone"})
+                                } else {
+                                    let idx: usize = sid
+                                        .strip_prefix("cap40-")
+                                        .and_then(|n| n.parse().ok())
+                                        .unwrap_or(99);
+                                    if idx < 8 {
+                                        tokio::time::sleep(Duration::from_secs(10)).await;
+                                        return;
+                                    }
+                                    let mut threads = vec![json!({
+                                        "id": format!("th-{sid}-a"),
+                                        "title": format!("member a {sid}"),
+                                        "status": "idle",
+                                        "placement": "active",
+                                        "parent": null,
+                                        "warp": sid,
+                                        "updatedAt": "2026-12-20T00:00:00Z",
+                                        "permission": "read"
+                                    })];
+                                    if !removed_second.load(std::sync::atomic::Ordering::SeqCst) {
+                                        threads.push(json!({
+                                            "id": format!("th-{sid}-b"),
+                                            "title": format!("member b {sid}"),
+                                            "status": "idle",
+                                            "placement": "active",
+                                            "parent": null,
+                                            "warp": sid,
+                                            "updatedAt": "2026-12-20T00:00:00Z",
+                                            "permission": "read"
+                                        }));
+                                    }
+                                    json!({
+                                        "kind": "warpThreads",
+                                        "version": 1,
+                                        "shareId": sid,
+                                        "shareSetVersion": 1,
+                                        "targetKind": "warp",
+                                        "targetId": sid,
+                                        "truncated": false,
+                                        "threads": threads
+                                    })
+                                }
+                            }
+                            _ => json!({"kind": "error", "code": "bad_request", "message": "err"}),
+                        };
+                        let _ = write_frame(&mut send, &resp).await;
+                        let _ = send.finish();
+                    });
+                }
+            })
+        }
+    }
+    let cap40_hellos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cap40_member_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cap40_removed_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ep_cap40_srv = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        CappedStallMemberServer {
+            hellos: cap40_hellos.clone(),
+            member_calls: cap40_member_calls.clone(),
+            removed_second: cap40_removed_b.clone(),
+        },
+    )))
+    .await?;
+    let ep_cap40_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dir_cap40 = tempfile::tempdir()?;
+    let core_cap40 = core_at(dir_cap40.path())?;
+    {
+        let mut peers = TeamPeersConfig::default();
+        peers.upsert(
+            ep_cap40_srv.id(),
+            "Cap40Peer",
+            vec![],
+            vec![ep_addr_str(&ep_cap40_srv)],
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        peers.save(dir_cap40.path(), &core_cap40.state.host)?;
+    }
+    let dialer_cap40 = ep_cap40_cli.dialer();
+    let tr_cap40 = IrohTeamTransport::new(
+        dir_cap40.path().to_path_buf(),
+        core_cap40.state.host.clone(),
+        Arc::new(move || Some(dialer_cap40.clone())),
+    );
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (
+            dir_cap40.path().to_path_buf(),
+            core_cap40.state.host.clone(),
+        ),
+        tr_cap40.clone(),
+    );
+    let caller_cap40 = create_thread(&core_cap40, "Cap40 caller")?;
+    let (ov_a, ov_b) = tokio::join!(
+        super::tool::execute_list_with_budget_for_test(
+            &core_cap40,
+            &caller_cap40,
+            json!({"op": "list", "scope": "direct", "limit": 50}),
+            Duration::from_millis(2400),
+        ),
+        super::tool::execute_list_with_budget_for_test(
+            &core_cap40,
+            &caller_cap40,
+            json!({"op": "list", "scope": "direct", "limit": 50}),
+            Duration::from_millis(2400),
+        ),
+    );
+    let (ov_a, ov_b) = (ov_a?, ov_b?);
+    assert_eq!(ov_a["shares"].as_array().unwrap().len(), 40);
+    assert_eq!(ov_b["shares"].as_array().unwrap().len(), 40);
+    assert_eq!(ov_a["truncated"], false);
+    assert_eq!(ov_b["truncated"], false);
+    assert_eq!(
+        cap40_member_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "op=list must NEVER fan out ListWarpThreads RPCs"
+    );
+    assert_eq!(
+        cap40_hellos.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "overlapping list calls must reuse the single pooled connection"
+    );
+    // Targeted on-demand `op=members` fetches ONLY cap40-39 (1 single RPC), caches both
+    // `th-cap40-39-a` and `th-cap40-39-b`, and when `th-cap40-39-b` is later removed on the
+    // server, a subsequent `op=members` reflects the removal in its live response without
+    // heuristically deleting cached same-version sibling routes.
+    let m39 = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "cap40-39"}),
+    )
+    .await?;
+    assert_eq!(
+        cap40_member_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "op=members must send exactly one targeted ListWarpThreads RPC"
+    );
+    assert!(
+        m39["framedMembers"]
+            .as_str()
+            .unwrap()
+            .contains("th-cap40-39-a")
+    );
+    assert!(
+        m39["framedMembers"]
+            .as_str()
+            .unwrap()
+            .contains("th-cap40-39-b")
+    );
+    let now_c40 = chrono::Utc::now().timestamp_millis();
+    assert!(
+        !TeamSharingDb::open_if_exists_read_only(dir_cap40.path())?
+            .unwrap()
+            .active_remote_routes("thread", "th-cap40-39-b", now_c40)?
+            .is_empty()
+    );
+    // Re-running `op=list` MUST preserve cached member routes for still-active shares!
+    let _ = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "list", "scope": "direct"}),
+    )
+    .await?;
+    assert!(
+        !TeamSharingDb::open_if_exists_read_only(dir_cap40.path())?
+            .unwrap()
+            .active_remote_routes("thread", "th-cap40-39-b", now_c40)?
+            .is_empty(),
+        "refreshing op=list must preserve cached member routes for active shares"
+    );
+    cap40_removed_b.store(true, std::sync::atomic::Ordering::SeqCst);
+    let m39_after = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "cap40-39"}),
+    )
+    .await?;
+    assert!(
+        !m39_after["framedMembers"]
+            .as_str()
+            .unwrap()
+            .contains("th-cap40-39-b"),
+        "live op=members response must reflect removed member thread immediately"
+    );
+    // Same-version overlapping `op=members` MUST NOT heuristically delete an already-cached
+    // sibling thread route (prevents out-of-order same-version lookups from erasing a newly
+    // added warp member thread while live authorization enforces removals on RPC).
+    assert!(
+        !TeamSharingDb::open_if_exists_read_only(dir_cap40.path())?
+            .unwrap()
+            .active_remote_routes("thread", "th-cap40-39-b", now_c40)?
+            .is_empty(),
+        "same-version op=members must not heuristically delete cached sibling member routes"
+    );
+    // Revoked share (`not_found`) evicts its cached share route immediately!
+    {
+        let mut db = TeamSharingDb::open(dir_cap40.path(), &core_cap40.state.host)?;
+        db.upsert_remote_route(&RemoteRoute {
+            namespace: oss_namespace(&ep_cap40_srv.id().to_string()),
+            root_share_id: "cap40-revoked".into(),
+            version: 1,
+            object_kind: "share".into(),
+            object_id: "cap40-revoked".into(),
+            owner_id: ep_cap40_srv.id().to_string(),
+            host_id: "cap40-host".into(),
+            expires_at_ms: now_c40 + 600_000,
+        })?;
+    }
+    let rev_err = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "cap40-revoked"}),
+    )
+    .await
+    .expect_err("revoked share must error");
+    assert!(rev_err.to_string().contains("unavailable"));
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir_cap40.path())?
+            .unwrap()
+            .active_remote_routes("share", "cap40-revoked", now_c40)?
+            .is_empty(),
+        "not_found on op=members must evict stale share routes"
+    );
+    // Stale `"oss:"` route for an unpaired/removed peer MUST NOT cause false ambiguity!
+    let ghost_peer = SecretKey::generate().public();
+    {
+        let mut db = TeamSharingDb::open(dir_cap40.path(), &core_cap40.state.host)?;
+        db.upsert_remote_route(&RemoteRoute {
+            namespace: oss_namespace(&ghost_peer.to_string()),
+            root_share_id: "cap40-39".into(),
+            version: 1,
+            object_kind: "share".into(),
+            object_id: "cap40-39".into(),
+            owner_id: ghost_peer.to_string(),
+            host_id: "ghost-host".into(),
+            expires_at_ms: now_c40 + 600_000,
+        })?;
+    }
+    let still_unambig = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "cap40-39"}),
+    )
+    .await?;
+    assert!(
+        still_unambig["framedMembers"]
+            .as_str()
+            .unwrap()
+            .contains("th-cap40-39-a")
+    );
+    // Ambiguous share ID across two valid owners (paired peer + hosted directory owner
+    // `"megan@example.com"`) fails closed with disambiguation error; `owner: "me"` must NOT match
+    // `"megan@example.com"`, and passing the paired peer owner disambiguates cleanly!
+    {
+        let mut db = TeamSharingDb::open(dir_cap40.path(), &core_cap40.state.host)?;
+        db.upsert_remote_route(&RemoteRoute {
+            namespace: "dir:mock-megan".into(),
+            root_share_id: "cap40-39".into(),
+            version: 1,
+            object_kind: "share".into(),
+            object_id: "cap40-39".into(),
+            owner_id: "megan@example.com".into(),
+            host_id: "megan-host".into(),
+            expires_at_ms: now_c40 + 600_000,
+        })?;
+    }
+    let ambig_err = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "cap40-39"}),
+    )
+    .await
+    .expect_err("ambiguous share_id across two teammates must fail closed");
+    assert!(ambig_err.to_string().contains("Multiple teammates share"));
+    // `owner: "me"` must NOT match teammate `"megan@example.com"`!
+    let me_miss = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "cap40-39", "owner": "me"}),
+    )
+    .await
+    .expect_err("owner=me must never fall through to teammate megan@example.com");
+    assert!(me_miss.to_string().contains("Team share not found"));
+    let disambig = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "cap40-39", "owner": ep_cap40_srv.id().to_string()}),
+    )
+    .await?;
+    assert!(
+        disambig["framedMembers"]
+            .as_str()
+            .unwrap()
+            .contains("th-cap40-39-a")
+    );
+    // Multi-host hosted share whose `"share"` root route expired while single-host `"thread"`
+    // member rows for `h1` & `h2` are still live: `op=members` MUST NOT fall back to a single-host
+    // `"thread"` row (which would dial only `h1` and prune `h2`'s threads); it requires `op=list`
+    // rediscovery and leaves BOTH `h1` and `h2` cached routes intact!
+    {
+        let mut db = TeamSharingDb::open(dir_cap40.path(), &core_cap40.state.host)?;
+        db.upsert_remote_routes_batch(&[
+            RemoteRoute {
+                namespace: "dir:mock-mh".into(),
+                root_share_id: "mh-expired-root".into(),
+                version: 1,
+                object_kind: "share".into(),
+                object_id: "mh-expired-root".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: super::encode_route_hosts(&["h1".into(), "h2".into()]),
+                expires_at_ms: now_c40 - 1_000,
+            },
+            RemoteRoute {
+                namespace: "dir:mock-mh".into(),
+                root_share_id: "mh-expired-root".into(),
+                version: 1,
+                object_kind: "thread".into(),
+                object_id: "mh-th-h1".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "h1".into(),
+                expires_at_ms: now_c40 + 600_000,
+            },
+            RemoteRoute {
+                namespace: "dir:mock-mh".into(),
+                root_share_id: "mh-expired-root".into(),
+                version: 1,
+                object_kind: "thread".into(),
+                object_id: "mh-th-h2".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "h2".into(),
+                expires_at_ms: now_c40 + 600_000,
+            },
+        ])?;
+    }
+    let exp_root_err = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": "mh-expired-root"}),
+    )
+    .await
+    .expect_err("expired hosted share root route must require op=list rediscovery");
+    assert!(
+        exp_root_err
+            .to_string()
+            .contains("call team_share(op=\"list\") first")
+    );
+    let db_mh = TeamSharingDb::open_if_exists_read_only(dir_cap40.path())?.unwrap();
+    assert!(
+        !db_mh
+            .active_remote_routes("thread", "mh-th-h1", now_c40)?
+            .is_empty()
+    );
+    assert!(
+        !db_mh
+            .active_remote_routes("thread", "mh-th-h2", now_c40)?
+            .is_empty()
+    );
+    drop(db_mh);
+    // Multi-host hosted share `[mh-h1, mh-h2]` where `mh-h2` is offline/absent from
+    // `resolve_owner_hosts`:
+    // (1) When `mh-h1` returns non-truncated `[mh-h1-live]`, `op=members` MUST report
+    //     `truncated=true` and `mh-h2` in `errors`, cache `mh-h1-live`, and PRESERVE
+    //     `mh-h2`'s cached `mh-h2-cached`!
+    // (2) When `mh-h1` returns `not_found` while `mh-h2` is absent, `op=members` errors
+    //     WITHOUT deleting the share root or `mh-h2`'s cached route!
+    let mh_h1_not_found = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mh_h1_flag = mh_h1_not_found.clone();
+    let srv_mh_h1 = RawTeamServer {
+        handler: Arc::new(move |req| match req["op"].as_str().unwrap_or("") {
+            "hello" => json!({
+                "kind": "helloAck",
+                "version": TEAM_WIRE_VERSION,
+                "host_id": "mh-h1",
+                "share_set_version": 1,
+                "supports_reply_delivery": true
+            }),
+            "listWarpThreads" => {
+                if mh_h1_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    json!({"kind": "error", "code": "not_found", "message": "missing on h1"})
+                } else {
+                    json!({
+                        "kind": "warpThreads",
+                        "version": 1,
+                        "shareId": "mh-offline-share",
+                        "shareSetVersion": 1,
+                        "targetKind": "warp",
+                        "targetId": "mh-w1",
+                        "truncated": false,
+                        "threads": [{
+                            "id": "mh-h1-live",
+                            "title": "H1 Live Thread",
+                            "status": "idle",
+                            "placement": "active",
+                            "parent": null,
+                            "warp": "mh-w1",
+                            "updatedAt": "2026-12-20T00:00:00Z",
+                            "permission": "read"
+                        }]
+                    })
+                }
+            }
+            _ => json!({"kind": "error", "code": "bad_request", "message": "err"}),
+        }),
+    };
+    let ep_mh_h1 =
+        Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(srv_mh_h1)))
+            .await?;
+    let ep_mh_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dir_mh_off = tempfile::tempdir()?;
+    let core_mh_off = core_at(dir_mh_off.path())?;
+    core_mh_off
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    struct OfflineHostDir {
+        root: std::path::PathBuf,
+        h1_ep: river_pilot_net::EndpointId,
+        h1_addr: String,
+    }
+    impl super::TeamDirectory for OfflineHostDir {
+        fn id(&self) -> &'static str {
+            "mock-mh-offline"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.root
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn resolve_owner_hosts<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryHost>>> {
+            let (ep, addr) = (self.h1_ep.to_string(), self.h1_addr.clone());
+            Box::pin(async move {
+                Ok(vec![super::DirectoryHost {
+                    host_id: "mh-h1".into(),
+                    host_name: "mh-h1".into(),
+                    endpoint_id: ep,
+                    relays: vec![],
+                    addrs: vec![addr],
+                    applied_version: 1,
+                    last_seen_at_ms: chrono::Utc::now().timestamp_millis(),
+                }])
+            })
+        }
+        fn mint_attestation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: river_pilot_net::EndpointId,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<String>>> {
+            Box::pin(async { Ok(Some("mock.attest.jwt".into())) })
+        }
+    }
+    struct OfflineHostMod(Arc<OfflineHostDir>);
+    impl crate::modules::ExtensionModule for OfflineHostMod {
+        fn id(&self) -> &'static str {
+            "mock-mh-offline-mod"
+        }
+        fn label(&self) -> &'static str {
+            "Mock MH Offline"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+    let _ = crate::modules::register(Arc::new(OfflineHostMod(Arc::new(OfflineHostDir {
+        root: dir_mh_off.path().to_path_buf(),
+        h1_ep: ep_mh_h1.id(),
+        h1_addr: ep_addr_str(&ep_mh_h1),
+    }))));
+    let dialer_mh = ep_mh_cli.dialer();
+    let tr_mh = test_daemon_transport(&core_mh_off, Arc::new(move || Some(dialer_mh.clone())));
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (
+            dir_mh_off.path().to_path_buf(),
+            core_mh_off.state.host.clone(),
+        ),
+        tr_mh.clone(),
+    );
+    let now_mh = chrono::Utc::now().timestamp_millis();
+    {
+        let mut db = TeamSharingDb::open(dir_mh_off.path(), &core_mh_off.state.host)?;
+        db.upsert_remote_routes_batch(&[
+            RemoteRoute {
+                namespace: "dir:mock-mh-offline".into(),
+                root_share_id: "mh-offline-share".into(),
+                version: 1,
+                object_kind: "share".into(),
+                object_id: "mh-offline-share".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: super::encode_route_hosts(&["mh-h1".into(), "mh-h2".into()]),
+                expires_at_ms: now_mh + 600_000,
+            },
+            RemoteRoute {
+                namespace: "dir:mock-mh-offline".into(),
+                root_share_id: "mh-offline-share".into(),
+                version: 1,
+                object_kind: "thread".into(),
+                object_id: "mh-h1-stale".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "mh-h1".into(),
+                expires_at_ms: now_mh + 600_000,
+            },
+            RemoteRoute {
+                namespace: "dir:mock-mh-offline".into(),
+                root_share_id: "mh-offline-share".into(),
+                version: 1,
+                object_kind: "thread".into(),
+                object_id: "mh-h2-cached".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "mh-h2".into(),
+                expires_at_ms: now_mh + 600_000,
+            },
+        ])?;
+    }
+    let caller_mh = create_thread(&core_mh_off, "MH offline caller")?;
+    let mh_res = super::tool::execute_tool(
+        &core_mh_off,
+        &caller_mh,
+        json!({"op": "members", "id": "mh-offline-share"}),
+    )
+    .await?;
+    assert_eq!(mh_res["truncated"], true);
+    assert!(
+        mh_res["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap_or("").contains("mh-h2")),
+        "missing allowed host mh-h2 must be reported in errors: {mh_res}"
+    );
+    let db_mh2 = TeamSharingDb::open_if_exists_read_only(dir_mh_off.path())?.unwrap();
+    assert!(
+        !db_mh2
+            .active_remote_routes("thread", "mh-h1-live", now_mh)?
+            .is_empty(),
+        "live thread on mh-h1 must be cached"
+    );
+    assert!(
+        !db_mh2
+            .active_remote_routes("thread", "mh-h2-cached", now_mh)?
+            .is_empty(),
+        "cached thread on offline/unresolved host mh-h2 must be preserved"
+    );
+    drop(db_mh2);
+    // Case (2): mh-h1 returns not_found while mh-h2 is absent -> must NOT evict share or mh-h2!
+    mh_h1_not_found.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        super::tool::execute_tool(
+            &core_mh_off,
+            &caller_mh,
+            json!({"op": "members", "id": "mh-offline-share"}),
+        )
+        .await
+        .is_err()
+    );
+    let db_mh3 = TeamSharingDb::open_if_exists_read_only(dir_mh_off.path())?.unwrap();
+    assert!(
+        !db_mh3
+            .active_remote_routes("share", "mh-offline-share", now_mh)?
+            .is_empty(),
+        "share root must survive when only mh-h1 returned not_found and mh-h2 was offline"
+    );
+    assert!(
+        !db_mh3
+            .active_remote_routes("thread", "mh-h2-cached", now_mh)?
+            .is_empty(),
+        "mh-h2 cached route must survive when only mh-h1 returned not_found and mh-h2 was offline"
+    );
+    drop(db_mh3);
+    // Case (3): Hosted share narrowed from `[mh-h1, mh-h2]` (v1) to `[mh-h1]` (v2):
+    //   (a) `op=members` with narrowed `allowed_hosts = ["mh-h1"]` (v2) prunes removed `"mh-h2"`
+    //       thread & brief routes and bumps surviving `"mh-h1"` brief route to `version == 2`.
+    //   (b) `op=list` returning narrowed `["mh-h1"]` (v3) bumps surviving `"mh-h1"` thread & brief
+    //       routes to `version == 3`, evicts removed `"mh-h2"` routes, and evicts revoked shares
+    //       that disappeared from `dir.list_shares()`!
+    mh_h1_not_found.store(false, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut db = TeamSharingDb::open(dir_mh_off.path(), &core_mh_off.state.host)?;
+        db.upsert_remote_routes_batch(&[
+            RemoteRoute {
+                namespace: "dir:mock-mh-offline".into(),
+                root_share_id: "mh-offline-share".into(),
+                version: 2,
+                object_kind: "share".into(),
+                object_id: "mh-offline-share".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: super::encode_route_hosts(&["mh-h1".into()]),
+                expires_at_ms: now_mh + 600_000,
+            },
+            RemoteRoute {
+                namespace: "dir:mock-mh-offline".into(),
+                root_share_id: "mh-offline-share".into(),
+                version: 1,
+                object_kind: "brief".into(),
+                object_id: "mh-h1-brief".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "mh-h1".into(),
+                expires_at_ms: now_mh + 600_000,
+            },
+            RemoteRoute {
+                namespace: "dir:mock-mh-offline".into(),
+                root_share_id: "mh-offline-share".into(),
+                version: 1,
+                object_kind: "brief".into(),
+                object_id: "mh-h2-brief".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "mh-h2".into(),
+                expires_at_ms: now_mh + 600_000,
+            },
+        ])?;
+    }
+    let mh_narrow = super::tool::execute_tool(
+        &core_mh_off,
+        &caller_mh,
+        json!({"op": "members", "id": "mh-offline-share"}),
+    )
+    .await?;
+    assert_eq!(mh_narrow["truncated"], false);
+    assert!(mh_narrow["errors"].as_array().unwrap().is_empty());
+    let db_mh4 = TeamSharingDb::open_if_exists_read_only(dir_mh_off.path())?.unwrap();
+    assert!(
+        db_mh4
+            .active_remote_routes("thread", "mh-h2-cached", now_mh)?
+            .is_empty(),
+        "removed host mh-h2 thread route must be pruned on narrowed op=members"
+    );
+    assert!(
+        db_mh4
+            .active_remote_routes("brief", "mh-h2-brief", now_mh)?
+            .is_empty(),
+        "removed host mh-h2 brief route must be pruned on narrowed op=members"
+    );
+    assert_eq!(
+        db_mh4
+            .active_remote_routes("brief", "mh-h1-brief", now_mh)?
+            .first()
+            .expect("mh-h1 brief preserved")
+            .version,
+        2,
+        "surviving mh-h1 brief route must bump to root_route.version == 2"
+    );
+    drop(db_mh4);
+    // Now verify `op=list` (`sync_hosted_directory_routes`) bumps versions, evicts removed-host
+    // routes, and preserves omitted shares (avoiding heuristic deletion on lagging replicas)!
+    let mut db_mh_sync = TeamSharingDb::open(dir_mh_off.path(), &core_mh_off.state.host)?;
+    db_mh_sync.upsert_remote_routes_batch(&[
+        RemoteRoute {
+            namespace: "dir:mock-mh-offline".into(),
+            root_share_id: "mh-offline-share".into(),
+            version: 1,
+            object_kind: "thread".into(),
+            object_id: "mh-h2-readded".into(),
+            owner_id: "alice@example.com".into(),
+            host_id: "mh-h2".into(),
+            expires_at_ms: now_mh + 600_000,
+        },
+        RemoteRoute {
+            namespace: "dir:mock-mh-offline".into(),
+            root_share_id: "mh-revoked-share".into(),
+            version: 1,
+            object_kind: "share".into(),
+            object_id: "mh-revoked-share".into(),
+            owner_id: "alice@example.com".into(),
+            host_id: "mh-h1".into(),
+            expires_at_ms: now_mh + 600_000,
+        },
+    ])?;
+    drop(db_mh_sync);
+    let narrowed_v3 = super::DirectoryShare {
+        share_id: "mh-offline-share".into(),
+        owner_id: "alice@example.com".into(),
+        target_kind: ShareTargetKind::Warp,
+        target_id: "mh-w1".into(),
+        title: "Narrowed V3".into(),
+        summary: None,
+        audience_kind: Some(AudienceKind::Org),
+        host_ids: vec!["mh-h1".into()],
+        permission: SharePermission::Read,
+        version: 3,
+    };
+    super::iroh_transport::sync_hosted_directory_routes(
+        dir_mh_off.path(),
+        &core_mh_off.state.host,
+        "dir:mock-mh-offline".into(),
+        &[narrowed_v3],
+    )
+    .await?;
+    let db_mh5 = TeamSharingDb::open_if_exists_read_only(dir_mh_off.path())?.unwrap();
+    assert_eq!(
+        db_mh5
+            .active_remote_routes("thread", "mh-h1-live", now_mh)?
+            .first()
+            .expect("mh-h1-live preserved")
+            .version,
+        3,
+        "sync_hosted_directory_routes must bump surviving member thread route version to 3"
+    );
+    assert_eq!(
+        db_mh5
+            .active_remote_routes("brief", "mh-h1-brief", now_mh)?
+            .first()
+            .expect("mh-h1-brief preserved")
+            .version,
+        3,
+        "sync_hosted_directory_routes must bump surviving brief route version to 3"
+    );
+    assert!(
+        db_mh5
+            .active_remote_routes("thread", "mh-h2-readded", now_mh)?
+            .is_empty(),
+        "sync_hosted_directory_routes must evict removed-host mh-h2 thread routes"
+    );
+    // Omitted share (`mh-revoked-share`) is NOT heuristically deleted by a potentially lagging
+    // `list_shares()` response; confirmed `not_found`/`revoked` RPCs evict it immediately.
+    assert!(
+        !db_mh5
+            .active_remote_routes("share", "mh-revoked-share", now_mh)?
+            .is_empty(),
+        "sync_hosted_directory_routes must not heuristically delete omitted shares on lagging replicas"
+    );
+    drop(db_mh5);
+    // Case (4): Overlapping stale `v1` (`["race-h1"]`) `op=members` racing with a concurrent `v2`
+    // (`["race-h1", "race-h2"]`) refresh + `race-h2` route discovery MUST NOT prune `v2`'s newly
+    // added `race-h2` thread or brief routes, out-of-order stale `op=list` snapshots MUST NOT
+    // downgrade `v2` roots or evict newer shares/hosts, and an in-flight `op=members` completing
+    // after share revocation MUST NOT resurrect orphan `"thread"` routes!
+    #[derive(Debug)]
+    struct GatedMembersServer {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl river_pilot_net::Protocol for GatedMembersServer {
+        fn alpn(&self) -> &[u8] {
+            TEAM_ALPN
+        }
+        fn knows(&self, _: &river_pilot_net::EndpointId) -> bool {
+            true
+        }
+        fn pool_for(&self, _: &river_pilot_net::EndpointId) -> river_pilot_net::Pool {
+            river_pilot_net::Pool::Team
+        }
+        fn after_welcome_bidi_streams(&self) -> u32 {
+            4
+        }
+        fn after_welcome_uni_streams(&self) -> u32 {
+            0
+        }
+        fn serve(
+            &self,
+            conn: river_pilot_net::Unwelcomed,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            let (entered, release) = (self.entered.clone(), self.release.clone());
+            Box::pin(async move {
+                let Ok((mut s, mut r)) = conn.accept_stream().await else {
+                    return;
+                };
+                let Ok(_first) = read_frame::<_, serde_json::Value>(&mut r).await else {
+                    return;
+                };
+                let Ok(w) = conn.welcome("gate-cli") else {
+                    return;
+                };
+                let _ = write_frame(
+                    &mut s,
+                    &json!({
+                        "kind": "helloAck",
+                        "version": TEAM_WIRE_VERSION,
+                        "host_id": "race-h1",
+                        "share_set_version": 1,
+                        "supports_reply_delivery": true
+                    }),
+                )
+                .await;
+                let _ = s.finish();
+                while let Ok((mut send, mut recv)) = w.connection().accept_bi().await {
+                    let (entered, release) = (entered.clone(), release.clone());
+                    tokio::spawn(async move {
+                        let Ok(req) = read_frame::<_, serde_json::Value>(&mut recv).await else {
+                            return;
+                        };
+                        if req["op"].as_str() == Some("listWarpThreads") {
+                            entered.notify_one();
+                            release.notified().await;
+                            let _ = write_frame(
+                                &mut send,
+                                &json!({
+                                    "kind": "warpThreads",
+                                    "version": 1,
+                                    "shareId": "race-share",
+                                    "shareSetVersion": 1,
+                                    "targetKind": "warp",
+                                    "targetId": "race-w1",
+                                    "truncated": false,
+                                    "threads": [{
+                                        "id": "race-h1-t1",
+                                        "title": "Race H1 Thread",
+                                        "status": "idle",
+                                        "placement": "active",
+                                        "parent": null,
+                                        "warp": "race-w1",
+                                        "updatedAt": "2026-12-20T00:00:00Z",
+                                        "permission": "read"
+                                    }]
+                                }),
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    });
+                }
+            })
+        }
+    }
+    let race_entered = Arc::new(tokio::sync::Notify::new());
+    let race_release = Arc::new(tokio::sync::Notify::new());
+    let ep_race_h1 = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        GatedMembersServer {
+            entered: race_entered.clone(),
+            release: race_release.clone(),
+        },
+    )))
+    .await?;
+    let ep_race_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dir_race = tempfile::tempdir()?;
+    let core_race = core_at(dir_race.path())?;
+    core_race
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    struct RaceDir {
+        root: std::path::PathBuf,
+        h1_ep: river_pilot_net::EndpointId,
+        h1_addr: String,
+    }
+    impl super::TeamDirectory for RaceDir {
+        fn id(&self) -> &'static str {
+            "mock-race-dir"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.root
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn resolve_owner_hosts<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryHost>>> {
+            let (ep, addr) = (self.h1_ep.to_string(), self.h1_addr.clone());
+            Box::pin(async move {
+                Ok(vec![super::DirectoryHost {
+                    host_id: "race-h1".into(),
+                    host_name: "race-h1".into(),
+                    endpoint_id: ep,
+                    relays: vec![],
+                    addrs: vec![addr],
+                    applied_version: 1,
+                    last_seen_at_ms: chrono::Utc::now().timestamp_millis(),
+                }])
+            })
+        }
+        fn mint_attestation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            _: river_pilot_net::EndpointId,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<String>>> {
+            Box::pin(async { Ok(Some("mock.race.jwt".into())) })
+        }
+    }
+    struct RaceMod(Arc<RaceDir>);
+    impl crate::modules::ExtensionModule for RaceMod {
+        fn id(&self) -> &'static str {
+            "mock-race-dir-mod"
+        }
+        fn label(&self) -> &'static str {
+            "Mock Race Dir"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+    let _ = crate::modules::register(Arc::new(RaceMod(Arc::new(RaceDir {
+        root: dir_race.path().to_path_buf(),
+        h1_ep: ep_race_h1.id(),
+        h1_addr: ep_addr_str(&ep_race_h1),
+    }))));
+    let dialer_race = ep_race_cli.dialer();
+    let tr_race = test_daemon_transport(&core_race, Arc::new(move || Some(dialer_race.clone())));
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (dir_race.path().to_path_buf(), core_race.state.host.clone()),
+        tr_race.clone(),
+    );
+    let now_r = chrono::Utc::now().timestamp_millis();
+    // Seed v1 share with `["race-h1"]` only.
+    let v1_share = super::DirectoryShare {
+        share_id: "race-share".into(),
+        owner_id: "alice@example.com".into(),
+        target_kind: ShareTargetKind::Warp,
+        target_id: "race-w1".into(),
+        title: "Race V1".into(),
+        summary: None,
+        audience_kind: Some(AudienceKind::Org),
+        host_ids: vec!["race-h1".into()],
+        permission: SharePermission::Read,
+        version: 1,
+    };
+    super::iroh_transport::sync_hosted_directory_routes(
+        dir_race.path(),
+        &core_race.state.host,
+        "dir:mock-race-dir".into(),
+        std::slice::from_ref(&v1_share),
+    )
+    .await?;
+    let caller_race = create_thread(&core_race, "Race caller")?;
+    let core_race_bg = core_race.clone();
+    let caller_race_bg = caller_race.clone();
+    let stale_task = tokio::spawn(async move {
+        super::tool::execute_tool(
+            &core_race_bg,
+            &caller_race_bg,
+            json!({"op": "members", "id": "race-share"}),
+        )
+        .await
+    });
+    // Wait until the v1 `op=members` RPC is in-flight on `race-h1`.
+    timeout(WAIT, race_entered.notified()).await?;
+    // Concurrently refresh the share to v2 with `["race-h1", "race-h2"]` + new share `race-share-new`!
+    super::iroh_transport::sync_hosted_directory_routes(
+        dir_race.path(),
+        &core_race.state.host,
+        "dir:mock-race-dir".into(),
+        &[
+            super::DirectoryShare {
+                share_id: "race-share".into(),
+                owner_id: "alice@example.com".into(),
+                target_kind: ShareTargetKind::Warp,
+                target_id: "race-w1".into(),
+                title: "Race V2".into(),
+                summary: None,
+                audience_kind: Some(AudienceKind::Org),
+                host_ids: vec!["race-h1".into(), "race-h2".into()],
+                permission: SharePermission::Read,
+                version: 2,
+            },
+            super::DirectoryShare {
+                share_id: "race-share-new".into(),
+                owner_id: "alice@example.com".into(),
+                target_kind: ShareTargetKind::Warp,
+                target_id: "race-w2".into(),
+                title: "New Share V2".into(),
+                summary: None,
+                audience_kind: Some(AudienceKind::Org),
+                host_ids: vec!["race-h2".into()],
+                permission: SharePermission::Read,
+                version: 1,
+            },
+        ],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir_race.path(), &core_race.state.host)?;
+        db.upsert_remote_routes_batch(&[
+            RemoteRoute {
+                namespace: "dir:mock-race-dir".into(),
+                root_share_id: "race-share".into(),
+                version: 2,
+                object_kind: "thread".into(),
+                object_id: "race-h2-v2-thread".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "race-h2".into(),
+                expires_at_ms: now_r + 600_000,
+            },
+            RemoteRoute {
+                namespace: "dir:mock-race-dir".into(),
+                root_share_id: "race-share".into(),
+                version: 2,
+                object_kind: "brief".into(),
+                object_id: "race-h2-v2-brief".into(),
+                owner_id: "alice@example.com".into(),
+                host_id: "race-h2".into(),
+                expires_at_ms: now_r + 600_000,
+            },
+        ])?;
+    }
+    // Release the slow v1 `op=members` lookup; its write MUST NOT delete v2's `race-h2` routes!
+    race_release.notify_one();
+    let _ = timeout(WAIT, stale_task).await??;
+    // Also deliver (a) a delayed stale `v1` snapshot, (b) a lagging-replica snapshot carrying
+    // unchanged `[race-share-new@v1]` omitting `race-share`, (c) an empty lagging-replica snapshot
+    // (`&[]`), AND (d) an overlapping earlier-started snapshot completing AFTER the empty snapshot
+    // with a brand-new share `race-share-late-fresh`:
+    // - Stale/lagging snapshots MUST NOT downgrade `race-share`, prune `race-h2`, or erase shares;
+    // - Newly discovered `race-share-late-fresh` MUST still be cached (never discarded by start order)!
+    super::iroh_transport::sync_hosted_directory_routes(
+        dir_race.path(),
+        &core_race.state.host,
+        "dir:mock-race-dir".into(),
+        std::slice::from_ref(&v1_share),
+    )
+    .await?;
+    super::iroh_transport::sync_hosted_directory_routes(
+        dir_race.path(),
+        &core_race.state.host,
+        "dir:mock-race-dir".into(),
+        &[super::DirectoryShare {
+            share_id: "race-share-new".into(),
+            owner_id: "alice@example.com".into(),
+            target_kind: ShareTargetKind::Warp,
+            target_id: "race-w2".into(),
+            title: "New Share V2".into(),
+            summary: None,
+            audience_kind: Some(AudienceKind::Org),
+            host_ids: vec!["race-h2".into()],
+            permission: SharePermission::Read,
+            version: 1,
+        }],
+    )
+    .await?;
+    super::iroh_transport::sync_hosted_directory_routes(
+        dir_race.path(),
+        &core_race.state.host,
+        "dir:mock-race-dir".into(),
+        &[],
+    )
+    .await?;
+    super::iroh_transport::sync_hosted_directory_routes(
+        dir_race.path(),
+        &core_race.state.host,
+        "dir:mock-race-dir".into(),
+        &[super::DirectoryShare {
+            share_id: "race-share-late-fresh".into(),
+            owner_id: "alice@example.com".into(),
+            target_kind: ShareTargetKind::Warp,
+            target_id: "race-w3".into(),
+            title: "Late Fresh Share".into(),
+            summary: None,
+            audience_kind: Some(AudienceKind::Org),
+            host_ids: vec!["race-h1".into()],
+            permission: SharePermission::Read,
+            version: 1,
+        }],
+    )
+    .await?;
+    let db_r = TeamSharingDb::open_if_exists_read_only(dir_race.path())?.unwrap();
+    assert!(
+        !db_r
+            .active_remote_routes("share", "race-share-late-fresh", now_r)?
+            .is_empty(),
+        "overlapping list completing after an empty response must still cache newly discovered shares"
+    );
+    assert_eq!(
+        db_r.active_remote_routes("share", "race-share", now_r)?
+            .first()
+            .expect("race-share root preserved")
+            .version,
+        2,
+        "stale v1 / lagging-replica op=list must not downgrade or erase race-share"
+    );
+    assert!(
+        !db_r
+            .active_remote_routes("share", "race-share-new", now_r)?
+            .is_empty(),
+        "stale / empty lagging-replica op=list must not erase newly discovered race-share-new"
+    );
+    assert!(
+        !db_r
+            .active_remote_routes("thread", "race-h2-v2-thread", now_r)?
+            .is_empty(),
+        "stale v1 op=members / op=list must not prune v2 race-h2 thread route"
+    );
+    assert!(
+        !db_r
+            .active_remote_routes("brief", "race-h2-v2-brief", now_r)?
+            .is_empty(),
+        "stale v1 op=members / op=list must not prune v2 race-h2 brief route"
+    );
+    drop(db_r);
+    // Confirmed share eviction (e.g. `delete_remote_routes_for_share` on `not_found`/`revoked`)
+    // while another `op=members` is in-flight MUST NOT resurrect orphan `"thread"` routes!
+    let core_rev_bg = core_race.clone();
+    let caller_rev_bg = caller_race.clone();
+    let rev_members_task = tokio::spawn(async move {
+        super::tool::execute_tool(
+            &core_rev_bg,
+            &caller_rev_bg,
+            json!({"op": "members", "id": "race-share"}),
+        )
+        .await
+    });
+    timeout(WAIT, race_entered.notified()).await?;
+    TeamSharingDb::open(dir_race.path(), &core_race.state.host)?.delete_remote_routes_for_share(
+        "dir:mock-race-dir",
+        "race-share",
+        2,
+    )?;
+    race_release.notify_one();
+    let _ = timeout(WAIT, rev_members_task).await??;
+    let db_r2 = TeamSharingDb::open_if_exists_read_only(dir_race.path())?.unwrap();
+    assert!(
+        db_r2
+            .active_remote_routes("thread", "race-h1-t1", now_r)?
+            .is_empty(),
+        "in-flight op=members completing after confirmed share eviction must not resurrect orphan thread routes"
+    );
+    drop(db_r2);
+    // Case (5): Overlapping paired-peer `ListGrants` at equal `share_set_version` (call A starts
+    // first, pauses while call B returns `[]` at `share_set_version == 2` and caches it, then
+    // call A returns `[eq-share-new]` at `share_set_version == 2`): `eq-share-new` MUST still
+    // be cached so an immediate `op=members(id="eq-share-new")` succeeds (no start-order discard)!
+    #[derive(Debug)]
+    struct EqualSsvRaceServer {
+        list_calls: Arc<std::sync::atomic::AtomicUsize>,
+        a_entered: Arc<tokio::sync::Notify>,
+        a_release: Arc<tokio::sync::Notify>,
+    }
+    impl river_pilot_net::Protocol for EqualSsvRaceServer {
+        fn alpn(&self) -> &[u8] {
+            TEAM_ALPN
+        }
+        fn knows(&self, _: &river_pilot_net::EndpointId) -> bool {
+            true
+        }
+        fn pool_for(&self, _: &river_pilot_net::EndpointId) -> river_pilot_net::Pool {
+            river_pilot_net::Pool::Team
+        }
+        fn after_welcome_bidi_streams(&self) -> u32 {
+            8
+        }
+        fn after_welcome_uni_streams(&self) -> u32 {
+            0
+        }
+        fn serve(
+            &self,
+            conn: river_pilot_net::Unwelcomed,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+            let (calls, entered, release) = (
+                self.list_calls.clone(),
+                self.a_entered.clone(),
+                self.a_release.clone(),
+            );
+            Box::pin(async move {
+                let Ok((mut s, mut r)) = conn.accept_stream().await else {
+                    return;
+                };
+                let Ok(_first) = read_frame::<_, serde_json::Value>(&mut r).await else {
+                    return;
+                };
+                let Ok(w) = conn.welcome("eq-cli") else {
+                    return;
+                };
+                let _ = write_frame(
+                    &mut s,
+                    &json!({
+                        "kind": "helloAck",
+                        "version": TEAM_WIRE_VERSION,
+                        "host_id": "eq-host",
+                        "share_set_version": 2,
+                        "supports_reply_delivery": true
+                    }),
+                )
+                .await;
+                let _ = s.finish();
+                while let Ok((mut send, mut recv)) = w.connection().accept_bi().await {
+                    let (calls, entered, release) =
+                        (calls.clone(), entered.clone(), release.clone());
+                    tokio::spawn(async move {
+                        let Ok(req) = read_frame::<_, serde_json::Value>(&mut recv).await else {
+                            return;
+                        };
+                        let resp = match req["op"].as_str().unwrap_or("") {
+                            "listGrants" => {
+                                let idx = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if idx == 0 {
+                                    entered.notify_one();
+                                    release.notified().await;
+                                    json!({
+                                        "kind": "grants",
+                                        "version": 1,
+                                        "shareSetVersion": 2,
+                                        "truncated": false,
+                                        "grants": [{
+                                            "shareId": "eq-share-new",
+                                            "targetKind": "warp",
+                                            "targetId": "eq-w1",
+                                            "title": "Equal SSV Share",
+                                            "hostIds": ["eq-host"],
+                                            "permission": "read",
+                                            "version": 2
+                                        }]
+                                    })
+                                } else {
+                                    json!({
+                                        "kind": "grants",
+                                        "version": 1,
+                                        "shareSetVersion": 2,
+                                        "truncated": false,
+                                        "grants": []
+                                    })
+                                }
+                            }
+                            "listWarpThreads" => json!({
+                                "kind": "warpThreads",
+                                "version": 1,
+                                "shareId": "eq-share-new",
+                                "shareSetVersion": 2,
+                                "targetKind": "warp",
+                                "targetId": "eq-w1",
+                                "truncated": false,
+                                "threads": [{
+                                    "id": "eq-th-1",
+                                    "title": "Equal SSV Member",
+                                    "status": "idle",
+                                    "placement": "active",
+                                    "parent": null,
+                                    "warp": "eq-w1",
+                                    "updatedAt": "2026-12-20T00:00:00Z",
+                                    "permission": "read"
+                                }]
+                            }),
+                            _ => json!({"kind": "error", "code": "bad_request", "message": "err"}),
+                        };
+                        let _ = write_frame(&mut send, &resp).await;
+                        let _ = send.finish();
+                    });
+                }
+            })
+        }
+    }
+    let eq_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let eq_entered = Arc::new(tokio::sync::Notify::new());
+    let eq_release = Arc::new(tokio::sync::Notify::new());
+    let ep_eq_srv = Endpoint::bind(loopback_options(SecretKey::generate()).protocol(Arc::new(
+        EqualSsvRaceServer {
+            list_calls: eq_calls,
+            a_entered: eq_entered.clone(),
+            a_release: eq_release.clone(),
+        },
+    )))
+    .await?;
+    let ep_eq_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dir_eq = tempfile::tempdir()?;
+    let core_eq = core_at(dir_eq.path())?;
+    {
+        let mut peers = TeamPeersConfig::default();
+        peers.upsert(
+            ep_eq_srv.id(),
+            "EqSsvPeer",
+            vec![],
+            vec![ep_addr_str(&ep_eq_srv)],
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        peers.save(dir_eq.path(), &core_eq.state.host)?;
+    }
+    let dialer_eq = ep_eq_cli.dialer();
+    let tr_eq = IrohTeamTransport::new(
+        dir_eq.path().to_path_buf(),
+        core_eq.state.host.clone(),
+        Arc::new(move || Some(dialer_eq.clone())),
+    );
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (dir_eq.path().to_path_buf(), core_eq.state.host.clone()),
+        tr_eq.clone(),
+    );
+    let caller_eq = create_thread(&core_eq, "Eq SSV caller")?;
+    let core_eq_bg = core_eq.clone();
+    let caller_eq_bg = caller_eq.clone();
+    let eq_task_a = tokio::spawn(async move {
+        super::tool::execute_tool(
+            &core_eq_bg,
+            &caller_eq_bg,
+            json!({"op": "list", "scope": "direct"}),
+        )
+        .await
+    });
+    timeout(WAIT, eq_entered.notified()).await?;
+    // Request B starts strictly AFTER A and returns empty `[]` at equal `share_set_version == 2`.
+    let eq_resp_b = super::tool::execute_tool(
+        &core_eq,
+        &caller_eq,
+        json!({"op": "list", "scope": "direct"}),
+    )
+    .await?;
+    assert!(eq_resp_b["shares"].as_array().unwrap().is_empty());
+    // Now release earlier-started Request A returning `[eq-share-new]` at `share_set_version == 2`.
+    eq_release.notify_one();
+    let eq_resp_a = timeout(WAIT, eq_task_a).await???;
+    assert_eq!(eq_resp_a["shares"].as_array().unwrap().len(), 1);
+    // Immediate `op=members(id="eq-share-new")` MUST succeed (routes were NOT discarded by start order)!
+    let eq_members = super::tool::execute_tool(
+        &core_eq,
+        &caller_eq,
+        json!({"op": "members", "id": "eq-share-new"}),
+    )
+    .await?;
+    assert!(
+        eq_members["framedMembers"]
+            .as_str()
+            .unwrap()
+            .contains("eq-th-1"),
+        "equal-share_set_version addition from earlier-started list must remain usable for op=members"
+    );
+    super::iroh_transport::TRANSPORTS
+        .lock()
+        .remove(&(dir_eq.path().to_path_buf(), core_eq.state.host.clone()));
+    tr_eq.clear();
+    ep_eq_cli.shut(Close::restarting()).await;
+    ep_eq_srv.shut(Close::restarting()).await;
+    super::iroh_transport::TRANSPORTS
+        .lock()
+        .remove(&(dir_race.path().to_path_buf(), core_race.state.host.clone()));
+    tr_race.clear();
+    ep_race_cli.shut(Close::restarting()).await;
+    ep_race_h1.shut(Close::restarting()).await;
+    super::iroh_transport::TRANSPORTS.lock().remove(&(
+        dir_mh_off.path().to_path_buf(),
+        core_mh_off.state.host.clone(),
+    ));
+    tr_mh.clear();
+    ep_mh_cli.shut(Close::restarting()).await;
+    ep_mh_h1.shut(Close::restarting()).await;
+    // Local share `op=members`: excludes `local_only` threads, caps `delegate` to `read`, AND
+    // reports ancestry-only descendants of a `Write` Thread share as `read` (matching `auth.rs`)!
+    let w_loc = core_cap40
+        .state
+        .store
+        .lock()
+        .create_warp("Local Members Warp")?;
+    let t_loc_pub = create_thread(&core_cap40, "Public Member")?;
+    let t_loc_sec = create_thread(&core_cap40, "Secret Member")?;
+    let t_wr_root = create_thread(&core_cap40, "Write Root")?;
+    let t_wr_desc = create_thread(&core_cap40, "Write Descendant")?;
+    {
+        let st = core_cap40.state.store.lock();
+        let mut mp = st.thread(&t_loc_pub)?;
+        mp.warp = Some(w_loc.id.clone());
+        mp.delegate = true;
+        st.save_thread(&mp)?;
+        let mut ms = st.thread(&t_loc_sec)?;
+        ms.warp = Some(w_loc.id.clone());
+        ms.flags.insert(super::LOCAL_ONLY_FLAG.into());
+        st.save_thread(&ms)?;
+        let mut md = st.thread(&t_wr_desc)?;
+        md.parent = Some(t_wr_root.clone());
+        st.save_thread(&md)?;
+    }
+    let (loc_share, loc_thread_share) = {
+        let mut db = TeamSharingDb::open(dir_cap40.path(), &core_cap40.state.host)?;
+        let s1 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Warp,
+            target_id: w_loc.id.clone(),
+            host_ids: vec![core_cap40.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: ep_cap40_srv.id().to_string(),
+            }],
+        })?;
+        let s2 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_wr_root.clone(),
+            host_ids: vec![core_cap40.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: ep_cap40_srv.id().to_string(),
+            }],
+        })?;
+        (s1, s2)
+    };
+    let loc_m = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": loc_share.id}),
+    )
+    .await?;
+    assert_eq!(loc_m["external"], false);
+    let loc_threads = loc_m["threads"].as_array().unwrap();
+    assert_eq!(loc_threads.len(), 1);
+    assert_eq!(loc_threads[0]["id"], t_loc_pub);
+    assert_eq!(loc_threads[0]["permission"], "read");
+    let loc_tm = super::tool::execute_tool(
+        &core_cap40,
+        &caller_cap40,
+        json!({"op": "members", "id": loc_thread_share.id}),
+    )
+    .await?;
+    let loc_t_arr = loc_tm["threads"].as_array().unwrap();
+    assert_eq!(loc_t_arr.len(), 2);
+    let perm_of = |tid: &str| {
+        loc_t_arr.iter().find(|x| x["id"] == tid).unwrap()["permission"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(perm_of(&t_wr_root), "write");
+    assert_eq!(
+        perm_of(&t_wr_desc),
+        "read",
+        "ancestry-only descendant of a writable Thread share must report read-only"
+    );
+    super::iroh_transport::TRANSPORTS.lock().remove(&(
+        dir_cap40.path().to_path_buf(),
+        core_cap40.state.host.clone(),
+    ));
+    tr_cap40.clear();
+    ep_cap40_cli.shut(Close::restarting()).await;
+    ep_cap40_srv.shut(Close::restarting()).await;
+
+    // (g) 33 paired peers (`> MAX_GRANT_FANS = 32`: 32 stalled sorted BEFORE a healthy 33rd peer):
+    //     exercises the `> MAX_GRANT_FANS` multi-wave `per_peer` timeout + `discovery_cursor`
+    //     rotation branch so the healthy 33rd peer is discovered cleanly within the budget!
+    let mut keys33: Vec<SecretKey> = (0..33).map(|_| SecretKey::generate()).collect();
+    keys33.sort_by_key(|k| k.public().to_string());
+    let key_healthy33 = keys33.pop().unwrap();
+    let mut stall_eps = Vec::new();
+    for k in keys33 {
+        stall_eps
+            .push(Endpoint::bind(loopback_options(k).protocol(Arc::new(StallTeamServer))).await?);
+    }
+    let srv_healthy33 = RawTeamServer {
+        handler: Arc::new(move |req| match req["op"].as_str().unwrap_or("") {
+            "hello" => json!({
+                "kind": "helloAck",
+                "version": TEAM_WIRE_VERSION,
+                "host_id": "h33-host",
+                "share_set_version": 1,
+                "supports_reply_delivery": true
+            }),
+            "listGrants" => json!({
+                "kind": "grants",
+                "version": 1,
+                "shareSetVersion": 1,
+                "truncated": false,
+                "grants": [{
+                    "shareId": "peer33-grant-ok",
+                    "targetKind": "warp",
+                    "targetId": "w33-ok",
+                    "title": "Healthy 33rd Peer Share",
+                    "hostIds": ["h33-host"],
+                    "permission": "read",
+                    "version": 1
+                }]
+            }),
+            _ => json!({"kind": "error", "code": "bad_request", "message": "err"}),
+        }),
+    };
+    let ep_healthy33 =
+        Endpoint::bind(loopback_options(key_healthy33).protocol(Arc::new(srv_healthy33))).await?;
+    let ep_33_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dir_33 = tempfile::tempdir()?;
+    let core_33 = core_at(dir_33.path())?;
+    {
+        let mut peers = TeamPeersConfig::default();
+        let now33 = chrono::Utc::now().timestamp_millis();
+        for (i, ep) in stall_eps.iter().enumerate() {
+            peers.upsert(
+                ep.id(),
+                &format!("StallPeer{i:02}"),
+                vec![],
+                vec![ep_addr_str(ep)],
+                now33,
+            )?;
+        }
+        peers.upsert(
+            ep_healthy33.id(),
+            "HealthyPeer33",
+            vec![],
+            vec![ep_addr_str(&ep_healthy33)],
+            now33,
+        )?;
+        peers.save(dir_33.path(), &core_33.state.host)?;
+    }
+    let dialer_33 = ep_33_cli.dialer();
+    let tr_33 = IrohTeamTransport::new(
+        dir_33.path().to_path_buf(),
+        core_33.state.host.clone(),
+        Arc::new(move || Some(dialer_33.clone())),
+    );
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (dir_33.path().to_path_buf(), core_33.state.host.clone()),
+        tr_33.clone(),
+    );
+    let caller_33 = create_thread(&core_33, "33 peers caller")?;
+    let resp33 = super::tool::execute_list_with_budget_for_test(
+        &core_33,
+        &caller_33,
+        json!({"op": "list", "scope": "direct"}),
+        Duration::from_millis(4000),
+    )
+    .await?;
+    assert_eq!(
+        resp33["shares"].as_array().unwrap().len(),
+        1,
+        "healthy 33rd peer behind 32 stalled peers must be discovered via >MAX_GRANT_FANS wave cap"
+    );
+    assert!(
+        resp33["shares"][0]["framedListing"]
+            .as_str()
+            .unwrap()
+            .contains("peer33-grant-ok")
+    );
+    assert_eq!(resp33["unreachablePeers"].as_array().unwrap().len(), 32);
+    assert_eq!(resp33["truncated"], true);
+    super::iroh_transport::TRANSPORTS
+        .lock()
+        .remove(&(dir_33.path().to_path_buf(), core_33.state.host.clone()));
+    tr_33.clear();
+    ep_33_cli.shut(Close::restarting()).await;
+    ep_healthy33.shut(Close::restarting()).await;
+    for ep in stall_eps {
+        ep.shut(Close::restarting()).await;
+    }
+
+    // (h) Cross-version compatibility in BOTH directions:
+    //     1. Newer client calling `team_share(op="members")` against an older peer that does
+    //        not understand `ListWarpThreads` (`code: "bad_request"`) receives a clear
+    //        "too old to show share members" error immediately (never hangs, never empty list).
+    //     2. Older client sending `Hello` + `ListGrants` + `ListWarpThreads` directly on wire
+    //        to a newer daemon (`TeamProtocol`) continues to receive grants & authorized threads.
+    let srv_old_no_members = RawTeamServer {
+        handler: Arc::new(|req| match req["op"].as_str().unwrap_or("") {
+            "hello" => json!({
+                "kind": "helloAck",
+                "version": TEAM_WIRE_VERSION,
+                "host_id": "legacy-host",
+                "share_set_version": 1,
+                "supports_reply_delivery": false
+            }),
+            "listGrants" => json!({
+                "kind": "grants",
+                "version": 1,
+                "shareSetVersion": 1,
+                "truncated": false,
+                "grants": [{
+                    "shareId": "legacy-warp-1",
+                    "targetKind": "warp",
+                    "targetId": "legacy-w1",
+                    "title": "Legacy Warp",
+                    "hostIds": ["legacy-host"],
+                    "permission": "read",
+                    "version": 1
+                }]
+            }),
+            "listWarpThreads" => json!({
+                "kind": "error",
+                "code": "bad_request",
+                "message": "Invalid request frame"
+            }),
+            _ => json!({"kind": "error", "code": "bad_request", "message": "err"}),
+        }),
+    };
+    let ep_old_m = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(Arc::new(srv_old_no_members)),
+    )
+    .await?;
+    let ep_new_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dir_xv = tempfile::tempdir()?;
+    let core_xv = core_at(dir_xv.path())?;
+    {
+        let mut peers = TeamPeersConfig::default();
+        peers.upsert(
+            ep_old_m.id(),
+            "LegacyPeer",
+            vec![],
+            vec![ep_addr_str(&ep_old_m)],
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        peers.save(dir_xv.path(), &core_xv.state.host)?;
+    }
+    let dialer_xv = ep_new_cli.dialer();
+    let tr_xv = IrohTeamTransport::new(
+        dir_xv.path().to_path_buf(),
+        core_xv.state.host.clone(),
+        Arc::new(move || Some(dialer_xv.clone())),
+    );
+    super::iroh_transport::TRANSPORTS.lock().insert(
+        (dir_xv.path().to_path_buf(), core_xv.state.host.clone()),
+        tr_xv.clone(),
+    );
+    let caller_xv = create_thread(&core_xv, "Cross-version caller")?;
+    let xv_list = super::tool::execute_tool(
+        &core_xv,
+        &caller_xv,
+        json!({"op": "list", "scope": "direct"}),
+    )
+    .await?;
+    assert_eq!(xv_list["shares"].as_array().unwrap().len(), 1);
+    let old_err = super::tool::execute_tool(
+        &core_xv,
+        &caller_xv,
+        json!({"op": "members", "id": "legacy-warp-1"}),
+    )
+    .await
+    .expect_err("op=members against pre-ListWarpThreads peer must error cleanly");
+    assert_eq!(
+        old_err.to_string(),
+        "This teammate's River Pilot version is too old to show share members"
+    );
+    // Direction 2: older client calling `ListGrants` + `ListWarpThreads` directly on wire to
+    // our newer `TeamProtocol` daemon succeeds cleanly!
+    let dir_new_srv = tempfile::tempdir()?;
+    let core_new_srv = core_at(dir_new_srv.path())?;
+    let w_new = core_new_srv
+        .state
+        .store
+        .lock()
+        .create_warp("New Daemon Warp")?;
+    let t_new = create_thread(&core_new_srv, "New Daemon Thread")?;
+    {
+        let st = core_new_srv.state.store.lock();
+        let mut mn = st.thread(&t_new)?;
+        mn.warp = Some(w_new.id.clone());
+        st.save_thread(&mn)?;
+    }
+    let ep_old_cli = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let new_share = {
+        let mut peers = TeamPeersConfig::default();
+        peers.upsert(
+            ep_old_cli.id(),
+            "OldClient",
+            vec![],
+            vec![],
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        peers.save(dir_new_srv.path(), &core_new_srv.state.host)?;
+        TeamSharingDb::open(dir_new_srv.path(), &core_new_srv.state.host)?.upsert_share(
+            UpsertShareInput {
+                id: None,
+                target_kind: ShareTargetKind::Warp,
+                target_id: w_new.id.clone(),
+                host_ids: vec![core_new_srv.state.host.clone()],
+                audience_kind: AudienceKind::Peers,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: vec![super::AclRecipient {
+                    kind: RecipientKind::Peer,
+                    id: ep_old_cli.id().to_string(),
+                }],
+            },
+        )?
+    };
+    let ep_new_srv = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_new_srv)),
+    )
+    .await?;
+    let old_addr = river_pilot_net::iroh::EndpointAddr::new(ep_new_srv.id())
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, ep_new_srv.port())));
+    let old_conn = ep_old_cli.dialer().connect(old_addr, TEAM_ALPN).await?;
+    {
+        let (mut tx, mut rx) = old_conn.open_bi().await?;
+        write_frame(
+            &mut tx,
+            &TeamRequest::Hello {
+                version: TEAM_WIRE_VERSION,
+                host_id: Some("old-client-host".into()),
+                attestation: None,
+                relays: vec![],
+            },
+        )
+        .await?;
+        let _ = tx.finish();
+        let ack: TeamResponse = read_frame(&mut rx).await?;
+        assert!(matches!(ack, TeamResponse::HelloAck { .. }));
+    }
+    let old_grants = {
+        let (mut tx, mut rx) = old_conn.open_bi().await?;
+        write_frame(&mut tx, &TeamRequest::ListGrants).await?;
+        let _ = tx.finish();
+        read_frame::<_, TeamResponse>(&mut rx).await?
+    };
+    match old_grants {
+        TeamResponse::Grants(g) => assert!(g.grants.iter().any(|x| x.share_id == new_share.id)),
+        other => panic!("expected Grants from new daemon, got {other:?}"),
+    }
+    let old_threads = {
+        let (mut tx, mut rx) = old_conn.open_bi().await?;
+        write_frame(
+            &mut tx,
+            &TeamRequest::ListWarpThreads {
+                share_id: new_share.id.clone(),
+                min_share_set_version: None,
+            },
+        )
+        .await?;
+        let _ = tx.finish();
+        read_frame::<_, TeamResponse>(&mut rx).await?
+    };
+    match old_threads {
+        TeamResponse::WarpThreads(wt) => assert!(wt.threads.iter().any(|t| t.id == t_new)),
+        other => panic!("expected WarpThreads from new daemon, got {other:?}"),
+    }
+    super::iroh_transport::TRANSPORTS
+        .lock()
+        .remove(&(dir_xv.path().to_path_buf(), core_xv.state.host.clone()));
+    tr_xv.clear();
+    ep_old_cli.shut(Close::restarting()).await;
+    ep_new_srv.shut(Close::restarting()).await;
+    ep_new_cli.shut(Close::restarting()).await;
+    ep_old_m.shut(Close::restarting()).await;
+
+    tr.clear();
+    ep_cli.shut(Close::restarting()).await;
+    ep_srv.shut(Close::restarting()).await;
     Ok(())
 }

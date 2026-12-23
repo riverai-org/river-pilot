@@ -3299,8 +3299,20 @@ impl ResponsesClient for RoutedClient {
                     }
                     (emitted_output, pending_commit)
                 };
-                let (result, (emitted_output, remaining_commit)) =
+                // Read before the request leaves: whoever signs in while it
+                // runs gets none of the answer's tool calls.
+                let signed_in = route.provider.account().and_then(|account| {
+                    let session = self.core.state.sign_ins.get(account).ok()?;
+                    Some(river_pilot_harness::responses::SignedIn {
+                        account: account.to_owned(),
+                        sign_in: session.epoch(),
+                    })
+                });
+                let (mut result, (emitted_output, remaining_commit)) =
                     tokio::join!(client.stream(&routed, inner_tx), forward);
+                if let Ok(completion) = &mut result {
+                    completion.account = signed_in;
+                }
                 if result.is_ok()
                     && let Some(commit) = remaining_commit
                 {

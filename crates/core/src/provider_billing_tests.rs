@@ -292,6 +292,7 @@ fn billing_preset(origin: &str) -> Preset {
         ios_app_url: String::new(),
         sharing: None,
         limits: None,
+        search: None,
         wallet: None,
         billing: Some(Billing {
             account_url: format!("{origin}/billing/v1/account"),

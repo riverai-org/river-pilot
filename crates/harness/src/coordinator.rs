@@ -918,6 +918,7 @@ async fn run_tool(
     operation: Operation,
     skill: Option<Result<Skill, String>>,
     input_id: Option<&str>,
+    account: Option<crate::responses::SignedIn>,
 ) -> Outcome {
     let failed = |error: String| Outcome {
         output: format!("Error: {error}"),
@@ -931,7 +932,8 @@ async fn run_tool(
             if let Some(reason) = host.tool_unavailable_async(&name).await {
                 return failed(reason);
             }
-            match host.call(&name, arguments, input_id).await {
+            let call = host.call_on_account(&name, arguments, input_id, account);
+            match call.await {
                 Ok(value) => Outcome {
                     output: value.to_string(),
                     ..Outcome::default()
@@ -2643,6 +2645,7 @@ impl Loop {
         self.last_usage = completion.usage.clone();
         self.emit(Event::Usage(completion.usage.clone())).await;
         let mut dispatched = Vec::new();
+        let account = completion.account.take();
         let truncated = completion.truncated;
         let paused = completion.paused;
         let mut cut_off = HashSet::new();
@@ -2859,6 +2862,7 @@ impl Loop {
                         };
                         let name = call.name.clone();
                         let input_id = input_id.clone();
+                        let account = account.clone();
                         let read_only = self.settings.read_only;
                         let confine_workspace = self.host.confine_workspace();
                         let extra_protected = if confine_workspace {
@@ -2992,6 +2996,7 @@ impl Loop {
                                         operation,
                                         skill,
                                         input_id.as_deref(),
+                                        account,
                                     )
                                     .await
                                 }
@@ -3706,6 +3711,7 @@ mod tests {
             },
             None,
             None,
+            None,
         )
         .await;
         assert!(out.is_error);
@@ -3728,6 +3734,7 @@ mod tests {
                 max_output: 1024,
                 timeout_secs: 5,
             },
+            None,
             None,
             None,
         )
@@ -3774,6 +3781,7 @@ mod tests {
                 },
                 None,
                 None,
+                None,
             )
             .await
         });
@@ -3808,6 +3816,7 @@ mod tests {
                         replace_all: false,
                     }],
                 },
+                None,
                 None,
                 None,
             )
@@ -3928,6 +3937,7 @@ mod tests {
                             usage: Usage::default(),
                             truncated: false,
                             paused: false,
+                            account: None,
                         })
                     } else {
                         Ok(Completion {
@@ -3946,6 +3956,7 @@ mod tests {
                             usage: Usage::default(),
                             truncated: false,
                             paused: false,
+                            account: None,
                         })
                     }
                 })

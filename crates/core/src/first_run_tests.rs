@@ -94,6 +94,18 @@ pub(crate) struct Service {
     pub(crate) limits: Option<Value>,
     /// The answer usage limits gives instead, while set.
     pub(crate) limits_answer: Option<Answer>,
+    /// Where the preset's web search is (`crate::account_search`).
+    search_path: Option<String>,
+    /// The answers web search gives, to `GET` and to `POST`; none answers
+    /// 404, as a service without the route does.
+    pub(crate) search: Option<(Answer, Answer)>,
+    /// The bodies of the searches it received.
+    pub(crate) searches: Vec<Value>,
+    /// The tool calls its Responses models ask for, one per answer.
+    pub(crate) tool_calls: std::collections::VecDeque<Value>,
+    /// While set, the answer to this method on the search path, settled as the
+    /// request arrives, waits for this.
+    pub(crate) hold_search: Option<(Method, Arc<tokio::sync::Notify>)>,
     /// The account the service takes the session's to be, as data sharing
     /// names it (`account`).
     pub(crate) sharing_subject: String,
@@ -149,6 +161,26 @@ fn invalid_token() -> Response {
 }
 
 async fn serve(
+    State(shared): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let hold = {
+        let service = shared.lock();
+        let searches = service.search_path.as_deref() == Some(uri.path());
+        let hold = service.hold_search.clone();
+        hold.filter(|(held, _)| searches && *held == method)
+    };
+    let response = respond(State(shared), method, uri, headers, body).await;
+    if let Some((_, hold)) = hold {
+        hold.notified().await;
+    }
+    response
+}
+
+async fn respond(
     State(shared): State<Shared>,
     method: Method,
     uri: Uri,
@@ -280,6 +312,21 @@ async fn serve(
         }
         return Json(sharing_state(&service, &held)).into_response();
     }
+    if service.search_path.as_deref() == Some(path.as_str()) {
+        if bearer != current {
+            return invalid_token();
+        }
+        if method == Method::POST {
+            service
+                .searches
+                .push(serde_json::from_slice(&body).unwrap());
+        }
+        return match service.search.clone() {
+            Some((status, _)) if method == Method::GET => answered(status),
+            Some((_, found)) => answered(found),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     if service.limits_path.as_deref() == Some(path.as_str()) && method == Method::GET {
         if bearer != current {
             return invalid_token();
@@ -335,13 +382,18 @@ async fn serve(
         {
             return answered(answer);
         }
-        return ([("content-type", "text/event-stream")], completed(api)).into_response();
+        let call = match api {
+            Api::Responses => service.tool_calls.pop_front(),
+            _ => None,
+        };
+        let answer = completed(api, call);
+        return ([("content-type", "text/event-stream")], answer).into_response();
     }
     StatusCode::NOT_FOUND.into_response()
 }
 
-/// A short completed reply in `api`'s wire format.
-fn completed(api: Api) -> String {
+/// A short completed reply in `api`'s wire format, a Responses one with `call`.
+fn completed(api: Api, call: Option<Value>) -> String {
     let events = match api {
         Api::Messages => vec![
             json!({"type": "message_start", "message": {"id": "m", "usage": {}}}),
@@ -353,7 +405,11 @@ fn completed(api: Api) -> String {
             json!({"event_type": "interaction.completed",
                    "interaction": {"id": "i", "status": "completed", "usage": {}}}),
         ],
-        _ => vec![json!({"type": "response.completed", "response": {"id": "r", "usage": {}}})],
+        _ => call
+            .map(|call| json!({"type": "response.output_item.done", "output_index": 0, "item": call}))
+            .into_iter()
+            .chain([json!({"type": "response.completed", "response": {"id": "r", "usage": {}}})])
+            .collect(),
     };
     events
         .iter()
@@ -405,6 +461,13 @@ pub(crate) async fn stand() -> Stand {
         .limits
         .as_ref()
         .map(|limits| Url::parse(&limits.url).unwrap().path().to_owned());
+    if let Some(search) = &mut preset.search {
+        search.url = moved(&search.url, &origin);
+    }
+    let search_path = preset
+        .search
+        .as_ref()
+        .map(|search| Url::parse(&search.url).unwrap().path().to_owned());
     let responses = responses_provider(&preset);
     let path = |api: Api, call: &str| {
         let base = Url::parse(&by_api(&preset, api).base_url).unwrap();
@@ -427,6 +490,7 @@ pub(crate) async fn stand() -> Stand {
         interactions_path,
         sharing_path,
         sharing_subject: "subject-a".into(),
+        search_path,
         limits_path,
         listing: json!({"object": "list", "data": [
             {"id": "gpt-fixture", "object": "model", "owned_by": "openai"},

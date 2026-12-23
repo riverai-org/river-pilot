@@ -140,8 +140,10 @@ export function PrivacySettings({
           </dd>
           <dt>{link('Web search', { page: 'agent', group: 'Web search' })}</dt>
           <dd>
-            Hosted search sends nothing beyond what the provider already receives; Serper gets
-            search queries only when a Serper key is set.
+            Hosted search sends nothing beyond what the provider already receives. With a Serper key
+            set, search queries go to Serper. Without one, threads on your River Pilot plan’s models
+            send their search queries to the plan’s service, which passes them to its search
+            provider. To send neither, choose None.
           </dd>
           <dt>{link('Memory', { page: 'agent', group: 'Memory' })}</dt>
           <dd>

@@ -410,6 +410,15 @@ li[data-state='completed'] > .plan-task-mark {
   color: var(--subtle);
 }
 
+.slash-completer .completer-status {
+  flex-shrink: 0;
+  padding: 5px 12px 4px;
+  font-size: 11px;
+  color: var(--subtle);
+  border-bottom: 1px solid var(--border);
+  cursor: default;
+  user-select: none;
+}
 .slash-completer .completer-heading {
   padding: 5px 8px 2px;
   font-size: 11px;

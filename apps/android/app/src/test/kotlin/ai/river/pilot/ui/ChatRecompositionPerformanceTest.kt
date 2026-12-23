@@ -24,9 +24,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -292,6 +294,7 @@ class ChatRecompositionPerformanceTest {
             val insets =
                 WindowInsetsCompat.Builder()
                     .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, heightPx))
+                    .setVisible(WindowInsetsCompat.Type.ime(), heightPx > 0)
                     .build()
             ViewCompat.dispatchApplyWindowInsets(view.rootView, insets)
             ViewCompat.dispatchApplyWindowInsets(view, insets)
@@ -311,6 +314,26 @@ class ChatRecompositionPerformanceTest {
         rootView = null
         ShadowLooper.idleMainLooper()
         clearPictureCache()
+    }
+
+    @Test
+    fun keyboardCondensesTheQuestionUntilBackOrOptionsWithoutChangingTheAnswer() {
+        val (fixture, app) = startApp(RecordingObserver())
+        openThread(fixture, app, fixture.waitingThread)
+        val field = compose.onNodeWithTag("composer")
+        val answer = compose.onNodeWithTag("answer")
+        field.performTextInput("Details")
+        dispatchImeBottom(300)
+        answer.assertDoesNotExist()
+        val options = compose.onNodeWithTag("answer-options").assertIsDisplayed()
+        dispatchImeBottom(0)
+        answer.assertIsDisplayed()
+        field.performClick()
+        dispatchImeBottom(300)
+        options.performClick()
+        answer.assertIsDisplayed()
+        field.assertTextContains("Details")
+        assertTrue(fixture.sends.isEmpty() && fixture.answers.isEmpty())
     }
 
     @Test

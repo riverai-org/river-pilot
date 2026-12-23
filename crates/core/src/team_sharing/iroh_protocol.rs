@@ -472,27 +472,47 @@ pub(crate) fn filter_trusted_hosted_relays(c: &Core, relays: Vec<String>) -> Vec
         .collect()
 }
 
+enum AttestCheck {
+    Ok(super::VerifiedAttestation),
+    Expired,
+    Invalid,
+}
+
 async fn verify_inbound_attestation(
     c: &Core,
     remote: EndpointId,
     token: &str,
     metrics: &TeamMetrics,
-) -> Option<super::VerifiedAttestation> {
+) -> AttestCheck {
     if !sharing_enabled(c) || !c.state.config.lock().team_sharing.hosted_directory_enabled {
         inc(&metrics.attestation_rejected);
-        return None;
+        return AttestCheck::Invalid;
     }
+    let mut saw_expired = false;
     for dir in super::directories() {
         if !dir.is_available(c) {
             continue;
         }
-        if let Ok(Some(verified)) = dir.verify_attestation(c, remote, token).await {
-            inc(&metrics.attestation_verified);
-            return Some(verified);
+        match dir.verify_attestation(c, remote, token).await {
+            Ok(Some(verified)) => {
+                inc(&metrics.attestation_verified);
+                return AttestCheck::Ok(verified);
+            }
+            Err(e)
+                if e.chain()
+                    .any(|cause| cause.is::<super::TeamAttestationExpired>()) =>
+            {
+                saw_expired = true;
+            }
+            Ok(None) | Err(_) => {}
         }
     }
     inc(&metrics.attestation_rejected);
-    None
+    if saw_expired {
+        AttestCheck::Expired
+    } else {
+        AttestCheck::Invalid
+    }
 }
 
 fn deny_resp(r: AuthDenyReason) -> TeamResponse {
@@ -743,11 +763,25 @@ impl TeamProtocol {
     ) {
         let peer_str = remote.to_string();
         let (caller, attest_exp, trusted_relays) = if let Some(tok) = attestation.as_deref() {
-            let Some(v) = verify_inbound_attestation(&self.core, remote, tok, &self.metrics).await
-            else {
-                return self
-                    .refuse_hello(send, conn, false, "Peer not authorized")
+            let v = match verify_inbound_attestation(&self.core, remote, tok, &self.metrics).await {
+                AttestCheck::Ok(v) => v,
+                AttestCheck::Expired => {
+                    self.metrics
+                        .record_connection_refused(ConnRefuseReason::Revoked);
+                    return reject(
+                        send,
+                        conn,
+                        "attestation_expired",
+                        "Attestation expired",
+                        CloseCode::RETRY,
+                    )
                     .await;
+                }
+                AttestCheck::Invalid => {
+                    return self
+                        .refuse_hello(send, conn, false, "Peer not authorized")
+                        .await;
+                }
             };
             let trusted = super::peers_config::validate_hints(relays, Vec::new())
                 .map(|(r, _)| filter_trusted_hosted_relays(&self.core, r))
@@ -777,10 +811,27 @@ impl TeamProtocol {
         #[cfg(test)]
         hit_gate("before_welcome", &self.core.state.host).await;
         // Revocation re-check #1: strictly BEFORE `Unwelcomed::welcome`.
-        if check_conn(&self.core, &remote, attest_exp) != ConnCheck::Ok {
-            self.metrics
-                .record_revocation_recheck(RevokeRecheckPoint::BeforeWelcome);
-            return self.refuse_hello(send, conn, false, "Peer revoked").await;
+        match check_conn(&self.core, &remote, attest_exp) {
+            ConnCheck::Ok => {}
+            ConnCheck::AttestationExpired => {
+                self.metrics
+                    .record_revocation_recheck(RevokeRecheckPoint::BeforeWelcome);
+                self.metrics
+                    .record_connection_refused(ConnRefuseReason::Revoked);
+                return reject(
+                    send,
+                    conn,
+                    "attestation_expired",
+                    "Attestation expired",
+                    CloseCode::RETRY,
+                )
+                .await;
+            }
+            ConnCheck::Revoked => {
+                self.metrics
+                    .record_revocation_recheck(RevokeRecheckPoint::BeforeWelcome);
+                return self.refuse_hello(send, conn, false, "Peer revoked").await;
+            }
         }
         let Ok(w) = conn.welcome(peer_str).map(Arc::new) else {
             return;
@@ -811,13 +862,24 @@ impl TeamProtocol {
         #[cfg(test)]
         hit_gate("after_insert", &self.core.state.host).await;
         // Revocation re-check #2: strictly AFTER `TeamLines::insert` (closes TOCTOU gap).
-        if check_conn(&self.core, &remote, attest_exp) != ConnCheck::Ok {
-            self.metrics
-                .record_revocation_recheck(RevokeRecheckPoint::AfterInsert);
-            self.metrics
-                .record_connection_refused(ConnRefuseReason::Revoked);
-            w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
-            return;
+        match check_conn(&self.core, &remote, attest_exp) {
+            ConnCheck::Ok => {}
+            ConnCheck::AttestationExpired => {
+                self.metrics
+                    .record_revocation_recheck(RevokeRecheckPoint::AfterInsert);
+                self.metrics
+                    .record_connection_refused(ConnRefuseReason::Revoked);
+                w.close(&Close::new(CloseCode::RETRY, "Attestation expired"));
+                return;
+            }
+            ConnCheck::Revoked => {
+                self.metrics
+                    .record_revocation_recheck(RevokeRecheckPoint::AfterInsert);
+                self.metrics
+                    .record_connection_refused(ConnRefuseReason::Revoked);
+                w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
+                return;
+            }
         }
         if !trusted_relays.is_empty() {
             super::iroh_transport::record_hosted_peer_relays(
@@ -876,7 +938,7 @@ impl TeamProtocol {
                 )
                 .await;
                 let _ = timeout(Duration::from_millis(200), tx.stopped()).await;
-                w.close(&Close::new(CloseCode::TEAM_REVOKED, "Attestation expired"));
+                w.close(&Close::new(CloseCode::RETRY, "Attestation expired"));
                 return;
             }
             ConnCheck::Revoked => {
@@ -939,7 +1001,7 @@ impl TeamProtocol {
         let _ = write_frame(&mut tx, &resp).await;
         if expired {
             let _ = timeout(Duration::from_millis(200), tx.stopped()).await;
-            w.close(&Close::new(CloseCode::TEAM_REVOKED, "Attestation expired"));
+            w.close(&Close::new(CloseCode::RETRY, "Attestation expired"));
         }
     }
 }

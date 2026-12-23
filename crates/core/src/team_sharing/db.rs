@@ -152,7 +152,17 @@ pub struct RemoteRequestRoute {
     pub state: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+pub struct ShareMemberRouteSync<'a> {
+    pub namespace: &'a str,
+    pub root_share_id: &'a str,
+    pub root_thread_id: Option<&'a str>,
+    pub routes: &'a [RemoteRoute],
+    pub allowed_hosts: &'a [String],
+    pub min_version: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamReplyOutboxEntry {
     pub request_id: String,
@@ -925,6 +935,25 @@ impl TeamSharingDb {
             "DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2 AND expires_at_ms <= ?3",
             params![namespace, owner_id, now_ms],
         )?;
+        let mut incoming_ver: BTreeMap<&str, i64> = BTreeMap::new();
+        for r in routes {
+            incoming_ver
+                .entry(r.root_share_id.as_str())
+                .and_modify(|v| *v = (*v).max(r.version))
+                .or_insert(r.version);
+        }
+        let mut stale_shares: BTreeSet<&str> = BTreeSet::new();
+        for (&sid, &ver) in &incoming_ver {
+            let cur: Option<i64> = tx.query_row(
+                "SELECT MAX(version) FROM remote_routes WHERE namespace=?1 AND owner_id=?2 AND root_share_id=?3",
+                params![namespace, owner_id, sid],
+                |r| r.get(0),
+            )?;
+            if cur.is_some_and(|v| v > ver) {
+                stale_shares.insert(sid);
+            }
+        }
+        let saw_stale = !stale_shares.is_empty();
         let listed: BTreeSet<&str> = routes.iter().map(|r| r.root_share_id.as_str()).collect();
         let active: BTreeSet<&str> = listed
             .iter()
@@ -938,7 +967,9 @@ impl TeamSharingDb {
             .query_map(params![namespace, owner_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (sid, kind) in existing {
-            if preserve_unlisted_shares && !listed.contains(sid.as_str()) {
+            if stale_shares.contains(sid.as_str())
+                || ((preserve_unlisted_shares || saw_stale) && !listed.contains(sid.as_str()))
+            {
                 continue;
             }
             let drop_row = if kind == "brief" {
@@ -953,7 +984,20 @@ impl TeamSharingDb {
                 )?;
             }
         }
-        insert_routes_conn(&tx, routes)?;
+        for (&sid, &ver) in &incoming_ver {
+            if !stale_shares.contains(sid) {
+                tx.execute(
+                    "UPDATE remote_routes SET version = MAX(version, ?4) WHERE namespace=?1 AND owner_id=?2 AND root_share_id=?3",
+                    params![namespace, owner_id, sid, ver],
+                )?;
+            }
+        }
+        let fresh_routes: Vec<RemoteRoute> = routes
+            .iter()
+            .filter(|r| !stale_shares.contains(r.root_share_id.as_str()))
+            .cloned()
+            .collect();
+        insert_routes_conn(&tx, &fresh_routes)?;
         tx.commit()?;
         Ok(())
     }
@@ -1721,6 +1765,170 @@ impl TeamSharingDb {
         query_json(&self.conn, SQL, &[&k, &id, &now])
     }
 
+    pub fn active_remote_routes_for_share(
+        &self,
+        root_share_id: &str,
+        now: i64,
+    ) -> Result<Vec<RemoteRoute>> {
+        const SQL: &str = "SELECT json_object('namespace',namespace,'rootShareId',root_share_id,'version',version,'objectKind',object_kind,'objectId',object_id,'ownerId',owner_id,'hostId',host_id,'expiresAtMs',expires_at_ms) FROM remote_routes WHERE root_share_id=?1 AND expires_at_ms>?2 ORDER BY CASE object_kind WHEN 'share' THEN 0 WHEN 'warp' THEN 1 ELSE 2 END, version DESC, namespace ASC";
+        query_json(&self.conn, SQL, &[&root_share_id, &now])
+    }
+
+    /// Atomically refreshes discovered member `"thread"` routes for one `(namespace, root_share_id)`.
+    /// Requires the share root to still exist and refuses to write if a newer share version
+    /// (`MAX(version) > min_version`) is already cached. When `allowed_hosts` is non-empty,
+    /// cached `"thread"` (except `root_thread_id`) and `"brief"` rows for removed hosts outside
+    /// `allowed_hosts` are pruned, and surviving rows have `version` raised to at least
+    /// `min_version`. Omitted same-version member threads are never heuristically deleted
+    /// (preventing overlapping same-version lookups from erasing newly added threads; remote
+    /// hosts enforce live thread authorization and routes expire with `ROUTE_LEASE_MS`).
+    pub fn replace_share_member_routes(&mut self, s: &ShareMemberRouteSync<'_>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        // Require the share root to still exist so an in-flight `op=members` completing after a
+        // concurrent revocation/eviction never resurrects orphan `"thread"` routes.
+        let root_sql = if s.namespace.starts_with("dir:") {
+            "SELECT MAX(version) FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind IN ('share','warp')"
+        } else {
+            "SELECT MAX(version) FROM remote_routes WHERE namespace=?1 AND root_share_id=?2"
+        };
+        let root_ver: Option<i64> =
+            tx.query_row(root_sql, params![s.namespace, s.root_share_id], |r| {
+                r.get(0)
+            })?;
+        if root_ver.is_none() {
+            return Ok(());
+        }
+        let current_ver: Option<i64> = tx.query_row(
+            "SELECT MAX(version) FROM remote_routes WHERE namespace=?1 AND root_share_id=?2",
+            params![s.namespace, s.root_share_id],
+            |r| r.get(0),
+        )?;
+        if current_ver.is_some_and(|v| v > s.min_version) {
+            return Ok(());
+        }
+        if !s.allowed_hosts.is_empty() {
+            let allow: BTreeSet<&str> = s.allowed_hosts.iter().map(String::as_str).collect();
+            let existing: Vec<(String, String, String)> = tx
+                .prepare(
+                    "SELECT object_kind, object_id, host_id FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind IN ('thread','brief')",
+                )?
+                .query_map(params![s.namespace, s.root_share_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (kind, oid, hid) in existing {
+                if kind == "thread" && s.root_thread_id == Some(oid.as_str()) {
+                    continue;
+                }
+                if !allow.contains(hid.as_str()) {
+                    tx.execute(
+                        "DELETE FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind=?3 AND object_id=?4",
+                        params![s.namespace, s.root_share_id, kind, oid],
+                    )?;
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE remote_routes SET version = MAX(version, ?3) WHERE namespace=?1 AND root_share_id=?2",
+            params![s.namespace, s.root_share_id, s.min_version],
+        )?;
+        insert_routes_conn(&tx, s.routes)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically reconciles cached `remote_routes` for one hosted directory `namespace`
+    /// after `dir.list_shares()`: prunes expired rows, skips shares whose cached
+    /// `MAX(version)` exceeds the incoming version, bumps `version = MAX(version, ver)` on
+    /// preserved member/brief rows, evicts cached `"thread"`/`"brief"` rows pointing at
+    /// removed hosts when `host_ids` is non-empty, and upserts the fresh share/target root
+    /// routes. Omitted shares are not heuristically deleted (preventing lagging directory
+    /// replicas from erasing newly discovered shares; confirmed `not_found`/`revoked` RPC
+    /// responses evict revoked shares immediately and leases expire via `ROUTE_LEASE_MS`).
+    pub fn sync_hosted_directory_routes(
+        &mut self,
+        namespace: &str,
+        active_shares: &[(String, i64, Vec<String>)],
+        routes: &[RemoteRoute],
+        now_ms: i64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM remote_routes WHERE namespace=?1 AND expires_at_ms <= ?2",
+            params![namespace, now_ms],
+        )?;
+        let mut stale_shares: BTreeSet<&str> = BTreeSet::new();
+        for (sid, ver, _) in active_shares {
+            let cur: Option<i64> = tx.query_row(
+                "SELECT MAX(version) FROM remote_routes WHERE namespace=?1 AND root_share_id=?2",
+                params![namespace, sid],
+                |r| r.get(0),
+            )?;
+            if cur.is_some_and(|v| v > *ver) {
+                stale_shares.insert(sid.as_str());
+            }
+        }
+        for (sid, ver, host_ids) in active_shares {
+            if stale_shares.contains(sid.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE remote_routes SET version = MAX(version, ?3) WHERE namespace=?1 AND root_share_id=?2",
+                params![namespace, sid, ver],
+            )?;
+            if !host_ids.is_empty() {
+                let allow: BTreeSet<&str> = host_ids.iter().map(String::as_str).collect();
+                let cached: Vec<(String, String, String)> = tx
+                    .prepare(
+                        "SELECT object_kind, object_id, host_id FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind IN ('thread','brief')",
+                    )?
+                    .query_map(params![namespace, sid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (kind, oid, hid) in cached {
+                    if !allow.contains(hid.as_str()) {
+                        tx.execute(
+                            "DELETE FROM remote_routes WHERE namespace=?1 AND root_share_id=?2 AND object_kind=?3 AND object_id=?4",
+                            params![namespace, sid, kind, oid],
+                        )?;
+                    }
+                }
+            }
+        }
+        let fresh_routes: Vec<RemoteRoute> = routes
+            .iter()
+            .filter(|r| !stale_shares.contains(r.root_share_id.as_str()))
+            .cloned()
+            .collect();
+        insert_routes_conn(&tx, &fresh_routes)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_remote_routes_for_share(
+        &mut self,
+        namespace: &str,
+        root_share_id: &str,
+        max_version: i64,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let current_ver: Option<i64> = tx.query_row(
+            "SELECT MAX(version) FROM remote_routes WHERE namespace=?1 AND root_share_id=?2",
+            params![namespace, root_share_id],
+            |r| r.get(0),
+        )?;
+        if current_ver.is_some_and(|v| v > max_version) {
+            return Ok(0);
+        }
+        let n = tx.execute(
+            "DELETE FROM remote_routes WHERE namespace=?1 AND root_share_id=?2",
+            params![namespace, root_share_id],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn prune_expired_routes(&mut self, now: i64) -> Result<usize> {
         Ok(self
             .conn
@@ -1763,7 +1971,7 @@ impl TeamSharingDb {
             params![peer_id, json, now],
         )?;
         self.conn.execute(
-            "DELETE FROM hosted_peer_relays WHERE peer_id NOT IN (SELECT peer_id FROM hosted_peer_relays ORDER BY updated_at_ms DESC LIMIT 256)",
+            "DELETE FROM hosted_peer_relays WHERE peer_id NOT IN (SELECT peer_id FROM hosted_peer_relays ORDER BY updated_at_ms DESC, peer_id ASC LIMIT 256)",
             [],
         )?;
         Ok(())

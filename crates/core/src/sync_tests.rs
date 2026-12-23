@@ -469,6 +469,36 @@ async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_
 }
 
 #[tokio::test]
+async fn paging_back_to_an_older_turn_keeps_a_file_only_reply() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let id = thread(&core, "Files")?;
+    let files =
+        json!([{"path": "/saved/chart.png", "name": "chart.png", "mediaType": "image/png"}]);
+    write(&core, &id, "ask", "user", json!({"text": "Chart"}))?;
+    write(&core, &id, "empty", "assistant", json!({"attachments": []}))?;
+    write(
+        &core,
+        &id,
+        "file",
+        "assistant",
+        json!({"reply": true, "attachments": files}),
+    )?;
+    write(&core, &id, "next", "user", json!({"text": "Next"}))?;
+    caught_up(&core, after)?;
+
+    let latest = answer(&core, "turns", json!({"threadId": id, "limitRows": 1})).await?;
+    let before = latest["before"].as_i64().context("older turn")?;
+    let older = answer(&core, "turns", json!({"threadId": id, "before": before})).await?;
+    let entries = &older["entries"][0]["row"]["body"]["entries"];
+    assert_eq!(entries[1]["id"], "file");
+    assert_eq!(entries[1]["attachments"], files);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_thread_nothing_folded_is_folded_when_its_turns_are_first_read() -> Result<()> {
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;

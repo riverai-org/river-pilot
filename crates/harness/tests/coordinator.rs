@@ -19,7 +19,7 @@ use river_pilot_harness::{
     coordinator::REPLY_SENT_NOTE,
     item::{Content, FunctionCall, FunctionCallTag, Role},
     ops::{Discovery, Executor, LocalExecutor},
-    responses::{Completion, EventSink, Request, StreamEvent},
+    responses::{Completion, EventSink, Request, SignedIn, StreamEvent},
     tools::{BoxFuture, Operation, Outcome, PendingReview},
 };
 use serde_json::{Value, json};
@@ -115,6 +115,7 @@ impl Scripted {
                 response_id: "summary_tool_call".into(),
                 truncated: false,
                 paused: false,
+                account: None,
             });
         }
         let gate = self.compaction_gate.lock().clone();
@@ -146,6 +147,7 @@ impl Scripted {
             response_id: "summary".into(),
             truncated: *self.compaction_truncated.lock(),
             paused: false,
+            account: None,
         })
     }
 }
@@ -302,6 +304,7 @@ impl ResponsesClient for Scripted {
                 response_id: "resp".into(),
                 truncated,
                 paused,
+                account: None,
             })
         })
     }
@@ -3121,6 +3124,116 @@ async fn an_empty_completion_can_yield_to_a_pending_user_decision() {
     let events = drain_until(&mut events, idle).await;
     assert!(matches!(events.last(), Some(Event::Status(Status::Idle))));
     assert_eq!(client.requests.lock().len(), 1);
+}
+
+fn signed_in(account: &str) -> SignedIn {
+    SignedIn {
+        account: account.to_owned(),
+        sign_in: 1,
+    }
+}
+
+/// Gives each answer from its own account.
+struct Accounts(Mutex<VecDeque<(&'static str, Vec<Item>)>>);
+
+impl ResponsesClient for Accounts {
+    fn stream<'a>(
+        &'a self,
+        _: &'a Request,
+        sink: EventSink,
+    ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+        Box::pin(async move {
+            let next = self.0.lock().pop_front();
+            let (account, items) = next.unwrap_or_else(|| ("last", vec![assistant("done")]));
+            for item in &items {
+                let _ = sink.send(StreamEvent::ItemDone(item.clone())).await;
+            }
+            Ok(Completion {
+                items,
+                account: Some(signed_in(account)),
+                ..Completion::default()
+            })
+        })
+    }
+}
+
+/// Notes the account each call is made for. The first call runs until the
+/// second one was made.
+#[derive(Default)]
+struct AccountHost {
+    calls: Mutex<Vec<(Value, Option<SignedIn>)>>,
+    second: Notify,
+}
+
+impl Host for AccountHost {
+    fn specs(&self) -> Vec<Spec> {
+        host().specs()
+    }
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: Value,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async { anyhow::bail!("called without its account") })
+    }
+    fn call_on_account<'a>(
+        &'a self,
+        _: &'a str,
+        arguments: Value,
+        _: Option<&'a str>,
+        account: Option<SignedIn>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            if arguments["n"] == 1 {
+                self.second.notified().await;
+            } else {
+                self.second.notify_one();
+            }
+            self.calls.lock().push((arguments["n"].clone(), account));
+            Ok(json!({"ok": true}))
+        })
+    }
+    fn approve<'a>(&'a self, _: Approval) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+    fn policy(&self) -> Policy {
+        Policy::default()
+    }
+}
+
+/// A tool still running when the next answer comes from another account keeps
+/// the account of the answer that asked for it.
+#[tokio::test]
+async fn a_tool_call_carries_the_account_of_the_answer_that_asked_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(Accounts(Mutex::new(VecDeque::from([
+        ("plan", vec![call("one", "update_record", json!({"n": 1}))]),
+        (
+            "wallet",
+            vec![call("two", "update_record", json!({"n": 2}))],
+        ),
+    ]))));
+    let host = Arc::new(AccountHost::default());
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client,
+        host.clone(),
+        tx,
+    );
+    say(&handle, "Record both").await;
+    drain_until(&mut events, idle).await;
+    let mut calls = host.calls.lock().clone();
+    calls.sort_by_key(|(n, _)| n.as_u64());
+    assert_eq!(
+        calls,
+        [
+            (json!(1), Some(signed_in("plan"))),
+            (json!(2), Some(signed_in("wallet"))),
+        ]
+    );
 }
 
 #[tokio::test]

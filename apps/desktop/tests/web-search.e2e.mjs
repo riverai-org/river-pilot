@@ -147,7 +147,7 @@ describe('Web search', () => {
     await openWebSearchSettings();
     await browser.waitUntil(async () =>
       (await $(section).getText()).includes(
-        `Queries today on this computer: 1 of ${await localNumber(10_000)}`,
+        `Queries with your own key today on this computer: 1 of ${await localNumber(10_000)}`,
       ),
     );
     await browser.saveScreenshot(

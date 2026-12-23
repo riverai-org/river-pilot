@@ -998,6 +998,7 @@ impl Chunks {
             response_id,
             truncated,
             paused: false,
+            account: None,
         })
     }
 }

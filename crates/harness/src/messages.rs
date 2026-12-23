@@ -1400,6 +1400,7 @@ impl MessagesClient {
                             response_id: state.message_id,
                             truncated,
                             paused,
+                            account: None,
                         });
                     }
                     "error" => {

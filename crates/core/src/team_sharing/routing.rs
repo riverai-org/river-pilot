@@ -161,21 +161,6 @@ pub fn frame_share_listing(s: &DirectoryShare) -> Result<String> {
     let (raw, p, id) = (serde_json::to_string(s)?, &s.owner_id, &s.share_id);
     Ok(frame_external_context(ExtCtx::ShareListing, p, id, &raw))
 }
-pub fn frame_share_listing_with_threads(
-    s: &DirectoryShare,
-    threads: &[ExternalThreadSummary],
-) -> Result<String> {
-    if threads.is_empty() {
-        return frame_share_listing(s);
-    }
-    let raw = serde_json::to_string(&json!({"share": s, "threads": threads}))?;
-    Ok(frame_external_context(
-        ExtCtx::ShareListing,
-        &s.owner_id,
-        &s.share_id,
-        &raw,
-    ))
-}
 pub(crate) async fn try_read_ext_thread(c: &Core, who: &str, id: &str, req: &ReadThread) -> OptVal {
     let Some((r, t)) = pick(c, who, "thread", id, false)? else {
         return Ok(None);

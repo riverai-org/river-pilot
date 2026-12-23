@@ -211,7 +211,7 @@ pub fn share_admits_caller(share: &TeamShare, caller: &ExternalCallerIdentity) -
     }
 }
 
-fn effective_permission(share: &TeamShare, thread: &Thread) -> SharePermission {
+pub(super) fn effective_permission(share: &TeamShare, thread: &Thread) -> SharePermission {
     if super::share_covers_thread(share, thread)
         && share.permission == SharePermission::Write
         && !share.writes_paused
@@ -223,7 +223,7 @@ fn effective_permission(share: &TeamShare, thread: &Thread) -> SharePermission {
     }
 }
 
-fn visible_warp(share: &TeamShare, thread_warp: Option<&str>) -> Option<String> {
+pub(super) fn visible_warp(share: &TeamShare, thread_warp: Option<&str>) -> Option<String> {
     if share.target_kind == ShareTargetKind::Warp && thread_warp == Some(share.target_id.as_str()) {
         Some(share.target_id.clone())
     } else {
@@ -287,6 +287,17 @@ fn check_thread_eligible(store: &Store, thread: &Thread) -> Result<AuthOutcome<(
     Ok(Ok(()))
 }
 
+pub(super) fn is_shareable_local_thread(store: &Store, t: &Thread) -> Result<bool> {
+    Ok(!t.deleted
+        && !t.memory_agent
+        && t.published.is_none()
+        && store.owns(t)
+        && t.moved_to.is_none()
+        && t.remote.is_none()
+        && !crate::artifact_shares::is_thread_blocked_for_sharing(t)
+        && !store.memory_withheld(&t.id)?)
+}
+
 /// Returns `Ok(true)` if `share` covers `target` directly or via an unbroken
 /// chain of non-deleted, non-blocked, non-memory-withheld ancestors.
 pub fn share_covers_thread_with_ancestry(
@@ -309,15 +320,7 @@ pub fn share_covers_thread_with_ancestry(
         let Some(anc) = store.find_thread(&parent_id)? else {
             return Ok(false);
         };
-        if anc.deleted
-            || anc.memory_agent
-            || anc.published.is_some()
-            || !store.owns(&anc)
-            || anc.moved_to.is_some()
-            || anc.remote.is_some()
-            || crate::artifact_shares::is_thread_blocked_for_sharing(&anc)
-            || store.memory_withheld(&anc.id)?
-        {
+        if !is_shareable_local_thread(store, &anc)? {
             return Ok(false);
         }
         if super::share_covers_thread(share, &anc) {

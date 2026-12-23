@@ -11,7 +11,8 @@ const MODES: { value: SearchMode; label: string; detail: string }[] = [
   {
     value: 'serper',
     label: 'Serper',
-    detail: 'Every model searches through Serper with the API key below.',
+    detail:
+      'Models search through Serper with the API key below. Without a key, only models on an account that offers search can.',
   },
   {
     value: 'none',

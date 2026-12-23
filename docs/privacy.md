@@ -23,8 +23,11 @@ words, off until you turn it on: [Data sharing a provider
 offers](providers.md#data-sharing-a-provider-offers), and may report your
 account's percentage-only usage limits when you are signed in: [Usage limits
 a provider reports](providers.md#usage-limits-a-provider-reports)), web search (hosted search sends nothing
-beyond what the provider already receives; Serper gets search queries
-only with a Serper key), memory, linked hosts (direct SSH by
+beyond what the provider already receives; with a Serper key, search queries
+go to Serper; without one, threads on your River Pilot plan's models send theirs
+to the plan's service, which passes them to its search provider: [Search with
+your River Pilot plan](web-search.md#search-with-your-river-pilot-plan)), memory,
+linked hosts (direct SSH by
 default; optional Iroh routing is off until enabled, see [Host links over
 Iroh](#host-links-over-iroh)), phones (off
 until you let them connect; see [Phones](#phones)), and the archive folder,

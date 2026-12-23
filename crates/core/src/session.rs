@@ -647,6 +647,8 @@ impl Request {
                         | "provider_offer"
                         | "provider_sharing"
                         | "provider_sharing_set"
+                        | "web_search"
+                        | "web_search_remove_key"
                         | "sign_in_relay_begin"
                         | "sign_in_code_begin"
                         | "sign_in_sign_out"
@@ -1900,7 +1902,8 @@ fn is_mutating_workflow_op(operation: &str, input: &Value) -> bool {
         "board" | "watch" => input["op"].as_str() != Some("list"),
         "warp" => !matches!(input["op"].as_str(), Some("list" | "wait")),
         "answer_question" => input["action"].as_str() != Some("read"),
-        crate::tools::SHARE_ARTIFACT | crate::tools::TEAM_SHARE => input["op"] != "list",
+        crate::tools::SHARE_ARTIFACT => input["op"] != "list",
+        crate::tools::TEAM_SHARE => !matches!(input["op"].as_str(), Some("list" | "members")),
         "merge_pr"
         | "share_create"
         | "share_update"
@@ -6115,6 +6118,17 @@ pub(crate) const PEER_BACKEND_ALLOWLIST: &[&str] = &[
     "tool_output",
 ];
 
+/// What Settings shows of web search: the user's own key, and the search
+/// each signed-in account has now.
+async fn web_search_status(core: &Core) -> Value {
+    let presets = crate::provider::presets();
+    crate::account_search::refresh_for_settings(core, presets).await;
+    let settings = core.state.config.lock().web_search.clone();
+    let mut status = core.state.web_search.status(&settings);
+    status["accounts"] = json!(crate::account_search::statuses(core, presets));
+    status
+}
+
 fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
     match actor {
         Actor::User => Ok(()),
@@ -6746,7 +6760,10 @@ async fn backend_method(
                 epoch: params["epoch"].as_str().map(str::to_owned),
                 subject: params["subject"].as_str().map(str::to_owned),
             };
-            crate::sharing::set(core, account(&params)?, enabled, shown).await
+            let answered = crate::sharing::set(core, account(&params)?, enabled, shown).await;
+            // The service may offer its search only to accounts that share.
+            state.account_search.ask_now();
+            answered
         }
         "worktree_directory" => crate::config::managed_worktree_directory().map(|path| json!(path)),
         "process_memory" => {
@@ -6807,22 +6824,17 @@ async fn backend_method(
             state.chatgpt.fail_relayed(attempt, error);
             Ok(json!({}))
         }
-        "web_search" => {
-            let settings = state.config.lock().web_search.clone();
-            Ok(state.web_search.status(&settings))
-        }
+        "web_search" => Ok(web_search_status(core).await),
         "web_search_set_key" => {
             let key = params["key"]
                 .as_str()
                 .context("web_search_set_key takes the key")?;
             state.web_search.set_key(key)?;
-            let settings = state.config.lock().web_search.clone();
-            Ok(state.web_search.status(&settings))
+            Ok(web_search_status(core).await)
         }
         "web_search_remove_key" => {
             state.web_search.remove_key()?;
-            let settings = state.config.lock().web_search.clone();
-            Ok(state.web_search.status(&settings))
+            Ok(web_search_status(core).await)
         }
         #[cfg(river_pilot_chatgpt_sign_in)]
         "chatgpt_cancel" => {

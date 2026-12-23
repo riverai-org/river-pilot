@@ -16,8 +16,11 @@ turn:
   models, Vertex, Foundry, and the zero-data-retention models listed in
   `hosted.anthropicDirectModels` (default `claude-opus-5-5`). With
   `serperFallback` (on by default), other models use the Serper tool below
-  while a key is saved.
-- **Serper**: every model gets the `web_search` tool below.
+  while a key is saved. Without a key, your River Pilot plan's models can search
+  [through the plan](#search-with-your-river-pilot-plan).
+- **Serper**: every model gets the `web_search` tool below while a key is
+  saved. Without a key, only your River Pilot plan's models search, [through the
+  plan](#search-with-your-river-pilot-plan).
 - **None**: no search tool. Agents can still fetch web pages with shell
   commands such as `curl`.
 
@@ -47,6 +50,32 @@ anthropicTool = "auto"   # or "web_search_20260318", "web_search_20250305"
 anthropicDirectModels = ["claude-opus-5-5"]
 ```
 
+## Search with your River Pilot plan
+
+If you are signed in to the River Pilot plan and save no Serper key, threads on
+the plan's models get the same `web_search` tool, and the plan's service runs the
+search. Each query goes to that service, which passes it to its search provider
+without saying whose it is, and neither stores nor logs it on its own. If you
+share your model traces with the service, the query and its results are part of
+the conversation those traces hold, like any tool output.
+
+- **Your own key comes first.** While a Serper key is saved on a computer, no
+  search there goes through the plan.
+- **Which one is in use** shows under **Settings → Agent → Serper**, with who
+  gets each query and how many of the day's searches the account used. The
+  service sets that limit, and counts reset at midnight UTC. The limits in
+  `web-search.toml` guard your own key and don't apply.
+- **When a search can't run**, because the day's searches are used up or the
+  service has turned its search off, the agent is told why and the thread goes on.
+- **To turn it off**, choose **None**, which turns off every search tool.
+
+A linked host searches with its own sign-in. River Pilot asks the service
+whether it offers the search at launch, after you sign in, and every 10
+minutes, and lists the tool only while it does. The tool appears or goes at a
+thread's next turn.
+
+## Search with your own Serper key
+
 The Serper `web_search` tool, backed by [Serper](https://serper.dev), needs
 a Serper API key on the host that runs the thread. Save one in
 **Settings → Agent → Serper**: the field is masked, the saved key is never shown
@@ -54,7 +83,8 @@ again, and **Replace key** and **Remove key** change it. The key is kept the
 way River Pilot keeps its ChatGPT session: a file readable only by you (mode 0600),
 `web-search-key` in the host's data directory, never in `config.toml`, never
 logged, and never returned to a window or an agent. River Pilot does not copy it to
-linked hosts; a thread on a host without its own key has no `web_search` tool.
+linked hosts; without a key of its own, a host gets `web_search` only through its
+own River Pilot plan sign-in.
 To give a linked host a key, write it to `web-search-key` in that host's data
 directory (`~/.local/share/river-pilot` on Linux) with mode 0600.
 

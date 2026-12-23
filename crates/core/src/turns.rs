@@ -39,7 +39,7 @@ pub enum Class {
     Prompt,
     Entry,
     Work,
-    /// An assistant item that ended with no text: counted, never shown.
+    /// An assistant item that ended without text or attachments: counted, never shown.
     Empty,
 }
 
@@ -59,7 +59,10 @@ pub fn class(item: &Value) -> Class {
             if notice { Class::Work } else { Class::Prompt }
         }
         Some("assistant") => {
-            if item["state"] != "running" && !has_text(item) {
+            if item["state"] != "running"
+                && !has_text(item)
+                && item["attachments"].as_array().is_none_or(Vec::is_empty)
+            {
                 Class::Empty
             } else if item["display"] == "background" {
                 Class::Work

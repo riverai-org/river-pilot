@@ -422,12 +422,12 @@ class DictationTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun pagingBetweenRequestsKeepsMessageDictationBoundToTheThreadDraft() {
+    fun pagingToAQuestionCancelsMessageDictationBeforeItCanEnterTheAnswer() {
         running()
         compose.runOnUiThread { model.back() }
         val key = open(host.waitingThread)
         waitFor("dictate")
-        compose.onNodeWithTag("answer-text-q1").performTextInput("Roots")
+        field.performTextInput("Roots")
         host.publishApproval(key.thread)
         settled { model.store.transcript(key).items.any { it.id == "another" } }
         compose.onNodeWithContentDescription("Next request").performClick()
@@ -439,29 +439,76 @@ class DictationTest : RiverPilotJourneyBase() {
         compose.onNodeWithContentDescription("Previous request").performClick()
         waitFor("docked-question")
         compose.runOnIdle { listening.triggerOnResults(result("update")) }
-        done.performClick()
-        field.assertTextContains("Regular draft update")
-        compose.onNodeWithTag("answer-text-q1").assertTextContains("Roots")
+        assertTrue(listening.isDestroyed)
+        done.assertDoesNotExist()
+        field.assertTextEquals("Roots")
+        compose.onNodeWithTag("request-toggle-q1").performClick()
+        field.assertTextEquals("Regular draft")
         assertTrue(host.answers.isEmpty() && host.approvals.isEmpty() && host.sends.isEmpty())
     }
 
     @Test
-    fun minimizingAQuestionKeepsMessageDictationSeparateFromTheAnswer() {
+    fun resultAfterResolutionBeforeRecompositionCannotRecreateTheAnswer() {
+        running()
+        compose.runOnUiThread { model.back() }
+        val key = open(host.waitingThread)
+        waitFor("dictate")
+        field.performTextInput("Roots")
+        mic.performClick()
+        val listening = speech
+        compose.runOnIdle { listening.triggerOnPartialResults(result("pending")) }
+        done.performClick()
+        compose.waitForIdle()
+        assertTrue(model.drafts.hasDraft(key))
+        compose.mainClock.autoAdvance = false
+        try {
+            host.resolveRequest("q1")
+            settled { model.drafts.drafts.value.isEmpty() }
+            compose.runOnUiThread {
+                assertFalse(listening.isDestroyed)
+                listening.triggerOnResults(result("late answer"))
+                assertTrue(listening.isDestroyed)
+                assertTrue(model.drafts.drafts.value.isEmpty())
+                assertTrue(model.messageDraft(key).text.isEmpty())
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        waitFor("docked-question", present = false)
+        assertTrue(host.answers.isEmpty() && host.sends.isEmpty())
+    }
+
+    @Test
+    fun minimizingCancelsAnswerDictationAndIgnoresLateResults() {
         running()
         compose.runOnUiThread { model.back() }
         open(host.waitingThread)
         waitFor("dictate")
-        compose.onNodeWithTag("answer-text-q1").performTextInput("Roots")
+        field.performTextInput("Roots")
         mic.performClick()
         val listening = speech
         compose.runOnIdle { listening.triggerOnPartialResults(result("pending")) }
         val toggle = compose.onNodeWithTag("request-toggle-q1")
+        compose.onNodeWithTag("answer").assertIsNotEnabled()
+        compose.onNodeWithTag("send").assertIsNotEnabled()
+        done.performClick() // Waiting for the final result when the destination changes.
         toggle.performClick()
-        compose.runOnIdle { listening.triggerOnResults(result("Regular draft")) }
+        compose.waitForIdle()
+        assertTrue(listening.isDestroyed)
+        compose.runOnIdle { listening.triggerOnResults(result("Late answer")) }
+        done.assertDoesNotExist()
+        field.assertTextContains("")
+        field.performTextInput("Regular draft")
+        toggle.performClick()
+        field.assertTextEquals("Roots")
+        waitFor("dictate")
+        mic.performClick()
+        val next = speech
+        compose.runOnIdle { next.triggerOnResults(result("only")) }
         done.performClick()
-        field.assertTextContains("Regular draft")
+        field.assertTextEquals("Roots only")
         toggle.performClick()
-        compose.onNodeWithTag("answer-text-q1").assertTextContains("Roots")
+        field.assertTextEquals("Regular draft")
         assertTrue(host.answers.isEmpty() && host.sends.isEmpty())
     }
 
@@ -477,7 +524,8 @@ class DictationTest : RiverPilotJourneyBase() {
         open(host.waitingThread)
         waitFor("dictate")
         compose.onNodeWithTag("docked-question").assertIsDisplayed()
-        compose.onNodeWithTag("answer-text-q1").performTextInput("Roots")
+        field.performTextInput("Roots")
+        compose.onNodeWithTag("request-toggle-q1").performClick()
         field.performTextInput("My")
         val send = compose.onNodeWithTag("send")
         send.assertIsEnabled()
