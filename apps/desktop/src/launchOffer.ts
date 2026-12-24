@@ -1,7 +1,6 @@
 import { useContext, useEffect, useState } from 'react';
 import { backend } from './api';
 import { DaemonCapabilities } from './hooks';
-import { modelParts } from './models';
 import type { Offer, ProviderPreset } from './types';
 
 /**
@@ -31,7 +30,7 @@ function ask(preset: string): Promise<void> {
 }
 
 /** `preset`'s launch offer while it shows; undefined while it does not, or is not known yet. */
-function shownOffer(preset: ProviderPreset): Offer | undefined {
+function shownOffer(preset: ProviderPreset, setup = false): Offer | undefined {
   const offer = preset.offer;
   if (!offer?.url) return offer;
   const answer = said.get(preset.id);
@@ -40,19 +39,13 @@ function shownOffer(preset: ProviderPreset): Offer | undefined {
   if (!answer.models?.length)
     return { ...offer, cards: offer.cards?.filter((card) => !card.model) };
   // The service decides which models are free. The preset only supplies display names.
-  const ids = [...new Set(answer.models)];
-  const names = ids.map(
-    (id) =>
-      offer.modelNames?.find((model) => model.id === id)?.name || modelParts(undefined, id).name,
-  );
-  const labels = new Set(names).size === names.length ? names : ids;
-  const models = labels.map((name) => ({ name, free: true }));
+  const ids = answer.models;
   const [lead, second] = offer.modelNames ?? [];
   const cards = offer.cards?.filter((card) => !card.model || ids.includes(card.model));
-  if (!lead || !ids.includes(lead.id)) return { ...offer, models, cards };
+  if (!lead || !ids.includes(lead.id)) return { ...offer, cards };
   const title = `Free ${lead.name}`;
   const headline = second && ids.includes(second.id) ? [title, `+ ${second.name}`] : [title];
-  return { ...offer, title, headline, models, cards };
+  return { ...offer, title: setup ? headline.join(' ') : title, headline, cards };
 }
 
 /**
@@ -61,7 +54,7 @@ function shownOffer(preset: ProviderPreset): Offer | undefined {
  * words, no badge or models. Undefined for neither, when the sign-in is a plain button.
  */
 function cardOffer(preset: ProviderPreset): Offer | undefined {
-  const shown = shownOffer(preset);
+  const shown = shownOffer(preset, true);
   if (shown) return shown;
   const offer = preset.offer;
   if (!offer?.off) return undefined;

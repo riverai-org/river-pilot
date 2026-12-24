@@ -46,7 +46,7 @@ fun ToolCall.workPreviews(): List<WorkPreview> {
     }
     if (name == "write_file") {
         val content = args.string("content") ?: return emptyList()
-        return listOf(codePreview(path, content))
+        return listOf(editPreview(path, "", content, false))
     }
     return args
         .asSequence()
@@ -87,13 +87,26 @@ private fun codePreview(label: String, content: String, more: Boolean = false): 
 }
 
 private fun editPreview(path: String, old: String, new: String, more: Boolean): WorkPreview {
-    val before = old.previewLines()
-    val after = new.previewLines()
+    val newlineChanged = old.isNotEmpty() && new.isNotEmpty() && old.endsWith('\n') != new.endsWith('\n')
+    fun lines(value: String): List<String> {
+        // Keep one overflow line even after stripping a final newline. When only one side
+        // ends in a newline, distinguish the unterminated line in the bounded comparison.
+        val lines = value.take(PREVIEW_CHARS).lineSequence().take(PREVIEW_LINES + 2).toMutableList()
+        if (lines.last().isEmpty()) lines.removeAt(lines.lastIndex)
+        else if (newlineChanged && value.length <= PREVIEW_CHARS && lines.size <= PREVIEW_LINES) {
+            lines[lines.lastIndex] += "  ⟨no newline⟩"
+        }
+        return lines
+    }
+    val left = lines(old)
+    val right = lines(new)
     val cut =
         old.length > PREVIEW_CHARS ||
             new.length > PREVIEW_CHARS ||
-            before.size > PREVIEW_LINES ||
-            after.size > PREVIEW_LINES
+            left.size > PREVIEW_LINES ||
+            right.size > PREVIEW_LINES
+    val before = left.take(PREVIEW_LINES)
+    val after = right.take(PREVIEW_LINES)
     var head = 0
     val overlap = minOf(before.size, after.size)
     while (head < overlap && before[head] == after[head]) head++
@@ -105,12 +118,31 @@ private fun editPreview(path: String, old: String, new: String, more: Boolean): 
     ) tail++
     val lines = buildList {
         for (i in maxOf(0, head - 2) until head) add(WorkPreview.Line(before[i]))
-        for (i in head until before.size - tail) add(
-            WorkPreview.Line(before[i], WorkPreview.Change.Removed)
-        )
-        for (i in head until after.size - tail) add(
-            WorkPreview.Line(after[i], WorkPreview.Change.Added)
-        )
+        val a = before.size - tail
+        val b = after.size - tail
+        // Match unchanged lines inside the replacement, not just its ends. Both dimensions
+        // are capped by PREVIEW_LINES; skip the table for a pure insertion or deletion.
+        var i = head
+        var j = head
+        if (i < a && j < b) {
+            val common = Array(a + 1) { IntArray(b + 1) }
+            for (x in a - 1 downTo head) for (y in b - 1 downTo head) {
+                common[x][y] = if (before[x] == after[y]) 1 + common[x + 1][y + 1]
+                    else maxOf(common[x + 1][y], common[x][y + 1])
+            }
+            while (i < a && j < b) {
+                when {
+                    before[i] == after[j] -> {
+                        add(WorkPreview.Line(before[i++]))
+                        j++
+                    }
+                    common[i + 1][j] >= common[i][j + 1] -> add(WorkPreview.Line(before[i++], WorkPreview.Change.Removed))
+                    else -> add(WorkPreview.Line(after[j++], WorkPreview.Change.Added))
+                }
+            }
+        }
+        while (i < a) add(WorkPreview.Line(before[i++], WorkPreview.Change.Removed))
+        while (j < b) add(WorkPreview.Line(after[j++], WorkPreview.Change.Added))
         for (i in after.size - tail until minOf(after.size, after.size - tail + 2)) add(
             WorkPreview.Line(after[i])
         )

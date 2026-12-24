@@ -14,7 +14,9 @@ const native = vi.hoisted(() => ({
   ready: new Map<string, boolean>(),
   /** Why the status call fails, while set. */
   statusFails: '',
-  handlers: new Map<string, (event: { payload: unknown }) => void>(),
+  expired: false,
+  pending: false,
+  handlers: new Map<string, Set<(event: { payload: unknown }) => void>>(),
   calls: [] as string[],
 }));
 
@@ -24,19 +26,30 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (command: string, args?: { account?: string }) => {
     const account = command === 'chatgpt_status' ? 'chatgpt' : args?.account;
     native.calls.push(`${command} ${account}`);
+    if (command === 'sign_in_begin' || command === 'chatgpt_begin') {
+      native.pending = true;
+      return;
+    }
     if (command !== 'sign_in_status' && command !== 'chatgpt_status')
       throw new Error(`unexpected command ${command}`);
     if (native.statusFails) throw new Error(native.statusFails);
     return {
-      signedIn: native.ready.get(account ?? '') ?? false,
+      signedIn: native.expired || native.ready.get(account ?? '') === true,
+      requiresReauth: native.expired,
+      pending: native.pending,
       ready: native.ready.get(account ?? '') ?? false,
     };
   }),
 }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (event: string, handler: (event: { payload: unknown }) => void) => {
-    native.handlers.set(event, handler);
-    return () => native.handlers.delete(event);
+    const handlers = native.handlers.get(event) ?? new Set<typeof handler>();
+    native.handlers.set(event, handlers);
+    handlers.add(handler);
+    return () => {
+      handlers.delete(handler);
+      if (!handlers.size) native.handlers.delete(event);
+    };
   }),
 }));
 
@@ -109,6 +122,7 @@ beforeEach(() => {
   sequence++;
   config = { ...defaultConfig, providers: signInProviders('hosted', 'Hosted') };
   native.ready.clear();
+  native.pending = native.expired = false;
   native.statusFails = '';
   native.calls.length = 0;
   container = document.createElement('div');
@@ -142,9 +156,11 @@ async function open() {
 
 /** The host says `account`'s sign-in changed, as `river-pilot-sign-in` does. */
 async function signInChanged(event: string, payload: unknown) {
-  const handler = native.handlers.get(event);
-  expect(handler, `listening for ${event}`).toBeDefined();
-  await act(async () => handler!({ payload }));
+  const handlers = native.handlers.get(event);
+  expect(handlers, `listening for ${event}`).toBeDefined();
+  await act(async () => {
+    for (const handler of handlers!) handler({ payload });
+  });
 }
 
 const options = () =>
@@ -155,7 +171,7 @@ const empty = () => container.querySelector('#model-options .empty')?.textConten
 it('lists a provider as soon as its sign-in completes, saying it loads meanwhile', async () => {
   vi.mocked(backend).mockResolvedValueOnce(signedOut);
   await open();
-  expect(notes()).toContain('Hosted: Sign in to Hosted in Settings');
+  expect(notes()).toBe('Hosted: Sign in');
   expect(empty()).toBe('No model matches.');
 
   // The sign-in completes well inside the thirty seconds a waiting provider
@@ -165,7 +181,7 @@ it('lists a provider as soon as its sign-in completes, saying it loads meanwhile
   vi.mocked(backend).mockReturnValueOnce(listing.promise);
   await signInChanged('river-pilot-sign-in', { account: 'hosted' });
   expect(backend).toHaveBeenCalledTimes(2);
-  expect(native.calls).toEqual(['sign_in_status hosted']);
+  expect(native.calls).toEqual(Array(3).fill('sign_in_status hosted'));
   expect(notes()).toBe('Hosted: Loading models…');
   expect(notes()).not.toContain('Sign in');
   expect(empty()).toBe('Loading models…');
@@ -173,6 +189,33 @@ it('lists a provider as soon as its sign-in completes, saying it loads meanwhile
   await act(async () => listing.resolve(signedIn));
   expect(options()).toEqual(['model-a', 'model-b']);
   expect(notes()).toBe('');
+});
+
+it('renews an expired account once for its whole group without leaving the picker', async () => {
+  native.expired = true;
+  vi.mocked(backend).mockResolvedValueOnce(signedOut);
+  await open();
+  const buttons = container.querySelectorAll<HTMLButtonElement>('.palette-errors button');
+  expect(buttons).toHaveLength(1);
+  expect(buttons[0].textContent).toBe('Sign in again');
+  expect(notes()).not.toContain('Settings');
+  await act(async () => buttons[0].click());
+  expect(native.calls.filter((call) => call.startsWith('sign_in_begin'))).toEqual([
+    'sign_in_begin hosted',
+  ]);
+  expect(notes()).toContain('Finish signing in in your browser');
+  native.pending = native.expired = false;
+  native.ready.set('hosted', true);
+  vi.mocked(backend).mockResolvedValueOnce(signedIn);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(options()).toEqual(['model-a', 'model-b']);
+  expect(notes()).toBe('');
+});
+
+it('does not start local sign-in for a linked host with the same provider', async () => {
+  await openWith(signedOut, { host: 'remote', close: vi.fn() });
+  expect(container.querySelector('.palette-errors button')).toBeNull();
+  expect(notes()).toContain('Hosted');
 });
 
 it('lists again when ChatGPT signs in', async () => {
@@ -187,7 +230,7 @@ it('lists again when ChatGPT signs in', async () => {
   const listing = deferred<ModelList>();
   vi.mocked(backend).mockReturnValueOnce(listing.promise);
   await signInChanged('river-pilot-chatgpt', null);
-  expect(native.calls).toEqual(['chatgpt_status chatgpt']);
+  expect(native.calls).toEqual(Array(3).fill('chatgpt_status chatgpt'));
   expect(backend).toHaveBeenCalledTimes(2);
   expect(notes()).toBe('ChatGPT: Loading models…');
   await act(async () =>
@@ -207,9 +250,9 @@ it('lists again without claiming models load while a sign-in has only started', 
   vi.mocked(backend).mockReturnValueOnce(listing.promise);
   await signInChanged('river-pilot-sign-in', { account: 'hosted' });
   expect(backend).toHaveBeenCalledTimes(2);
-  expect(notes()).toContain('Hosted: Sign in to Hosted in Settings');
+  expect(notes()).toBe('Hosted: Sign in');
   await act(async () => listing.resolve(signedOut));
-  expect(notes()).toContain('Hosted: Sign in to Hosted in Settings');
+  expect(notes()).toBe('Hosted: Sign in');
 });
 
 it('marks only the providers of the account that signed in', async () => {
@@ -228,10 +271,10 @@ it('marks only the providers of the account that signed in', async () => {
   vi.mocked(backend).mockReturnValueOnce(listing.promise);
   await signInChanged('river-pilot-sign-in', { account: 'hosted' });
   expect(notes()).toContain('Hosted: Loading models…');
-  expect(notes()).toContain('Other: Sign in to Other in Settings');
+  expect(notes()).toContain('Other: Sign in');
   await act(async () => listing.resolve({ ...signedIn, unavailable: waiting('other', 'Other') }));
   expect(options()).toEqual(['model-a', 'model-b']);
-  expect(notes()).toBe('Other: Sign in to Other in Settings to use this provider');
+  expect(notes()).toBe('Other: Sign in');
 });
 
 it('asks again after a listing that started before the sign-in completed', async () => {
@@ -377,24 +420,31 @@ it('joins the thread’s own model to its provider with a dot in the row, not a 
 
 async function openWith(
   list: ModelList,
-  more: { openProviders(): void; close(): void },
+  more: {
+    openProviders?(): void;
+    addProvider?(): void;
+    close(): void;
+    choose?: Parameters<typeof Palette>[0]['choose'];
+    host?: string;
+    hostName?: string;
+  },
   /** What the daemon says of the thread's own model (`model_availability`). */
   available: boolean | null = false,
 ) {
-  native.ready.set('hosted', true);
+  native.ready.set('hosted', !list.unavailable?.length);
   vi.mocked(backend).mockImplementation((method: string) =>
     Promise.resolve(method === 'model_availability' ? { available } : list),
   );
   await act(async () => {
     root.render(
-      <DaemonCapabilities value={['model_availability']}>
+      <DaemonCapabilities value={['model_availability', 'host_models']}>
         <Palette
           config={config}
           current="hosted/model-a"
           currentEffort="high"
           currentWindow={0}
           recent={[]}
-          choose={vi.fn()}
+          choose={more.choose ?? vi.fn()}
           {...more}
         />
       </DaemonCapabilities>,
@@ -405,6 +455,10 @@ async function openWith(
 const connect = () =>
   [...container.querySelectorAll('button')].find(
     (button) => button.textContent === 'Connect your own provider',
+  );
+const addProviderButton = () =>
+  [...container.querySelectorAll<HTMLButtonElement>('.palette-actions button')].find(
+    (button) => button.textContent === 'Add provider',
   );
 
 it('offers the user’s own provider while no provider lists a model', async () => {
@@ -486,5 +540,104 @@ it('keeps the thread’s own model beside the offer while a provider waits for i
   // Nothing is listed meanwhile, so the user's own provider is offered too, and the
   // sign-in is named below.
   expect(connect()).toBeDefined();
-  expect(notes()).toContain('Sign in to Hosted');
+  expect(notes()).toBe('Hosted: Sign in');
+});
+
+it('shows Add provider in the footer when models are listed and opens it on click', async () => {
+  const composer = document.createElement('div');
+  composer.className = 'thread-pane';
+  composer.dataset.focused = '';
+  const textarea = document.createElement('textarea');
+  textarea.setAttribute('aria-label', 'Message');
+  composer.append(textarea);
+  document.body.append(composer);
+  const focusSpy = vi.spyOn(textarea, 'focus');
+  try {
+    const more = { openProviders: vi.fn(), addProvider: vi.fn(), close: vi.fn() };
+    await openWith(signedIn, more);
+    const button = addProviderButton();
+    expect(button).toBeDefined();
+    expect(button!.disabled).toBe(false);
+    await act(async () => button!.click());
+    expect(more.close).toHaveBeenCalledTimes(1);
+    expect(more.addProvider).toHaveBeenCalledTimes(1);
+    expect(more.openProviders).not.toHaveBeenCalled();
+    // Unmounting Palette after handing off to Settings must not refocus the composer behind it.
+    await act(async () => root.render(null));
+    expect(focusSpy).not.toHaveBeenCalled();
+  } finally {
+    composer.remove();
+  }
+});
+
+it('keeps Add provider reachable when searching yields no matches or a listing fails', async () => {
+  const searched = { openProviders: vi.fn(), addProvider: vi.fn(), close: vi.fn() };
+  await openWith(signedIn, searched);
+  const searchBox = container.querySelector<HTMLInputElement>('input[aria-label="Model search"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      searchBox,
+      'unconfigured-provider-model',
+    );
+    searchBox.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(addProviderButton()).toBeDefined();
+  await act(async () => addProviderButton()!.click());
+  expect(searched.close).toHaveBeenCalledTimes(1);
+  expect(searched.addProvider).toHaveBeenCalledTimes(1);
+
+  const failed = { openProviders: vi.fn(), close: vi.fn() };
+  await openWith(
+    { models: [], errors: [{ endpoint: 'hosted', error: 'connection refused' }], unavailable: [] },
+    failed,
+  );
+  const button = addProviderButton();
+  expect(button).toBeDefined();
+  await act(async () => button!.click());
+  expect(failed.close).toHaveBeenCalledTimes(1);
+  expect(failed.openProviders).toHaveBeenCalledTimes(1);
+});
+
+it('omits the footer Add provider button when the empty-state card is shown or on a linked host', async () => {
+  const more = { openProviders: vi.fn(), addProvider: vi.fn(), close: vi.fn() };
+  await openWith({ models: [], errors: [], unavailable: [] }, more);
+  expect(addProviderButton()).toBeUndefined();
+  await act(async () => connect()!.click());
+  expect(more.close).toHaveBeenCalledOnce();
+  expect(more.addProvider).toHaveBeenCalledOnce();
+  expect(more.openProviders).not.toHaveBeenCalled();
+
+  await openWith(signedIn, {
+    host: 'peer-host',
+    hostName: 'Remote',
+    openProviders: vi.fn(),
+    addProvider: vi.fn(),
+    close: vi.fn(),
+  });
+  expect(addProviderButton()).toBeUndefined();
+});
+
+it('disables Add provider while a model selection is saving', async () => {
+  let finish!: () => void;
+  const more = {
+    openProviders: vi.fn(),
+    addProvider: vi.fn(),
+    close: vi.fn(),
+    choose: vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    ),
+  };
+  await openWith(signedIn, more);
+  const applyButton = [
+    ...container.querySelectorAll<HTMLButtonElement>('.palette-actions button'),
+  ].find((button) => button.textContent === 'Apply')!;
+  await act(async () => applyButton.click());
+  expect(addProviderButton()!.disabled).toBe(true);
+  await act(async () => addProviderButton()!.click());
+  expect(more.addProvider).not.toHaveBeenCalled();
+  expect(more.close).not.toHaveBeenCalled();
+  await act(async () => finish());
 });

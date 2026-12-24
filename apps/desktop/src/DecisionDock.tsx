@@ -7,6 +7,8 @@ import {
   useState,
   type CSSProperties,
 } from 'react';
+import { formNoteToSend, settleFormNote } from './formNotes';
+import { answerRefused } from './outbox';
 import { withoutCitationMarkers } from './citationMarkers';
 import { ChatTextDirection, chatDir } from './chatTypography';
 import { ThreadRepositories } from './githubRepositories';
@@ -137,6 +139,8 @@ export const DecisionDock = memo(function DecisionDock({
 
   function ignore(decision: DockDecision) {
     const questions = decision.item.request?.questions ?? [];
+    // The form's note as it stands now goes with the skip, as the card's own Ignore sends it.
+    const note = formNoteToSend(decision.item);
     actions
       .answer(
         threadId,
@@ -144,7 +148,12 @@ export const DecisionDock = memo(function DecisionDock({
         Object.fromEntries(
           questions.map((question) => [question.id, { selected: [], text: '', skipped: true }]),
         ),
+        ...(note === undefined ? [] : [note]),
       )
+      .then((id) => {
+        // A refusal that arrived first keeps the note, as one typed or cleared since does.
+        if (typeof id !== 'string' || !answerRefused(id)) settleFormNote(decision.item, note);
+      })
       .catch(fail);
   }
   return (
@@ -191,7 +200,11 @@ export const DecisionDock = memo(function DecisionDock({
             const expanded = chosen === id;
             const text = (
               <span className="dock-question-text" dir={dir}>
-                <MarkdownLabel text={withoutCitationMarkers(questions[0]?.question ?? item.text)} />
+                <MarkdownLabel
+                  text={withoutCitationMarkers(
+                    item.request?.form?.title ?? questions[0]?.question ?? item.text,
+                  )}
+                />
                 {questions.length > 1 && (
                   <em dir={dir ? 'ltr' : undefined}> · {questions.length} questions</em>
                 )}
@@ -263,7 +276,10 @@ export const DecisionDock = memo(function DecisionDock({
                         openDocument={openDocument}
                       />
                     )}
-                    <div className="dock-form" data-single={questions.length === 1 || undefined}>
+                    <div
+                      className="dock-form"
+                      data-single={(questions.length === 1 && !item.request?.form) || undefined}
+                    >
                       <Recommendation value={need ? recommendedOptions(need) : undefined}>
                         <QuestionCard
                           item={item}

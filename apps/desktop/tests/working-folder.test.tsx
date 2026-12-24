@@ -45,13 +45,7 @@ it('saves the folder picked on first run, which offers the picker alone', async 
     await act(async () => pick.click());
     expect(action).toHaveBeenCalledTimes(2);
     expect(container.querySelector('[role="alert"]')).toBeNull();
-    // The folder, once saved, is shown, and the picker changes it.
-    expect(container.querySelector('.chosen-folder')).toBeNull();
-    await act(async () =>
-      root.render(<WorkingFolder current="/chosen/project" chosen="/chosen/project" firstRun />),
-    );
-    expect(container.querySelector('.chosen-folder')!.textContent).toBe('/chosen/project');
-    expect(pick.textContent).toBe('Choose another folder…');
+    expect(pick.disabled).toBe(false);
   } finally {
     await act(async () => root.unmount());
     container.remove();

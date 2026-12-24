@@ -50,7 +50,13 @@ import { hostEpoch, useHosts, type HostLink } from './hosts';
 import { KeyConfig } from './keys';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { errorText, reportUnscoped } from './report';
-import { LeftOutImages, PersonalPaths, useSharePreview } from './ShareImages';
+import {
+  imageChoices,
+  LeftOutImages,
+  PersonalPaths,
+  ShareImagePicker,
+  useSharePreview,
+} from './ShareImages';
 import type { SettingTarget } from './settingsIndex';
 
 const POPOVER_EDGE = 8;
@@ -541,15 +547,12 @@ export function SharePopover({
   const isBehind =
     activeShare?.state === 'active' &&
     Boolean(activeShare.liveSync ? activeShare.liveSyncError : activeShare.localChanged);
-  const {
-    supported: previewSupported,
-    preview,
-    error: previewError,
-    retry: retryPreview,
-  } = useSharePreview(
+  // One that failed to be made is none: what was picked for it is for the next try.
+  const link = activeShare?.state === 'active' ? activeShare : undefined;
+  const previewState = useSharePreview(
     canForward &&
       !coldLoading &&
-      (activeShare ? isBehind : effectiveProvider?.status.kind === 'ready'),
+      (activeShare ? activeShare.state === 'active' : effectiveProvider?.status.kind === 'ready'),
     {
       host: scopedHost,
       threadId,
@@ -558,13 +561,28 @@ export function SharePopover({
       targetRef,
       cwd,
       title: activeShare?.title ?? title,
-      shareId: activeShare?.id,
+      shareId: link?.id,
     },
-    activeShare && `${activeShare.revision} ${activeShare.sha256}`,
+    link?.revision,
+    activeShare &&
+      JSON.stringify([activeShare.sha256, activeShare.localChanged, activeShare.liveSyncError]),
   );
+  const {
+    supported: previewSupported,
+    preview,
+    error: previewError,
+    included,
+    retry: retryPreview,
+  } = previewState;
   const isChecking = previewSupported && !preview && !previewError;
   const paths = preview?.paths ?? [];
-  const asks = isBehind && paths.length > 0;
+  const images = preview?.images ?? [];
+  const newImages = images.filter((image) => image.isNew).length;
+  const repicked = images.some((image) => image.picked !== included.has(image.sha256));
+  const needsUpdate =
+    activeShare?.state === 'active' &&
+    (isBehind || newImages > 0 || repicked || Boolean(preview?.isBehind));
+  const asks = needsUpdate && paths.length > 0;
   const canUpdate = !isRemoteSupported || previewSupported;
 
   const previewAlert = previewError && (
@@ -666,6 +684,7 @@ export function SharePopover({
       audienceKind,
       audienceEmails,
       confirmedPaths: paths,
+      images: imageChoices(previewState),
     })
       .then((created) => {
         if (!mountedRef.current) return;
@@ -685,7 +704,7 @@ export function SharePopover({
     if (!activeShare || activeShare.state !== 'active' || updating) return;
     setError('');
     setUpdating(true);
-    void updateArtifactShare(activeShare, threadId, paths)
+    void updateArtifactShare(activeShare, threadId, paths, imageChoices(previewState))
       .then(() => {
         if (mountedRef.current) setUpdating(false);
       })
@@ -849,14 +868,21 @@ export function SharePopover({
             </button>
           </div>
 
-          {isBehind && previewAlert}
-          {isBehind && <LeftOutImages images={preview?.leftOut ?? []} />}
+          {activeShare.state === 'active' && previewAlert}
+
+          {activeShare.state === 'active' && images.length > 0 && (
+            <details className="share-link-images" open={newImages > 0}>
+              <summary>Images in this link</summary>
+              <ShareImagePicker state={previewState} disabled={updating} isLink />
+            </details>
+          )}
+          {activeShare.state === 'active' && <LeftOutImages images={preview?.leftOut ?? []} />}
 
           {asks && (
             <>
               <PersonalPaths paths={paths} />
               <div className="share-update-row">
-                <span>The latest edit isn’t in this link yet.</span>
+                <span>The latest changes aren’t in this link yet.</span>
                 <button type="button" disabled={updating} onClick={handleUpdate}>
                   {updating ? 'Updating…' : 'Update link anyway'}
                 </button>
@@ -864,7 +890,26 @@ export function SharePopover({
             </>
           )}
 
-          {!asks && isBehind && !previewError && activeShare.liveSync && (
+          {!asks && needsUpdate && (newImages > 0 || !isBehind) && (
+            <div className="share-update-row">
+              <span>
+                {newImages === 0 && repicked
+                  ? 'The images you picked aren’t in this link yet.'
+                  : newImages === 0
+                    ? images.length > 0
+                      ? 'The latest images aren’t in this link yet.'
+                      : 'This link may be out of date.'
+                    : newImages === 1
+                      ? '1 image is new to this link. Look at it, then update the link.'
+                      : `${newImages} images are new to this link. Look at them, then update the link.`}
+              </span>
+              <button type="button" disabled={updating} onClick={handleUpdate}>
+                {updating ? 'Updating…' : 'Update link'}
+              </button>
+            </div>
+          )}
+
+          {!asks && isBehind && newImages === 0 && !previewError && activeShare.liveSync && (
             <div className="share-update-row share-paused-row" role="status">
               <span>
                 {canUpdate
@@ -879,7 +924,7 @@ export function SharePopover({
             </div>
           )}
 
-          {!asks && isBehind && !previewError && !activeShare.liveSync && (
+          {!asks && isBehind && newImages === 0 && !previewError && !activeShare.liveSync && (
             <div className="share-update-row">
               <span>
                 {!isRemoteSupported
@@ -939,7 +984,10 @@ export function SharePopover({
                 {isRevoking ? 'Revoking…' : 'Revoke'}
               </button>
             </div>
-            <p className="share-revoke-note">{REVOKE_NOTE}</p>
+            {matchingProvider?.historyNote && (
+              <p className="share-revoke-note">{matchingProvider.historyNote}</p>
+            )}
+            <p className="share-revoke-note">{matchingProvider?.revokeNote ?? REVOKE_NOTE}</p>
           </div>
         </>
       ) : loadError ? (
@@ -1166,6 +1214,10 @@ export function SharePopover({
                 previewAlert
               ) : (
                 <>
+                  <ShareImagePicker state={previewState} disabled={creating} />
+                  {previewState.included.size > 0 && effectiveProvider?.historyNote && (
+                    <p className="share-revoke-note">{effectiveProvider.historyNote}</p>
+                  )}
                   <LeftOutImages images={preview?.leftOut ?? []} />
                   <PersonalPaths paths={paths} />
                 </>
@@ -1248,6 +1300,12 @@ function HostSharesBody({
       </button>
     </div>
   ) : null;
+  const noteOf = (share: ArtifactShare) => share.revokeNote ?? REVOKE_NOTE;
+  // Whose links each is about, unless it is about them all.
+  const isOne = new Set(shares.map(noteOf)).size === 1;
+  const revokeNotes = new Map(
+    shares.map((share) => [isOne ? '' : share.providerLabel, noteOf(share)]),
+  );
   if (!loaded && loading) {
     return (
       <div className="share-loading" role="status">
@@ -1348,7 +1406,12 @@ function HostSharesBody({
           );
         })}
       </ul>
-      <p className="share-revoke-note">{REVOKE_NOTE}</p>
+      {[...revokeNotes].map(([label, note]) => (
+        <p key={label} className="share-revoke-note">
+          {label && `${label}: `}
+          {note}
+        </p>
+      ))}
       {errorBanner}
       {children}
     </>

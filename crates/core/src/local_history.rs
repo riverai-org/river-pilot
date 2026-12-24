@@ -105,6 +105,13 @@ use crate::{app::Core, store::Store};
 /// The request, in the data directory, until every deletion is done.
 pub const MARKER: &str = "delete-local-history.json";
 
+/// History-only deletion record written ONLY when hosted team sharing has
+/// server-side state (`needs_server_clear()`), so pre-team-sharing rollback
+/// binaries (`daeeaeb268d`) ignore it during `prepare`, reach `Store::open`,
+/// and fail closed on `threads.sqlite` `user_version = 8`. Pure OSS daemons
+/// keep writing [`MARKER`] unchanged.
+pub const HOSTED_HISTORY_MARKER: &str = "local-history.delete-hosted.json";
+
 /// A full reset's record, a file of its own: a daemon from before full
 /// resets does not know it, and so never takes one for a deletion of
 /// history. This daemon only ever records one of the two; a deletion of
@@ -112,9 +119,10 @@ pub const MARKER: &str = "delete-local-history.json";
 /// with it.
 pub const RESET_MARKER: &str = "full-reset.json";
 
-/// The file `scope`'s record is kept in.
-fn marker_file(scope: Scope) -> &'static str {
-    match scope {
+/// The file `marker`'s record is kept in.
+fn marker_file_for(marker: &Marker) -> &'static str {
+    match marker.scope {
+        Scope::History if marker.hosted_team => HOSTED_HISTORY_MARKER,
         Scope::History => MARKER,
         Scope::Everything => RESET_MARKER,
     }
@@ -342,6 +350,10 @@ struct Marker {
     /// are, no start deletes anything, and Retry revokes them and goes on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     revoking: bool,
+    /// When true, this history deletion was recorded with hosted team-sharing
+    /// server state present and lives in [`HOSTED_HISTORY_MARKER`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hosted_team: bool,
     /// Why the last start could not finish it. It is tried again at every
     /// start, and at once on `retry`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,6 +421,7 @@ pub async fn admit(core: &Core, id: &str, scope: Scope) -> Result<String> {
     core.state.previews.clear();
     // Fence new share uploads while history deletion/reset is checked, recorded, and revoked.
     let _share_fence = crate::artifact_shares::enter_clearing_fence(core);
+    let _team_share_fence = crate::team_sharing::enter_clearing_fence(core);
     let has_shares = crate::artifact_shares::has_unrevoked_shares(core)?;
     if scope == Scope::History && !has_shares {
         return request(core, id);
@@ -435,6 +448,7 @@ pub async fn admit(core: &Core, id: &str, scope: Scope) -> Result<String> {
             return Err(error);
         }
         if scope == Scope::Everything {
+            crate::team_sharing::clear_hosted_directory_for_reset(core).await;
             revoke_sign_ins(core).await;
         }
         revoked(root, &recorded)?;
@@ -566,6 +580,7 @@ pub async fn retry(core: &Core) -> Result<()> {
         }
     };
     let _share_fence = crate::artifact_shares::enter_clearing_fence(core);
+    let _team_share_fence = crate::team_sharing::enter_clearing_fence(core);
     if (revoking_shares || crate::artifact_shares::has_unrevoked_shares(core)?)
         && let Err(error) = crate::artifact_shares::revoke_all_shares(core).await
     {
@@ -580,6 +595,7 @@ pub async fn retry(core: &Core) -> Result<()> {
         return Err(error);
     }
     if revoking_sign_ins {
+        crate::team_sharing::clear_hosted_directory_for_reset(core).await;
         revoke_sign_ins(core).await;
     }
     {
@@ -627,6 +643,10 @@ fn record_with_revoking(
     if let Some(marker) = read_marker(root)? {
         return Ok((marker.id, false));
     }
+    let hosted_team = scope == Scope::History && crate::team_sharing::needs_server_clear(root)?;
+    if hosted_team {
+        crate::team_sharing::stamp_active_shares_fence_at(root)?;
+    }
     let mut marker = Marker {
         id: id.to_owned(),
         requested_at: chrono::Utc::now().to_rfc3339(),
@@ -634,6 +654,7 @@ fn record_with_revoking(
         scope,
         settings,
         revoking,
+        hosted_team,
         error: None,
         failed_at: None,
     };
@@ -790,9 +811,18 @@ fn copy_recorded(conn: &Connection, id: &str) -> Result<bool> {
     )?)
 }
 
+/// Whether a hosted history deletion marker is still waiting to finish (and
+/// is not superseded by a full reset), so `threads.sqlite` keeps its v8
+/// rollback fence armed across recoverable errors or startup fence syncs.
+pub(crate) fn hosted_history_delete_pending(root: &Path) -> bool {
+    root.join(HOSTED_HISTORY_MARKER).exists() && !root.join(RESET_MARKER).exists()
+}
+
 /// Whether a deletion is waiting for the next start.
 pub fn requested(root: &Path) -> bool {
-    root.join(MARKER).exists() || root.join(RESET_MARKER).exists()
+    root.join(MARKER).exists()
+        || root.join(HOSTED_HISTORY_MARKER).exists()
+        || root.join(RESET_MARKER).exists()
 }
 
 /// Records `marker`'s error for the window: in this process, which the
@@ -868,8 +898,12 @@ pub fn note_stopped(root: &Path, error: &anyhow::Error) {
 /// older River Pilot on the same store wrote meanwhile): it deletes all that one
 /// would, and both records go once it is done.
 fn read_marker(root: &Path) -> Result<Option<Marker>> {
-    for scope in [Scope::Everything, Scope::History] {
-        let text = match fs_err::read_to_string(root.join(marker_file(scope))) {
+    for (file, scope, hosted_team) in [
+        (RESET_MARKER, Scope::Everything, false),
+        (HOSTED_HISTORY_MARKER, Scope::History, true),
+        (MARKER, Scope::History, false),
+    ] {
+        let text = match fs_err::read_to_string(root.join(file)) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -879,6 +913,7 @@ fn read_marker(root: &Path) -> Result<Option<Marker>> {
         // Its id names the folders it works in: only ever a deletion's.
         uuid::Uuid::parse_str(&marker.id).context("the deletion's id is not a deletion's")?;
         marker.scope = scope;
+        marker.hosted_team = hosted_team;
         return Ok(Some(marker));
     }
     Ok(None)
@@ -916,7 +951,7 @@ fn write_marker(root: &Path, marker: &Marker) -> Result<()> {
     }
     let written = write_durably(
         root,
-        marker_file(marker.scope),
+        marker_file_for(marker),
         &serde_json::to_string(marker)?,
     );
     #[cfg(test)]
@@ -998,6 +1033,22 @@ pub fn prepare(root: &Path, archive: &Path, legacy: Option<&Path>) -> Result<Opt
     // Everything from here on the data directory as it resolves, a link to
     // it never taken for one of its own entries.
     let root = data.path();
+    // Durably migrate any legacy `delete-local-history.json` on a store with
+    // hosted team state to `local-history.delete-hosted.json` and stamp `v8` on
+    // both live and already-staged DBs (covering `Requested` and `Moved`).
+    if marker.scope == Scope::History
+        && !marker.hosted_team
+        && crate::team_sharing::needs_server_clear(root)?
+    {
+        crate::team_sharing::stamp_active_shares_fence_at(root)?;
+        let staged_db = root.join(STAGED).join(&marker.id);
+        if staged_db.join(DATABASE[0]).exists() {
+            crate::team_sharing::checkpoint_active_shares_fence_at(&staged_db, true)?;
+        }
+        marker.hosted_team = true;
+        write_marker(root, &marker)?;
+        remove_owned(&data, &root.join(MARKER))?;
+    }
     let staged = root.join(STAGED);
     let aside = root.join(ASIDE).join(&marker.id);
     if marker.phase == Phase::Requested {
@@ -1022,6 +1073,7 @@ pub fn prepare(root: &Path, archive: &Path, legacy: Option<&Path>) -> Result<Opt
             &staged.join(&marker.id),
             &marker.id,
             marker.scope,
+            marker.hosted_team,
         ) {
             warn!(
                 error = format!("{error:#}"),
@@ -1034,7 +1086,23 @@ pub fn prepare(root: &Path, archive: &Path, legacy: Option<&Path>) -> Result<Opt
             note_error_serving(root, &mut marker)?;
             return Ok(None);
         }
-        match move_aside(&data, root, &aside) {
+        let keep_live_db = marker.scope == Scope::History && marker.hosted_team;
+        if keep_live_db
+            && root.join(DATABASE[0]).exists()
+            && let Err(error) = crate::team_sharing::checkpoint_active_shares_fence_at(root, false)
+        {
+            warn!(
+                error = format!("{error:#}"),
+                "deleting local history: checkpointing database before move; trying again at the next start"
+            );
+            let _ = remove_owned(&data, &staged);
+            marker.error = Some(format!(
+                "Preparing the database before deleting history: {error:#}"
+            ));
+            note_error_serving(root, &mut marker)?;
+            return Ok(None);
+        }
+        match move_aside(&data, root, &aside, keep_live_db) {
             Ok(()) => {
                 marker.phase = Phase::Moved;
                 marker.error = None;
@@ -1074,12 +1142,27 @@ pub fn prepare(root: &Path, archive: &Path, legacy: Option<&Path>) -> Result<Opt
         // with it and before it, as in `move_aside`: they never wait in the
         // data directory without it, and the new store never opens beside
         // them.
+        let keep_live_db = marker.scope == Scope::History && marker.hosted_team;
         if fs_err::symlink_metadata(&built).is_ok() {
             for name in DATABASE.iter().rev() {
+                if keep_live_db && *name == DATABASE[0] {
+                    continue;
+                }
                 let found = root.join(name);
                 if fs_err::symlink_metadata(&found).is_ok() {
                     create_dir_owned(&data, &aside)?;
                     rename_owned(&data, &found, &aside.join(format!("since-{name}")))?;
+                }
+            }
+            if keep_live_db {
+                let boot = root.join(crate::store::BOOT_STATE_FILE);
+                if fs_err::symlink_metadata(&boot).is_ok() {
+                    create_dir_owned(&data, &aside)?;
+                    rename_owned(
+                        &data,
+                        &boot,
+                        &aside.join(format!("since-{}", crate::store::BOOT_STATE_FILE)),
+                    )?;
                 }
             }
         }
@@ -1135,7 +1218,14 @@ pub fn prepare(root: &Path, archive: &Path, legacy: Option<&Path>) -> Result<Opt
 /// history, with this host's id, and with what is kept copied in from the
 /// live store in `root` ([`copy_kept`]) and checked against it. Its
 /// database is left whole in one file, ready to take the old one's place.
-fn build(data: &Owned, root: &Path, staged: &Path, id: &str, scope: Scope) -> Result<()> {
+fn build(
+    data: &Owned,
+    root: &Path,
+    staged: &Path,
+    id: &str,
+    scope: Scope,
+    hosted_team: bool,
+) -> Result<()> {
     remove_owned(data, staged)?;
     create_dir_owned(data, staged)?;
     // A full reset keeps nothing: the new store mints an identity of its own.
@@ -1163,6 +1253,9 @@ fn build(data: &Owned, root: &Path, staged: &Path, id: &str, scope: Scope) -> Re
     copy_kept(&mut store.conn, &old, id, scope)?;
     if old.exists() {
         check_kept(&store.conn, &old, scope)?;
+    }
+    if scope == Scope::History && (hosted_team || crate::team_sharing::needs_server_clear(root)?) {
+        crate::team_sharing::stamp_active_shares_fence(&store.conn)?;
     }
     store
         .conn
@@ -1208,7 +1301,7 @@ fn check_kept(conn: &Connection, old: &Path, scope: Scope) -> Result<()> {
 /// Renames every history entry of `root` into `aside`. In the requested
 /// phase every such entry is the old data, whichever side of an earlier,
 /// stopped attempt it is on.
-fn move_aside(data: &Owned, root: &Path, aside: &Path) -> Result<()> {
+fn move_aside(data: &Owned, root: &Path, aside: &Path, keep_live_db: bool) -> Result<()> {
     create_dir_owned(data, aside)?;
     let mut names: Vec<String> = read_dir_owned(data, root)?
         .into_iter()
@@ -1219,6 +1312,13 @@ fn move_aside(data: &Owned, root: &Path, aside: &Path) -> Result<()> {
     // without it.
     names.sort_by_key(|name| name == DATABASE[0]);
     for name in names {
+        if keep_live_db && (name == DATABASE[0] || name == crate::store::BOOT_STATE_FILE) {
+            // Keep the live v8 `threads.sqlite` and `store-boot-state` in place
+            // until `Phase::Moved` atomically swaps in the staged v8 replacement
+            // (no multi-GiB DB copy into `aside/`, and no `put_back` collision if
+            // an older build writes `store-boot-state` before failing closed on v8).
+            continue;
+        }
         rename_owned(data, &root.join(&name), &aside.join(&name))?;
     }
     sync_dir(aside)?;
@@ -1345,9 +1445,10 @@ impl Pending {
             }
         }
         write_receipt(&self.root, &self.marker.id, self.marker.scope)?;
-        // Both records go: a full reset's covers a deletion of history's
+        // All records go: a full reset's covers a deletion of history's
         // that an older River Pilot wrote beside it.
         remove_owned(&data, &self.root.join(MARKER))?;
+        remove_owned(&data, &self.root.join(HOSTED_HISTORY_MARKER))?;
         remove_owned(&data, &self.root.join(RESET_MARKER))?;
         info!("local history deleted");
         // Done from here, and the record never goes back to an unfinished
@@ -1651,6 +1752,10 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) fn ask(root: &Path, id: &str) -> Result<()> {
+    let hosted_team = crate::team_sharing::needs_server_clear(root)?;
+    if hosted_team {
+        crate::team_sharing::stamp_active_shares_fence_at(root)?;
+    }
     write_marker(
         root,
         &Marker {
@@ -1660,6 +1765,7 @@ pub(crate) fn ask(root: &Path, id: &str) -> Result<()> {
             scope: Scope::History,
             settings: None,
             revoking: false,
+            hosted_team,
             error: None,
             failed_at: None,
         },

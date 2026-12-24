@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     io::Read as _,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Weak,
@@ -32,7 +32,8 @@ use crate::{
     app::{Core, WeakCore},
     model::Thread,
     session::CallPolicy,
-    share_paths::{LocalImage, Names},
+    share_image_files::{DocumentPlace, ImageRules, Picture, PublishedDocument, publish_document},
+    share_paths::Names,
     store::Store,
 };
 
@@ -442,6 +443,70 @@ pub struct ShareUpload {
     pub revision: u64,
     pub upload_started_at_ms: i64,
     pub workspace_path: Option<PathBuf>,
+    /// Pictures to upload with the document. Empty unless the provider takes
+    /// them ([`ShareProvider::max_image_bytes`]).
+    pub images: Vec<ShareImage>,
+    /// Where `bytes` names one of `images`, for the provider to link to it.
+    pub image_slots: Vec<Range<usize>>,
+    /// The link has held pictures, or may hold some whose upload got no answer.
+    pub had_images: bool,
+}
+
+impl ShareUpload {
+    /// The document with each picture's name replaced by its `link`.
+    pub fn text_with_image_links(&self, link: impl Fn(&str) -> String) -> Result<String> {
+        let text = std::str::from_utf8(&self.bytes).context("Shared document is not UTF-8")?;
+        let mut out = String::with_capacity(text.len());
+        let mut done = 0;
+        for slot in &self.image_slots {
+            out.push_str(&text[done..slot.start]);
+            out.push_str(&link(&text[slot.clone()]));
+            done = slot.end;
+        }
+        out.push_str(&text[done..]);
+        Ok(out)
+    }
+}
+
+/// A picture as it is uploaded: cleaned, and named only by its place in the
+/// document and its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareImage {
+    pub name: String,
+    pub content_type: &'static str,
+    pub sha256: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// What the user decided about a link's pictures, by [`ShareImage::sha256`]. One
+/// in neither set is new, or changed since they looked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImageChoices {
+    pub include: BTreeSet<String>,
+    pub leave_out: BTreeSet<String>,
+}
+
+impl ImageChoices {
+    fn includes(choices: Option<&Self>, sha256: &str) -> bool {
+        choices.is_some_and(|choices| choices.include.contains(sha256))
+    }
+
+    fn decides(&self, sha256: &str) -> bool {
+        self.include.contains(sha256) || self.leave_out.contains(sha256)
+    }
+
+    /// Without what `pictures` no longer shows: a picture that comes back is asked
+    /// about again, as a path is.
+    fn still_shown(mut self, pictures: &[Picture]) -> Self {
+        let found = pictures
+            .iter()
+            .filter_map(|picture| picture.found.as_ref().ok());
+        let shown: HashSet<&String> = found.map(|found| &found.sha256).collect();
+        self.include.retain(|sha256| shown.contains(sha256));
+        self.leave_out.retain(|sha256| shown.contains(sha256));
+        self
+    }
 }
 
 /// Result returned by a [`ShareProvider`] on `publish` or `update`.
@@ -581,6 +646,19 @@ pub trait ShareProvider: Send + Sync + 'static {
     }
     fn audience_label(&self, kind: ShareAudienceKind, emails: &[String]) -> String;
     fn capabilities(&self) -> ShareCapabilities;
+    /// The most bytes one picture may have, for a provider that uploads a
+    /// document's pictures and links to them; `None` for one that cannot.
+    fn max_image_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// What the user should know about earlier versions of a link.
+    fn history_note(&self) -> Option<&str> {
+        None
+    }
+    /// What revoking a link does, where it differs from ending access at once.
+    fn revoke_note(&self) -> Option<&str> {
+        None
+    }
     fn status<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, ShareProviderStatus>;
     fn publish<'a>(
         &'a self,
@@ -705,6 +783,13 @@ pub struct ShareRecord {
     /// The edit `sha256` names is not in the link: it waits for the user. An
     /// earlier version finds that hash equal, so it does not upload the edit.
     pub edit_waits: bool,
+    /// `None` while the user was never asked, so the link describes every picture.
+    pub images: Option<ImageChoices>,
+    /// Hash of the text last sent with `images`, which names each by its content. Empty
+    /// while an upload runs, and after one whose answer was lost.
+    pub sent_sha256: String,
+    /// The link has held pictures, or may have got some without an answer.
+    pub had_images: bool,
 }
 
 /// One audience choice advertised by a [`ShareProvider`] in `share_providers`.
@@ -727,6 +812,10 @@ pub struct ShareProviderInfo {
     pub supported_audiences: Vec<ShareAudienceOption>,
     pub capabilities: ShareCapabilities,
     pub status: ShareProviderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_note: Option<String>,
 }
 
 /// Wire view of one share returned by share workflow operations.
@@ -739,6 +828,9 @@ pub struct ShareView {
     pub provider: String,
     pub provider_label: String,
     pub provider_missing: bool,
+    /// [`ShareProvider::revoke_note`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoke_note: Option<String>,
     pub target_kind: ShareTargetKind,
     pub target_ref: String,
     pub title: String,
@@ -864,22 +956,61 @@ pub struct PreflightArtifact {
     pub title: String,
     pub filename: String,
     pub content_type: String,
-    /// What a link holds: a Markdown document without its local files.
+    /// What a link holds: a Markdown document without its local files, but for
+    /// the names of `images`.
     pub bytes: Vec<u8>,
     /// Hash of the artifact as it is here, which tells whether it changed. An
     /// earlier version compares the same, so a rollback uploads nothing by itself.
     pub sha256: String,
-    /// Hash of `bytes`.
+    /// Hash of `bytes`, which name each of `images` by its content.
     upload_sha256: String,
     /// What the title and `bytes` say about this user's computers.
     local_paths: BTreeSet<String>,
     pub start_watermark: PrivacyWatermark,
-    /// Pictures from this computer that `bytes` describes instead of showing.
-    images_left_out: Vec<LocalImage>,
+    images: Vec<ShareImage>,
+    image_slots: Vec<Range<usize>>,
+    /// Every picture from this computer in the document, sent or not.
+    pictures: Vec<Picture>,
     file_stamp: Option<FileStabilityStamp>,
 }
 
+impl ShareRecord {
+    fn images_json(&self) -> Result<String> {
+        let images = self.images.as_ref();
+        images_json(images, &self.sent_sha256, self.revision, self.had_images)
+    }
+
+    /// `images_json` from the start of an upload until its answer: what the link shows
+    /// is not known.
+    fn images_json_in_flight(&self, sends_images: bool) -> Result<String> {
+        let asked = sends_images.then(ImageChoices::default);
+        let images = self.images.clone().or(asked);
+        let had_images = self.had_images || sends_images;
+        images_json(images.as_ref(), "", self.revision, had_images)
+    }
+}
+
 impl PreflightArtifact {
+    /// Whether a picture the link holds may be one that cannot be read now.
+    fn may_miss_a_picture(&self, known: Option<&ImageChoices>) -> bool {
+        let found = || {
+            self.pictures
+                .iter()
+                .filter_map(|picture| picture.found.as_ref().ok())
+        };
+        let is_found = |sha256: &String| found().any(|found| found.sha256 == *sha256);
+        self.pictures.iter().any(|picture| picture.found.is_err())
+            && known.is_some_and(|known| !known.include.iter().all(is_found))
+    }
+
+    /// Whether the link holds this already. An edit that waits has its hash in the
+    /// row and was not sent. Pictures can change, or change places, without the
+    /// document; `upload_sha256` has them all.
+    fn is_in(&self, row: &ShareRecord) -> bool {
+        let is_sent = row.images.is_none() || self.upload_sha256 == row.sent_sha256;
+        self.sha256 == row.sha256 && !row.edit_waits && is_sent
+    }
+
     /// What names the artifact in its share's source key.
     fn identity(&self) -> String {
         match &self.canonical_path {
@@ -1432,7 +1563,7 @@ impl Shares {
         *self.debounce.lock()
     }
 
-    fn protected_dirs(&self) -> ProtectedDirs {
+    pub(crate) fn protected_dirs(&self) -> ProtectedDirs {
         #[cfg(test)]
         if let Some(protected) = self.protected_override.lock().clone() {
             return protected;
@@ -2449,6 +2580,12 @@ fn opened_handle_real_path(file: &std::fs::File) -> Result<OpenedHandlePath> {
     }
 }
 
+/// Whether the open `file` is the one at `path`, and not one a link swapped in
+/// after `path` was checked.
+pub(crate) fn is_opened_at(file: &std::fs::File, path: &Path) -> bool {
+    matches!(opened_handle_real_path(file), Ok(OpenedHandlePath::Resolved(real)) if real == path)
+}
+
 /// Defense-in-depth post-open handle verification: resolves the real path of the
 /// opened OS file descriptor/handle and re-checks security boundaries FIRST
 /// (workspace confinement, `ProtectedDirs`, and River Pilot's data directory —
@@ -2750,6 +2887,7 @@ pub async fn preflight_share(
         cwd,
         title_override,
         expected_canonical_path,
+        image_rules(None, None),
     )
     .await
     .map_err(PreflightError::into_anyhow)
@@ -2765,6 +2903,7 @@ pub(crate) async fn preflight_share_classified(
     cwd: Option<&str>,
     title_override: Option<&str>,
     expected_canonical_path: Option<&Path>,
+    image_rules: ImageRules,
 ) -> std::result::Result<PreflightArtifact, PreflightError> {
     let target_ref = target_ref.trim().to_owned();
     if target_ref.is_empty() {
@@ -2838,6 +2977,7 @@ pub(crate) async fn preflight_share_classified(
             must_confine_to_workspace,
             agent_caller_tid.as_deref(),
             peer_ctx.as_ref().map(|(a, p)| (a, p)),
+            &image_rules,
         )
     })
     .await
@@ -2856,6 +2996,7 @@ fn preflight_share_blocking(
     must_confine_to_workspace: bool,
     agent_caller_tid: Option<&str>,
     peer_policy: Option<(&Actor, &CallPolicy)>,
+    image_rules: &ImageRules,
 ) -> std::result::Result<PreflightArtifact, PreflightError> {
     // Phase 1 (short reader lock): read privacy watermark, thread metadata, artifact JSON (for
     // brief/plan), and withheld snapshot, then DROP the lock before any disk I/O or heavy scanning.
@@ -3101,12 +3242,26 @@ fn preflight_share_blocking(
 
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let names = Names::of(core);
-    let (bytes, images_left_out) = match std::str::from_utf8(&bytes) {
+    let PublishedDocument {
+        bytes,
+        images,
+        image_slots,
+        pictures,
+    } = match std::str::from_utf8(&bytes) {
         Ok(text) if content_type.starts_with("text/markdown") => {
-            let (text, images) = names.without_local_files(text);
-            (text.into_bytes(), images)
+            let place = DocumentPlace {
+                thread_id: resolved_thread_id.as_deref(),
+                workspace: workspace_path.as_deref(),
+                document: canonical_path.as_deref(),
+                is_for_peer: peer_policy.is_some(),
+            };
+            publish_document(core, &names, text, place, &withheld.ids, image_rules)
+                .map_err(PreflightError::Transient)?
         }
-        _ => (bytes, Vec::new()),
+        _ => PublishedDocument {
+            bytes,
+            ..PublishedDocument::default()
+        },
     };
     let upload_sha256 = hex::encode(Sha256::digest(&bytes));
     // The exact text about to be sent, so nothing is added after this.
@@ -3155,7 +3310,9 @@ fn preflight_share_blocking(
         bytes,
         sha256,
         start_watermark,
-        images_left_out,
+        images,
+        image_slots,
+        pictures,
         upload_sha256,
         local_paths,
         file_stamp,
@@ -3198,6 +3355,11 @@ fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
         )
     })?;
     let audience_emails: Vec<String> = serde_json::from_str(&audience_json).unwrap_or_default();
+    let revision = u64::try_from(revision_int).unwrap_or(0);
+    let kept = serde_json::from_str::<KeptImages>(&row.get::<_, String>(27)?).ok();
+    let had_images = kept.as_ref().is_some_and(|kept| kept.had_images);
+    let kept = kept.filter(|kept| kept.revision == revision);
+    let (images, sent_sha256) = kept.map(|kept| (kept.choices, kept.sent_sha256)).unzip();
 
     Ok(ShareRecord {
         id: row.get(0)?,
@@ -3216,7 +3378,7 @@ fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
         audience_label: row.get(13)?,
         audience_emails,
         live_sync: live_sync_int != 0,
-        revision: u64::try_from(revision_int).unwrap_or(0),
+        revision,
         sha256: row.get(17)?,
         state,
         revoked_at_ms: row.get(19)?,
@@ -3227,6 +3389,9 @@ fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
         upload_uncertain: row.get::<_, i64>(24)? != 0,
         confirmed_paths: serde_json::from_str(&row.get::<_, String>(25)?).unwrap_or_default(),
         edit_waits: row.get::<_, i64>(26)? != 0,
+        images,
+        sent_sha256: sent_sha256.unwrap_or_default(),
+        had_images,
     })
 }
 
@@ -3234,7 +3399,42 @@ const SELECT_COLUMNS: &str = "id, host, thread_id, provider, source_key, target_
     canonical_path, resolution_cwd, title, remote_id, url, audience_kind, audience_label, \
     audience_json, live_sync, revision, sha256, state, revoked_at_ms, revoke_generation, \
     upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain, confirmed_paths, \
-    edit_waits";
+    edit_waits, images_json";
+
+/// `images_json`, which is `''` while the user was never asked. An earlier version
+/// leaves it as it is when it updates a link or lets more people open it, so it
+/// counts only at the revision it was saved with.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeptImages {
+    #[serde(flatten)]
+    choices: ImageChoices,
+    /// Renamed when gists began to hold images. The version before could read the old
+    /// name, and would have taken the images out of every live link at its next start.
+    #[serde(rename = "sent", alias = "sentSha256")]
+    sent_sha256: String,
+    revision: u64,
+    #[serde(default)]
+    had_images: bool,
+}
+
+fn images_json(
+    images: Option<&ImageChoices>,
+    sent_sha256: &str,
+    revision: u64,
+    had_images: bool,
+) -> Result<String> {
+    if images.is_none() && !had_images {
+        return Ok(String::new());
+    }
+    Ok(serde_json::to_string(&KeptImages {
+        choices: images.cloned().unwrap_or_default(),
+        sent_sha256: sent_sha256.to_owned(),
+        // Without choices only `had_images` counts, so at a revision no link has.
+        revision: images.map_or(0, |_| revision),
+        had_images,
+    })?)
+}
 
 pub(crate) fn get_share(store: &Store, id: &str) -> Result<Option<ShareRecord>> {
     let sql = format!("SELECT {SELECT_COLUMNS} FROM artifact_shares WHERE id=?1");
@@ -3270,8 +3470,8 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             canonical_path, resolution_cwd, title, remote_id, url, audience_kind,
             audience_label, audience_json, live_sync, revision, sha256, state,
             revoked_at_ms, revoke_generation, upload_in_flight, audience_change_in_flight, updated_at, upload_uncertain,
-            confirmed_paths
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
+            confirmed_paths, images_json
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
          ON CONFLICT(id) DO UPDATE SET
             host=excluded.host,
             thread_id=excluded.thread_id,
@@ -3298,7 +3498,8 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             updated_at=max(artifact_shares.updated_at, excluded.updated_at),
             upload_uncertain=max(artifact_shares.upload_uncertain, excluded.upload_uncertain),
             confirmed_paths=excluded.confirmed_paths,
-            edit_waits=0",
+            edit_waits=0,
+            images_json=excluded.images_json",
         params![
             record.id,
             record.host,
@@ -3326,6 +3527,7 @@ fn upsert_share_conn(conn: &rusqlite::Connection, record: &ShareRecord) -> Resul
             record.updated_at,
             i64::from(record.upload_uncertain),
             serde_json::to_string(&record.confirmed_paths)?,
+            record.images_json()?,
         ],
     )?;
     Ok(())
@@ -3478,6 +3680,7 @@ fn to_share_view(
     } else {
         None
     };
+    let revoke_note = found.and_then(|p| p.revoke_note()).map(str::to_owned);
     ShareView {
         id: record.id,
         host: record.host,
@@ -3485,6 +3688,7 @@ fn to_share_view(
         provider: record.provider,
         provider_label,
         provider_missing,
+        revoke_note,
         target_kind: record.target_kind,
         target_ref: record.target_ref,
         title: record.title,
@@ -4745,8 +4949,8 @@ pub fn start(core: &Core) {
 // Live-sync manager (file watcher + brief/plan revision hook)
 // ---------------------------------------------------------------------------
 
-const EDIT_WAITS_REASON: &str =
-    "An edit names a place on your computers. Check it before it goes into this link";
+const EDIT_WAITS_REASON: &str = "An edit names a place on your computers or shows a new image. \
+     Check it before it goes into this link";
 const WATCHER_UNAVAILABLE_REASON: &str = "File watcher unavailable; click Retry sync";
 
 /// Attempts to start the OS file watcher for a live-synced file share. On
@@ -5040,6 +5244,9 @@ fn persist_late_upload_revoke_conn(
         upload_uncertain: true,
         confirmed_paths: base.confirmed_paths.clone(),
         edit_waits: false,
+        images: base.images.clone(),
+        sent_sha256: base.sent_sha256.clone(),
+        had_images: base.had_images,
     };
     upsert_share_conn(&store.conn, &tombstone)?;
     crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -5061,13 +5268,14 @@ enum UploadErrorSettlement {
     RemoteGone,
 }
 
-#[derive(Clone, Copy)]
 struct UploadErrorContext {
     is_new_publish: bool,
     audience_changed: bool,
     new_uncertain_upload: bool,
     had_prior_uncertain: bool,
     remote_gone: bool,
+    /// `images_json` from before the upload, which still holds if nothing was sent.
+    images_json: String,
 }
 
 /// Settles an error returned by `provider.publish` or `provider.update`.
@@ -5153,6 +5361,7 @@ fn settle_uncertain_upload_error(
                      SET upload_in_flight = 0,
                          audience_change_in_flight = 0,
                          upload_uncertain = CASE WHEN ?3 != 0 THEN 1 ELSE ?4 END,
+                         images_json = CASE WHEN ?3 != 0 THEN images_json ELSE ?5 END,
                          updated_at = max(updated_at, ?2)
                      WHERE id = ?1",
                     params![
@@ -5160,6 +5369,7 @@ fn settle_uncertain_upload_error(
                         updated_at,
                         i64::from(ctx.new_uncertain_upload),
                         i64::from(ctx.had_prior_uncertain),
+                        ctx.images_json,
                     ],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -5538,7 +5748,13 @@ async fn sync_live_share_attempt(
     #[cfg(test)]
     pass_gate_hook(&core.state.shares.before_live_sync_preflight_hook).await;
 
+    let row_provider = find_provider(core, Some(&row.provider)).ok();
     let mut preflight = None;
+    let backoff = |attempt: usize| {
+        let debounce = core.state.shares.debounce();
+        let longest = Duration::from_millis(500);
+        debounce.saturating_mul((attempt + 1) as u32).min(longest)
+    };
     for attempt in 0..=LIVE_SYNC_TRANSIENT_RETRIES {
         match preflight_share_classified(
             core,
@@ -5549,6 +5765,7 @@ async fn sync_live_share_attempt(
             cwd.as_deref(),
             Some(&row.title),
             row.canonical_path.as_deref().map(Path::new),
+            image_rules(row_provider.as_deref(), row.images.as_ref()),
         )
         .await
         {
@@ -5589,6 +5806,24 @@ async fn sync_live_share_attempt(
                         }
                     }
                 }
+                // A program may be writing a picture the user approved. Sent now, the
+                // link would lose it and they would be asked again.
+                if attempt < LIVE_SYNC_TRANSIENT_RETRIES
+                    && ok.may_miss_a_picture(row.images.as_ref())
+                {
+                    let is_stopping = || {
+                        core.state.agent.shutting_down()
+                            || stop.is_some_and(|s| s.load(Ordering::Acquire))
+                    };
+                    if !is_stopping() {
+                        tokio::time::sleep(backoff(attempt)).await;
+                    }
+                    // The next start sends what is not sent now.
+                    if is_stopping() {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 preflight = Some(ok);
                 break;
             }
@@ -5617,13 +5852,7 @@ async fn sync_live_share_attempt(
                     );
                     return Ok(false);
                 }
-                let backoff = core
-                    .state
-                    .shares
-                    .debounce()
-                    .saturating_mul((attempt + 1) as u32)
-                    .min(Duration::from_millis(500));
-                tokio::time::sleep(backoff).await;
+                tokio::time::sleep(backoff(attempt)).await;
                 if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                     return Ok(false);
                 }
@@ -5644,14 +5873,19 @@ async fn sync_live_share_attempt(
         return Ok(false);
     };
 
-    if preflight.sha256 == row.sha256 && !row.edit_waits {
+    // A picture can change without the document. Nothing watches for that: the
+    // user has to look at a new one first, and the Share box, which reads them
+    // all when it opens, asks for that.
+    let are_images_chosen = are_images_chosen(&preflight, None, row.images.as_ref());
+    if preflight.is_in(&row) && are_images_chosen {
         core.state.shares.cancel_live_sync_retry(share_id);
         if core.state.shares.clear_provider_live_sync_paused(share_id) {
             emit_changed(core, row.thread_id.as_deref(), share_id);
         }
         return Ok(false);
     }
-    if !unconfirmed(&preflight, &[&row.confirmed_paths]).is_empty() {
+    let waits = !unconfirmed(&preflight, &[&row.confirmed_paths]).is_empty() || !are_images_chosen;
+    if waits {
         core.state.store.lock().with_durable_commit(|store| {
             store.conn.execute(
                 "UPDATE artifact_shares SET sha256 = ?2, edit_waits = 1
@@ -5695,6 +5929,7 @@ async fn sync_live_share_attempt(
 
     // Revalidate ALL authorization/privacy invariants AFTER awaiting `provider.status`
     // and durably mark `upload_in_flight = 1` before dispatching `provider.update`.
+    let sends_images = !preflight.images.is_empty();
     let pre_dispatch_revision = {
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
@@ -5732,8 +5967,8 @@ async fn sync_live_share_attempt(
                 let upload_started_at_ms = monotonic_now_ms_at_least(parse_utc_ms(&latest.updated_at).unwrap_or(0));
                 let updated_at = format_utc_ms(upload_started_at_ms);
                 store.conn.execute(
-                    "UPDATE artifact_shares SET upload_in_flight = 1, upload_uncertain = 1, updated_at = max(updated_at, ?2) WHERE id = ?1",
-                    params![share_id, updated_at],
+                    "UPDATE artifact_shares SET upload_in_flight = 1, upload_uncertain = 1, images_json = ?3, updated_at = max(updated_at, ?2) WHERE id = ?1",
+                    params![share_id, updated_at, latest.images_json_in_flight(sends_images)?],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
                 Ok(Some((latest.revision, upload_started_at_ms, had_prior_uncertain)))
@@ -5754,6 +5989,8 @@ async fn sync_live_share_attempt(
     };
 
     let next_revision = current_revision.saturating_add(1);
+    let kept_images = row.images_json()?;
+    let had_images = row.had_images || sends_images;
     let upload = ShareUpload {
         share_id: row.id.clone(),
         remote_id: row.remote_id.clone(),
@@ -5764,6 +6001,9 @@ async fn sync_live_share_attempt(
         content_type: preflight.content_type.clone(),
         bytes: preflight.bytes,
         sha256: preflight.upload_sha256.clone(),
+        images: preflight.images,
+        image_slots: preflight.image_slots,
+        had_images: row.had_images,
         audience_kind: row.audience_kind,
         audience_emails: row.audience_emails.clone(),
         live_sync: row.live_sync,
@@ -5778,6 +6018,9 @@ async fn sync_live_share_attempt(
     let task_core = core.clone();
     let task_share_id = share_id.to_owned();
     let task_sha256 = preflight.sha256;
+    let shown = |choices: ImageChoices| choices.still_shown(&preflight.pictures);
+    let task_images = row.images.clone().map(shown);
+    let task_sent = preflight.upload_sha256;
     let task_paths = preflight.local_paths;
     let start_watermark = preflight.start_watermark;
     core.runtime().spawn(async move {
@@ -5801,6 +6044,7 @@ async fn sync_live_share_attempt(
                             new_uncertain_upload: new_uncertain,
                             had_prior_uncertain,
                             remote_gone: is_remote_gone_error(&err),
+                            images_json: kept_images,
                         },
                     )
                     .unwrap_or(true);
@@ -5876,6 +6120,7 @@ async fn sync_live_share_attempt(
                                  revision = ?5,
                                  sha256 = ?6,
                                  confirmed_paths = ?9,
+                                 images_json = ?10,
                                  edit_waits = 0,
                                  upload_in_flight = 0,
                                  audience_change_in_flight = 0,
@@ -5892,6 +6137,7 @@ async fn sync_live_share_attempt(
                                 updated_at,
                                 i64::from(had_prior_uncertain),
                                 serde_json::to_string(&task_paths)?,
+                                images_json(task_images.as_ref(), &task_sent, new_rev, had_images)?,
                             ],
                         )?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -6152,6 +6398,8 @@ pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
             supported_audiences,
             capabilities,
             status,
+            history_note: provider.history_note().map(str::to_owned),
+            revoke_note: provider.revoke_note().map(str::to_owned),
         });
     }
     Ok(json!({ "providers": out }))
@@ -6344,6 +6592,8 @@ pub(crate) async fn share_list_workflow(
                             })
                             .map(|serialized| hex::encode(Sha256::digest(&serialized.bytes))),
                     };
+                    // A picture that changed is for `share_preview` to find: here all
+                    // pictures of all links would be read.
                     row.edit_waits || current.is_some_and(|hash| hash != row.sha256)
                 } else {
                     false
@@ -6522,13 +6772,10 @@ fn confirmed_paths(input: &Value) -> Result<BTreeSet<String>> {
     }
 }
 
-/// The paths the user already let the link of `row` name, unless it is about to
-/// reach people it did not reach then.
-fn known_paths(row: &ShareRecord, to: ShareAudienceKind, emails: &[String]) -> BTreeSet<String> {
-    if audience_widens(row.audience_kind, &row.audience_emails, to, emails) {
-        return BTreeSet::new();
-    }
-    row.confirmed_paths.clone()
+/// Whether the link of `row` is about to reach people it did not reach when the
+/// user decided what it holds.
+fn reaches_more(row: &ShareRecord, to: ShareAudienceKind, emails: &[String]) -> bool {
+    audience_widens(row.audience_kind, &row.audience_emails, to, emails)
 }
 
 /// The paths in the text about to be sent that are in none of `confirmed`.
@@ -6566,18 +6813,120 @@ fn ensure_paths_confirmed(
     Ok(())
 }
 
-/// The pictures a share through `provider` leaves out, for the user to see
-/// before they publish.
-fn images_left_out_view(preflight: &PreflightArtifact, provider: &dyn ShareProvider) -> Value {
-    let reason = format!("{} links can’t include images yet.", provider.label());
-    preflight
-        .images_left_out
+/// The pictures a share through `provider` may hold: those the user picked.
+fn image_rules(provider: Option<&dyn ShareProvider>, choices: Option<&ImageChoices>) -> ImageRules {
+    let max_bytes = provider.and_then(ShareProvider::max_image_bytes);
+    let label = provider.map_or("These", ShareProvider::label);
+    ImageRules {
+        max_bytes: max_bytes.ok_or_else(|| format!("{label} links can’t include images yet.")),
+        approved: choices
+            .map(|choices| choices.include.clone())
+            .unwrap_or_default(),
+        thumbnails: false,
+    }
+}
+
+/// The user's answer to the pictures [`share_preview_workflow`] listed, if
+/// `input` carries one. An earlier window sends none.
+fn image_choices(input: &Value) -> Result<Option<ImageChoices>> {
+    let Some(images) = input.get("images").filter(|images| !images.is_null()) else {
+        return Ok(None);
+    };
+    let choices: ImageChoices = serde_json::from_value(images.clone()).context("Invalid images")?;
+    ensure!(
+        choices.include.is_disjoint(&choices.leave_out),
+        "Invalid images: one is both included and left out"
+    );
+    Ok(Some(choices))
+}
+
+/// Whether the pictures about to be sent are those the user chose, now or for
+/// this link before, and they looked at every one it could hold.
+fn are_images_chosen(
+    preflight: &PreflightArtifact,
+    picked: Option<&ImageChoices>,
+    known: Option<&ImageChoices>,
+) -> bool {
+    let is_sent = |sha256: &String| preflight.images.iter().any(|image| image.sha256 == *sha256);
+    let Some(choices) = picked.or(known) else {
+        return preflight.images.is_empty();
+    };
+    let mut found = preflight
+        .pictures
         .iter()
-        .map(|image| json!({ "name": image.name, "alt": image.alt, "reason": reason }))
+        .filter_map(|picture| picture.found.as_ref().ok());
+    // What is sent is exactly what they include, of what the document shows.
+    found.all(|found| {
+        choices.decides(&found.sha256)
+            && choices.include.contains(&found.sha256) == is_sent(&found.sha256)
+    }) && picked.is_none_or(|picked| picked.include.iter().all(is_sent))
+}
+
+fn ensure_images_chosen(
+    preflight: &PreflightArtifact,
+    picked: Option<&ImageChoices>,
+    known: Option<&ImageChoices>,
+    caller: ShareCaller<'_>,
+) -> Result<()> {
+    ensure!(
+        are_images_chosen(preflight, picked, known),
+        match caller {
+            ShareCaller::Agent { .. } =>
+                "This document shows an image the user has not checked for this link. Ask them to \
+                 open Share on it, where they can include it or leave it out.",
+            _ =>
+                "The images in this document changed since you checked them. Open Share again to \
+                 look at them.",
+        }
+    );
+    Ok(())
+}
+
+/// The pictures a share describes instead of showing, and why: those that cannot
+/// be sent, and for the reason `offered` those that could but are not.
+fn images_left_out(pictures: &[Picture], is_sent: impl Fn(&str) -> bool, offered: &str) -> Value {
+    pictures
+        .iter()
+        .filter_map(|Picture { image, found }| {
+            let reason = match found {
+                Ok(found) if is_sent(&found.sha256) => return None,
+                Ok(_) => offered,
+                Err(reason) => reason,
+            };
+            Some(json!({ "name": image.name, "alt": image.alt, "reason": reason }))
+        })
         .collect()
 }
 
-/// Reads what a new share would leave out, without uploading anything. Runs
+/// The pictures a share can hold, each once, for the user to pick from.
+fn images_to_pick(pictures: &[Picture], choices: Option<&ImageChoices>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    pictures
+        .iter()
+        .filter_map(|picture| Some((&picture.image, picture.found.as_ref().ok()?)))
+        .filter(|(_, found)| seen.insert(&found.sha256))
+        .map(|(image, found)| {
+            let decided = choices.filter(|choices| choices.decides(&found.sha256));
+            let picked = match decided {
+                Some(choices) => choices.include.contains(&found.sha256),
+                None => !found.elsewhere,
+            };
+            json!({
+                "sha256": found.sha256,
+                "name": image.name,
+                "alt": image.alt,
+                "path": found.path,
+                "elsewhere": found.elsewhere,
+                "sizeBytes": found.size,
+                "thumbnail": found.thumbnail,
+                "isNew": decided.is_none(),
+                "picked": picked,
+            })
+        })
+        .collect()
+}
+
+/// Reads what a share would hold and leave out, without uploading anything. Runs
 /// the same preflight as [`share_create_workflow`], so it answers only about
 /// an artifact `caller` may share.
 async fn share_preview_workflow(
@@ -6592,6 +6941,20 @@ async fn share_preview_workflow(
     );
     let target = share_target(workflow_thread_id, input, caller)?;
     let provider = find_provider(core, input.get("provider").and_then(Value::as_str))?;
+    // An earlier window has no way to offer them.
+    let can_pick = input
+        .get("images")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // A new link asks about everything, also when this document has a link the
+    // window does not know of, since the new one can reach more people.
+    let link = match input.get("shareId").and_then(Value::as_str) {
+        Some(id) => Some(load_share_for_caller(core, id, caller).await?),
+        None => None,
+    };
+    let chosen = link.as_ref().and_then(|row| row.images.as_ref());
+    let mut rules = image_rules(Some(provider.as_ref()), chosen);
+    rules.thumbnails = can_pick;
     let preflight = preflight_share_classified(
         core,
         caller,
@@ -6601,25 +6964,28 @@ async fn share_preview_workflow(
         target.cwd,
         input.get("title").and_then(Value::as_str),
         None,
+        rules,
     )
     .await
     .map_err(PreflightError::into_anyhow)?;
-    // A new link asks about every path, also when this document has a link the
-    // window does not know of, since the new one can reach more people.
-    let link = match input.get("shareId").and_then(Value::as_str) {
-        Some(id) => Some(load_share_for_caller(core, id, caller).await?),
-        None => None,
-    };
     let source = compute_source_key(&core.state.host, target.kind, &preflight.identity());
-    let known = link
-        .filter(|row| {
-            let is_its_own = row.provider == provider.id() && row.source_key == source;
-            is_its_own && row.state == ShareState::Active
-        })
-        .map(|row| row.confirmed_paths)
+    let link = link.filter(|row| {
+        let is_its_own = row.provider == provider.id() && row.source_key == source;
+        is_its_own && row.state == ShareState::Active
+    });
+    let is_behind = link.as_ref().is_some_and(|row| !preflight.is_in(row));
+    let (known, chosen) = link
+        .map(|row| (row.confirmed_paths, row.images))
         .unwrap_or_default();
     Ok(json!({
-        "leftOut": images_left_out_view(&preflight, provider.as_ref()),
+        "isBehind": is_behind,
+        "images": images_to_pick(&preflight.pictures, chosen.as_ref()),
+        "leftOut": images_left_out(
+            &preflight.pictures,
+            // An update from a window that cannot pick keeps what was picked.
+            |sha256| can_pick || ImageChoices::includes(chosen.as_ref(), sha256),
+            "Update River Pilot to include it.",
+        ),
         "paths": preflight.local_paths.difference(&known).collect::<Vec<_>>(),
     }))
 }
@@ -6687,6 +7053,19 @@ pub(crate) async fn share_create_workflow(
         "Sharing is unavailable while local history deletion or reset is in progress"
     );
 
+    let picked = match caller {
+        // An agent wrote this request, so it picks nothing.
+        ShareCaller::Agent { .. } => None,
+        _ => image_choices(input)?,
+    };
+    // What to read. Whether it may be sent is decided with the link's own row below.
+    let chosen = {
+        let reader = core.state.reader.lock();
+        find_active_by_source(&reader, provider.id(), &prelim_key)?
+            .filter(|row| !reaches_more(row, audience_kind, &audience_emails))
+            .and_then(|row| row.images)
+    };
+    let images = picked.clone().or(chosen);
     let preflight = preflight_share_classified(
         core,
         caller,
@@ -6696,9 +7075,14 @@ pub(crate) async fn share_create_workflow(
         cwd,
         title,
         None,
+        image_rules(Some(provider.as_ref()), images.as_ref()),
     )
     .await
     .map_err(PreflightError::into_anyhow)?;
+    let keep = |choices: Option<&ImageChoices>| {
+        let choices = picked.as_ref().or(choices).cloned();
+        choices.map(|choices| choices.still_shown(&preflight.pictures))
+    };
 
     let target_identity = preflight
         .canonical_path
@@ -6740,6 +7124,9 @@ pub(crate) async fn share_create_workflow(
     // and durably persist either a `pending_publish` row (`upload_in_flight = 1`) or
     // mark an existing active row `upload_in_flight = 1` (+ `audience_change_in_flight`)
     // before dispatching to the provider.
+    let sends_images = !preflight.images.is_empty();
+    let mut had_images = false;
+    let mut kept_images = String::new();
     let (
         share_id,
         existing_remote_id,
@@ -6813,8 +7200,17 @@ pub(crate) async fn share_create_workflow(
                         {
                             bail!("Agents may only update shares belonging to the current thread");
                         }
-                        let known = known_paths(&row, audience_kind, &audience_emails);
-                        ensure_paths_confirmed(&preflight, &[&confirmed, &known], caller)?;
+                        let known = Some(&row)
+                            .filter(|row| !reaches_more(row, audience_kind, &audience_emails));
+                        let paths = known.map(|row| row.confirmed_paths.clone());
+                        ensure_paths_confirmed(
+                            &preflight,
+                            &[&confirmed, &paths.unwrap_or_default()],
+                            caller,
+                        )?;
+                        let chosen = known.and_then(|row| row.images.as_ref());
+                        ensure_images_chosen(&preflight, picked.as_ref(), chosen, caller)?;
+                        let images = keep(chosen);
                         let preserved_tid = row
                             .thread_id
                             .clone()
@@ -6830,9 +7226,15 @@ pub(crate) async fn share_create_workflow(
                              SET upload_in_flight = 1,
                                  audience_change_in_flight = ?3,
                                  upload_uncertain = 1,
+                                 images_json = ?4,
                                  updated_at = max(updated_at, ?2)
                              WHERE id = ?1",
-                            params![row.id, now_str, i64::from(aud_changed)],
+                            params![
+                                row.id,
+                                now_str,
+                                i64::from(aud_changed),
+                                row.images_json_in_flight(sends_images)?,
+                            ],
                         )?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
                         let mut base = row.clone();
@@ -6840,6 +7242,10 @@ pub(crate) async fn share_create_workflow(
                         base.audience_change_in_flight = aud_changed;
                         base.upload_uncertain = true;
                         base.updated_at = now_str;
+                        base.images = images;
+                        base.had_images |= sends_images;
+                        had_images = row.had_images;
+                        kept_images = row.images_json()?;
                         Ok((
                             row.id,
                             row.remote_id,
@@ -6854,6 +7260,7 @@ pub(crate) async fn share_create_workflow(
                     }
                     None => {
                         ensure_paths_confirmed(&preflight, &[&confirmed], caller)?;
+                        ensure_images_chosen(&preflight, picked.as_ref(), None, caller)?;
                         let new_id = Uuid::new_v4().to_string();
                         let upload_started_at_ms = monotonic_now_ms();
                         let now_str = format_utc_ms(upload_started_at_ms);
@@ -6885,6 +7292,9 @@ pub(crate) async fn share_create_workflow(
                             upload_uncertain: true,
                             confirmed_paths: preflight.local_paths.clone(),
                             edit_waits: false,
+                            images: keep(None),
+                            sent_sha256: String::new(),
+                            had_images: sends_images,
                         };
                         upsert_share_conn(&store.conn, &intent)?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -6918,6 +7328,9 @@ pub(crate) async fn share_create_workflow(
         content_type: preflight.content_type.clone(),
         bytes: preflight.bytes,
         sha256: preflight.upload_sha256.clone(),
+        images: preflight.images,
+        image_slots: preflight.image_slots,
+        had_images,
         audience_kind,
         audience_emails: audience_emails.clone(),
         live_sync,
@@ -6937,6 +7350,12 @@ pub(crate) async fn share_create_workflow(
     let preflight_title = preflight.title;
     let preflight_sha256 = preflight.sha256;
     let preflight_paths = preflight.local_paths;
+    let sent_sha256 = preflight.upload_sha256;
+    let left_out = images_left_out(
+        &preflight.pictures,
+        |sha256| ImageChoices::includes(images.as_ref(), sha256),
+        "The user can include it from Share.",
+    );
     let start_watermark = preflight.start_watermark;
     core.runtime().spawn(async move {
         let _prelim_guard = prelim_guard;
@@ -6963,6 +7382,7 @@ pub(crate) async fn share_create_workflow(
                             new_uncertain_upload: new_uncertain,
                             had_prior_uncertain,
                             remote_gone: existing_remote_id.is_some() && is_remote_gone_error(&err),
+                            images_json: kept_images,
                         },
                     );
                     return Err(err);
@@ -7004,6 +7424,9 @@ pub(crate) async fn share_create_workflow(
                 upload_uncertain: had_prior_uncertain,
                 confirmed_paths: preflight_paths,
                 edit_waits: false,
+                images: base_record.images.clone(),
+                sent_sha256,
+                had_images: base_record.had_images,
             };
 
             let became_blocked = {
@@ -7098,7 +7521,8 @@ pub(crate) async fn share_create_workflow(
             }
 
             emit_changed(&task_core, record.thread_id.as_deref(), &record.id);
-            Ok(json!({ "share": to_share_view(&task_core, &providers(&task_core), record, false) }))
+            let share = to_share_view(&task_core, &providers(&task_core), record, false);
+            Ok(json!({ "share": share, "imagesLeftOut": left_out }))
         }
         .await;
         let _ = tx.send(outcome);
@@ -7139,6 +7563,9 @@ pub(crate) async fn share_update_workflow(
 
     let (target_ref, cwd) = row_preflight_target(core, &row).await;
 
+    let picked = image_choices(input)?;
+    let images = picked.clone().or_else(|| row.images.clone());
+    let row_provider = find_provider(core, Some(&row.provider)).ok();
     let preflight = match preflight_share_classified(
         core,
         caller,
@@ -7148,6 +7575,7 @@ pub(crate) async fn share_update_workflow(
         cwd.as_deref(),
         Some(&row.title),
         row.canonical_path.as_deref().map(Path::new),
+        image_rules(row_provider.as_deref(), images.as_ref()),
     )
     .await
     {
@@ -7164,7 +7592,8 @@ pub(crate) async fn share_update_workflow(
         }
     };
 
-    if preflight.sha256 == row.sha256 && !row.edit_waits {
+    let is_same = preflight.is_in(&row);
+    if is_same && (picked.is_none() || picked == row.images) {
         core.state.shares.cancel_live_sync_retry(&row.id);
         let cleared = core.state.shares.clear_live_sync_paused(&row.id);
         let rearmed_change = if row.live_sync
@@ -7186,6 +7615,7 @@ pub(crate) async fn share_update_workflow(
         &[&confirmed_paths(input)?, &row.confirmed_paths],
         caller,
     )?;
+    ensure_images_chosen(&preflight, picked.as_ref(), row.images.as_ref(), caller)?;
 
     let provider = find_provider(core, Some(&row.provider))?;
     match provider.status(core).await {
@@ -7203,6 +7633,7 @@ pub(crate) async fn share_update_workflow(
 
     // Revalidate ALL authorization/privacy invariants AFTER awaiting `provider.status`
     // and durably set `upload_in_flight = 1` BEFORE dispatching `provider.update`.
+    let sends_images = !preflight.images.is_empty();
     let (next_revision, upload_started_at_ms, had_prior_uncertain) = {
         let mut store = core.state.store.lock();
         store.with_durable_commit(|store| {
@@ -7241,8 +7672,8 @@ pub(crate) async fn share_update_workflow(
                 let upload_started_at_ms = monotonic_now_ms_at_least(parse_utc_ms(&latest.updated_at).unwrap_or(0));
                 let updated_at = format_utc_ms(upload_started_at_ms);
                 store.conn.execute(
-                    "UPDATE artifact_shares SET upload_in_flight = 1, upload_uncertain = 1, updated_at = max(updated_at, ?2) WHERE id = ?1",
-                    params![id, updated_at],
+                    "UPDATE artifact_shares SET upload_in_flight = 1, upload_uncertain = 1, images_json = ?3, updated_at = max(updated_at, ?2) WHERE id = ?1",
+                    params![id, updated_at, latest.images_json_in_flight(sends_images)?],
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
                 Ok((
@@ -7254,6 +7685,8 @@ pub(crate) async fn share_update_workflow(
         })?
     };
 
+    let kept_images = row.images_json()?;
+    let had_images = row.had_images || sends_images;
     let upload = ShareUpload {
         share_id: row.id.clone(),
         remote_id: row.remote_id.clone(),
@@ -7264,6 +7697,9 @@ pub(crate) async fn share_update_workflow(
         content_type: preflight.content_type.clone(),
         bytes: preflight.bytes,
         sha256: preflight.upload_sha256.clone(),
+        images: preflight.images,
+        image_slots: preflight.image_slots,
+        had_images: row.had_images,
         audience_kind: row.audience_kind,
         audience_emails: row.audience_emails.clone(),
         live_sync: row.live_sync,
@@ -7276,6 +7712,9 @@ pub(crate) async fn share_update_workflow(
     let task_core = core.clone();
     let task_id = id.to_owned();
     let task_sha256 = preflight.sha256;
+    let shown = |choices: ImageChoices| choices.still_shown(&preflight.pictures);
+    let task_images = images.map(shown);
+    let task_sent = preflight.upload_sha256;
     let task_paths = preflight.local_paths;
     let start_watermark = preflight.start_watermark;
     core.runtime().spawn(async move {
@@ -7296,6 +7735,7 @@ pub(crate) async fn share_update_workflow(
                             new_uncertain_upload: new_uncertain,
                             had_prior_uncertain,
                             remote_gone: is_remote_gone_error(&err),
+                            images_json: kept_images,
                         },
                     );
                     return Err(err);
@@ -7364,6 +7804,7 @@ pub(crate) async fn share_update_workflow(
                                  audience_change_in_flight = 0,
                                  upload_uncertain = CASE WHEN ?8 != 0 THEN upload_uncertain ELSE 0 END,
                                  confirmed_paths = ?9,
+                                 images_json = ?10,
                                  updated_at = max(updated_at, ?7)
                              WHERE id = ?1",
                             params![
@@ -7376,6 +7817,7 @@ pub(crate) async fn share_update_workflow(
                                 updated_at,
                                 i64::from(had_prior_uncertain),
                                 serde_json::to_string(&task_paths)?,
+                                images_json(task_images.as_ref(), &task_sent, new_rev, had_images)?,
                             ],
                         )?;
                         crate::store::sync_flag_schema_version_conn(&store.conn)?;
@@ -7466,6 +7908,7 @@ pub(crate) async fn share_set_live_sync_workflow(
             cwd.as_deref(),
             Some(&row.title),
             row.canonical_path.as_deref().map(Path::new),
+            image_rules(None, None),
         )
         .await
         {
@@ -7565,27 +8008,38 @@ pub(crate) async fn agent_share_refusal(
     let caller = ShareCaller::Agent {
         caller_thread_id: thread_id,
     };
-    let title = args.title.as_deref();
-    let thread = Some(thread_id);
-    let preflight =
-        preflight_share_classified(core, caller, thread, kind, target, None, title, None)
-            .await
-            .ok()?;
-    let known = {
-        let source = compute_source_key(&core.state.host, kind, &preflight.identity());
-        let reader = core.state.reader.lock();
-        find_active_by_source(&reader, provider.id(), &source).ok()?
-    };
     let audience = args
         .audience_kind
         .unwrap_or_else(|| provider.default_audience_kind());
     let emails = normalize_emails(args.audience_emails).unwrap_or_default();
-    let known = known
-        .filter(|row| row.thread_id.as_deref() == Some(thread_id))
-        .map(|row| known_paths(&row, audience, &emails))
+    let known = {
+        let source = preliminary_source_key(core, Some(thread_id), kind, target, None).await;
+        let reader = core.state.reader.lock();
+        find_active_by_source(&reader, provider.id(), &source).ok()?
+    };
+    let known = known.filter(|row| {
+        row.thread_id.as_deref() == Some(thread_id) && !reaches_more(row, audience, &emails)
+    });
+    let (paths, chosen) = known
+        .map(|row| (row.confirmed_paths, row.images))
         .unwrap_or_default();
-    let refused = ensure_paths_confirmed(&preflight, &[&known], caller);
-    refused.err().map(|error| error.to_string())
+    let preflight = preflight_share_classified(
+        core,
+        caller,
+        Some(thread_id),
+        kind,
+        target,
+        None,
+        args.title.as_deref(),
+        None,
+        image_rules(Some(provider.as_ref()), chosen.as_ref()),
+    )
+    .await
+    .ok()?;
+    ensure_paths_confirmed(&preflight, &[&paths], caller)
+        .and_then(|()| ensure_images_chosen(&preflight, None, chosen.as_ref(), caller))
+        .err()
+        .map(|error| error.to_string())
 }
 
 /// Enriches a `share_artifact(op="publish")` agent approval payload using the
@@ -7673,14 +8127,11 @@ pub(crate) async fn enrich_approval_arguments(
             None,
             title_override,
             None,
+            image_rules(resolved_provider.as_deref(), None),
         )
         .await
     {
         out.insert("sizeBytes".into(), json!(preflight.bytes.len()));
-        if let Some(ref provider) = resolved_provider {
-            let left_out = images_left_out_view(&preflight, provider.as_ref());
-            out.insert("imagesLeftOut".into(), left_out);
-        }
         if let Some(ref canon) = preflight.canonical_path {
             out.insert(
                 "canonicalPath".into(),
@@ -7706,6 +8157,18 @@ pub(crate) async fn enrich_approval_arguments(
                     .ok()
                     .flatten()
             };
+            let chosen = existing
+                .as_ref()
+                .filter(|row| !reaches_more(row, new_kind, &new_emails))
+                .and_then(|row| row.images.as_ref());
+            out.insert(
+                "imagesLeftOut".into(),
+                images_left_out(
+                    &preflight.pictures,
+                    |sha256| ImageChoices::includes(chosen, sha256),
+                    "You can include it from Share.",
+                ),
+            );
             if let Some(existing) = existing {
                 let widens = audience_widens(
                     existing.audience_kind,

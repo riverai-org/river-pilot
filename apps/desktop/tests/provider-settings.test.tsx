@@ -8,7 +8,7 @@ import type { ChatgptAccount, ChatgptStatus } from '../src/ChatgptControls';
 import { DaemonCapabilities, OpenSettings } from '../src/hooks';
 import { problemOf, problemText } from '../src/providerCheck';
 import { search } from '../src/AddProvider';
-import { loadPresets } from '../src/ProviderSettings';
+import { loadPresets, resetPresetCacheForTest } from '../src/ProviderSettings';
 import { resetProviderLimitsForTest } from '../src/providerLimits';
 import { resetProviderBillingForTests } from '../src/providerBilling';
 import { Settings } from '../src/Settings';
@@ -499,7 +499,7 @@ it('uses the current listing in the read-only dialog and flags results retained 
   await openRow('google');
   const trigger = row('google').querySelector<HTMLButtonElement>('.provider-models > button')!;
   const sheet = () => row('google').querySelector<HTMLDialogElement>('dialog[open]')!;
-  expect(trigger.querySelector('.muted')!.textContent).toBe('24');
+  expect(status('google')).toContain('24 models');
   expect(sheet()).toBeNull();
   await click(trigger);
   expect(
@@ -510,7 +510,7 @@ it('uses the current listing in the read-only dialog and flags results retained 
   host.models = { models: [...original, model('gemini-4-neon')], errors: [] };
   await click(labelled('Refresh providers'));
   expect(status('google')).toContain('25 models');
-  expect(trigger.querySelector('.muted')!.textContent).toBe('25');
+  expect(trigger.textContent).not.toContain('25');
   await click(trigger);
   expect(sheet().querySelectorAll('li')).toHaveLength(25);
   expect(sheet().querySelector('[title="google/gemini-4-neon"]')!.textContent).toBe(
@@ -666,9 +666,12 @@ it('keeps Sign out with the account identity and opens help without closing Sett
   });
   await show({ providers: own([chat]) }, { chatgpt });
   await openRow('chatgpt');
-  const first = row('chatgpt').querySelector('.provider-details')!.firstElementChild!;
-  expect(first.contains(labelled('chatgpt name'))).toBe(true);
-  const actions = buttons(first);
+  const options = labelled('chatgpt name').closest('details')!;
+  expect(options.open).toBe(false);
+  expect(options.contains(button('Sign out', row('chatgpt')))).toBe(false);
+  await click(options.querySelector('summary')!);
+  expect(options.open).toBe(true);
+  const actions = buttons(options);
   expect(actions.map((b) => b.title || b.textContent)).toEqual(['Move up', 'Move down', 'Remove']);
   expect(actions[0].disabled).toBe(true);
   for (const b of actions.filter((b) => b.title)) {
@@ -2052,4 +2055,84 @@ it('updates sign-in rows in place without unmounting when presets or sign-in con
   expect(row('hosted').querySelector('.provider-summary')).toBe(hostedSummaryBefore);
   expect(document.activeElement).toBe(hostedSummaryBefore);
   expect(status('hosted')).toBe('Not signed in');
+});
+
+it('opens the Add provider sheet once when Settings targets endpoints with addProvider', async () => {
+  await act(async () =>
+    root.render(
+      <DaemonCapabilities value={['check_provider']}>
+        <Settings
+          config={{ ...defaultConfig, providers: own([]) }}
+          configPath="/fixture/config.toml"
+          updates={updates}
+          chatgpt={chatgptAccount()}
+          section={{ page: 'endpoints', addProvider: true }}
+          threads={[]}
+          close={close}
+          fail={fail}
+        />
+      </DaemonCapabilities>,
+    ),
+  );
+  await settle();
+  expect(sheet()).not.toBeNull();
+  expect(labelled('Search providers')).not.toBeNull();
+  await click(sheet()!.querySelector<HTMLElement>('[aria-label="Close"]')!);
+  expect(sheet()).toBeNull();
+  // Switching to another Settings page and back to Providers does not reopen the sheet.
+  await click(button('General', container.querySelector('.settings-nav')!));
+  await click(button('Providers', container.querySelector('.settings-nav')!));
+  await settle();
+  expect(sheet()).toBeNull();
+  // A fresh addProvider target while Settings is open opens the sheet again.
+  await act(async () =>
+    root.render(
+      <DaemonCapabilities value={['check_provider']}>
+        <Settings
+          config={{ ...defaultConfig, providers: own([]) }}
+          configPath="/fixture/config.toml"
+          updates={updates}
+          chatgpt={chatgptAccount()}
+          section={{ page: 'endpoints', addProvider: true }}
+          threads={[]}
+          close={close}
+          fail={fail}
+        />
+      </DaemonCapabilities>,
+    ),
+  );
+  await settle();
+  expect(sheet()).not.toBeNull();
+});
+
+it('cancels a pending addProvider sheet open when the user searches Settings before presets load', async () => {
+  resetPresetCacheForTest();
+  const presetsReady = deferred<ProviderPreset[]>();
+  const baseBackend = vi.mocked(backend).getMockImplementation()!;
+  vi.mocked(backend).mockImplementation(async (method, params) => {
+    if (method === 'provider_presets') return presetsReady.promise;
+    return baseBackend(method, params);
+  });
+  await act(async () =>
+    root.render(
+      <DaemonCapabilities value={['check_provider']}>
+        <Settings
+          config={{ ...defaultConfig, providers: own([]) }}
+          configPath="/fixture/config.toml"
+          updates={updates}
+          chatgpt={chatgptAccount()}
+          section={{ page: 'endpoints', addProvider: true }}
+          threads={[]}
+          close={close}
+          fail={fail}
+        />
+      </DaemonCapabilities>,
+    ),
+  );
+  expect(sheet()).toBeNull();
+  const search = container.querySelector<HTMLInputElement>('.settings-search input')!;
+  await type(search, 'theme');
+  presetsReady.settle(PRESETS);
+  await settle();
+  expect(sheet()).toBeNull();
 });

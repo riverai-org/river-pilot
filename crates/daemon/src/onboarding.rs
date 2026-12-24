@@ -57,14 +57,18 @@ pub fn run(dirs: &Dirs, args: OnboardArgs) -> Result<()> {
 
 fn print_report(dirs: &Dirs, as_json: bool) -> Result<()> {
     let config = river_pilot_core::config::load(&dirs.config)?;
-    let provider_ready = !config.providers.is_empty();
+    let (provider_ready, provider_next) = provider_step(&config, |account| {
+        let params = json!({"account": account});
+        let call = json!({"request": "backend", "method": "sign_in_status", "params": params});
+        crate::control::session_call(dirs, call, "sign_in_status", crate::control::CALL_TIMEOUT)
+    });
     let workspace_ready = !config.default_workspace.is_empty();
     let github = github_status(&dirs.root);
     let daemon = river_pilot_core::instance::daemon_command();
     let report = json!({
         "profile": profile(dirs),
         "steps": [
-            step("modelProvider", provider_ready, &if provider_ready { "A model provider is configured.".to_owned() } else { add_a_provider() }),
+            step("modelProvider", provider_ready, &provider_next),
             step("github", github["ok"].as_bool().unwrap_or(false), github["next"].as_str().unwrap_or("Optional: skip for now, or install GitHub CLI (`gh`) and run `gh auth login` later for GitHub PR tools.")),
             step("workspace", workspace_ready, &if workspace_ready { "A default working folder is configured.".to_owned() } else { format!("Run `{daemon} onboard workspace /path/to/projects`.") }),
             step("firstThread", workspace_ready && provider_ready, &if workspace_ready && provider_ready { format!("Start River Pilot and send the welcome thread a small task, or run `{daemon} cli thread new ...` against the demo profile.") } else { "Finish model provider and workspace first.".to_owned() }),
@@ -96,14 +100,49 @@ fn print_report(dirs: &Dirs, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether a provider is set up, and what to do next. Providers that all wait
+/// for an account to be signed in to, by its `status`, are not; where the
+/// daemon cannot say, they are.
+fn provider_step(
+    config: &river_pilot_core::config::Config,
+    status: impl Fn(&str) -> Result<Value>,
+) -> (bool, String) {
+    if config.providers.is_empty() {
+        return (false, add_a_provider());
+    }
+    let waits = |provider: &Provider| {
+        let account = provider.account()?;
+        let status = config
+            .sign_ins
+            .get(account)
+            .and_then(|_| status(account).ok())?;
+        let over = status["signedIn"] != true || status["requiresReauth"] == true;
+        // Signing in helps no blocked account, nor one this build leaves out.
+        let helps = status["appealUrl"].is_null() && status["unavailable"].is_null();
+        (over && helps).then(|| account.to_owned())
+    };
+    let waiting: Option<Vec<String>> = config.providers.iter().map(waits).collect();
+    match waiting.as_deref() {
+        Some([account, ..]) => (
+            false,
+            format!("Not signed in. {}", sign_in_or_key(Some(account))),
+        ),
+        _ => (true, "A model provider is configured.".to_owned()),
+    }
+}
+
 /// How to set up a first provider: an account to sign in to, where this
 /// build has one, or a key.
 fn add_a_provider() -> String {
+    sign_in_or_key(river_pilot_core::provider::first_sign_in())
+}
+
+fn sign_in_or_key(account: Option<&str>) -> String {
     let daemon = river_pilot_core::instance::daemon_command();
     let key = format!(
         "`{daemon} onboard provider openai --key-stdin`, or add Anthropic/OpenRouter instead."
     );
-    match river_pilot_core::provider::first_sign_in() {
+    match account {
         Some(account) => format!(
             "Run `{daemon} sign-in code {account}` to sign in with an account. To use your own key, run {key}"
         ),
@@ -315,6 +354,53 @@ mod tests {
             account.is_some(),
             "{next}"
         );
+    }
+
+    /// Providers that all wait for a sign-in are not set up, and the step
+    /// names the account to sign in to; one that may be used is, and so are
+    /// they where the daemon cannot be asked.
+    #[test]
+    fn providers_that_wait_for_a_sign_in_are_not_set_up() {
+        use river_pilot_core::{config::Config, provider::Api};
+        let provider = |id: &str, credential| Provider::new(id, Api::Responses, "", credential);
+        let account = |name: &str| Credential::Session(name.to_owned());
+        let config = Config {
+            sign_ins: [("hosted".to_owned(), Default::default())].into(),
+            ..Config::default()
+        };
+        let signed_in = json!({"signedIn": true, "ready": true});
+        let ended = json!({"signedIn": true, "requiresReauth": true});
+        let blocked = json!({"signedIn": true, "requiresReauth": true, "appealUrl": "https://a"});
+        let step = |providers: &[Provider], status: Option<Value>| {
+            let mut config = config.clone();
+            config.providers = providers.to_vec();
+            provider_step(&config, |_| status.clone().context("no daemon answers"))
+        };
+        let hosted = [
+            provider("hosted", account("hosted")),
+            provider("hosted-2", account("hosted")),
+        ];
+        for over in [json!({"signedIn": false}), ended.clone()] {
+            let (ready, next) = step(&hosted, Some(over));
+            assert!(!ready);
+            assert!(next.contains("sign-in code hosted`"), "{next}");
+        }
+        // Signed in, blocked, or no daemon to ask.
+        for status in [Some(signed_in), Some(blocked), None] {
+            assert!(step(&hosted, status.clone()).0, "{status:?}");
+        }
+        // A key beside it, typed in Settings (a session handle too) or not.
+        for key in [account("a-saved-key"), Credential::Env("KEY".into())] {
+            let mut both = config.clone();
+            both.providers = vec![provider("own", key), hosted[0].clone()];
+            // The daemon is asked of sign-ins alone.
+            let ask = |account: &str| {
+                assert_eq!(account, "hosted");
+                Ok(ended.clone())
+            };
+            assert!(provider_step(&both, ask).0);
+        }
+        assert!(!step(&[], None).0);
     }
 
     #[test]

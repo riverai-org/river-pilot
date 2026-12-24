@@ -7,6 +7,8 @@ import type {
   ArtifactShare,
   ShareAudienceKind,
   ShareAudienceOption,
+  ShareImage,
+  ShareImageChoices,
   ShareImageLeftOut,
   SharePreview,
   ShareProviderCapabilities,
@@ -19,6 +21,8 @@ export type {
   ArtifactShare,
   ShareAudienceKind,
   ShareAudienceOption,
+  ShareImage,
+  ShareImageChoices,
   ShareImageLeftOut,
   SharePreview,
   ShareProviderCapabilities,
@@ -86,6 +90,7 @@ export interface CreateArtifactShareInput {
   audienceEmails?: string[];
   /** Paths the user was shown and lets the link name. */
   confirmedPaths?: string[];
+  images?: ShareImageChoices;
 }
 
 export interface SharePreviewInput {
@@ -1043,6 +1048,7 @@ export const previewArtifactShare = (input: SharePreviewInput): Promise<SharePre
     provider: input.provider,
     ...(input.title ? { title: input.title } : {}),
     ...(input.shareId ? { shareId: input.shareId } : {}),
+    images: true,
   });
 
 /**
@@ -1074,6 +1080,7 @@ export async function createArtifactShare(
   if (rest.audienceKind) payload.audienceKind = rest.audienceKind;
   if (rest.audienceEmails?.length) payload.audienceEmails = rest.audienceEmails;
   if (rest.confirmedPaths?.length) payload.confirmedPaths = rest.confirmedPaths;
+  if (rest.images) payload.images = rest.images;
   const response = await runWorkflow<{ share: ArtifactShare }>(
     threadId ?? '',
     'share_create',
@@ -1096,6 +1103,7 @@ export function updateArtifactShare(
   share: ArtifactShare,
   threadId?: string,
   confirmedPaths?: string[],
+  images?: ShareImageChoices,
 ): Promise<ArtifactShare> {
   const id = share.id;
   const wasWithdrawn = watchWithdrawal(share.host, threadId, share.threadId);
@@ -1110,6 +1118,7 @@ export function updateArtifactShare(
           ...remoteHostPayload(share.host),
           id,
           ...(confirmedPaths?.length ? { confirmedPaths } : {}),
+          ...(images ? { images } : {}),
         },
       );
       const updated =

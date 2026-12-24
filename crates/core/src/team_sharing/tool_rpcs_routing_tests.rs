@@ -5667,12 +5667,12 @@ async fn rollback_fence_and_sidecar_schema_version_protect_active_shares() -> Re
         drop(db);
         assert_eq!(sidecar_uv(legacy_dir.path())?, super::SCHEMA_VERSION);
 
-        // Future v3 sidecar fails closed on both read-only and read-write open!
+        // Future v4 sidecar (above HOST_CLEAR_FENCE_SCHEMA_VERSION = 3) fails closed on both RO and RW open!
         {
             let conn = rusqlite::Connection::open(super::db_path(legacy_dir.path()))?;
             conn.execute_batch(&format!(
                 "PRAGMA user_version={};",
-                super::SCHEMA_VERSION + 1
+                super::db::HOST_CLEAR_FENCE_SCHEMA_VERSION + 1
             ))?;
         }
         assert!(TeamSharingDb::open_if_exists_read_only(legacy_dir.path()).is_err());

@@ -1,4 +1,4 @@
-use crate::share_paths::Names;
+use crate::share_paths::{LocalImage, Names};
 
 fn here() -> Names {
     Names {
@@ -7,6 +7,18 @@ fn here() -> Names {
             .map(str::to_owned)
             .to_vec(),
     }
+}
+
+/// `text` with none of its pictures sent, and those pictures.
+fn as_text(text: &str) -> (String, Vec<LocalImage>) {
+    let mut images = Vec::new();
+    let describe = |image| {
+        images.push(image);
+        None
+    };
+    let (text, names) = here().without_local_files(text, describe);
+    assert!(names.is_empty());
+    (text, images)
 }
 
 fn paths_in(text: &str) -> Vec<String> {
@@ -289,10 +301,25 @@ fn local_pictures_and_links_become_words() {
             "Note[^1]\n\n[^1]: a\n\n    \\[Image: x\\]\n",
         ),
     ] {
-        assert_eq!(here().without_local_files(source).0, published, "{source}");
+        assert_eq!(as_text(source).0, published, "{source}");
     }
-    let (_, images) = here().without_local_files("![Two  words](C:/shots/3.png)");
+    let (_, images) = as_text("![Two  words](C:/shots/3.png)");
     assert_eq!((&*images[0].name, &*images[0].alt), ("3.png", "Two  words"));
+}
+
+#[test]
+fn a_picture_that_is_sent_stays_where_it_is() {
+    let source = "[![A *b* (1)](one.png)](https://e.com) ![C](~/two.png) ![D](one.png)\n\n![E][e]\n\n[e]: <o ne.png> 'T'\n";
+    let (text, names) = here().without_local_files(source, |image| {
+        (!image.path.contains("two")).then(|| format!("<{}>", image.path))
+    });
+    assert_eq!(
+        text,
+        r"[![A b \(1\)](<one.png>)](https://e.com) \[Image: C\] ![D](<one.png>)".to_owned()
+            + "\n\n![E](<o ne.png>)\n\n\n"
+    );
+    let names: Vec<&str> = names.into_iter().map(|at| &text[at]).collect();
+    assert_eq!(names, ["<one.png>", "<one.png>", "<o ne.png>"]);
 }
 
 #[test]
@@ -301,7 +328,7 @@ fn everything_else_is_published_as_written() {
         ![data](data:image/png;base64,AA==) [site](/docs/intro.md) [near](other.md) [top](#title)\r\n\
         </home/a@example.com> [r]\r\n\r\n[r]: https://example.com/r 'T'\r\n[unused]: docs/a.md\r\n\r\n\
         ```md\r\n![code](/home/bob/a.png)\r\n```\r\n`![code](a.png)` <img src=\"/home/bob/a.png\">\r\n";
-    let (text, images) = here().without_local_files(source);
+    let (text, images) = as_text(source);
     assert_eq!(text, source);
     assert!(images.is_empty());
 }
@@ -426,7 +453,7 @@ fn every_personal_path_that_is_left_is_listed() {
                 " https://example.com/home/bob ",
             ]);
         }
-        let (markdown, _) = names.without_local_files(&document);
+        let (markdown, _) = as_text(&document);
         for sent in [document, markdown] {
             let listed = names.paths_in(&sent);
             for mark in &marks {
@@ -452,6 +479,8 @@ fn no_document_takes_long_to_read() {
         many("![") + &many("](a.png)"),
         many("![x /home/bob/a ") + &many("](a.png)"),
         many("![x /home/bob/a ") + &many("](https://example.com)"),
+        many("![x /home/bob/a ") + &many(r"](C:\_a.png)"),
+        many("![x") + &many("][a]") + "\n\n[a]: C:\\_a.png",
         many("[") + &many("](~/a)"),
         many("/home/"),
         many("/home/bob:"),
@@ -475,9 +504,39 @@ fn no_document_takes_long_to_read() {
         many("[^1]: ") + &many("> "),
     ] {
         let start = std::time::Instant::now();
-        let (text, _) = here().without_local_files(&source);
+        let (text, _) = as_text(&source);
         here().paths_in(&text);
         // Milliseconds alone; a busy machine can take many times that.
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+}
+
+/// Markdown takes a backslash before a sign for an escape. In a Windows path it
+/// is a separator, as the window reads it when it draws the picture.
+#[test]
+fn a_picture_on_windows_keeps_its_whole_path() {
+    for (text, path) in [
+        (
+            r"![Chart](C:\repo\_out\chart.png)",
+            r"C:\repo\_out\chart.png",
+        ),
+        (r"![Chart](.\_shots\-a.png)", r".\_shots\-a.png"),
+        (r"![Chart](<C:\my files\_a.png>)", r"C:\my files\_a.png"),
+        (
+            "![Chart][one]\n\n[one]: C:\\repo\\_out\\chart.png",
+            r"C:\repo\_out\chart.png",
+        ),
+        (
+            "![one]\n\n[one]: C:\\repo\\_out\\chart.png",
+            r"C:\repo\_out\chart.png",
+        ),
+        // A picture in the words of another.
+        (r"![a ![b](.\_b.png)](C:\_a.png)", r"C:\_a.png"),
+        // Elsewhere it is an escape.
+        (r"![Chart](shots/\_a.png)", "shots/_a.png"),
+    ] {
+        let (_, images) = as_text(text);
+        let paths: Vec<_> = images.iter().map(|image| &*image.path).collect();
+        assert_eq!(paths, [path], "{text}");
     }
 }

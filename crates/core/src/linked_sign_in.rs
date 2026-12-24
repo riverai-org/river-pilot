@@ -1098,7 +1098,7 @@ async fn keep(
             bail!(reason);
         }
         let preset = preset.and_then(crate::provider::preset);
-        add(core, account, config, preset, || true).await?;
+        add(core, account, config, preset).await?;
     }
     core.state
         .sign_ins
@@ -1108,7 +1108,7 @@ async fn keep(
 }
 
 /// Adds the sign-in `account` to the settings (`addition`), unless they have
-/// it or `go` says not to; whether it did. The patch is made from the
+/// it; whether it did. The patch is made from the
 /// settings as they are on disk when it is saved, under the lock every save
 /// takes, so neither a Settings change nor another addition made meanwhile
 /// is undone; and with the providers in use now (`Accounts::settle`), so
@@ -1118,10 +1118,9 @@ pub(crate) async fn add(
     account: &str,
     config: SignInConfig,
     preset: Option<&crate::provider::Preset>,
-    go: impl FnOnce() -> bool,
 ) -> Result<bool> {
     crate::config::patch_with(core, |current| {
-        if current.sign_ins.contains_key(account) || !go() {
+        if current.sign_ins.contains_key(account) {
             return Ok(None);
         }
         let mut current = current.clone();

@@ -213,8 +213,12 @@ impl FakeGh {
     }
 
     fn provider(self: &Arc<Self>) -> Arc<GitHubGistShareProvider> {
+        Arc::new(GitHubGistShareProvider::with_gh_for_test(self.gh()))
+    }
+
+    fn gh(self: &Arc<Self>) -> TestGhFn {
         let fake = self.clone();
-        let func: TestGhFn = Arc::new(move |args, extra_envs, stdin| {
+        Arc::new(move |args, extra_envs, stdin| {
             let fake = fake.clone();
             let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
             let gh_token = extra_envs
@@ -223,8 +227,7 @@ impl FakeGh {
                 .map(|(_, v)| (*v).to_owned());
             let body = stdin.map(|b| String::from_utf8_lossy(b).into_owned());
             Box::pin(async move { fake.handle(&args, gh_token.as_deref(), body) })
-        });
-        Arc::new(GitHubGistShareProvider::with_gh_for_test(func))
+        })
     }
 
     fn handle(
@@ -749,6 +752,9 @@ async fn github_gist_audience_honesty_approval_payload_binary_refusal_and_privat
                 revision: 1,
                 upload_started_at_ms: 1,
                 workspace_path: None,
+                images: vec![],
+                image_slots: vec![],
+                had_images: false,
             },
         )
         .await
@@ -2018,5 +2024,384 @@ async fn github_gist_account_rename_preserves_revoke_and_blocks_login_squatter()
     );
 
     core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Runs Git in `folder` as a test sees it, apart from the machine's settings.
+fn git(folder: &Path, args: &[&str]) -> String {
+    String::from_utf8_lossy(&git_bytes(folder, args))
+        .trim_end()
+        .to_owned()
+}
+
+fn git_bytes(folder: &Path, args: &[&str]) -> Vec<u8> {
+    let mut command = std::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let out = command
+        .args(args)
+        .current_dir(folder)
+        .envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "GitHub"),
+            ("GIT_AUTHOR_EMAIL", "noreply@example.test"),
+            ("GIT_COMMITTER_NAME", "GitHub"),
+            ("GIT_COMMITTER_EMAIL", "noreply@example.test"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// A project with a brief that shows two pictures, shared through `provider`.
+struct Pictured {
+    core: Core,
+    thread: String,
+    brief: String,
+    _folders: [tempfile::TempDir; 2],
+}
+
+impl Pictured {
+    fn new(provider: GitHubGistShareProvider) -> Result<Self> {
+        let (root, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let core = make_core(root.path())?;
+        core.state
+            .shares
+            .set_test_providers(vec![Arc::new(provider)]);
+        for (name, shade) in [("a.png", 1), ("b.png", 2)] {
+            image::RgbImage::from_pixel(8, 8, image::Rgb([shade, 0, 0]))
+                .save(project.path().join(name))?;
+        }
+        let thread = create_thread(&core, "Pictures", project.path())?;
+        let brief = core.state.store.lock().create_brief(
+            &thread,
+            json!({
+                "title": "My report",
+                "summary": "Summary",
+                "text": "![One](a.png)\n\n![Two](b.png)\n",
+            }),
+        )?;
+        Ok(Self {
+            core,
+            thread,
+            brief: brief["id"].as_str().unwrap().to_owned(),
+            _folders: [root, project],
+        })
+    }
+
+    async fn call(&self, operation: &str, input: Value) -> Result<Value> {
+        handle(
+            &self.core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: self.thread.clone(),
+                operation: operation.into(),
+                input: Some(input),
+            },
+        )
+        .await
+    }
+
+    /// Runs `operation` with every picture the preview shows picked.
+    async fn with_every_image(&self, operation: &str, mut input: Value) -> Result<Value> {
+        input["provider"] = json!(GIST_PROVIDER_ID);
+        input["targetKind"] = json!("brief");
+        input["targetRef"] = json!(self.brief);
+        let preview = self.call("share_preview", input.clone()).await?;
+        let images = preview["images"].as_array().unwrap();
+        let include: Vec<&Value> = images.iter().map(|image| &image["sha256"]).collect();
+        input["images"] = json!({"include": include, "leaveOut": []});
+        self.call(operation, input).await
+    }
+}
+
+/// A gist as GitHub makes it, with one commit, in place of the one it would host.
+fn new_gist(repositories: &std::path::Path) -> Result<std::path::PathBuf> {
+    let gist = repositories.join("gistabc123");
+    fs_err::create_dir(&gist)?;
+    git(&gist, &["init", "--quiet", "--bare", "-b", "main"]);
+    let tree = git(&gist, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+    let first = git(&gist, &["commit-tree", &tree, "-m", "first"]);
+    git(&gist, &["update-ref", "refs/heads/main", &first]);
+    Ok(gist)
+}
+
+/// The document and its pictures are the gist's only files, in one commit; the
+/// document links to each picture by its content; and an update leaves behind
+/// no picture the document no longer shows.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gist_holds_the_document_and_exactly_its_images() -> Result<()> {
+    let repositories = tempfile::tempdir()?;
+    let gist = new_gist(repositories.path())?;
+    let commits = || git(&gist, &["rev-list", "--count", "main"]);
+    let files = || -> Vec<String> {
+        let names = git(&gist, &["ls-tree", "--name-only", "-z", "main"]);
+        names.split_terminator('\0').map(str::to_owned).collect()
+    };
+
+    let fake = FakeGh::new();
+    let provider = GitHubGistShareProvider::with_gh_for_test(fake.gh())
+        .with_repositories_for_test(repositories.path().to_owned());
+    let pictured = Pictured::new(provider)?;
+    let share = pictured.with_every_image("share_create", json!({})).await?["share"].clone();
+
+    let names = files();
+    let [document, one, two] = &names[..] else {
+        panic!("{names:?}")
+    };
+    assert!(
+        one.starts_with(&format!("{document}.image-001-")),
+        "{names:?}"
+    );
+    assert!(
+        two.starts_with(&format!("{document}.image-002-")),
+        "{names:?}"
+    );
+    assert_eq!(commits(), "2");
+    let blob = git(&gist, &["rev-parse", &format!("main:{two}")]);
+    let text = git(&gist, &["show", &format!("main:{document}")]);
+    let link = format!(
+        "![Two](https://gist.githubusercontent.com/owner-login/gistabc123/raw/{blob}/{})",
+        urlencoding::encode(two)
+    );
+    assert!(text.contains(&link), "{text}");
+    // The bytes arrive whole: this is the picture's own content address.
+    let folder = tempfile::tempdir()?;
+    let two_sent = git_bytes(&gist, &["cat-file", "blob", &blob]);
+    fs_err::write(folder.path().join("two.png"), two_sent)?;
+    let two_shown = image::open(folder.path().join("two.png"))?.to_rgb8();
+    assert_eq!(two_shown.get_pixel(0, 0).0, [2, 0, 0]);
+    // What GitHub was sent before there was a gist to link to names no picture.
+    let sent = fake.state.lock().gists["gistabc123"].files[document].clone();
+    assert!(!sent.contains("image-") && !sent.contains("png"), "{sent}");
+    let author = git(&gist, &["log", "-1", "--format=%an %ae %cn %ce", "main"]);
+    let address = format!("River Pilot {OWNER_ID}+owner-login@users.noreply.github.com");
+    assert_eq!(author, format!("{address} {address}"));
+
+    let update = json!({"id": share["id"]});
+    let edit = |text: &str| -> Result<()> {
+        let mut store = pictured.core.state.store.lock();
+        let revision = store.plan(&pictured.brief)?["revision"].clone();
+        let edited = json!({"id": pictured.brief, "revision": revision, "text": text});
+        store.update_brief(&pictured.thread, edited)?;
+        Ok(())
+    };
+    edit("![Two](b.png)\n")?;
+    pictured
+        .with_every_image("share_update", update.clone())
+        .await?;
+    let names = files();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[1].contains(".image-001-"), "{names:?}");
+    assert_eq!(commits(), "3");
+
+    // Without a picture, the push takes out those that were there.
+    edit("No picture.\n")?;
+    pictured
+        .with_every_image("share_update", update.clone())
+        .await?;
+    assert_eq!(files(), [names[0].clone()]);
+    let text = git(&gist, &["show", &format!("main:{}", names[0])]);
+    assert_eq!(text, "No picture.");
+    assert_eq!(commits(), "4");
+    // Nor does a later edit ask GitHub's API, which can still list them.
+    edit("Still no picture.\n")?;
+    pictured
+        .with_every_image("share_update", update.clone())
+        .await?;
+    assert_eq!(files(), [names[0].clone()]);
+    assert_eq!(commits(), "5");
+
+    // Another account's token must not write to this gist.
+    edit("![One](a.png)\n")?;
+    // A failure before the push sends no picture, and the link stays as it was.
+    fake.state.lock().drop_next_patch_after_commit = true;
+    pictured
+        .with_every_image("share_update", update.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(commits(), "5");
+    edit("Still no picture.\n")?;
+    let preview = json!({
+        "provider": GIST_PROVIDER_ID, "targetKind": "brief", "targetRef": pictured.brief,
+        "shareId": share["id"], "images": true,
+    });
+    let preview = pictured.call("share_preview", preview).await?;
+    assert_eq!(preview["isBehind"], false);
+    edit("![One](a.png)\n")?;
+    fake.state.lock().active_account = OTHER_ID;
+    let refused = pictured
+        .with_every_image("share_update", update)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("another GitHub account"),
+        "{refused:#}"
+    );
+    assert_eq!(commits(), "5");
+    pictured.core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Git gets the token for GitHub's gists from River Pilot's helper, and no other
+/// host does.
+#[test]
+fn the_token_is_given_to_github_only() {
+    let ask = |host: &str| {
+        let mut command = std::process::Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let mut git = command
+            .args(["credential", "fill"])
+            .envs([
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                (
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                ),
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_CONFIG_COUNT", "1"),
+                (
+                    "GIT_CONFIG_KEY_0",
+                    "credential.https://gist.github.com.helper",
+                ),
+                ("GIT_CONFIG_VALUE_0", crate::share_github::GIST_LOGIN),
+                ("RIVER_PILOT_GIST_TOKEN", "gho_made%sup\\n1"),
+            ])
+            .env_remove("SSH_ASKPASS")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = git.stdin.take().unwrap();
+        std::io::Write::write_all(
+            &mut stdin,
+            format!("protocol=https\nhost={host}\n\n").as_bytes(),
+        )
+        .unwrap();
+        drop(stdin);
+        String::from_utf8(git.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let given = ask("gist.github.com");
+    assert!(given.contains("username=x-access-token\n"), "{given}");
+    assert!(given.contains("password=gho_made%sup\\n1\n"), "{given}");
+    assert!(!ask("gist.github.com.example.test").contains("password"));
+}
+
+/// The user's proxy and certificates are used, and nothing else of their settings.
+#[test]
+fn a_gist_push_reaches_github_as_the_users_git_does() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    git(folder.path(), &["init", "--quiet", "--bare"]);
+    for (name, value) in [
+        ("http.proxy", "http://proxy.example.test:3128"),
+        ("http.https://gist.github.com/.sslCAInfo", "~/company.pem"),
+        ("http.https://other.example.test/.sslCAPath", "/other"),
+        ("http.sslBackend", "schannel"),
+        ("http.sslVerify", "false"),
+        ("http.extraHeader", "Authorization: Basic abc"),
+        ("core.hooksPath", "/hooks"),
+    ] {
+        git(folder.path(), &["config", name, value]);
+    }
+    let listing = git(folder.path(), &crate::share_github::CONNECTION_ARGS);
+    let mut settings = crate::share_github::connection_settings(&listing);
+    settings.sort();
+    let expected = [
+        ("http.proxy", "http://proxy.example.test:3128"),
+        ("http.sslbackend", "schannel"),
+        ("http.sslcainfo", "~/company.pem"),
+    ];
+    assert_eq!(
+        settings,
+        expected.map(|(name, value)| (name.into(), value.into()))
+    );
+    Ok(())
+}
+
+/// The Git that holds the user's token follows nothing this process was started
+/// with: no other folder, no hook, and no file to write what it does to.
+#[cfg(unix)]
+#[test]
+fn a_gist_push_hears_nothing_from_outside() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::tempdir()?;
+    let at = |name: &str| folder.path().join(name);
+    fs_err::create_dir(at("hooks"))?;
+    let hook = at("hooks").join("pre-push");
+    fs_err::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\n", at("ran").display()),
+    )?;
+    fs_err::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "share_github_tests::a_gist_holds_the_document_and_exactly_its_images",
+            // What Git said is shown, since nothing made it print the token.
+            "share_github_tests::a_failed_image_upload_deletes_the_gist",
+        ])
+        .env("GIT_DIR", at("other"))
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            format!("'core.hooksPath={}'", at("hooks").display()),
+        )
+        .env("GIT_TRACE2_EVENT", at("trace"))
+        .env("GIT_TRACE2_ENV_VARS", "RIVER_PILOT_GIST_TOKEN")
+        .env("GIT_CURL_VERBOSE", "1")
+        .output()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("2 passed"), "{said}");
+    for name in ["other", "ran", "trace"] {
+        assert!(!at(name).exists(), "{name}");
+    }
+    Ok(())
+}
+
+/// A failed upload leaves no gist that shows only a title, and says what Git said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_image_upload_deletes_the_gist() -> Result<()> {
+    for (is_there, reason) in [
+        (false, "does not appear to be a git repository"),
+        // GitHub takes the connection and refuses the push itself.
+        (true, "maximum allowed size"),
+    ] {
+        let repositories = tempfile::tempdir()?;
+        if is_there {
+            let gist = new_gist(repositories.path())?;
+            git(&gist, &["config", "receive.maxInputSize", "1"]);
+        }
+        let fake = FakeGh::new();
+        let provider = GitHubGistShareProvider::with_gh_for_test(fake.gh())
+            .with_repositories_for_test(repositories.path().to_owned());
+        let pictured = Pictured::new(provider)?;
+        let failed = pictured.with_every_image("share_create", json!({})).await;
+        let failed = format!("{:#}", failed.unwrap_err());
+        assert!(failed.contains(reason), "{failed}");
+        assert!(!failed.contains("withheld"), "{failed}");
+        let state = fake.state.lock();
+        let created = state
+            .calls
+            .iter()
+            .any(|call| call.args.iter().any(|arg| arg == "POST"));
+        assert!(created, "the upload must have started");
+        assert!(state.gists.is_empty());
+        drop(state);
+        pictured.core.state.agent.shutdown();
+    }
     Ok(())
 }

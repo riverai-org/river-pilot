@@ -258,7 +258,13 @@ fun ThreadScreen(
     val transientInput = remember(key) { mutableStateOf(false) }
     val choosingModelState = rememberSaveable(key.host, key.thread) { mutableStateOf(false) }
     var choosingModel by choosingModelState
-    val onWork = remember(workState) { { opened: TranscriptEntry.Work -> workState.value = opened } }
+    val inspectedStep = rememberSaveable(key.host, key.thread) { mutableStateOf<String?>(null) }
+    val onWork = remember(workState, inspectedStep) {
+        { opened: TranscriptEntry.Work, target: String? ->
+            inspectedStep.value = target
+            workState.value = opened
+        }
+    }
     val onChooseModel = remember(choosingModelState) { { choosingModelState.value = true } }
     var forceStopping by remember(key) { mutableStateOf(false) }
     val followState = rememberSaveable(key.host, key.thread) { mutableStateOf(true) }
@@ -453,7 +459,7 @@ fun ThreadScreen(
     }
     if (navigation.documents) ThreadDocuments(model, key.host) { navigation.documents = false }
     work?.let { opened ->
-        ThreadLinks(model, key, reportMessageLinks = true) { WorkSheet(model, key, opened, onDismiss = { work = null }) }
+        ThreadLinks(model, key, reportMessageLinks = true) { WorkSheet(model, key, opened, inspectedStep.value, onDismiss = { work = null; inspectedStep.value = null }) }
     }
     if (choosingModel && thread != null && host.hasRow(key.thread)) ModelSheet(model, key, thread, onDismiss = { choosingModel = false })
     if (forceStopping) {
@@ -983,7 +989,7 @@ private fun ColumnScope.Conversation(
     onCloseFind: () -> Unit,
     readingWork: Boolean,
     choosingModel: Boolean,
-    onWork: (TranscriptEntry.Work) -> Unit,
+    onWork: (TranscriptEntry.Work, String?) -> Unit,
     onChooseModel: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -1051,6 +1057,9 @@ private fun ColumnScope.Conversation(
     }
     val source = NavigationSource(transcript.entries, dockedIds, queuedIds)
     val entries = remember(transcript.shown, dockedIds, queuedIds) { transcript.shown.filter(source::visible) }
+    // The model can be thinking between calls after the last tool has completed.
+    val liveTail = if (thread.status == ThreadStatus.Running && requests.isEmpty() && steering.isEmpty() && pending.isEmpty())
+        (entries.lastOrNull() as? TranscriptEntry.Work)?.id else null
     derived.updateDerived(transcript.items, entries, dockedIds, queuedIds, thread.status.turnUnfinished)
     val matchedPeerIds =
         if (finding && findSession.mode == FindViewMode.List) findSession.find.matches.matchedPeerIds
@@ -1417,12 +1426,13 @@ private fun ColumnScope.Conversation(
                         val activity = workActivities[entry.id] ?: remember(entry.id) { TurnReading.WorkActivity(emptyList()) }
                         val openWork =
                             remember(store, key, entry, onWork) {
-                                {
+                                { target: String? ->
                                     store.setTranscriptAnchor(key, entry.id)
-                                    onWork(entry)
+                                    if (target != null) store.setWorkDetailAnchor(key, entry.id, target)
+                                    onWork(entry, target)
                                 }
                             }
-                        TranscriptWorkRow(entry.id, activity, entry.running && thread.isRunning, store, key, scroll, list, openWork)
+                        TranscriptWorkRow(entry.id, activity, (entry.running && thread.isRunning) || entry.id == liveTail, store, key, scroll, list, openWork)
                     }
                 }
             }
@@ -1836,7 +1846,7 @@ private fun TranscriptWorkRow(
     key: ThreadKey,
     scroll: ScrollFollow,
     list: LazyListState,
-    open: () -> Unit,
+    open: (String?) -> Unit,
 ) {
     LocalChatRecompositionObserver.current?.let { observer ->
         SideEffect { observer.onWorkComposed(id) }
@@ -1854,9 +1864,8 @@ private fun TranscriptWorkRow(
         expanded = !expanded
         if (expanded) scroll.follow.value = false
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        WorkLine(id, activity, running, expanded, toggle = toggle)
-        if (expanded) InlineWork(id, store, key, activity.items, open, toggle)
+    WorkGroup(id, activity, running, expanded, toggle, open) {
+        InlineWork(it, store, key, activity.items) { open(null) }
     }
 }
 

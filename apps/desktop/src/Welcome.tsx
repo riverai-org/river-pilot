@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSignIn } from './ChatgptControls';
 import { SharingSwitch } from './ProviderSharing';
 import { refreshSharing, useSharingOffers } from './sharingOffers';
-import { SetupFrame } from './FirstRun';
+import { SetupAppearance, SetupFrame } from './FirstRun';
 import { ImportRecent, Or } from './ImportRecent';
 import { useLaunchOffers } from './launchOffer';
 import { darkInLight, OfferBrand, OfferTiles, offerColours } from './HowItWorks';
@@ -90,10 +90,9 @@ export function Welcome({
   setUp,
   startFirstThread,
   dismiss,
-  back,
+  prepare,
 }: {
-  /** Goes to the wizard's step before this one. */
-  back(): void;
+  prepare?: string;
   config: Config;
   /** Every preset; those marked `firstRun` are offered. Absent while they load. */
   presets: ProviderPreset[] | undefined;
@@ -112,6 +111,12 @@ export function Welcome({
   // nothing: the step goes on only once it has added one, and looking and closing it again
   // leaves the choice as it was.
   const [seen, setSeen] = useState<string[]>();
+  const [choosing, setChoosing] = useState(false);
+  const chooseAgain = () => {
+    setChoice(undefined);
+    setSeen(undefined);
+    setChoosing(true);
+  };
   const own = !!seen && config.providers.some((provider) => !seen.includes(provider.id));
   const choose = useChoose({
     presets: (presets ?? []).filter((preset) => preset.firstRun && preset.signIn),
@@ -136,8 +141,8 @@ export function Welcome({
         preset={choice.preset}
         config={config}
         providers={providers}
-        back={() => setChoice(undefined)}
-        leave={back}
+        back={chooseAgain}
+        prepare={prepare}
         startFirstThread={startFirstThread}
         dismiss={dismiss}
       />
@@ -147,8 +152,10 @@ export function Welcome({
       config={config}
       online={own}
       // Back from the check of a provider just added is back to the choice.
-      back={own ? () => setSeen(undefined) : back}
-      leave={back}
+      back={chooseAgain}
+      prepare={prepare}
+      choosing={choosing && !own}
+      resume={() => setChoosing(false)}
       dismiss={dismiss}
       startFirstThread={startFirstThread}
       providers={providers}
@@ -213,7 +220,7 @@ function useChoose({
     </button>
   );
   return {
-    title: error ? 'Let’s try again.' : 'Connect a model',
+    title: error ? 'Let’s try again.' : 'Connect a provider',
     // What the two ways are: the accounts offered here, by their own names, or one's own.
     subtitle: busy
       ? 'Setting up…'
@@ -256,7 +263,7 @@ function SignInWelcome({
   config,
   providers,
   back,
-  leave,
+  prepare,
   startFirstThread,
   dismiss,
 }: {
@@ -265,8 +272,7 @@ function SignInWelcome({
   providers(): void;
   /** Back to the choice of how to use models. */
   back(): void;
-  /** Back to the wizard's step before Connect. */
-  leave(): void;
+  prepare?: string;
   startFirstThread(): Promise<boolean>;
   dismiss(): Promise<void>;
 }) {
@@ -300,7 +306,7 @@ function SignInWelcome({
       account={preset.signIn}
       // While the browser has the sign-in, going back cancels it first.
       back={pending ? () => void cancel() : back}
-      leave={leave}
+      prepare={prepare}
       choose={{
         title: pending ? 'Check your browser.' : 'Let’s try again.',
         subtitle: pending
@@ -336,14 +342,16 @@ interface Step {
 /**
  * The panel: the step before going online (`choose`) until `online`, then
  * the connection check. A check runs throughout, so a provider that already
- * answers ends setup at once.
+ * answers can go straight to Appearance.
  */
 function Online({
   config,
   online,
   choose,
   back,
-  leave,
+  prepare,
+  choosing,
+  resume,
   account,
   providers,
   later = false,
@@ -353,10 +361,10 @@ function Online({
   config: Config;
   online: boolean;
   choose: Step;
-  /** Back within this step, to the choice, or from the choice to the step before. */
   back(): void;
-  /** Back to the wizard's step before this one, from the first thread's step. */
-  leave(): void;
+  prepare?: string;
+  choosing?: boolean;
+  resume?(): void;
   account?: string;
   providers(): void;
   /** The choice can be put off: setup ends with no provider, to add one later. */
@@ -441,9 +449,12 @@ function Online({
   const checking = !current && !signingIn && !error;
   // A check that fails never holds setup: the provider chosen goes on to the first thread,
   // where a thread says itself what is wrong, and with none chosen the choice stands.
-  const ready = current?.state === 'ready' || (online && current?.state === 'failed');
+  const connected = current?.state === 'ready' || (online && current?.state === 'failed');
+  const [stage, setStage] = useState<'connect' | 'later' | 'first'>('connect');
+  const ready = connected && !choosing;
   // A service that is not live yet, or a key to add later, need not hold setup.
-  const continueAnyway = () => {
+  const continueAnyway = () => setStage('later');
+  const finishLater = () => {
     track({ event: 'setup_finished', how: 'later' });
     void dismiss().catch((reason: unknown) => setError(String(reason)));
   };
@@ -462,9 +473,25 @@ function Online({
       setStarting(false);
     }
   };
+  if (!error && (stage === 'later' || (ready && stage !== 'first')))
+    return (
+      <SetupAppearance
+        prepare={prepare}
+        back={() => {
+          setStage('connect');
+          if (stage !== 'later') back();
+        }}
+        next={stage === 'later' ? finishLater : () => setStage('first')}
+      />
+    );
   if (sharing && !error)
     return (
-      <SetupFrame step="Connect" label="Welcome setup" className="welcome-setup" back={back}>
+      <SetupFrame
+        step="Connect"
+        label="Welcome setup"
+        className="welcome-setup"
+        back={online ? back : undefined}
+      >
         <h2>Data sharing</h2>
         <p className="first-run-what">
           Your plan with {sharing.name} requires data sharing. You can change this in Settings →
@@ -486,10 +513,10 @@ function Online({
       }
     : ready
       ? {
-          title: current?.state === 'ready' ? 'You’re ready.' : 'Start a thread',
+          title: current?.state === 'ready' ? 'You’re ready' : 'Start a thread',
           subtitle:
             current?.state === 'ready'
-              ? 'Open a thread and tell an agent what you want done in your folder.'
+              ? ''
               : 'We couldn’t check your connection. You can still open a thread and try it there.',
           detail: '',
           buttons: null,
@@ -508,7 +535,7 @@ function Online({
       label="Welcome setup"
       className="welcome-setup"
       busy={checking || starting || !!step.busy}
-      back={ready && !error ? leave : back}
+      back={ready && !error ? () => setStage('connect') : online || account ? back : undefined}
     >
       <h2>{step.title}</h2>
       {step.subtitle && (
@@ -517,21 +544,18 @@ function Online({
         </p>
       )}
       {!(online || ready || error) && step.lead}
-      <div className="row">
-        {online || ready || error ? (
-          ready && !error ? (
-            <button
-              className="primary"
-              disabled={starting}
-              onClick={() => {
-                void start();
-              }}
-            >
-              {starting ? 'Starting…' : 'Start first thread'}
-            </button>
-          ) : // While the check runs there is nothing to press: it ends on its own, and a provider
-          // that does not answer goes on to the first thread. Only setup's own failure asks.
-          error ? (
+      {ready && !error ? (
+        <ImportRecent
+          start={start}
+          starting={starting}
+          finished={() => {
+            track({ event: 'setup_finished', how: 'import' });
+            void dismiss().catch((reason: unknown) => setError(String(reason)));
+          }}
+        />
+      ) : (
+        <div className="row">
+          {error ? (
             <>
               <button
                 className="primary"
@@ -550,29 +574,27 @@ function Online({
                 Settings
               </button>
             </>
-          ) : null
-        ) : (
-          <>
-            {step.buttons}
-            {later && (
-              <button className="link" disabled={step.busy} onClick={continueAnyway}>
-                Set up later
-              </button>
-            )}
-          </>
-        )}
-      </div>
-      {/* What the step itself has to say, such as why a sign-in did not finish. */}
-      {step.detail && <p className="setup-said">{step.detail}</p>}
-      {/* Or begin from work already under way elsewhere: bringing it over ends setup too. */}
-      {ready && !error && (
-        <ImportRecent
-          finished={() => {
-            track({ event: 'setup_finished', how: 'import' });
-            void dismiss().catch((reason: unknown) => setError(String(reason)));
-          }}
-        />
+          ) : (
+            !online && (
+              <>
+                {step.buttons}
+                {connected && choosing ? (
+                  <button className="primary" onClick={resume}>
+                    Continue
+                  </button>
+                ) : (
+                  later && (
+                    <button className="link" disabled={step.busy} onClick={continueAnyway}>
+                      Set up later
+                    </button>
+                  )
+                )}
+              </>
+            )
+          )}
+        </div>
       )}
+      {step.detail && <p className="setup-said">{step.detail}</p>}
     </SetupFrame>
   );
 }
@@ -606,16 +628,6 @@ export function OfferCard({
       </div>
       <strong className="setup-offer-title">{title}</strong>
       <p className="setup-offer-text">{text}</p>
-      {!!offer.models?.length && (
-        <ul className="setup-offer-models" aria-label="Models">
-          {offer.models.map((model) => (
-            <li key={model.name} data-free={model.free || undefined}>
-              {model.name}
-              {model.free && <span>Free</span>}
-            </li>
-          ))}
-        </ul>
-      )}
       {children && <div className="setup-offer-action">{children}</div>}
     </section>
   );

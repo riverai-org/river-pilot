@@ -177,7 +177,7 @@ pub enum WarpOp {
     Act {
         /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: String,
-        /// act: what the user could do on that thread, as {"action": name, ...fields}: resume (request), stop, kill_thread, kill_thread_and_tools, cancel_tool (call), send_queued/edit_queued/delete_queued (request), set_placement (placement), set_hold (hold), set_persistent (persistent), set_unread (unread), dismiss_alert, dismiss_error, retry_setup, dismiss_setup, recreate_worktree; and, only when you act for the user, build_plan (id, revision), approve, set_model, set_title, set_instructions, make_independent, set_reports_to (thread, or null to clear), dismiss_need, restore_need, move_thread (position among the placement's other threads; warp, omit to keep its warp) and move_warp (warp, the thread's warp; placement; before, a thread outside the warp, or null for last).
+        /// act: what the user could do on that thread, as {"action": name, ...fields}: resume (request), stop, kill_thread, kill_thread_and_tools, cancel_tool (call), send_queued/edit_queued/delete_queued (request), set_placement (placement), set_hold (hold), set_persistent (persistent), set_unread (unread), dismiss_alert, dismiss_error, retry_setup, dismiss_setup, recreate_worktree; and, only when you act for the user, build_plan (id, revision), approve, set_model, set_title, set_instructions, make_independent, set_parent (parent: a thread in the same warp and sidebar section, on the same computer, that this thread, which has no parent, becomes a child of; make_independent undoes it), set_reports_to (thread, or null to clear), dismiss_need, restore_need, move_thread (position among the placement's other threads; warp, omit to keep its warp) and move_warp (warp, the thread's warp; placement; before, a thread outside the warp, or null for last).
         action: Value,
         /// spawn: the linked host to create the thread on, by name or id; omit for this thread's host. assign with top, and act with move_thread or move_warp: the host whose sidebar to reorder, by name; omit for this thread's host. Sidebar order belongs to each host, not to a thread's owner.
         host: Option<String>,
@@ -1216,9 +1216,20 @@ fn foreign_target(
             ..
         } => match crate::peers::owner(core, thread) {
             crate::peers::Owner::Peer(host) => {
+                // A new parent's settings go with the call too.
+                let parent = match op {
+                    WarpOp::Act { action, .. } if action["action"] == "set_parent" => {
+                        action["parent"].as_str()
+                    }
+                    _ => None,
+                };
                 let required = {
                     let store = core.state.store.lock();
-                    union_local_flags(&store, &[caller, thread.as_str()])?
+                    let ids: Vec<&str> = [caller, thread.as_str()]
+                        .into_iter()
+                        .chain(parent)
+                        .collect();
+                    union_local_flags(&store, &ids)?
                 };
                 if !required.is_empty() {
                     let peer = linked_host(core, &host)?;
@@ -1767,6 +1778,14 @@ pub async fn execute_for_peer(
                         policy.require_thread_flags(actor, &member.flags)?;
                         tracked_ids.push(member.id);
                     }
+                }
+                if act_name == "set_parent"
+                    && let Some(parent) = action["parent"].as_str()
+                {
+                    if let Some(parent) = reader.find_thread(parent)? {
+                        policy.require_thread_flags(actor, &parent.flags)?;
+                    }
+                    tracked_ids.push(parent.to_owned());
                 }
             }
             WarpOp::Finish { thread }

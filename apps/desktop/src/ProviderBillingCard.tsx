@@ -159,18 +159,21 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
       aria-label={`${billing.name} plan and billing`}
     >
       <div className="provider-limits-card-head">
-        <span className="provider-limits-card-title">Plan &amp; billing</span>
-        {billing.plan && (
-          <>
-            <div className="billing-meta">
-              <span className="billing-plan-name">{billing.plan.displayName}</span>
+        <div className="billing-meta">
+          <span className="provider-limits-card-title">Plan &amp; billing</span>
+          {billing.plan && (
+            <>
+              <span className="billing-plan-name muted">{billing.plan.displayName}</span>
               {matchingSub && (
                 <span className="muted billing-sub">{formatSubscriptionSubtitle(matchingSub)}</span>
               )}
-            </div>
-            <span className="billing-price-badge">{formatPlanPrice(billing.plan)}</span>
-          </>
+            </>
+          )}
+        </div>
+        {billing.plan && billing.plan.priceKind !== 'free' && (
+          <span className="billing-price-badge">{formatPlanPrice(billing.plan)}</span>
         )}
+        {showPortal && portalButton}
       </div>
 
       {warning && (
@@ -295,21 +298,18 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
         </div>
       )}
 
-      {(showTopupAction || showPortal) && (
+      {showTopupAction && (
         <div className="wallet-topup-actions">
-          {showTopupAction && (
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => {
-                setShowTopup((open) => !open);
-                setError('');
-              }}
-            >
-              {showTopup ? 'Hide top-up' : 'Add credits…'}
-            </button>
-          )}
-          {showPortal && portalButton}
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => {
+              setShowTopup((open) => !open);
+              setError('');
+            }}
+          >
+            {showTopup ? 'Hide top-up' : 'Add credits…'}
+          </button>
         </div>
       )}
 

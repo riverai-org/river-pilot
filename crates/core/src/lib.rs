@@ -210,6 +210,8 @@ pub mod needs_human;
 #[cfg(test)]
 mod needs_human_tests;
 // Network namespaces are Linux's.
+#[cfg(test)]
+mod form_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod netns_tests;
 mod next_message;
@@ -346,6 +348,7 @@ mod reset_fs;
 #[cfg(test)]
 mod reviewer_tests;
 pub(crate) mod saved_listing;
+mod saved_session;
 pub mod script_event;
 #[cfg(test)]
 mod script_event_tests;
@@ -355,12 +358,17 @@ mod search_tests;
 pub mod session;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod set_parent_tests;
 pub mod share_byo;
 #[cfg(test)]
 mod share_byo_tests;
 pub mod share_github;
 #[cfg(test)]
 mod share_github_tests;
+pub(crate) mod share_image_files;
+#[cfg(test)]
+mod share_image_files_tests;
 pub(crate) mod share_paths;
 #[cfg(test)]
 mod share_paths_tests;

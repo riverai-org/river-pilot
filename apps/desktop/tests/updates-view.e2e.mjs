@@ -145,6 +145,43 @@ describe('Transcript spans', () => {
     assert.equal(shape.nestedWork, 0);
     assert.equal(shape.running, 1);
   });
+  it('keeps a live run together across invisible replies until visible progress arrives', async () => {
+    await $('.status-bar').waitForExist();
+    const threadId = randomUUID();
+    await create(threadId, 'Silent replies');
+    await $(`.thread-row[data-thread="${threadId}"] .thread-select`).click();
+    await $('[aria-label="Message"]').waitForExist();
+    let seq = 0;
+    const emit = (item) =>
+      invoke(
+        'plugin:event|emit',
+        hostRows({
+          threadId,
+          kind: 'item',
+          item: { threadId, seq: ++seq, state: 'complete', text: '', ...item },
+        }),
+      );
+    const calls = [];
+    for (let run = 0; run < 5; run++) {
+      if (run) await emit({ kind: 'assistant', id: `silent-${run}`, text: '\u2063', reply: true });
+      for (let step = 0; step < 4; step++) {
+        const id = `call-${run}-${step}`;
+        calls.push(id);
+        await emit({ id, kind: 'tool', tool: { name: 'read_thread', arguments: {} } });
+      }
+      await $(`[data-scroll-items~="${calls.at(-1)}"]`).waitForExist();
+    }
+    const summaries = await collapsedRows();
+    assert.equal(summaries.length, 1);
+    assert.deepEqual((await summaries[0].getAttribute('data-scroll-items')).split(' '), calls);
+    assert.equal((await $$('.messages-content > .assistant')).length, 0);
+    await emit({ id: 'progress', kind: 'assistant', text: '\u2063Visible progress', reply: true });
+    await emit({ id: 'next', kind: 'tool', tool: { name: 'read_thread', arguments: {} } });
+    await $('[data-scroll-items~="next"]').waitForExist();
+    assert.equal((await collapsedRows()).length, 2);
+    assert.ok(await $('[data-item-id="progress"]').isDisplayed());
+  });
+
   it('folds machinery on the thread that acts for the user and keeps notifications and replies', async () => {
     await $('.status-bar').waitForExist();
     await create(id, 'Standing watch');

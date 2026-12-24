@@ -14,7 +14,7 @@ use crate::{
     config::Config,
     linked_sign_in::{Op, answer},
     oauth::{
-        Session,
+        Gate, Session,
         tests::{self as stand_in, Server, open_code_page, parameter, shown_code},
     },
     phones::PhoneTestGuard,
@@ -84,7 +84,7 @@ impl Host {
     }
 
     async fn begin(&self) -> Result<Url> {
-        let page = begin_code(&self.core, &self.presets, self.account()).await?;
+        let page = begin_code(&self.core, &self.presets, self.account(), true).await?;
         Ok(Url::parse(&page)?)
     }
 
@@ -333,7 +333,7 @@ async fn a_server_that_cannot_yet_says_so_and_starts_nothing() {
     assert!(host.sign_ins().status(host.account()).is_err());
     assert_eq!(host.disk(), before);
     // An account of no preset is still none.
-    let error = begin_code(&host.core, &host.presets, "nobody")
+    let error = begin_code(&host.core, &host.presets, "nobody", true)
         .await
         .unwrap_err();
     assert_eq!(
@@ -630,5 +630,1019 @@ async fn a_default_provider_in_use_is_kept() {
         saved.iter().any(|provider| provider.preset == preset.id),
         "{saved:?}"
     );
-    assert_eq!(saved[0].preset, host.presets[0].id);
+    // The account's own come after it.
+    assert_eq!(saved.last().unwrap().preset, host.presets[0].id);
+}
+
+/// A server with a key of its own, where nobody chose a default model, starts
+/// new threads on that key's model after a sign-in with a code as before it.
+/// It makes the calls any command makes, one from before this one too.
+#[tokio::test]
+async fn a_server_with_its_own_key_stays_on_its_model() {
+    let host = Host::new().await;
+    let key = host.root.path().join("key");
+    std::fs::write(&key, "a-key").unwrap();
+    let mut theirs = json!(host.presets[0].providers[0]);
+    theirs["models"] = json!({"fixed": ["their-model"]});
+    let own = json!({
+        "id": "own",
+        "api": "responses",
+        "baseUrl": "http://127.0.0.1:1/v1",
+        "credential": format!("file:{}", key.display()),
+        "models": {"fixed": ["own-model"]},
+    });
+    host.patch(json!({
+        "signIns": {host.account(): host.presets[0].oauth},
+        "providers": [own, theirs],
+    }))
+    .await;
+    let new_thread = async || {
+        let cwd = host.root.path().to_str().unwrap();
+        let input = json!({"title": "New", "cwd": cwd, "humanCreated": true});
+        let id = uuid::Uuid::new_v4().to_string();
+        let created = crate::workflow::execute(&host.core, &id, "create", input, false);
+        created.await.unwrap()["model"].take()
+    };
+    assert_eq!(new_thread().await, "own/own-model", "before the sign-in");
+
+    let user = crate::action::Actor::User;
+    let call = async |method: &str, params: Value| {
+        crate::session::backend(&host.core, &user, method, params)
+            .await
+            .unwrap()
+    };
+    let page = call("sign_in_code_begin", json!({"account": host.account()})).await;
+    let page = Url::parse(page.as_str().unwrap()).unwrap();
+    let code = json!({"account": host.account(), "code": host.shown(&page)});
+    call("sign_in_code_finish", code).await;
+    assert!(host.settled().await.ready);
+    assert_eq!(new_thread().await, "own/own-model", "after the sign-in");
+}
+
+/// A model of the host's own, which nobody chose as the default.
+const OWN: &str = "own/own-model";
+
+/// A provider's model list, answered over HTTP as a service does: 404 while
+/// it has none.
+#[derive(Clone, Default)]
+struct Listing {
+    url: String,
+    models: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// Holds the next answer, as it was when it was asked for.
+    gate: Arc<parking_lot::Mutex<Option<Arc<Gate>>>>,
+}
+
+impl Listing {
+    async fn serving(models: &[&str]) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listing = Self {
+            url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            ..Self::default()
+        };
+        listing.set(models);
+        let answering = listing.clone();
+        let app = axum::Router::new().fallback(async move || {
+            let models = answering.models.lock().clone();
+            let gate = answering.gate.lock().take();
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
+            let entry = |id: &String| json!({"id": id, "object": "model", "owned_by": "x"});
+            let data: Vec<Value> = models.iter().map(entry).collect();
+            let status = match data.is_empty() {
+                true => axum::http::StatusCode::NOT_FOUND,
+                false => axum::http::StatusCode::OK,
+            };
+            (status, axum::Json(json!({"object": "list", "data": data})))
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        listing
+    }
+
+    fn set(&self, models: &[&str]) {
+        *self.models.lock() = models.iter().map(|&model| model.to_owned()).collect();
+    }
+
+    fn hold(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.gate.lock() = Some(gate.clone());
+        gate
+    }
+
+    /// Waits until `gate` holds an answer.
+    async fn asked(gate: &Gate) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("nothing got to the gate");
+    }
+
+    /// A provider of the settings that lists these, with no key.
+    fn provider(&self, id: &str) -> Value {
+        json!({
+            "id": id,
+            "name": id.to_uppercase(),
+            "api": "responses",
+            "baseUrl": self.url,
+            "credential": "none",
+        })
+    }
+}
+
+/// A daemon with a provider of its own, and an account with a model to offer.
+struct Served {
+    host: Host,
+    own: Listing,
+    theirs: Listing,
+}
+
+impl std::ops::Deref for Served {
+    type Target = Host;
+
+    fn deref(&self) -> &Host {
+        &self.host
+    }
+}
+
+impl Served {
+    async fn new(own: &[&str], theirs: &[&str]) -> Self {
+        let mut host = Host::new().await;
+        let (own, theirs) = (Listing::serving(own).await, Listing::serving(theirs).await);
+        let account = &mut host.presets[0].providers;
+        account.truncate(1);
+        account[0].models = crate::provider::ModelSource {
+            url: Some(format!("{}/models", theirs.url)),
+            ..Default::default()
+        };
+        host.patch(json!({"providers": [own.provider("own")]}))
+            .await;
+        Self { host, own, theirs }
+    }
+
+    /// The account's `model`, by its full reference.
+    fn their(&self, model: &str) -> String {
+        format!("{}/{model}", self.presets[0].providers[0].id)
+    }
+
+    /// Sets the account up, signed out, with its providers ahead, as a window
+    /// that signed in and out leaves it, and `default` as the default model.
+    async fn set_up(&self, default: Value) {
+        self.sign_in().await;
+        self.call("sign_in_sign_out", json!({})).await;
+        let mut providers = self.saved_config().providers;
+        providers.reverse();
+        self.patch(json!({"providers": providers, "defaultModel": default}))
+            .await;
+        assert_ne!(self.saved_config().providers[0].id, "own");
+    }
+
+    /// Moves every provider's address, so that none has been listed yet, nor
+    /// its listing kept.
+    async fn never_listed(&self) {
+        let mut providers = self.saved_config().providers;
+        for provider in &mut providers {
+            let listing = provider.models.url.as_mut();
+            let url = listing.unwrap_or(&mut provider.base_url);
+            *url = url.replacen("/v1", "/v1/moved", 1);
+        }
+        self.patch(json!({"providers": providers})).await;
+    }
+
+    /// The models a new thread gets from a window and from a shell.
+    async fn new_threads(&self) -> [String; 2] {
+        let mut models = [String::new(), String::new()];
+        for (model, human) in models.iter_mut().zip([true, false]) {
+            let input = json!({
+                "title": "New",
+                "cwd": self.root.path().to_str().unwrap(),
+                "humanCreated": human,
+            });
+            let id = uuid::Uuid::new_v4().to_string();
+            let created = crate::workflow::execute(&self.core, &id, "create", input, false)
+                .await
+                .unwrap();
+            *model = created["model"].as_str().unwrap().to_owned();
+        }
+        models
+    }
+
+    /// Signs in with a code, as `sign-in code` does.
+    async fn sign_in(&self) {
+        self.finish(&self.begin().await.unwrap()).unwrap();
+        let status = self.settled().await;
+        assert!(status.ready, "{status:?}");
+    }
+
+    async fn try_call(&self, method: &str, mut params: Value) -> Result<Value> {
+        params["account"] = json!(self.account());
+        let user = crate::action::Actor::User;
+        crate::session::backend(&self.core, &user, method, params).await
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Value {
+        self.try_call(method, params).await.unwrap()
+    }
+
+    /// What `sign-in` says of new threads.
+    async fn default(&self) -> Value {
+        self.call("sign_in_default", json!({})).await
+    }
+
+    /// Signs out as `sign-in sign-out` does: the model it says they are on.
+    async fn sign_out(&self) -> Value {
+        let out = json!({"moveThreads": true});
+        self.call("sign_in_sign_out", out).await["model"]["reference"].take()
+    }
+
+    fn config_text(&self) -> String {
+        std::fs::read_to_string(self.config_file()).unwrap()
+    }
+}
+
+/// Before the account can be used at all, and after a restart, new threads
+/// stay on the model the host had, though nobody had chosen it.
+#[tokio::test]
+async fn a_model_the_host_had_stays_the_one_new_threads_use() {
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    // The account is set up here once, so that its session has a gate.
+    host.sign_in().await;
+    let session = host.sign_ins().get(host.account()).unwrap();
+    session.sign_out().await.unwrap();
+    host.patch(json!({
+        "signIns": {host.account(): null},
+        "providers": [host.own.provider("own")],
+        "defaultModel": null,
+    }))
+    .await;
+    let gate = session.gate("keep:added");
+    host.finish(&host.begin().await.unwrap()).unwrap();
+    gate.reached.notified().await;
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    assert_eq!(host.saved_config().default_model, OWN);
+    gate.release.notify_one();
+    assert!(host.settled().await.ready);
+
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    let reloaded = host.saved_config();
+    assert!(reloaded.default_model_explicit);
+    assert_eq!(reloaded.default_model, OWN);
+    assert_eq!(reloaded.providers[0].id, "own");
+    let default = host.default().await;
+    let theirs = json!({
+        "reference": host.their("hosted-model"),
+        "name": "hosted-model",
+        "provider": host.presets[0].name,
+        "account": host.account(),
+    });
+    let own = json!({
+        "reference": OWN,
+        "name": "own-model",
+        "provider": "OWN",
+        "account": null,
+    });
+    assert_eq!(
+        default,
+        json!({"model": own, "offer": theirs, "kept": true})
+    );
+
+    // A provider added later, ahead of the others and with the built-in
+    // default, does not move them either.
+    let later = Listing::serving(&[&Config::default().default_model]).await;
+    let mut providers = vec![later.provider("later")];
+    providers.extend(reloaded.providers.iter().map(|provider| json!(provider)));
+    host.patch(json!({"providers": providers})).await;
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+}
+
+/// With no model of its own to use, a host starts new threads on the
+/// account's, though its providers come last, and records nothing.
+#[tokio::test]
+async fn a_host_with_no_working_model_uses_the_account_s() {
+    for own in [None, Some("env:RIVER_PILOT_TEST_KEY_THAT_IS_NEVER_SET")] {
+        let host = Served::new(&["own-model"], &["hosted-model"]).await;
+        let mut provider = host.own.provider("own");
+        provider["credential"] = json!(own);
+        let providers: Vec<Value> = own.map(|_| provider).into_iter().collect();
+        host.patch(json!({"providers": providers})).await;
+        host.sign_in().await;
+        let theirs = host.their("hosted-model");
+        let default = host.default().await;
+        assert_eq!(default["model"]["reference"], json!(theirs));
+        assert_eq!(default["model"]["account"], json!(host.account()));
+        assert_eq!(default["kept"], json!(false));
+        assert_eq!(host.new_threads().await, [theirs.as_str(), &theirs]);
+        assert!(!host.saved_config().default_model_explicit);
+    }
+}
+
+/// A default someone chose stays, whether it works or not, and is not one the
+/// sign-in kept. Named with no provider, it stays on the provider it was on,
+/// though the account serves one by that name too, and though nothing had
+/// been listed yet. That holds for an account set up here before, too, whose
+/// providers come first.
+#[tokio::test]
+async fn a_chosen_default_stays() {
+    for (chosen, stays) in [
+        ("own/chosen", "own/chosen"),
+        ("own/not-listed", "own/not-listed"),
+        ("chosen", "own/chosen"),
+    ] {
+        for set_up in [false, true] {
+            let host = Served::new(&["own-model", "chosen"], &["chosen", "not-listed"]).await;
+            match set_up {
+                true => host.set_up(json!(chosen)).await,
+                false => host.patch(json!({"defaultModel": chosen})).await,
+            }
+            host.never_listed().await;
+            // A save would drop the comment.
+            let before = format!("# Mine\n{}", host.config_text());
+            std::fs::write(host.config_file(), &before).unwrap();
+            host.sign_in().await;
+            assert_eq!(host.new_threads().await, [stays, stays], "{chosen}");
+            let saved = host.saved_config();
+            assert_eq!(saved.default_model, stays, "{chosen}");
+            let default = host.default().await;
+            assert_eq!(default["model"]["reference"], json!(stays), "{chosen}");
+            assert_eq!(default["kept"], json!(false), "{chosen}");
+            if !set_up {
+                assert_eq!(saved.providers[0].id, "own", "{chosen}");
+            } else if chosen == stays {
+                // Nothing to record: the file is not even written again.
+                assert_eq!(host.config_text(), before);
+            }
+        }
+    }
+}
+
+/// A bare default is the first provider's that serves it, as a new thread
+/// takes it, however slowly that one answers.
+#[tokio::test]
+async fn the_first_provider_that_serves_the_default_keeps_it() {
+    let built_in = Config::default().default_model;
+    let host = Served::new(&[&built_in], &["hosted-model"]).await;
+    let second = Listing::serving(&[&built_in]).await;
+    let providers = [host.own.provider("own"), second.provider("second")];
+    host.patch(json!({"providers": providers})).await;
+    let gate = host.own.hold();
+    host.finish(&host.begin().await.unwrap()).unwrap();
+    Listing::asked(&gate).await;
+    // Long enough for the second to have answered.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    gate.release.notify_one();
+    assert!(host.settled().await.ready);
+    assert_eq!(host.saved_config().default_model, format!("own/{built_in}"));
+}
+
+/// What the person changes while the providers are asked is theirs: the
+/// model to keep is found again by the settings as they are then, and only
+/// one the sign-in itself recorded counts as kept.
+#[tokio::test]
+async fn settings_changed_meanwhile_are_kept_to() {
+    for set_up in [false, true] {
+        for case in ["chosen", "same", "cleared", "removed"] {
+            let host = Served::new(&["own-model", "chosen"], &["hosted-model"]).await;
+            let second = Listing::serving(&["second-model"]).await;
+            // The bare name is one that has to be asked about.
+            let first = match case {
+                "cleared" => json!("chosen"),
+                _ => Value::Null,
+            };
+            match set_up {
+                true => host.set_up(first).await,
+                false => host.patch(json!({"defaultModel": first})).await,
+            }
+            host.never_listed().await;
+            let gate = host.own.hold();
+            host.finish(&host.begin().await.unwrap()).unwrap();
+            Listing::asked(&gate).await;
+            let (patch, stays, kept) = match case {
+                "chosen" => (json!({"defaultModel": "own/chosen"}), "own/chosen", false),
+                "same" => (json!({"defaultModel": OWN}), OWN, false),
+                "cleared" => (json!({"defaultModel": null}), OWN, true),
+                // The account's own providers would go with it.
+                _ if set_up => continue,
+                _ => {
+                    let providers = json!({"providers": [second.provider("second")]});
+                    (providers, "second/second-model", true)
+                }
+            };
+            host.patch(patch).await;
+            gate.release.notify_one();
+            assert!(host.settled().await.ready, "{case}");
+            assert_eq!(host.saved_config().default_model, stays, "{case}");
+            assert_eq!(host.default().await["kept"], json!(kept), "{case}");
+        }
+    }
+}
+
+/// A sign-in that is cancelled or signed out of while the providers are asked
+/// changes nothing, and one whose settings cannot be saved is not kept:
+/// either way the session its server issued is ended there.
+#[tokio::test]
+async fn a_sign_in_that_is_not_kept_changes_nothing_and_ends_its_session() {
+    for set_up in [false, true] {
+        for case in ["cancelled", "signed out", "unsaved"] {
+            if !set_up && case != "cancelled" {
+                continue;
+            }
+            let host = Served::new(&["own-model"], &["hosted-model"]).await;
+            if set_up {
+                host.set_up(Value::Null).await;
+            }
+            host.never_listed().await;
+            let revoked = host.revoked().len();
+            let mut before = host.config_text();
+            let gate = host.own.hold();
+            host.finish(&host.begin().await.unwrap()).unwrap();
+            Listing::asked(&gate).await;
+            match case {
+                "cancelled" => host.sign_ins().cancel(host.account(), None).unwrap(),
+                "signed out" => drop(host.call("sign_in_sign_out", json!({})).await),
+                _ => {
+                    before = "defaultModel = [".into();
+                    std::fs::write(host.config_file(), &before).unwrap();
+                }
+            }
+            gate.release.notify_one();
+            for _ in 0..1000 {
+                if host.revoked().len() > revoked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(host.revoked().len(), revoked + 1, "{case}, {set_up}");
+            assert_eq!(host.config_text(), before, "{case}, {set_up}");
+            assert!(!host.settled().await.ready, "{case}, {set_up}");
+        }
+    }
+}
+
+/// Providers here that use the account already stay as they are.
+#[tokio::test]
+async fn providers_that_use_the_account_already_stay() {
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    let mut using = host.theirs.provider("using");
+    using["credential"] = json!(format!("session:{}", host.account()));
+    let providers = [using, host.own.provider("own")];
+    host.patch(json!({"providers": providers})).await;
+    host.sign_in().await;
+    let saved = host.saved_config();
+    let ids: Vec<&str> = saved.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["using", "own"]);
+    assert_eq!(saved.default_model, OWN);
+}
+
+/// The person's answer, and what becomes of it: it stays through a session
+/// that ends and is signed in to again, and goes with a sign-out, which
+/// leaves new threads the model the host had.
+#[tokio::test]
+async fn an_answer_lasts_until_the_account_is_signed_out() {
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    host.sign_in().await;
+    // Kept, and signed in to again: nothing more to ask.
+    assert_eq!(host.sign_out().await, json!(OWN));
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    host.sign_in().await;
+    let default = host.default().await;
+    assert_eq!(default["model"]["reference"], json!(OWN));
+    assert_eq!(default["kept"], json!(false));
+
+    let theirs = host.their("hosted-model");
+    host.call("sign_in_default", json!({"model": theirs})).await;
+    assert_eq!(host.new_threads().await, [theirs.as_str(), &theirs]);
+    let session = host.sign_ins().get(host.account()).unwrap();
+    session
+        .0
+        .inner
+        .lock()
+        .credentials
+        .as_mut()
+        .unwrap()
+        .requires_reauth = true;
+    host.sign_in().await;
+    assert_eq!(host.saved_config().default_model, theirs);
+    assert_eq!(host.default().await["kept"], json!(false));
+
+    // A window's sign-out leaves the default for the window to show.
+    host.call("sign_in_sign_out", json!({})).await;
+    assert_eq!(host.saved_config().default_model, theirs);
+    host.sign_in().await;
+    assert_eq!(host.sign_out().await, json!(OWN));
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    // And a sign-in after that keeps it again.
+    host.sign_in().await;
+    assert_eq!(host.saved_config().default_model, OWN);
+    assert_eq!(host.default().await["kept"], json!(true));
+}
+
+/// A sign-out moves new threads only off a model the account alone serves,
+/// says the one they are on then, and leaves any other default as it is.
+#[tokio::test]
+async fn a_sign_out_moves_new_threads_only_if_it_must() {
+    for (chosen, saved, now) in [
+        // On the account by its provider's name, or with none.
+        (Some("hosted-model"), None, OWN),
+        (Some("theirs"), None, OWN),
+        // Served by both under one name: it stays the choice it was.
+        (Some("chosen"), Some("chosen"), "own/chosen"),
+        (
+            Some("own/not-listed"),
+            Some("own/not-listed"),
+            "own/not-listed",
+        ),
+        (None, None, OWN),
+    ] {
+        let host = Served::new(
+            &["own-model", "chosen"],
+            &["hosted-model", "theirs", "chosen"],
+        )
+        .await;
+        host.set_up(Value::Null).await;
+        host.sign_in().await;
+        let default = match chosen {
+            Some("hosted-model") => json!(host.their("hosted-model")),
+            chosen => json!(chosen),
+        };
+        host.patch(json!({"defaultModel": default})).await;
+        host.never_listed().await;
+        assert_eq!(host.sign_out().await, json!(now), "{chosen:?}");
+        let config = host.saved_config();
+        let explicit = config
+            .default_model_explicit
+            .then_some(config.default_model);
+        assert_eq!(explicit.as_deref(), saved, "{chosen:?}");
+        assert_eq!(host.new_threads().await[0], now, "{chosen:?}");
+    }
+}
+
+/// A sign-out that fails leaves the default, one the person changes as it
+/// goes on is theirs, and a provider that is out of reach serves new threads
+/// once it is back.
+#[tokio::test]
+async fn a_sign_out_never_costs_a_choice_or_strands_new_threads() {
+    let host = Served::new(&["own-model", "chosen"], &["hosted-model"]).await;
+    host.sign_in().await;
+    let theirs = json!({"defaultModel": host.their("hosted-model")});
+    host.patch(theirs.clone()).await;
+    let session = host.sign_ins().get(host.account()).unwrap();
+    std::fs::create_dir(session.declined_path()).unwrap();
+    let before = host.config_text();
+    let out = json!({"moveThreads": true});
+    assert!(host.try_call("sign_in_sign_out", out).await.is_err());
+    assert_eq!(host.config_text(), before);
+    std::fs::remove_dir(session.declined_path()).unwrap();
+
+    host.never_listed().await;
+    let gate = host.own.hold();
+    let changed = async {
+        Listing::asked(&gate).await;
+        host.patch(json!({"defaultModel": "own/chosen"})).await;
+        gate.release.notify_one();
+    };
+    let (model, ()) = tokio::join!(host.sign_out(), changed);
+    assert_eq!(model, json!("own/chosen"));
+    assert_eq!(host.saved_config().default_model, "own/chosen");
+
+    host.sign_in().await;
+    host.patch(theirs).await;
+    host.own.set(&[]);
+    host.never_listed().await;
+    assert_eq!(host.sign_out().await, Value::Null);
+    host.own.set(&["own-model"]);
+    host.never_listed().await;
+    assert_eq!(host.new_threads().await[0], OWN);
+}
+
+/// A default that names no provider, which the host's own may serve too, is
+/// not taken for the account's while the host's own does not answer.
+#[tokio::test]
+async fn a_sign_out_in_an_outage_keeps_a_choice_it_cannot_place() {
+    // Also with a third that works, for new threads to move to.
+    for beside in [false, true] {
+        let host = Served::new(&["own-model", "chosen"], &["chosen"]).await;
+        host.set_up(Value::Null).await;
+        host.sign_in().await;
+        host.patch(json!({"defaultModel": "chosen"})).await;
+        let third = Listing::serving(&["third-model"]).await;
+        if beside {
+            let mut providers = json!(host.saved_config().providers);
+            let all = providers.as_array_mut().unwrap();
+            all.push(third.provider("third"));
+            host.patch(json!({"providers": providers})).await;
+        }
+        host.own.set(&[]);
+        host.never_listed().await;
+        assert_eq!(host.new_threads().await[0], host.their("chosen"));
+        assert_eq!(host.sign_out().await, Value::Null, "{beside}");
+        assert_eq!(host.saved_config().default_model, "chosen", "{beside}");
+        host.own.set(&["own-model", "chosen"]);
+        host.never_listed().await;
+        assert_eq!(host.new_threads().await[0], "own/chosen", "{beside}");
+    }
+}
+
+/// Once the account's session is gone, nothing says that it served a default
+/// that names no provider. It did if no other provider here could: each is
+/// usable, answers, and lists it not. Else the default stays.
+#[tokio::test]
+async fn a_sign_out_without_a_session_finds_whose_the_default_was() {
+    for (case, moves) in [
+        ("ended", true),
+        ("unsaved", true),
+        ("another account", false),
+        ("needs a key", false),
+        ("outage", false),
+        ("removed meanwhile", false),
+        ("not in the settings", false),
+    ] {
+        let host = Served::new(&["own-model"], &["maker/theirs"]).await;
+        host.set_up(Value::Null).await;
+        host.sign_in().await;
+        let mut providers = json!(host.saved_config().providers);
+        let all = providers.as_array_mut().unwrap();
+        let mut third = Listing::serving(&["third-model"]).await.provider("third");
+        match case {
+            "another account" => {
+                let second = json!({"second": stand_in::config(&host.server.issuer)});
+                host.patch(json!({"signIns": second})).await;
+                third["credential"] = json!("session:second");
+                all.push(third);
+            }
+            "needs a key" => {
+                third["credential"] = json!("env:RIVER_PILOT_TEST_KEY_NOBODY_SETS");
+                third["models"] = json!({"fixed": ["third-model"]});
+                all.push(third);
+            }
+            // One that works beside it, for new threads to move to.
+            "outage" | "removed meanwhile" => all.push(third),
+            "not in the settings" => all.retain(|provider| provider["id"] == "own"),
+            _ => {}
+        }
+        // A second one, so that the only provider is not sent any name.
+        if case == "not in the settings" {
+            all.push(Listing::serving(&["b"]).await.provider("other"));
+        }
+        host.patch(json!({"providers": providers, "defaultModel": "maker/theirs"}))
+            .await;
+        let session = host.sign_ins().get(host.account()).unwrap();
+        if case == "unsaved" {
+            // Settings that do not read are never saved over.
+            let settings = host.config_text();
+            std::fs::write(host.config_file(), "not [ settings").unwrap();
+            let out = json!({"moveThreads": true});
+            host.try_call("sign_in_sign_out", out).await.unwrap_err();
+            std::fs::write(host.config_file(), settings).unwrap();
+            assert!(!session.status().signed_in);
+        } else {
+            host.server.mock.lock().refuse = true;
+            if let Some(credentials) = &mut session.0.inner.lock().credentials {
+                credentials.expires_at = Some(0);
+            }
+            let renewed = river_pilot_harness::SessionAuth::credentials(&session, None).await;
+            assert!(renewed.is_err() && session.status().requires_reauth);
+        }
+        host.never_listed().await;
+        if case == "outage" {
+            host.own.set(&[]);
+        }
+        let gate = (case == "removed meanwhile").then(|| host.own.hold());
+        let changed = async {
+            if let Some(gate) = gate {
+                Listing::asked(&gate).await;
+                let mut left = json!(host.saved_config().providers);
+                left.as_array_mut().unwrap().pop();
+                host.patch(json!({"providers": left})).await;
+                gate.release.notify_one();
+            }
+        };
+        let (model, ()) = tokio::join!(host.sign_out(), changed);
+        let config = host.saved_config();
+        assert!(!session.status().signed_in, "{case}");
+        assert_eq!(config.default_model_explicit, !moves, "{case}");
+        if moves {
+            assert_eq!(model, json!(OWN), "{case}");
+            assert_eq!(host.new_threads().await, [OWN, OWN], "{case}");
+        } else {
+            assert_eq!(config.default_model, "maker/theirs", "{case}");
+            assert_eq!(model, Value::Null, "{case}");
+        }
+    }
+}
+
+/// A sign-out goes by the settings it saves against, not those it began with:
+/// it names a provider added meanwhile, which does not keep new threads on a
+/// model only the account served, and takes no default for the account's once
+/// the account has no provider.
+#[tokio::test]
+async fn a_sign_out_goes_by_the_settings_as_they_are() {
+    for case in ["chosen", "added", "removed"] {
+        let host = Served::new(&["own-model"], &["theirs"]).await;
+        let second = Listing::serving(&["second-model"]).await;
+        host.set_up(Value::Null).await;
+        host.sign_in().await;
+        let first = match case {
+            // One that is only asked about once signed out.
+            "chosen" => host.their("theirs"),
+            _ => "theirs".into(),
+        };
+        host.patch(json!({"defaultModel": first})).await;
+        host.never_listed().await;
+        let theirs = json!(host.saved_config().providers[0]);
+        let own = json!(host.saved_config().providers[1]);
+        let second = second.provider("second");
+        let (patch, saved, now) = match case {
+            "chosen" => (
+                json!({"providers": [theirs, own, second], "defaultModel": "second/second-model"}),
+                Some("second/second-model"),
+                json!(["second/second-model", "SECOND"]),
+            ),
+            "added" => (
+                json!({"providers": [theirs, own, second]}),
+                None,
+                json!([OWN, "OWN"]),
+            ),
+            _ => (
+                json!({"providers": [own]}),
+                Some("theirs"),
+                json!([null, null]),
+            ),
+        };
+        let gate = host.own.hold();
+        let changed = async {
+            Listing::asked(&gate).await;
+            host.patch(patch).await;
+            gate.release.notify_one();
+        };
+        let out = host.call("sign_in_sign_out", json!({"moveThreads": true}));
+        let (out, ()) = tokio::join!(out, changed);
+        let model = &out["model"];
+        assert_eq!(
+            json!([model["reference"], model["provider"]]),
+            now,
+            "{case}"
+        );
+        let config = host.saved_config();
+        let explicit = config
+            .default_model_explicit
+            .then_some(config.default_model);
+        assert_eq!(explicit.as_deref(), saved, "{case}");
+    }
+}
+
+/// A saved key replaced while the providers are asked ends their listing:
+/// they are asked again with the new one, not taken to serve nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_key_replaced_meanwhile_is_asked_with_again() {
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    let secrets = Arc::new(crate::api_keys::MemorySecrets::default());
+    let save = |key: &str| {
+        let mut own = host.own.provider("own");
+        own["credential"] = json!(format!("token:{key}"));
+        let patch = json!({"providers": [own]});
+        let path = host.config_file();
+        crate::config::patch_at_keeping_keys_in(&host.core, secrets.clone(), &path, patch).unwrap();
+    };
+    save("first");
+    let before = host.config_text();
+    let gate = host.own.hold();
+    host.finish(&host.begin().await.unwrap()).unwrap();
+    Listing::asked(&gate).await;
+    save("second");
+    assert_eq!(host.config_text(), before, "only the key is another");
+    gate.release.notify_one();
+    assert!(host.settled().await.ready);
+    assert_eq!(host.saved_config().default_model, OWN);
+    assert_eq!(host.default().await["kept"], json!(true));
+}
+
+/// An attempt a newer one took over from says nothing of what that one kept.
+#[tokio::test]
+async fn an_attempt_that_is_over_leaves_what_a_newer_one_kept() {
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    host.set_up(Value::Null).await;
+    let revoked = host.revoked().len();
+    let session = host.sign_ins().get(host.account()).unwrap();
+    let gate = session.gate("login:issued");
+    host.finish(&host.begin().await.unwrap()).unwrap();
+    Listing::asked(&gate).await;
+    host.sign_ins().cancel(host.account(), None).unwrap();
+    host.sign_in().await;
+    assert_eq!(host.default().await["kept"], json!(true));
+    gate.release.notify_one();
+    for _ in 0..1000 {
+        if host.revoked().len() > revoked {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(host.revoked().len(), revoked + 1);
+    assert_eq!(host.default().await["kept"], json!(true));
+}
+
+/// An account set up here already is signed in to by its own session: that
+/// keeps the model too, a code that is refused changes nothing, and a window
+/// that signs in with a code is left to show the model itself.
+#[tokio::test]
+async fn an_account_set_up_here_keeps_the_model_the_host_had() {
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    host.set_up(Value::Null).await;
+    let before = host.config_text();
+    let url = host.begin().await.unwrap();
+    let state = parameter(&url, "state");
+    let refused = format!("no-such-code#{state}#{}", host.server.issuer);
+    host.sign_ins()
+        .finish_code(host.account(), &refused)
+        .unwrap();
+    assert!(!host.settled().await.ready);
+    assert_eq!(host.config_text(), before);
+
+    // A command from before this one says nothing of the default.
+    let page = begin_code(&host.core, &host.presets, host.account(), false).await;
+    host.finish(&page.unwrap().parse().unwrap()).unwrap();
+    assert!(host.settled().await.ready);
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    assert_eq!(host.default().await["kept"], json!(true));
+
+    // Settings offers a code where the sign-in names its own page.
+    let mut named = host.presets[0].oauth.clone().unwrap();
+    named.code_redirect = Some("https://auth.example/code".into());
+    host.patch(json!({"signIns": {host.account(): named}, "defaultModel": null}))
+        .await;
+    for (keep_default, explicit) in [(false, false), (true, true)] {
+        host.call("sign_in_sign_out", json!({})).await;
+        let page = begin_code(&host.core, &host.presets, host.account(), keep_default).await;
+        host.finish(&page.unwrap().parse().unwrap()).unwrap();
+        assert!(host.settled().await.ready);
+        assert_eq!(host.saved_config().default_model_explicit, explicit);
+    }
+}
+
+/// A server's only provider is sent whatever name the default is, listed or
+/// not: a chosen one stays there, though the account lists it too, and is
+/// sent as it was, a nickname as well. One that names the account's own
+/// provider, gone since, is the account's again.
+#[tokio::test]
+async fn the_only_provider_keeps_a_chosen_name_it_does_not_list() {
+    for (chosen, answers) in [
+        ("chosen", false),
+        ("maker/chosen", false),
+        ("chosen", true),
+        ("nick", true),
+    ] {
+        let host = Served::new(&["own-model"], &["chosen", "maker/chosen", "a-nick"]).await;
+        host.patch(json!({"defaultModel": chosen})).await;
+        if !answers {
+            host.own.set(&[]);
+        }
+        let sent = async |catalog: &crate::providers::Catalog| {
+            let config = host.saved_config();
+            let model = catalog.default_for_create(&config).await.unwrap();
+            let route = catalog.route(&config, &model).await.unwrap();
+            (route.provider.id, route.model)
+        };
+        let catalog = &host.core.state.catalog;
+        let to_own = ("own".to_owned(), chosen.to_owned());
+        assert_eq!(sent(catalog).await, to_own, "{chosen}");
+        host.sign_in().await;
+        assert_eq!(sent(catalog).await, to_own, "{chosen}");
+        // As after a restart, with nothing listed yet.
+        let started = crate::providers::Catalog::new(catalog.accounts.clone());
+        assert_eq!(sent(&started).await, to_own, "{chosen}");
+        let own = format!("own/{chosen}");
+        assert_eq!(host.new_threads().await, [own.as_str(), &own]);
+        assert_eq!(host.default().await["kept"], json!(false), "{chosen}");
+    }
+    for answers in [true, false] {
+        let host = Served::new(&["own-model"], &["hosted-model"]).await;
+        let theirs = host.their("hosted-model");
+        host.patch(json!({"defaultModel": theirs})).await;
+        if !answers {
+            host.own.set(&[]);
+        }
+        host.sign_in().await;
+        assert_eq!(host.saved_config().default_model, theirs);
+        assert_eq!(host.new_threads().await[0], theirs);
+    }
+}
+
+/// A sign-in that fails or is stopped as its session is saved has recorded
+/// the default already: the next one still asks, and once one has finished
+/// none does again, whatever the answer.
+#[tokio::test]
+async fn a_sign_in_that_did_not_finish_leaves_the_question_to_the_next() {
+    for (case, set_up) in [
+        ("unwritable", true),
+        ("unwritable", false),
+        ("cancelled", true),
+        // Too late to cancel for a new account, but not to sign out.
+        ("signed out", false),
+    ] {
+        for yes in [false, true] {
+            let what = format!("{case}, set up: {set_up}, yes: {yes}");
+            let host = Served::new(&["own-model"], &["hosted-model"]).await;
+            host.set_up(Value::Null).await;
+            let session = host.sign_ins().get(host.account()).unwrap();
+            if !set_up {
+                host.patch(json!({
+                    "signIns": {host.account(): null},
+                    "providers": [host.own.provider("own")],
+                }))
+                .await;
+            }
+            host.sign_ins().kept.lock().clear();
+            let revoked = host.revoked().len();
+            // No file can be saved where a folder is.
+            let folder = host.session_file();
+            let gate = match case {
+                "unwritable" => {
+                    std::fs::create_dir(&folder).unwrap();
+                    None
+                }
+                "cancelled" => Some(session.gate("save:written")),
+                _ => Some(session.gate("install:entered")),
+            };
+            host.finish(&host.begin().await.unwrap()).unwrap();
+            if let Some(gate) = gate {
+                Listing::asked(&gate).await;
+                match case {
+                    "cancelled" => host.sign_ins().cancel(host.account(), None).unwrap(),
+                    _ => session.sign_out().await.unwrap(),
+                }
+                gate.release.notify_one();
+            }
+            for _ in 0..1000 {
+                if host.revoked().len() > revoked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(host.revoked().len() > revoked, "{what}");
+            assert!(!host.settled().await.ready, "{what}");
+            assert_eq!(host.saved_config().default_model, OWN, "{what}");
+            if case == "unwritable" {
+                std::fs::remove_dir(&folder).unwrap();
+            }
+
+            host.sign_in().await;
+            assert_eq!(host.default().await["kept"], json!(true), "{what}");
+            assert_eq!(host.new_threads().await, [OWN, OWN], "{what}");
+            if yes {
+                let theirs = json!({"model": host.their("hosted-model")});
+                host.call("sign_in_default", theirs).await;
+            }
+            host.call("sign_in_sign_out", json!({})).await;
+            host.sign_in().await;
+            assert_eq!(host.default().await["kept"], json!(false), "{what}");
+        }
+    }
+}
+
+/// A default nobody chose that its own provider refuses, as an older
+/// installer left with an account signed out since, is no model to keep: it
+/// stays automatic, so that signing back in to that account mends it. One
+/// chosen by name stands.
+#[tokio::test]
+async fn a_default_its_provider_refuses_is_not_kept() {
+    struct Seat(std::sync::atomic::AtomicBool);
+    impl river_pilot_harness::SessionAuth for Seat {
+        fn credentials<'a>(
+            &'a self,
+            _: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async { anyhow::bail!("signed out") })
+        }
+    }
+    impl crate::providers::Account for Seat {
+        fn ready(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn label(&self) -> String {
+            "Seat".into()
+        }
+        fn excludes_fixed_model(&self, model: &str) -> bool {
+            model == "gpt-5.5"
+        }
+    }
+    for (default, chosen) in [("gpt-5.5", false), ("seat/gpt-5.5", true)] {
+        let host = Served::new(&["own-model"], &["hosted-model"]).await;
+        let seat = Arc::new(Seat(false.into()));
+        let accounts = &host.core.state.catalog.accounts;
+        accounts.register("seat", seat.clone());
+        let mut provider = host.own.provider("seat");
+        provider["credential"] = json!("session:seat");
+        provider["models"] = json!({"fixed": ["gpt-5.5", "gpt-5.5-mini"]});
+        host.patch(json!({"providers": [provider], "defaultModel": default}))
+            .await;
+        host.sign_in().await;
+        let config = host.saved_config();
+        assert_eq!(config.default_model, default);
+        assert_eq!(config.default_model_explicit, chosen);
+        assert_eq!(host.default().await["kept"], json!(false));
+        seat.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let model = if chosen { default } else { "seat/gpt-5.5-mini" };
+        assert_eq!(host.new_threads().await, [model, model]);
+    }
 }

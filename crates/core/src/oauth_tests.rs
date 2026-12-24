@@ -29,7 +29,7 @@ pub(crate) struct Mock {
     /// Refresh answers to fail with 503 before answering.
     unavailable: u32,
     /// Refuse every refresh with `invalid_grant`.
-    refuse: bool,
+    pub(crate) refuse: bool,
     /// Holds each refresh's answer until notified.
     hold: Option<Arc<tokio::sync::Notify>>,
     /// Holds each refresh's answer, once it has rotated the token as a
@@ -1957,6 +1957,49 @@ async fn a_code_from_another_issuer_never_reaches_this_one() {
     assert!(honest.mock.lock().token_requests.is_empty());
 }
 
+/// A code that lost its end as it was copied is said to have, whichever part
+/// it ends in, and nothing of it is sent. Any other is from elsewhere.
+#[tokio::test]
+async fn a_code_that_lost_its_end_is_called_incomplete() {
+    let server = server().await;
+    server.mock.lock().iss_supported = true;
+    open_code_page(&server);
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    let begin = async || Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    let url = begin().await;
+    let state = parameter(&url, "state");
+    // In the state: refused here, and the attempt waits on.
+    for (state, says) in [
+        (&state[..1], INCOMPLETE),
+        (&state[..state.len() - 1], INCOMPLETE),
+        (&format!("{state}x"), "another sign-in"),
+        ("other", "another sign-in"),
+    ] {
+        let error = session.finish_code(&format!("code#{state}")).unwrap_err();
+        assert!(error.to_string().contains(says), "{state}: {error}");
+        assert!(session.status().awaiting_code);
+    }
+    // In the issuer, or before it: the attempt ends, as with another issuer.
+    let issuer = server.issuer.as_str();
+    let cut = format!("#{}", &issuer[..issuer.len() - 1]);
+    let longer = format!("#{issuer}/x");
+    for (iss, says) in [
+        ("", INCOMPLETE),
+        ("#h", INCOMPLETE),
+        (&cut, INCOMPLETE),
+        (&longer, "another issuer"),
+    ] {
+        let url = begin().await;
+        let state = parameter(&url, "state");
+        session.finish_code(&format!("code#{state}{iss}")).unwrap();
+        settled(&session).await;
+        let error = session.status().error.unwrap();
+        assert!(error.contains(says), "{iss}: {error}");
+    }
+    assert!(server.mock.lock().token_requests.is_empty());
+}
+
 /// The desktop's own sign-ins ask exactly what they did, whatever the
 /// server's metadata says of a code page.
 #[tokio::test]
@@ -2209,6 +2252,195 @@ async fn revoke_all_for_reset_revokes_the_grants_of_set_aside_copies() {
         .revoke_all_for_reset()
         .await;
     assert_eq!(server.mock.lock().revoked.len(), before + 1);
+}
+
+/// Coming back from a version that encrypts the saved session: still signed
+/// in, and the next save is one that every version reads.
+#[tokio::test]
+async fn an_encrypted_session_stays_signed_in_and_is_saved_plain_again() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let keys = crate::saved_session::tests::keys_in(root.path());
+    drop(signed_in(&server, &root).await);
+    let path = root.path().join("sign-ins/test.json");
+    keys.seal(&path);
+    let sealed = fs_err::read(&path).unwrap();
+    assert!(serde_json::from_slice::<Stored>(&sealed).is_err());
+
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    assert!(session.status().ready, "{:?}", session.status());
+    assert_eq!(
+        fs_err::read(&path).unwrap(),
+        sealed,
+        "reading changes nothing"
+    );
+    let renewed = session.credentials(Some("access-1")).await.unwrap();
+    assert_eq!(renewed.access_token, "access-2");
+    let saved: Stored = serde_json::from_slice(&fs_err::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.access_token, "access-2");
+}
+
+/// The key gone or the file damaged: the account asks for a new sign-in, and
+/// only that or a sign-out touches the file.
+#[tokio::test]
+async fn a_session_that_cannot_be_read_waits_for_a_new_sign_in() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sign-ins/test.json");
+    let keys = crate::saved_session::tests::keys_in(root.path());
+    drop(signed_in(&server, &root).await);
+    keys.seal(&path);
+    drop(keys);
+    let unreadable = fs_err::read(&path).unwrap();
+    let reopen = || Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+
+    let session = reopen();
+    let asks = |session: &Session| {
+        let status = session.status();
+        let revision = session.source_revision();
+        assert!(
+            revision.signed_in && revision.requires_reauth,
+            "{revision:?}"
+        );
+        status.signed_in
+            && status.requires_reauth
+            && !status.ready
+            && status
+                .error
+                .is_some_and(|error| error.contains("could not be read"))
+            && crate::providers::Account::readiness(session)
+                == crate::providers::Readiness::RequiresReauth
+    };
+    assert!(asks(&session), "{:?}", session.status());
+    let error = session.credentials(None).await.err().unwrap().to_string();
+    assert!(error.contains("could not be read"), "{error}");
+    session.start(Mode::Loopback).await.unwrap();
+    session.cancel();
+    assert!(asks(&session), "{:?}", session.status());
+    assert_eq!(fs_err::read(&path).unwrap(), unreadable);
+
+    let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+    assert_eq!(approve(&server, &url, Some(&server.issuer)).await, 200);
+    settled(&session).await;
+    assert!(session.status().ready && session.status().error.is_none());
+    assert!(reopen().status().ready);
+
+    crate::private_file::write(&path, &unreadable, "test").unwrap();
+    let session = reopen();
+    session.sign_out().await.unwrap();
+    assert!(!session.status().signed_in, "{:?}", session.status());
+    // Left behind by a sign-out that could not remove it, it asks for nothing.
+    crate::private_file::write(&path, &unreadable, "test").unwrap();
+    assert!(!reopen().status().signed_in);
+}
+
+/// A sign-in over a file that could not be read, stopped once its session has
+/// replaced that file, which nothing here could put back.
+async fn stopped_while_replacing(server: &Server, root: &TempDir) -> (SignIns, Session, Arc<Gate>) {
+    let path = root.path().join("sign-ins/test.json");
+    fs_err::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::private_file::write(&path, b"unreadable", "test").unwrap();
+    let sign_ins = SignIns::new(root.path(), Accounts::default());
+    sign_ins.configure(&BTreeMap::from([(
+        "test".to_owned(),
+        config(&server.issuer),
+    )]));
+    let session = sign_ins.get("test").unwrap();
+    let gate = session.gate("save:written");
+    let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+    assert_eq!(approve(server, &url, Some(&server.issuer)).await, 200);
+    tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+        .await
+        .expect("the session is saved");
+    (sign_ins, session, gate)
+}
+
+/// Lets the save go on once `other`, which ran beside it, had time to finish
+/// if it did not wait for the save.
+async fn release_after<T>(gate: &Gate, other: tokio::task::JoinHandle<T>) -> T {
+    for _ in 0..20 {
+        if other.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    gate.release.notify_one();
+    other.await.unwrap()
+}
+
+#[tokio::test]
+async fn a_cancel_that_comes_too_late_keeps_the_new_session() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let (_sign_ins, session, gate) = stopped_while_replacing(&server, &root).await;
+    session.cancel();
+    gate.release.notify_one();
+    settled(&session).await;
+    assert!(session.status().ready, "{:?}", session.status());
+    let reopened = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    assert!(reopened.status().ready, "{:?}", reopened.status());
+}
+
+/// An account taken out of the settings while its new session is being saved
+/// keeps that session on disk, for when it is configured again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_removed_during_a_save_keeps_the_new_session() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let (sign_ins, _session, gate) = stopped_while_replacing(&server, &root).await;
+    let sign_ins = Arc::new(sign_ins);
+    let removing = {
+        let sign_ins = sign_ins.clone();
+        tokio::task::spawn_blocking(move || sign_ins.configure(&BTreeMap::new()))
+    };
+    release_after(&gate, removing).await;
+    let reopened = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    assert!(reopened.status().ready, "{:?}", reopened.status());
+    sign_ins.configure(&BTreeMap::from([(
+        "test".to_owned(),
+        config(&server.issuer),
+    )]));
+    let status = sign_ins.get("test").unwrap().status();
+    assert!(status.ready, "{status:?}");
+    assert!(server.mock.lock().revoked.is_empty());
+}
+
+/// A full reset during a save revokes the session being saved and leaves its
+/// file to the reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_reset_during_a_save_revokes_the_new_session() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let (_sign_ins, session, gate) = stopped_while_replacing(&server, &root).await;
+    let resetting = tokio::spawn(async move { session.revoke_for_reset().await });
+    release_after(&gate, resetting).await.unwrap();
+    let revoked = server.mock.lock().revoked.clone();
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0]["token"], "refresh-1");
+    assert!(root.path().join("sign-ins/test.json").exists());
+}
+
+/// A full reset reads encrypted grants too, in the data directory and in the
+/// copies set aside, so it revokes them before it removes them.
+#[tokio::test]
+async fn revoke_all_for_reset_revokes_encrypted_grants() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let keys = crate::saved_session::tests::keys_in(root.path());
+    drop(signed_in(&server, &root).await);
+    let path = root.path().join("sign-ins/test.json");
+    let copy = root
+        .path()
+        .join("before-mac-move-1700000000/sign-ins/test.json");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    crate::private_file::write(&copy, &bytes, "test").unwrap();
+    keys.seal(&path);
+    keys.seal(&copy);
+    SignIns::new(root.path(), Accounts::default())
+        .revoke_all_for_reset()
+        .await;
+    assert_eq!(server.mock.lock().revoked.len(), 2);
 }
 
 /// The token requests the server received of `grant`.

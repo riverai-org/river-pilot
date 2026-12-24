@@ -45,6 +45,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -89,6 +90,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -217,6 +219,9 @@ internal fun resolveSyncActivity(
     return if (hosts.size == 1) SyncBannerState.Connecting else SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, cleanHostDisplayName(connecting.singleOrNull()?.name), connecting.size)
 }
 
+private fun HostState.awaitingInitialSync(statuses: Map<String, PairingConnectionStatus>): Boolean =
+    syncGeneration == 0 && error == null && statuses[id]?.suspended != true
+
 /** Suppress a duplicate notice when the empty state already explains the problem. */
 internal fun resolveSyncBannerState(
     hosts: List<HostState>,
@@ -225,6 +230,7 @@ internal fun resolveSyncBannerState(
     pairingStatuses: Map<String, PairingConnectionStatus> = emptyMap(),
     hasRows: Boolean,
     emptyState: ThreadListEmptyState,
+    opening: Boolean = false,
 ): SyncBannerState? {
     if (hosts.isEmpty() || (!hasRows && emptyState != ThreadListEmptyState.Empty)) return null
     val multi = hosts.size > 1
@@ -232,6 +238,7 @@ internal fun resolveSyncBannerState(
     if (errored.isNotEmpty()) return if (!multi) SyncBannerState.SyncError(errored[0].id) else SyncBannerState.SyncError(errored.singleOrNull()?.id, cleanHostDisplayName(errored.singleOrNull()?.name), errored.size)
     if (multi) {
         val offline = hosts.filter {
+            if (opening && it.awaitingInitialSync(pairingStatuses)) return@filter false
             val state = effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses)
             if (state == ConnectionState.Connecting) isBackgroundRetrying(it.id, hostConnections, pairingStatuses)
             else !it.online || state != ConnectionState.Open
@@ -384,6 +391,7 @@ fun ThreadListScreen(
     val scope = rememberCoroutineScope()
     ThreadListContent(
         computers, placement, bottomClearance, rows, preferredHostId, pullRequests, busy,
+        opening = model.startupGrace,
         collapsed = model.collapsedWarps,
         foldIdle = placement == Placement.Active && model.foldIdleThreads,
         important = model.importantThreads,
@@ -490,6 +498,7 @@ internal fun ThreadListContent(
     savedDrafts: @Composable () -> Unit = {},
     initialRowMenu: ThreadKey? = null,
     initialWarpMenu: String? = null,
+    opening: Boolean = false,
 ) {
     val (hosts, _, selected, pairedNames, connection, hostConnections, pairingStatuses) = computers
     val unified = computers.unified
@@ -523,14 +532,23 @@ internal fun ThreadListContent(
         sections.filter { it.id in unfolded && folds.getValue(it.id).quiet > 0 }
             .associate { it.id to ThreadTriage.fold(it.rows, true, now, foldIdle = false).members }
     }
-    val owners = remember(hosts) { hosts.associateBy { it.id } }
+    // A sidebar can show a paired computer's rows before that computer announces itself.
+    val owners = remember(computers.entries) { computers.entries.associateBy { it.id } }
     val liveHosts = computers.liveHosts
     val fullRowIds = remember(hosts) { hosts.associate { h -> h.id to h.snapshot?.threads.orEmpty().mapTo(HashSet()) { it.id } } }
-    val emptyState = remember(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId) {
-        resolveThreadListEmptyState(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId)
+    val emptyState = remember(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId, opening) {
+        val state = resolveThreadListEmptyState(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId)
+        when {
+            !opening -> state
+            state is ThreadListEmptyState.Offline && shownHosts.all { it.awaitingInitialSync(pairingStatuses) } -> ThreadListEmptyState.Connecting
+            state == ThreadListEmptyState.Empty && shownHosts.none { it.error != null || pairingStatuses[it.id]?.suspended == true } &&
+                shownHosts.any { it.snapshot == null && it.awaitingInitialSync(pairingStatuses) } -> ThreadListEmptyState.Connecting
+            else -> state
+        }
     }
-    val syncBanner = remember(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState) {
-        resolveSyncBannerState(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
+    val loading = emptyState == ThreadListEmptyState.Connecting || emptyState == ThreadListEmptyState.Syncing
+    val syncBanner = remember(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState, opening) {
+        resolveSyncBannerState(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState, opening)
     }
     fun retrySync(id: String?) {
         for (owner in shownHosts) {
@@ -541,7 +559,7 @@ internal fun ThreadListContent(
     }
     Refreshable(onRefresh = { onRefresh(host?.id) }) {
         LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), contentPadding = PaddingValues(bottom = bottomClearance),
-            verticalArrangement = if (sections.isEmpty()) EmptyPageArrangement else Arrangement.Top) {
+            verticalArrangement = if (sections.isEmpty() && !loading) EmptyPageArrangement else Arrangement.Top) {
             if (placement == Placement.Backlog) item(key = "placement") {
                 Box(Modifier.padding(horizontal = listInset)) { PlacementHeading(R.string.sidebar_backlog, onShowActive) }
             }
@@ -555,8 +573,8 @@ internal fun ThreadListContent(
                 item {
                     val area = Modifier.padding(horizontal = listInset)
                     when (val state = emptyState) {
-                        ThreadListEmptyState.Syncing -> LoadingPage(stringResource(R.string.threads_syncing), area.testTag("threads-loading"))
-                        ThreadListEmptyState.Connecting -> LoadingPage(stringResource(R.string.threads_connecting), area.testTag("threads-loading"))
+                        ThreadListEmptyState.Syncing -> ThreadPlaceholders(stringResource(R.string.threads_syncing))
+                        ThreadListEmptyState.Connecting -> ThreadPlaceholders(stringResource(R.string.threads_connecting))
                         is ThreadListEmptyState.Unavailable -> EmptyPage(
                             EmptyArt.Retry, stringResource(R.string.threads_unavailable), area.testTag("threads-unavailable"),
                             compact = true, retry = hapticClick { retrySync(state.retryHostId) }, retryModifier = Modifier.testTag("threads-retry"),
@@ -603,6 +621,7 @@ internal fun ThreadListContent(
                                 initialMenu = false,
                                 placement = placement,
                                 computers = computers,
+                                opening = opening,
                                 owners = owners,
                                 fullRowIds = fullRowIds,
                                 pullRequests = pullRequests,
@@ -665,6 +684,7 @@ internal fun ThreadListContent(
                             initialMenu = initialRowMenu == row.key,
                             placement = placement,
                             computers = computers,
+                            opening = opening,
                             owners = owners,
                             fullRowIds = fullRowIds,
                             pullRequests = pullRequests,
@@ -795,6 +815,7 @@ private fun SidebarThreadRow(
     initialMenu: Boolean,
     placement: Placement,
     computers: ThreadComputers,
+    opening: Boolean,
     owners: Map<String, HostState>,
     fullRowIds: Map<String, Set<String>>,
     pullRequests: Map<ThreadKey, List<DashboardPR>>,
@@ -807,7 +828,9 @@ private fun SidebarThreadRow(
     val owner = owners[row.hostId]
     val online = row.hostId in computers.liveHosts
     // The header ring owns sync activity. Cached rows still cannot perform live actions.
-    val syncing = owner != null && !owner.hubCopy && isHostSyncing(owner, computers.connection, computers.hostConnections, computers.pairingStatuses)
+    val syncing = owner != null && !owner.hubCopy &&
+        ((opening && owner.awaitingInitialSync(computers.pairingStatuses)) ||
+            isHostSyncing(owner, computers.connection, computers.hostConnections, computers.pairingStatuses))
     // Gate placement moves on having the owner's full thread row (which ThreadTriage.sections
     // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
     // can never bypass confirmation or pin rules.
@@ -854,6 +877,42 @@ private fun SidebarThreadRow(
         onAction = { onAction(row.hostId, it) },
         onSetPlacement = { onSetPlacement(row, it, reversible) },
     )
+}
+
+/** One loading announcement and one draw-phase animation for the whole list. */
+@Composable
+private fun ThreadPlaceholders(label: String) {
+    val phase by rememberInfiniteTransition(label = "Thread placeholders").animateFloat(
+        initialValue = -.4f, targetValue = 1.4f,
+        animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "Highlight",
+    )
+    val ink = RiverPilotPalette.muted
+    val shades = remember(ink) { listOf(ink.copy(alpha = .13f), ink.copy(alpha = .26f), ink.copy(alpha = .13f)) }
+    val widths = remember { floatArrayOf(.42f, .67f, .54f, .75f, .49f, .62f, .38f, .71f) }
+    Column(Modifier.testTag("threads-loading").progressSemantics().semantics { contentDescription = label }
+        .padding(top = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        repeat(2) { section ->
+            SectionSurface(null, first = true, last = true) {
+                Canvas(Modifier.fillMaxWidth().height(threadRowHeight * 5)) {
+                    val x = size.width * phase
+                    val brush = Brush.horizontalGradient(shades, x - size.width * .4f, x + size.width * .4f)
+                    val row = threadRowHeight.toPx()
+                    val offset = 16.dp.toPx()
+                    val radius = 5.dp.toPx()
+                    fun bar(start: Float, y: Float, width: Float) {
+                        drawRoundRect(brush, Offset(start, y - radius), Size(width, 2 * radius), CornerRadius(radius))
+                    }
+                    bar(offset, row / 2, size.width * .34f)
+                    repeat(4) { index ->
+                        val y = row * (index + 1.5f)
+                        drawCircle(brush, radius, Offset(offset + radius, y))
+                        bar(offset + 20.dp.toPx(), y, (size.width - 88.dp.toPx()).coerceAtLeast(0f) * widths[section * 4 + index])
+                        bar(size.width - 40.dp.toPx(), y, 24.dp.toPx())
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** Paint the lazy items as one inset card so long projects still compose only their visible rows. */

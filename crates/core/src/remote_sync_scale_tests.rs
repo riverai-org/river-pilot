@@ -973,6 +973,7 @@ async fn local_chief_of_staff_reads_fresh_remote_records_state_transcript_and_ac
                 priority: None,
                 options: vec!["Yes".into(), "No".into()],
                 multiple: false,
+                questions: Vec::new(),
             }],
         )?;
     }
@@ -3020,6 +3021,7 @@ async fn sidebar_scoped_on_readonly_reader_succeeds_with_unreconciled_settled_ne
                 priority: None,
                 options: Vec::new(),
                 multiple: false,
+                questions: Vec::new(),
             }],
         )?;
         let qid = declared[0]["questionId"].as_str().unwrap().to_owned();
@@ -3093,6 +3095,7 @@ async fn filtered_state_preserves_peer_global_stats_and_retired_thread_needs() -
                 priority: None,
                 options: Vec::new(),
                 multiple: false,
+                questions: Vec::new(),
             }],
         )?;
         store.patch(json!({"id": retired_tid, "placement": "retired"}))?;
@@ -3372,6 +3375,7 @@ async fn pr_merge_prefers_newer_last_checked_at_in_read_thread_and_state() -> Re
                 priority: None,
                 options: Vec::new(),
                 multiple: false,
+                questions: Vec::new(),
             }],
         )?;
     }

@@ -4,6 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { act as appAction, backend, workflow } from '../src/api';
+import { loadDeferred } from '../src/state';
+import { EMPTY_SLOTS, savedEmptySlots } from '../src/sidebarFocus';
 import { LinkError } from '../src/linkError';
 import { defaultConfig, type Config, type Thread } from '../src/types';
 
@@ -39,7 +41,7 @@ vi.mock('../src/ThreadHeader', () => ({
 vi.mock('../src/RecordPane', () => ({ RecordPane: () => null }));
 vi.mock('../src/Activity', () => ({ Activity: () => null }));
 vi.mock('../src/StatusBar', () => ({ StatusBar: () => null }));
-vi.mock('../src/Toast', () => ({ Toast: () => null }));
+vi.mock('../src/Toast', () => ({ Toast: () => null, showToast: vi.fn() }));
 vi.mock('../src/AppliedThemeMode', () => ({ AppliedThemeMode: () => null }));
 vi.mock('../src/ChatgptControls', () => ({
   useChatgptOffered: () => false,
@@ -328,7 +330,415 @@ it.each([
   expect(bar.querySelector('.title-warp-separator') !== null).toBe(shown !== undefined);
 });
 
-it('lists empty warps above the active threads', async () => {
+it('moves a clamped empty warp above the remaining row after retirements', async () => {
+  vi.stubGlobal('CSS', { escape: (id: string) => id });
+  localStorage.setItem(EMPTY_SLOTS, JSON.stringify({ gamma: 3 }));
+  await start([thread('c', null, 0)], [gamma]);
+  expect(sidebar()).toEqual(['c', 'gamma']);
+  const boxes = mockDragBoxes();
+  try {
+    await act(async () => {
+      container
+        .querySelector('[data-warp="gamma"] .warp-header')!
+        .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 155 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { clientY: 45 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { clientY: 45 }));
+    });
+    expect(savedEmptySlots()).toEqual({ gamma: 0 });
+    expect(sidebar()).toEqual(['gamma', 'c']);
+  } finally {
+    boxes.mockRestore();
+  }
+});
+
+function mockDragBoxes(alphaTop = 60, gammaTop = 140) {
+  return vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.tagName === 'NAV') return new DOMRect(0, 0, 200, 500);
+    const top = this.closest('[data-warp="beta"]')
+      ? 200
+      : this.closest('[data-warp="gamma"]')
+        ? gammaTop
+        : this.closest('[data-warp="alpha"]')
+          ? alphaTop
+          : 60;
+    return new DOMRect(
+      0,
+      top +
+        (this.matches('.thread-family') ? 30 : 0) +
+        (this.matches('.thread-family ~ .thread-family') ? 35 : 0),
+      200,
+      this.matches('.warp') ? 70 : 30,
+    );
+  });
+}
+
+it.each([
+  { moveEmpty: false, restart: false, accepted: true },
+  { moveEmpty: true, restart: false, accepted: true },
+  { moveEmpty: true, restart: true, accepted: true },
+  { moveEmpty: true, restart: true, accepted: false },
+])(
+  'restores empty warp order after a loose drop (move empty: $moveEmpty, restart: $restart, accepted: $accepted)',
+  async ({ moveEmpty, restart, accepted }) => {
+    vi.stubGlobal('CSS', { escape: (id: string) => id });
+    localStorage.setItem(EMPTY_SLOTS, JSON.stringify({ gamma: 1 }));
+    const warps = [alpha, beta, gamma];
+    const initial = [thread('a', 'alpha', 0), thread('b', 'alpha', 1), thread('c', 'beta', 2)];
+    await start(initial, warps);
+    const boxes = mockDragBoxes();
+    let answer!: () => void;
+    const pending = () =>
+      new Promise<Record<string, never>>((resolve, reject) => {
+        answer = () => (accepted ? resolve({}) : reject(new Error('Move refused')));
+      });
+    vi.mocked(appAction).mockImplementation(pending);
+    try {
+      await act(async () => {
+        row('a')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 100 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientY: 310 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientY: 310 }));
+      });
+      expect(
+        vi.mocked(appAction).mock.calls.find(([a]) => a.action === 'move_thread')?.[0],
+      ).toMatchObject({
+        id: 'a',
+        warp: null,
+        position: 2,
+      });
+      if (moveEmpty) {
+        await act(async () => {
+          section('gamma')!
+            .querySelector('.warp-header')!
+            .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 155 }));
+          window.dispatchEvent(new PointerEvent('pointermove', { clientY: 340 }));
+          window.dispatchEvent(new PointerEvent('pointerup', { clientY: 340 }));
+        });
+        expect(sidebar().at(-1)).toBe('gamma');
+      }
+      if (restart) {
+        act(() => root.unmount());
+        native.listeners.clear();
+        root = createRoot(container);
+        await start(initial, warps);
+        vi.mocked(appAction).mockImplementation(pending);
+        await act(async () =>
+          native.listeners.get('river-pilot-peer-synced')!({ payload: { host: 'hub' } }),
+        );
+      }
+      await act(async () => answer());
+      expect(savedEmptySlots()).toEqual({ gamma: !accepted ? 2 : moveEmpty ? 3 : 1 });
+      act(() => root.unmount());
+      native.listeners.clear();
+      root = createRoot(container);
+      if (!accepted) {
+        await start(initial, warps);
+        expect(sidebar()).toEqual(['alpha', 'a', 'b', 'beta', 'c', 'gamma']);
+        return;
+      }
+      await start([thread('b', 'alpha', 0), thread('c', 'beta', 1), thread('a', null, 2)], warps);
+      expect(sidebar()).toEqual(
+        moveEmpty
+          ? ['alpha', 'b', 'beta', 'c', 'a', 'gamma']
+          : ['alpha', 'b', 'gamma', 'beta', 'c', 'a'],
+      );
+    } finally {
+      boxes.mockRestore();
+    }
+  },
+);
+
+it('does not reorder threads while the active list hides empty warps', async () => {
+  vi.stubGlobal('CSS', { escape: (id: string) => id });
+  await start([thread('a', null, 0), thread('b', 'beta', 1)], [beta]);
+  row('a')!.closest('.thread-list')!.setAttribute('data-filtered', 'true');
+  const boxes = mockDragBoxes();
+  try {
+    await act(async () => {
+      row('a')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 100 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { clientY: 215 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { clientY: 215 }));
+    });
+    expect(sidebar()).toEqual(['a', 'beta', 'b']);
+    expect(
+      vi.mocked(appAction).mock.calls.some(([action]) => action.action === 'move_thread'),
+    ).toBe(false);
+  } finally {
+    boxes.mockRestore();
+  }
+});
+
+it.each([true, false])(
+  'splices a downward move before the next empty warp drag (accepted: %s)',
+  async (accepted) => {
+    vi.stubGlobal('CSS', { escape: (id: string) => id });
+    const initial = [thread('a', null, 0), thread('b', null, 1)];
+    await start(initial, [gamma]);
+    let answer!: () => void;
+    vi.mocked(appAction).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          answer = () => (accepted ? resolve({}) : reject(new Error('Move refused')));
+        }),
+    );
+    const boxes = mockDragBoxes(60, 220);
+    try {
+      await act(async () => {
+        row('a')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 100 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientY: 175 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientY: 175 }));
+      });
+      expect(sidebar()).toEqual(['b', 'a', 'gamma']);
+      await act(async () => {
+        section('gamma')!
+          .querySelector('.warp-header')!
+          .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 150 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientY: 110 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientY: 110 }));
+      });
+      expect(sidebar()).toEqual(['b', 'gamma', 'a']);
+      await act(async () => answer());
+      const expected = accepted ? ['b', 'gamma', 'a'] : ['gamma', 'a', 'b'];
+      expect(sidebar()).toEqual(expected);
+      act(() => root.unmount());
+      native.listeners.clear();
+      root = createRoot(container);
+      await start(accepted ? [thread('b', null, 0), thread('a', null, 1)] : initial, [gamma]);
+      expect(sidebar()).toEqual(expected);
+    } finally {
+      boxes.mockRestore();
+    }
+  },
+);
+
+it('keeps a moving family together when an empty warp is dragged before acknowledgement', async () => {
+  vi.stubGlobal('CSS', { escape: (id: string) => id });
+  localStorage.setItem(EMPTY_SLOTS, JSON.stringify({ gamma: 1 }));
+  const family = [
+    thread('a', null, 0),
+    { ...thread('d', null, 1), parent: 'a' },
+    { ...thread('e', null, 2), parent: 'd' },
+  ];
+  const others = [thread('b', 'beta', 3), thread('c', 'alpha', 4)];
+  const warps = [beta, gamma, alpha];
+  await start([...family, ...others], warps);
+  let answer!: () => void;
+  vi.mocked(appAction).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        answer = () => resolve({});
+      }),
+  );
+  const boxes = mockDragBoxes(300);
+  try {
+    await act(async () => {
+      row('a')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 100 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { clientY: 215 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { clientY: 215 }));
+    });
+    expect(warpOrder()).toEqual(['gamma', 'beta', 'alpha']);
+    await act(async () => {
+      section('gamma')!
+        .querySelector('.warp-header')!
+        .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 150 }));
+      window.dispatchEvent(new PointerEvent('pointermove', { clientY: 285 }));
+      window.dispatchEvent(new PointerEvent('pointerup', { clientY: 285 }));
+    });
+    await act(async () => answer());
+    act(() => root.unmount());
+    native.listeners.clear();
+    root = createRoot(container);
+    await start([...family.map((t) => ({ ...t, warp: 'beta' })), ...others], warps);
+    expect(warpOrder()).toEqual(['beta', 'gamma', 'alpha']);
+  } finally {
+    boxes.mockRestore();
+  }
+});
+
+it.each([true, false])(
+  'keeps a newly arrived warp above an empty warp across a pending move (accepted: %s)',
+  async (accepted) => {
+    vi.stubGlobal('CSS', { escape: (id: string) => id });
+    localStorage.setItem(EMPTY_SLOTS, JSON.stringify({ gamma: 1 }));
+    const initial = [thread('a', null, 0), thread('b', 'beta', 1)];
+    await start(initial, [beta, gamma]);
+    let answer!: () => void;
+    vi.mocked(appAction).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          answer = () => (accepted ? resolve({}) : reject(new Error('Move refused')));
+        }),
+    );
+    const boxes = mockDragBoxes();
+    try {
+      await act(async () => {
+        row('a')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 100 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientY: 215 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientY: 215 }));
+      });
+      await act(async () => {
+        const entries = [entry('warps', alpha)];
+        native.listeners.get('river-pilot-rows')!({ payload: { entries, through: seq } });
+      });
+      expect(warpOrder()).toEqual(['gamma', 'beta', 'alpha']);
+      await act(async () => {
+        section('alpha')!
+          .querySelector('.warp-header')!
+          .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 75 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientY: 45 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientY: 45 }));
+      });
+      expect(warpOrder()).toEqual(['alpha', 'gamma', 'beta']);
+      await act(async () => answer());
+      act(() => root.unmount());
+      native.listeners.clear();
+      root = createRoot(container);
+      await start(accepted ? [thread('a', 'beta', 0), initial[1]] : initial, [beta, gamma, alpha]);
+      expect(warpOrder()).toEqual(['alpha', 'gamma', 'beta']);
+    } finally {
+      boxes.mockRestore();
+    }
+  },
+);
+
+it.each(
+  ['a', 'b'].flatMap((first) => ['shared', 'separate', 'unsaved'].map((mode) => ({ first, mode }))),
+)('rebases $mode moves when $first replies first', async ({ first, mode }) => {
+  const shared = mode === 'shared';
+  const unsaved = mode === 'unsaved';
+  vi.stubGlobal('CSS', { escape: (id: string) => id });
+  if (!unsaved) localStorage.setItem(EMPTY_SLOTS, JSON.stringify({ gamma: shared ? 1 : 2 }));
+  await start(
+    [
+      thread('a', unsaved ? null : 'alpha', 0),
+      thread('b', shared ? 'alpha' : null, 1),
+      thread('c', 'beta', 2),
+    ],
+    unsaved ? [beta, gamma] : [alpha, beta, gamma],
+  );
+  const answers = new Map<string, () => void>();
+  vi.mocked(appAction).mockImplementation(
+    (action) =>
+      new Promise((resolve, reject) => {
+        if (action.action === 'move_thread')
+          answers.set(action.id, () =>
+            !unsaved && action.id === 'a' ? reject(new Error('Move refused')) : resolve({}),
+          );
+      }),
+  );
+  const boxes = mockDragBoxes();
+  try {
+    for (const id of ['a', 'b']) {
+      if (id === 'b') expect(sidebar()[0]).toBe(shared ? 'alpha' : 'b');
+      await act(async () => {
+        row(id)!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 100 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientY: 215 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientY: 215 }));
+      });
+    }
+    expect(savedEmptySlots()).toEqual(unsaved ? {} : { gamma: shared ? 1 : 2 });
+    expect(warpOrder()[0]).toBe(unsaved ? 'beta' : 'gamma');
+    for (const id of [first, first === 'a' ? 'b' : 'a']) await act(async () => answers.get(id)!());
+    expect(savedEmptySlots().gamma).toBe(1);
+    expect(warpOrder()).toEqual(unsaved ? ['beta', 'gamma'] : ['alpha', 'gamma', 'beta']);
+    if (shared) {
+      act(() => root.unmount());
+      native.listeners.clear();
+      root = createRoot(container);
+      await start(
+        [thread('a', 'alpha', 0), thread('c', 'beta', 1), thread('b', 'beta', 2)],
+        [alpha, beta, gamma],
+      );
+      expect(warpOrder()).toEqual(['alpha', 'gamma', 'beta']);
+    }
+  } finally {
+    boxes.mockRestore();
+  }
+});
+
+it.each([
+  [true, true],
+  [true, false],
+  [false, true],
+  [false, false],
+])(
+  'saves empty positions only after host acceptance (accepted: %s, restart: %s)',
+  async (accepted, restart) => {
+    vi.stubGlobal('CSS', { escape: (id: string) => id });
+    localStorage.setItem(EMPTY_SLOTS, JSON.stringify({ gamma: 1 }));
+    await start(
+      [thread('a', restart ? 'alpha' : null, 0), thread('b', 'beta', 1)],
+      restart ? [alpha, beta, gamma] : [beta, gamma],
+    );
+    let answer!: () => void;
+    vi.mocked(appAction).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          answer = () => (accepted ? resolve({}) : reject(new Error('Move refused')));
+        }),
+    );
+    const boxes = mockDragBoxes();
+    try {
+      await act(async () => {
+        row('a')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 100 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { clientY: 215 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { clientY: 215 }));
+      });
+      expect(
+        vi
+          .mocked(appAction)
+          .mock.calls.some(([action]) => action.action === 'move_thread' && action.warp === 'beta'),
+      ).toBe(true);
+      expect(savedEmptySlots()).toEqual({ gamma: 1 });
+      expect(warpOrder().indexOf('gamma')).toBeLessThan(warpOrder().indexOf('beta'));
+      if (!restart) {
+        // Reorder the same thread within its destination before the first reply.
+        await act(async () => {
+          row('a')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientY: 245 }));
+          window.dispatchEvent(new PointerEvent('pointermove', { clientY: 215 }));
+          window.dispatchEvent(new PointerEvent('pointerup', { clientY: 215 }));
+        });
+        expect(
+          loadDeferred(localStorage, 'hub').filter((edit) => edit.action.action === 'move_thread'),
+        ).toHaveLength(2);
+        expect(savedEmptySlots()).toEqual({ gamma: 1 });
+        await act(async () => {
+          answer();
+        });
+      }
+      if (restart) {
+        act(() => root.unmount());
+        native.listeners.clear();
+        const pending = vi.mocked(appAction).getMockImplementation()!;
+        vi.mocked(appAction).mockClear();
+        root = createRoot(container);
+        await start([thread('a', 'alpha', 0), thread('b', 'beta', 1)], [alpha, beta, gamma]);
+        vi.mocked(appAction).mockImplementation(pending);
+        await act(async () =>
+          native.listeners.get('river-pilot-peer-synced')!({ payload: { host: 'hub' } }),
+        );
+        expect(
+          vi.mocked(appAction).mock.calls.some(([action]) => action.action === 'move_thread'),
+        ).toBe(true);
+        expect(savedEmptySlots()).toEqual({ gamma: 1 });
+      }
+      await act(async () => {
+        answer();
+      });
+      expect(
+        loadDeferred(localStorage, 'hub').some((intent) => intent.action.action === 'move_thread'),
+      ).toBe(false);
+      expect(savedEmptySlots()).toEqual({ gamma: accepted ? 0 : 1 });
+      if (!accepted)
+        expect(sidebar()).toEqual([...(restart ? ['alpha'] : []), 'a', 'gamma', 'beta', 'b']);
+    } finally {
+      boxes.mockRestore();
+    }
+  },
+);
+
+it('keeps the first active slot free of empty warps', async () => {
   await start(
     [thread('loose', null, 0), thread('member', 'busy', 1)],
     [
@@ -336,7 +746,7 @@ it('lists empty warps above the active threads', async () => {
       { id: 'empty', name: 'Empty', color: 2 },
     ],
   );
-  expect(sidebar()).toEqual(['empty', 'loose', 'busy', 'member']);
+  expect(sidebar()).toEqual(['loose', 'busy', 'member', 'empty']);
 });
 
 it('a thread created in a warp that is not first takes its slot in that warp and moves no warp', async () => {
@@ -387,9 +797,9 @@ it('a pending thread keeps its slot while another create shifts the threads arou
   }
 });
 
-it("an empty warp's first thread moves the warp to the end once and keeps its section mounted", async () => {
+it("an empty warp's first thread keeps its section mounted at the end", async () => {
   const app = await start([thread('a1', 'alpha', 0), thread('loose', null, 1)], [alpha, gamma]);
-  expect(sidebar()).toEqual(['gamma', 'alpha', 'a1', 'loose']);
+  expect(sidebar()).toEqual(['alpha', 'a1', 'loose', 'gamma']);
   const id = await app.create('Gamma');
   const moved = ['alpha', 'a1', 'loose', 'gamma', id];
   expect(sidebar()).toEqual(moved);
@@ -521,7 +931,9 @@ it('a deletion replayed by a bootstrap releases an unanswered create', async () 
   const id = await app.quick();
   await act(async () => {
     native.listeners.get('river-pilot-rebase')!({ payload: null });
-    native.listeners.get('river-pilot-event')!({ payload: { kind: 'threadDeleted', threadId: id } });
+    native.listeners.get('river-pilot-event')!({
+      payload: { kind: 'threadDeleted', threadId: id },
+    });
   });
   await vi.waitFor(() => expect(sidebar()).toEqual(['loose']));
   await app.reply(created(id, null, 1));
@@ -581,7 +993,9 @@ it('a peer read that starts during a bootstrap and lands after it keeps a deleti
   await app.reply(peer);
   peerSnapshot.length = 0;
   await act(async () => {
-    native.listeners.get('river-pilot-event')!({ payload: { kind: 'threadDeleted', threadId: id } });
+    native.listeners.get('river-pilot-event')!({
+      payload: { kind: 'threadDeleted', threadId: id },
+    });
     releaseRows();
   });
   await act(async () => releaseSnapshot());
@@ -605,7 +1019,9 @@ it('an older peer read that lands after a bootstrap consumed a deletion brings n
   await act(async () => native.listeners.get('river-pilot-rebase')!({ payload: null }));
   peerSnapshot.length = 0;
   await act(async () => {
-    native.listeners.get('river-pilot-event')!({ payload: { kind: 'threadDeleted', threadId: id } });
+    native.listeners.get('river-pilot-event')!({
+      payload: { kind: 'threadDeleted', threadId: id },
+    });
     releaseRows();
   });
   await vi.waitFor(() => expect(sidebar()).toEqual(['loose']));

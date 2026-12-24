@@ -511,6 +511,7 @@ fn action_replay(action: &Action) -> Replay {
         | Action::DeleteWarp { .. }
         | Action::FinishDelegation { .. }
         | Action::MakeIndependent { .. }
+        | Action::SetParent { .. }
         | Action::ForkThread { .. }
         | Action::ForkToHost { .. }
         | Action::CloseThread { .. }
@@ -583,7 +584,11 @@ impl Request {
                 action: crate::action::Action::ForkToHost { .. },
             } => 330,
             Self::Workflow { operation, .. }
-                if matches!(operation.as_str(), "share_create" | "share_update") =>
+                if matches!(
+                    operation.as_str(),
+                    // A preview reads and shrinks every image of the document.
+                    "share_create" | "share_update" | "share_preview"
+                ) =>
             {
                 SHARE_UPLOAD_PEER_DEADLINE_SECS
             }
@@ -665,6 +670,7 @@ impl Request {
                         | "web_search_remove_key"
                         | "sign_in_relay_begin"
                         | "sign_in_code_begin"
+                        | "sign_in_default"
                         | "sign_in_sign_out"
                         | "chatgpt_retry"
                 ) || method.starts_with("daily") =>
@@ -687,6 +693,7 @@ impl Request {
                         | "thread_prs"
                         | "thread_answers"
                         | "resolved_decisions"
+                        | "share_preview"
                 ) =>
             {
                 Lane::Data
@@ -725,6 +732,17 @@ impl Request {
             Request::Act {
                 action: crate::action::Action::KillRequest { .. },
             } => Some(crate::link::KILL_REQUEST),
+            // A daemon without it would refuse the action as one it cannot
+            // read, naming no update.
+            Request::Act {
+                action: crate::action::Action::SetParent { .. },
+            } => Some(crate::link::SET_PARENT),
+            // `warp act` forwarded to the host that owns its thread.
+            Request::Warp { input, .. }
+                if input["op"] == "act" && input["action"]["action"] == "set_parent" =>
+            {
+                Some(crate::link::SET_PARENT)
+            }
             Request::Act {
                 action:
                     crate::action::Action::RevokeGrant {
@@ -773,6 +791,17 @@ impl Request {
             }
             Request::Workflow { operation, .. } if operation == "resolved_decisions" => {
                 Some(crate::link::RESOLVED_DECISIONS)
+            }
+            // A daemon from before would record the answer without its
+            // note; one forwarded to an owner without notes is folded into
+            // the answers first (`peers::forward`), so this refuses only a
+            // link that changed builds meanwhile.
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if operation == "answer_question" && crate::questions::has_note(input) => {
+                Some(crate::link::ANSWER_NOTE)
             }
             // A daemon from before would record the answer without its
             // pictures and say it was answered.
@@ -5984,6 +6013,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("sign_in_relay_finish", Replay::Unsafe),
     ("sign_in_code_begin", Replay::Unsafe),
     ("sign_in_code_finish", Replay::Unsafe),
+    ("sign_in_default", Replay::Unsafe),
     ("sign_in_relay_fail", Replay::Unsafe),
     ("sign_in_cancel", Replay::Unsafe),
     ("sign_in_sign_out", Replay::Unsafe),
@@ -6140,11 +6170,12 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("sign_in_status", &["account"]),
     ("sign_in_relay_begin", &["account", "port"]),
     ("sign_in_relay_finish", &["account", "state", "code", "iss"]),
-    ("sign_in_code_begin", &["account"]),
+    ("sign_in_code_begin", &["account", "keepDefault"]),
     ("sign_in_code_finish", &["account", "code"]),
+    ("sign_in_default", &["account", "model"]),
     ("sign_in_relay_fail", &["account", "state", "error"]),
     ("sign_in_cancel", &["account", "state"]),
-    ("sign_in_sign_out", &["account"]),
+    ("sign_in_sign_out", &["account", "moveThreads"]),
     ("provider_limits", &["chatgpt"]),
     ("provider_billing", &[]),
     (
@@ -6451,6 +6482,12 @@ pub(crate) fn precheck_peer_act(
         tracked_ids.push(tid.to_owned());
     }
     match action {
+        crate::action::Action::SetParent { parent, .. } => {
+            if let Some(target) = reader.find_thread(parent)? {
+                policy.require_thread_flags(actor, &target.flags)?;
+            }
+            tracked_ids.push(parent.clone());
+        }
         crate::action::Action::CreateWarp { threads, .. } => {
             for tid in threads {
                 if let Some(target) = reader.find_thread(tid)? {
@@ -6813,9 +6850,18 @@ async fn backend_method(
         }
         "sign_in_code_begin" => {
             let presets = crate::provider::presets();
-            Ok(json!(
-                crate::oauth::begin_code(core, presets, account(&params)?).await?
+            let keep = params["keepDefault"] == true;
+            let page = crate::oauth::begin_code(core, presets, account(&params)?, keep).await?;
+            Ok(json!(page))
+        }
+        "sign_in_default" => {
+            let account = account(&params)?;
+            Box::pin(crate::oauth::default_beside(
+                core,
+                account,
+                params.get("model"),
             ))
+            .await
         }
         "sign_in_code_finish" => {
             let code = params["code"]
@@ -6843,7 +6889,11 @@ async fn backend_method(
             Ok(json!({}))
         }
         "sign_in_sign_out" => {
-            state.sign_ins.get(account(&params)?)?.sign_out().await?;
+            let account = account(&params)?;
+            if params["moveThreads"] == true {
+                return Box::pin(crate::oauth::sign_out(core, account)).await;
+            }
+            state.sign_ins.get(account)?.sign_out().await?;
             Ok(json!({}))
         }
         "provider_limits" => {

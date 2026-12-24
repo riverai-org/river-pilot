@@ -138,6 +138,29 @@ class TurnsTest {
     }
 
     @Test
+    fun runningEditIsRecognizedAsAHeaderEvenBeforeOutputExists() {
+        val fields = buildJsonObject {
+            put("id", "pending")
+            put("seq", 2)
+            put("state", "running")
+            put("kind", "tool")
+            putJsonObject("tool") {
+                put("name", "edit_file")
+                putJsonObject("arguments") {
+                    put("path", "file.kt")
+                    put("old_string", "old")
+                    put("new_string", "x".repeat(1024))
+                }
+            }
+        }
+        val item = Turns.headers(FoldedHost.items(null, fields), Fixtures.SHIP).items.single()
+        val tool = checkNotNull(item.tool)
+        assertTrue(tool.fromHeader)
+        assertNull(tool.outputBytes)
+        assertNull(tool.output)
+    }
+
+    @Test
     fun aBodyReplyIsOneChunkOfAText() {
         val chunk = Fixtures.sync("body-next.json").decode<BodyChunk>()
         assertEquals("reply-2", chunk.itemId)
@@ -152,12 +175,28 @@ class TurnsTest {
         val run = Turns.page(FoldedHost.turns(null, FoldedHost.row(FoldedHost.work("t1", 4, 6))), Fixtures.SHIP).items.single()
         val stale = item("t2", ItemKind.Tool, ItemState.Running, seq = 6, thread = Fixtures.SHIP)
         val live = item("t9", ItemKind.Tool, ItemState.Running, thread = Fixtures.SHIP)
-        val said = item("a1", seq = 5, thread = Fixtures.SHIP)
+        val said = item("a1", seq = 5, thread = Fixtures.SHIP, text = "Progress")
         assertEquals(listOf("t1", "a1", "t9"), TranscriptReducer.merge(listOf(stale, live, said), listOf(run)).map { it.id })
         // The run's own id is its first call's: a live event for that call must not take the run's place.
         val first = item("t1", ItemKind.Tool, ItemState.Complete, thread = Fixtures.SHIP)
         assertEquals(run, TranscriptReducer.merge(listOf(run), listOf(first)).single())
         assertEquals(listOf(run), TranscriptReducer.apply(listOf(run), RuntimeEvent(kind = "item", threadId = Fixtures.SHIP, item = first)))
+    }
+
+    @Test
+    fun reopeningFoldedWorkSkipsSilentMessagesWithoutDroppingEitherRange() {
+        val row = FoldedHost.row(
+            FoldedHost.work("first", 1, 3),
+            FoldedHost.said("gap", "assistant", 4, "\u2063"),
+            FoldedHost.work("second", 5, 7),
+            FoldedHost.said("done", "assistant", 8, "Installed"),
+        )
+        val page = Turns.page(FoldedHost.turns(null, row), Fixtures.SHIP)
+        val entries = TranscriptState(items = page.items).entries
+        assertEquals(listOf("work-first", "done"), entries.map { it.id })
+        val group = assertIs<TranscriptEntry.Work>(entries.first())
+        assertEquals(listOf("first", "second"), group.itemIds)
+        assertEquals(6, TurnReading.WorkActivity(page.items.filter { group.contains(it.id) }).eventCount)
     }
 
     @Test
@@ -176,13 +215,15 @@ class TurnsTest {
                             FoldedHost.said("e1", "assistant", 3, ""),
                             FoldedHost.said("e2", "assistant", 4, "", state = "running"),
                             FoldedHost.call("t2", 5),
-                            JsonObject(FoldedHost.said("file", "assistant", 6, "") + ("attachments" to listOf(file).toJson())),
+                            FoldedHost.said("silent", "assistant", 6, "\u2063"),
+                            FoldedHost.said("cut", "assistant", 7, "\u200b", whole = 3000),
+                            JsonObject(FoldedHost.said("file", "assistant", 8, "") + ("attachments" to listOf(file).toJson())),
                         ),
                     ),
                 )
             }
         val items = Turns.headers(reply, Fixtures.SHIP).items
-        assertEquals(listOf("t1", "e2", "t2", "file"), items.map { it.id })
+        assertEquals(listOf("t1", "e2", "t2", "cut", "file"), items.map { it.id })
         assertEquals(listOf(file), items.last().attachments)
     }
 

@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
 use chrono::Utc;
-use pulldown_cmark::{Event, LinkType, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Parser, RefDefs, Tag};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -148,41 +148,10 @@ fn visit_local_image_refs(
             ..
         }) = event
         {
-            // Align single-backslash Windows paths (`C:\...`, `.\...`, `..\...`, `~\...`)
-            // with the desktop's `remarkWindowsPaths` plugin so CommonMark backslash
-            // unescaping does not strip separators before punctuation while preserving
-            // delimiter escapes (`\(`, `\)`, `\<`, `\>`) and reference-style definitions.
-            let extracted = match link_type {
-                LinkType::Inline => markdown
-                    .get(range.clone())
-                    .and_then(extract_inline_image_dest)
-                    .map(|dest| {
-                        let span = (range.start + dest.span.start)..(range.start + dest.span.end);
-                        let restored = restore_windows_dest(&dest, dest_url.as_ref());
-                        (restored, span)
-                    }),
-                LinkType::Reference
-                | LinkType::ReferenceUnknown
-                | LinkType::Collapsed
-                | LinkType::CollapsedUnknown
-                | LinkType::Shortcut
-                | LinkType::ShortcutUnknown => {
-                    let refdefs = parser.reference_definitions();
-                    let normalized = normalize_ref_label(id.as_ref());
-                    let def = refdefs
-                        .get(id.as_ref())
-                        .or_else(|| refdefs.get(&normalized));
-                    def.and_then(|def| {
-                        let slice = markdown.get(def.span.clone())?;
-                        let dest = extract_definition_dest(slice)?;
-                        let span =
-                            (def.span.start + dest.span.start)..(def.span.start + dest.span.end);
-                        let restored = restore_windows_dest(&dest, dest_url.as_ref());
-                        Some((restored, span))
-                    })
-                }
-                LinkType::Autolink | LinkType::Email | LinkType::WikiLink { .. } => None,
-            };
+            let refdefs = parser.reference_definitions();
+            let slice = markdown.get(range.clone());
+            let inline_at = slice.and_then(inline_dest_start).map(|at| range.start + at);
+            let extracted = image_dest(markdown, inline_at, link_type, &dest_url, &id, refdefs);
             let (restored, dest_span) = match extracted {
                 Some((restored, span)) => (restored, Some(span)),
                 None => (None, None),
@@ -195,6 +164,41 @@ fn visit_local_image_refs(
             }
         }
     }
+}
+
+/// Where `markdown` writes an image's address, and that address where the parser
+/// took the separators of a Windows path for escapes. `inline_at` is where an inline
+/// address starts, after `](`.
+///
+/// Aligns single-backslash Windows paths (`C:\...`, `.\...`, `..\...`, `~\...`) with
+/// the desktop's `remarkWindowsPaths` plugin so CommonMark backslash unescaping does
+/// not strip separators before punctuation while preserving delimiter escapes
+/// (`\(`, `\)`, `\<`, `\>`) and reference-style definitions.
+pub(crate) fn image_dest(
+    markdown: &str,
+    inline_at: Option<usize>,
+    link_type: LinkType,
+    dest_url: &str,
+    id: &str,
+    refdefs: &RefDefs<'_>,
+) -> Option<(Option<String>, std::ops::Range<usize>)> {
+    let (at, dest) = match link_type {
+        LinkType::Inline => (0, extract_destination_at(markdown, inline_at?)?),
+        LinkType::Reference
+        | LinkType::ReferenceUnknown
+        | LinkType::Collapsed
+        | LinkType::CollapsedUnknown
+        | LinkType::Shortcut
+        | LinkType::ShortcutUnknown => {
+            let normalized = normalize_ref_label(id);
+            let def = refdefs.get(id).or_else(|| refdefs.get(&normalized))?;
+            let slice = markdown.get(def.span.clone())?;
+            (def.span.start, extract_definition_dest(slice)?)
+        }
+        LinkType::Autolink | LinkType::Email | LinkType::WikiLink { .. } => return None,
+    };
+    let span = at + dest.span.start..at + dest.span.end;
+    Some((restore_windows_dest(&dest, dest_url), span))
 }
 
 struct ExtractedDestination<'a> {
@@ -387,15 +391,13 @@ fn find_label_end(slice: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn extract_inline_image_dest(slice: &str) -> Option<ExtractedDestination<'_>> {
+/// Where the address starts in `slice`, an inline image.
+fn inline_dest_start(slice: &str) -> Option<usize> {
     if !slice.starts_with("![") {
         return None;
     }
     let label_end = find_label_end(slice, 2)?;
-    if slice.as_bytes().get(label_end + 1) != Some(&b'(') {
-        return None;
-    }
-    extract_destination_at(slice, label_end + 2)
+    (slice.as_bytes().get(label_end + 1) == Some(&b'(')).then_some(label_end + 2)
 }
 
 fn normalize_ref_label(label: &str) -> String {
@@ -545,7 +547,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn mime_extension(mime: &str) -> &'static str {
+pub(crate) fn mime_extension(mime: &str) -> &'static str {
     match mime {
         "image/jpeg" => "jpeg",
         "image/gif" => "gif",
@@ -565,7 +567,7 @@ fn is_single_normal_component(name: &str) -> bool {
 
 /// Expands `$TMPDIR/...` / `${TMPDIR}/...` against `thread_tmpdir`, then
 /// resolves `~/` and relative paths against `cwd`.
-fn resolve_ref_path(ref_path: &str, cwd: &str, thread_tmpdir: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_ref_path(ref_path: &str, cwd: &str, thread_tmpdir: Option<&Path>) -> PathBuf {
     if let Some(tmpdir) = thread_tmpdir {
         if let Some(rest) = ref_path
             .strip_prefix("$TMPDIR/")

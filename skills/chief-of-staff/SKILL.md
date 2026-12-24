@@ -175,6 +175,9 @@ reads the exact words. Give each writing worker its own worktree; `create_worktr
 `warp spawn` defaults to a child you accept with `warp finish` after
 reading its result. `relationship: "top_level"` makes an independent
 thread; with **Acts for me** it can go into another `warp` or a `new_warp`.
+A thread that exists because of another thread's work is that thread's
+child. Make a top-level thread only for work the user asked for as its own
+topic and for standing threads, such as monitors and captains.
 `role: "reviewer"` spawns a one-shot reviewer on the configured reviewer
 model; re-review with `warp send { kind: "request" }`.
 

@@ -1020,6 +1020,7 @@ where
             read_image,
             read_attachment_preview,
             preview_document,
+            prepare_default_workspace,
             classify_path,
             file_remote_url,
             path_hash,
@@ -2704,6 +2705,29 @@ async fn list_workspace_files(
     known: Option<String>,
 ) -> Result<Value, String> {
     handle(&hub, Request::ListWorkspaceFiles { cwd, host, known }).await
+}
+
+// First launch only creates a fixed child of the local home, never a caller-supplied path.
+#[tauri::command]
+async fn prepare_default_workspace() -> Result<PathBuf, String> {
+    let home = river_pilot_core::instance::home_dir();
+    if !home.is_absolute() {
+        return Err("Home directory is unavailable".into());
+    }
+    let folder = home.join("River Pilot");
+    match tokio::fs::create_dir(&folder).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = tokio::fs::symlink_metadata(&folder)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !metadata.is_dir() {
+                return Err("The default workspace is not a directory".into());
+            }
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(folder)
 }
 
 #[tauri::command]

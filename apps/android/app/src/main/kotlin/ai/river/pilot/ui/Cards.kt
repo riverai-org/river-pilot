@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -268,6 +269,9 @@ internal fun TextMessage(
     onCut: @Composable () -> Unit,
 ) {
             Column(Modifier.messageActions(item, fromTitle, onQuote), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (place.conclusion && item.kind == ItemKind.Assistant) {
+                    HorizontalDivider(Modifier.padding(bottom = 6.dp), thickness = 0.5.dp, color = RiverPilotPalette.border)
+                }
                 val from = item.from
                 val age = if (showTimes) messageAge(item.at) else null
                 if (from != null) {

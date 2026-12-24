@@ -45,6 +45,7 @@ import { copyShownRichText } from './contentActions';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { KeyConfig, pressed } from './keys';
+import { useKeptScroll } from './keptScroll';
 import { ranVia, trackCommand } from './usage';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 import { buildPlanClicked, completePlanClicked, trashPlanClicked } from './planButtons';
@@ -204,6 +205,8 @@ function PlanSession({
   const showEditor = mode === 'editor';
   const isPlan = !plan || plan.kind === 'plan';
   const preview = useRef<HTMLDivElement>(null);
+  const scrollKey = `${storageKey}-scroll`;
+  const previewRef = useKeptScroll(preview, scrollKey);
   const contentMenu = useRef<ContentContextMenuHandle>(null);
   const previewMarkdown = useMemo(() => {
     if (showEditor || canRenderInlineHtml) return '';
@@ -225,11 +228,6 @@ function PlanSession({
   }, [previewMarkdown]);
   const [renderedText, setRenderedText] = useState<string>();
   const renderedTextRef = useRef<string | undefined>(undefined);
-  const restorePreviewScroll = useCallback(() => {
-    if (preview.current)
-      preview.current.scrollTop = Number(localStorage.getItem(`${storageKey}-scroll`)) || 0;
-  }, [storageKey]);
-  useLayoutEffect(() => restorePreviewScroll(), [showEditor, restorePreviewScroll]);
   const [requesting, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -780,6 +778,7 @@ function PlanSession({
           {active && (
             <RichHtmlBrief
               briefId={briefId}
+              scrollKey={scrollKey}
               html={currentSource}
               title={editing ? draft.name : (latest?.title ?? draft.name)}
               host={ownerHost}
@@ -799,13 +798,10 @@ function PlanSession({
         >
           <div
             className="document-body plan-preview"
-            ref={preview}
+            ref={previewRef}
             tabIndex={0}
             onCopy={copyRichSelection}
             onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
-            onScroll={(event) =>
-              localStorage.setItem(`${storageKey}-scroll`, String(event.currentTarget.scrollTop))
-            }
           >
             {overview}
             <div className="markdown">
@@ -817,7 +813,6 @@ function PlanSession({
                 onReady={(text) => {
                   renderedTextRef.current = text;
                   setRenderedText(text);
-                  restorePreviewScroll();
                 }}
               />
             </div>

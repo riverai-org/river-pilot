@@ -327,6 +327,18 @@ fn model_input(store: &mut Store, id: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Delivers queued message `message` to thread `id`'s session as
+/// `action::send` does: claimed, its join decision recorded, then taken as
+/// the model's input.
+fn take(store: &mut Store, id: &str, message: &str) -> Result<()> {
+    let claimed = store
+        .claim_queued(id, Some(message))?
+        .expect("the message is claimed");
+    let thread = store.thread(id)?;
+    crate::action::mark_joining(store, &thread, &claimed)?;
+    model_input(store, id, message)
+}
+
 /// An open child neither holds the tick back nor brings it early: it is due
 /// after a full quiet interval, steers into the delegating thread, and
 /// silent ticks double the interval while the child keeps working.
@@ -357,10 +369,7 @@ fn a_delegating_persistent_thread_ticks_after_each_quiet_interval_and_backs_off(
             TICK.tick_secs << quiet_ticks,
         )?;
         assert_eq!(thread.status, Status::Delegating);
-        store
-            .claim_queued(&parent, Some(&tick.id))?
-            .expect("the tick steers into the delegating thread");
-        model_input(&mut store, &parent, &tick.id)?;
+        take(&mut store, &parent, &tick.id)?;
         running(&mut store, &parent)?;
     }
     store.event(&json!({"kind":"status","threadId":parent,"status":"idle"}))?;
@@ -372,8 +381,7 @@ fn a_delegating_persistent_thread_ticks_after_each_quiet_interval_and_backs_off(
     // A tick that does work resets the interval to the base.
     let (_, tick) =
         due_after_one_quiet_interval(&mut store, &parent, Utc::now(), TICK.tick_secs << 3)?;
-    store.claim_queued(&parent, Some(&tick.id))?;
-    model_input(&mut store, &parent, &tick.id)?;
+    take(&mut store, &parent, &tick.id)?;
     running(&mut store, &parent)?;
     tool_call(&mut store, &parent, "check", "read_thread", json!({}))?;
     let ended = Utc::now();
@@ -427,10 +435,7 @@ fn a_persistent_thread_ticks_while_a_tool_runs_and_backs_off() -> Result<()> {
             TICK.tick_secs << quiet_ticks,
         )?;
         assert_eq!(thread.status, Status::Running);
-        store
-            .claim_queued(&id, Some(&tick.id))?
-            .expect("the tick joins the running turn");
-        model_input(&mut store, &id, &tick.id)?;
+        take(&mut store, &id, &tick.id)?;
         // The session reports the tick accepted: the turn is still running.
         running(&mut store, &id)?;
         // The tick settles as it joins; the turn's request stays current.
@@ -464,8 +469,7 @@ fn a_persistent_thread_ticks_while_a_tool_runs_and_backs_off() -> Result<()> {
     assert!(store.wake_requests_due(FAR)?.is_empty());
     waiting(&mut store, &["command"], true)?;
     let (_, tick) = due_after_one_quiet_interval(&mut store, &id, worked, TICK.tick_secs)?;
-    store.claim_queued(&id, Some(&tick.id))?;
-    model_input(&mut store, &id, &tick.id)?;
+    take(&mut store, &id, &tick.id)?;
 
     // The command ends and the turn with it: the caller gets the held answer.
     waiting(&mut store, &[], false)?;
@@ -475,6 +479,162 @@ fn a_persistent_thread_ticks_while_a_tool_runs_and_backs_off() -> Result<()> {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].request_id.as_deref(), Some(request.as_str()));
     assert_eq!(results[0].text, "The build passed.");
+    Ok(())
+}
+
+/// A persistent thread's dated reminder that comes due while its turn waits
+/// on a long-running tool arrives at its deadline, not a millisecond before,
+/// and joins that turn: it settles as it joins, the turn's request stays
+/// current, and the turn's caller still gets the answer it held. The memory
+/// agent's turn, whose asks need an answer, waits for the tool instead.
+#[test]
+fn a_reminder_arrives_on_time_while_a_tool_runs_and_joins_the_turn() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store)?;
+    let caller = create(&mut store)?;
+    store.set_persistent(&id, Some(TICK))?;
+    let request = accept(
+        &mut store,
+        &id,
+        Caller::Thread {
+            thread: caller.clone(),
+        },
+    )?;
+    store.event(&json!({"kind":"item","threadId":id,"item":{
+        "id":"watch","threadId":id,"kind":"tool","state":"running",
+        "tool":{"name":"watch_pr","arguments":{"url":"https://example.com/pull/1"}}
+    }}))?;
+    assistant_reply(&mut store, &id, "answer", "Watching the PR.")?;
+    store.event(&json!({"kind":"reply","threadId":id,"inputId":request,"itemId":"answer"}))?;
+    store.sleep_thread(&id, "2099-06-15T09:00:00-07:00", "Check the alerts", true)?;
+    // While the model works, nothing is due.
+    assert!(store.wake_requests_due(FAR)?.is_empty());
+    store.event(&json!({"kind":"tools","threadId":id,"running":["watch"],"waiting":true}))?;
+    let deadline = store.thread(&id)?.reminder.expect("reminder").until;
+    // The turn's own tick, backed off, falls due with the reminder.
+    let mut waiting = store.thread(&id)?;
+    if let Some(persistent) = &mut waiting.persistent {
+        persistent.busy_tick = Some(deadline.clone());
+        persistent.quiet_ticks = 2;
+    }
+    store.save_thread(&waiting)?;
+
+    let early = (DateTime::parse_from_rfc3339(&deadline)? - chrono::Duration::milliseconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    assert!(store.wake_requests_due(&early)?.is_empty());
+    // The reminder takes the tick's place: one wake, not two.
+    let mut woke = store.wake_requests_due(&deadline)?;
+    assert_eq!(woke.len(), 1);
+    let (thread, reminder) = woke.remove(0);
+    assert_eq!(thread.status, Status::Running);
+    assert_eq!(reminder.prompt, "Reminder: Check the alerts");
+    take(&mut store, &id, &reminder.id)?;
+    running(&mut store, &id)?;
+    let thread = store.thread(&id)?;
+    assert_eq!(thread.request_id.as_deref(), Some(request.as_str()));
+    assert!(thread.reminder.is_none());
+    let active = store.requests(&id, RequestState::Active)?;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, request);
+    assert!(
+        store
+            .requests(&id, RequestState::Completed)?
+            .iter()
+            .any(|completed| completed.id == reminder.id)
+    );
+
+    // The model answers it and the turn waits again: the reminder was an
+    // event, so the tick restarts at the base interval.
+    store.event(&json!({"kind":"tools","threadId":id,"running":["watch"],"waiting":false}))?;
+    let answered = Utc::now();
+    store.event(&json!({"kind":"tools","threadId":id,"running":["watch"],"waiting":true}))?;
+    assert_eq!(
+        store
+            .thread(&id)?
+            .persistent
+            .expect("persistent")
+            .quiet_ticks,
+        0
+    );
+    due_after_one_quiet_interval(&mut store, &id, answered, TICK.tick_secs)?;
+
+    // The tool finishes and the turn ends: the caller gets its answer.
+    store.event(&json!({"kind":"tools","threadId":id,"running":[],"waiting":false}))?;
+    store.event(&json!({"kind":"status","threadId":id,"status":"idle"}))?;
+    let results = store.take_peers(&caller, None)?.0;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].request_id.as_deref(), Some(request.as_str()));
+    assert_eq!(results[0].text, "Watching the PR.");
+
+    // The memory agent's reminder waits for its turn to end.
+    let mut memory = store.thread(&id)?;
+    memory.memory_agent = true;
+    store.save_thread(&memory)?;
+    running(&mut store, &id)?;
+    store.sleep_thread(&id, "2099-06-15T09:00:00-07:00", "File proposals", true)?;
+    store.event(&json!({"kind":"tools","threadId":id,"running":["watch"],"waiting":true}))?;
+    assert!(
+        !store
+            .wake_requests_due(FAR)?
+            .iter()
+            .any(|(_, message)| message.prompt.starts_with("Reminder:"))
+    );
+    assert!(store.thread(&id)?.reminder.is_some());
+
+    // Nor does a held turn's, or one that retires when it ends.
+    for (hold, retire_on_idle) in [("Paused for review", false), ("", true)] {
+        let mut thread = store.thread(&id)?;
+        thread.memory_agent = false;
+        thread.hold = hold.to_owned();
+        thread.retire_on_idle = retire_on_idle;
+        store.save_thread(&thread)?;
+        assert!(
+            !store
+                .wake_requests_due(FAR)?
+                .iter()
+                .any(|(_, message)| message.prompt.starts_with("Reminder:")),
+            "hold={hold:?} retire_on_idle={retire_on_idle}"
+        );
+    }
+    Ok(())
+}
+
+/// A reminder handed to a waiting turn joins it on the decision made at
+/// delivery, even if Persist is turned off before the session takes it: the
+/// turn's request stays current, so its answer still reaches its caller.
+#[test]
+fn a_joining_reminder_keeps_its_join_when_persist_is_turned_off_meanwhile() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store)?;
+    let caller = create(&mut store)?;
+    store.set_persistent(&id, Some(TICK))?;
+    let request = accept(&mut store, &id, Caller::Thread { thread: caller })?;
+    store.event(&json!({"kind":"tools","threadId":id,"running":["watch"],"waiting":true}))?;
+    let reminder = store.enqueue_reminder(
+        &id,
+        crate::message::Notice::Reminder {
+            text: "Check the alerts".into(),
+        },
+    )?;
+    let claimed = store
+        .claim_queued(&id, Some(&reminder.id))?
+        .expect("claimed");
+    let thread = store.thread(&id)?;
+    assert!(crate::action::mark_joining(&mut store, &thread, &claimed)?);
+    store.set_persistent(&id, None)?;
+    model_input(&mut store, &id, &reminder.id)?;
+    assert_eq!(
+        store.thread(&id)?.request_id.as_deref(),
+        Some(request.as_str())
+    );
+    assert!(
+        store
+            .requests(&id, RequestState::Completed)?
+            .iter()
+            .any(|completed| completed.id == reminder.id)
+    );
     Ok(())
 }
 
@@ -560,8 +720,7 @@ fn a_tool_finishing_while_a_joined_tick_is_answered_restarts_the_interval() -> R
     let waited = Utc::now();
     tools(&mut store, &["build", "test"], true)?;
     let (_, tick) = due_after_one_quiet_interval(&mut store, &id, waited, TICK.tick_secs)?;
-    store.claim_queued(&id, Some(&tick.id))?;
-    model_input(&mut store, &id, &tick.id)?;
+    take(&mut store, &id, &tick.id)?;
     running(&mut store, &id)?;
     tools(&mut store, &["build", "test"], false)?;
     let finished = Utc::now();
@@ -623,8 +782,7 @@ fn a_settled_peer_request_leaves_a_delegating_thread_free_to_end_quietly() -> Re
         Caller::Thread { thread: peer },
         None,
     )?;
-    store.claim_queued(&parent, Some(&request.id))?;
-    model_input(&mut store, &parent, &request.id)?;
+    take(&mut store, &parent, &request.id)?;
     running(&mut store, &parent)?;
     assistant_reply(&mut store, &parent, "peer-reply", "The rollout is healthy")?;
     store.event(&json!({"kind":"status","threadId":parent,"status":"idle"}))?;

@@ -39,6 +39,11 @@ use serde::{Deserialize, Serialize};
 use crate::{app::Core, model::Thread};
 
 pub use river_pilot_net::{EndpointId, SecretKey};
+pub(crate) use rpcs::request_directory_reconcile;
+pub use rpcs::{
+    DIRECTORY_RECONCILE_INTERVAL, stop_directory_reconcile_workers_for_root,
+    subscribe_directory_reconcile_done, sync_directory_reconcile_worker,
+};
 
 pub use self::{
     allowlist::*, auth::*, config::*, db::*, dto::*, iroh_protocol::*, iroh_transport::*,
@@ -397,7 +402,7 @@ pub fn revoke_share_and_cancel_requests(
         return Ok(None);
     };
     let rev = db.revoke_share(share_id)?;
-    set_fence_durable(store, db.has_any_shares()?)?;
+    set_fence_durable(store, db.requires_active_share_fence()?)?;
     Ok(rev)
 }
 
@@ -783,6 +788,7 @@ pub(crate) fn external_caller_fence(conn: &rusqlite::Connection) -> Result<i64> 
 }
 
 pub(crate) fn set_fence_durable(st: &mut crate::store::Store, on: bool) -> Result<()> {
+    let on = on || crate::local_history::hosted_history_delete_pending(&st.root);
     if st.with_durable_commit(|st| set_active_shares_fence(&st.conn, on))? {
         let _ = st.checkpoint_wal_passive(std::time::Duration::from_secs(5));
     }
@@ -795,11 +801,12 @@ pub(crate) fn sync_active_shares_fence_at(root: &Path) -> Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         let (active, hosted_out) = match TeamSharingDb::open_if_exists_read_only(root)? {
             Some(d) => (
-                d.has_any_shares()?,
+                d.requires_active_share_fence()?,
                 d.has_pending_hosted_request_routes(now)?,
             ),
             None => (false, false),
         };
+        let active = active || crate::local_history::hosted_history_delete_pending(root);
         let c = crate::store::connect(&p, rusqlite::OpenFlags::default(), None)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         let changed = set_active_shares_fence(&c, active)?
@@ -811,11 +818,76 @@ pub(crate) fn sync_active_shares_fence_at(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn needs_server_clear(root: &Path) -> Result<bool> {
+    match TeamSharingDb::open_if_exists_read_only(root)? {
+        Some(db) => db.needs_server_clear(),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn stamp_active_shares_fence(conn: &rusqlite::Connection) -> Result<()> {
+    let _ = set_active_shares_fence(conn, true)?;
+    Ok(())
+}
+
+pub(crate) fn stamp_active_shares_fence_at(root: &Path) -> Result<()> {
+    set_active_shares_fence_at(root, true)
+}
+
+/// Stamps `team_shares_active` (`user_version = 8`) and truncates the WAL so
+/// the main `threads.sqlite` file itself carries `v8` on disk before its WAL
+/// sidecars are moved aside during a hosted history clear. Fails with a plain
+/// error if an external reader blocks the checkpoint (`busy != 0`).
+pub(crate) fn checkpoint_active_shares_fence_at(root: &Path, delete_journal: bool) -> Result<()> {
+    let p = root.join("threads.sqlite");
+    if p.exists() {
+        let c = crate::store::connect(&p, rusqlite::OpenFlags::default(), None)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        let _ = set_active_shares_fence(&c, true)?;
+        let (busy, log, checkpointed): (i64, i64, i64) =
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        anyhow::ensure!(
+            busy == 0 && (log <= 0 || checkpointed == log),
+            "Another process is reading River Pilot's database; close it and try again"
+        );
+        if delete_journal {
+            c.execute_batch("PRAGMA journal_mode=DELETE;")?;
+        }
+    }
+    Ok(())
+}
+
+fn set_active_shares_fence_at(root: &Path, active: bool) -> Result<()> {
+    let p = root.join("threads.sqlite");
+    if p.exists() {
+        let c = crate::store::connect(&p, rusqlite::OpenFlags::default(), None)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        if set_active_shares_fence(&c, active)? {
+            let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> Result<()> {
+    rpcs::stop_directory_reconcile_workers_for_root(root);
     let _g = rpcs::lock_share_mutations();
     if keep_host_identity {
         if let Some(mut db) = TeamSharingDb::open_if_exists(root)? {
-            db.clear_history_preserving_identity()?;
+            // Fence-before-commit: raise `threads.sqlite` `user_version = 8` durably BEFORE
+            // writing `pending_host_clear_seq` to `team-sharing.sqlite`, so even a crash right
+            // after replacing `threads.sqlite` never exposes pending clear state to pre-team-sharing
+            // rollback binaries (`daeeaeb268d`) whose clear logic deletes `team_meta`.
+            if db.needs_server_clear()? {
+                set_active_shares_fence_at(root, true)?;
+            }
+            #[cfg(test)]
+            rpcs::test_hook("before_history_clear_sidecar_commit", "clear");
+            db.clear_history_preserving_identity().inspect_err(|_| {
+                let _ = sync_active_shares_fence_at(root);
+            })?;
         }
     } else {
         let _ob = iroh_transport::lock_outbox_db();
@@ -831,6 +903,70 @@ pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> R
     ));
     clear_outbound_pool(root);
     Ok(())
+}
+
+pub(crate) fn enter_clearing_fence(core: &Core) -> rpcs::TeamClearingFence {
+    rpcs::enter_team_clearing_fence(&core.state.root)
+}
+
+/// Best-effort bounded-timeout server-side host clear invoked before `Scope::Everything`
+/// revokes OAuth sessions and wipes local state. Never blocks offline full reset.
+pub(crate) async fn clear_hosted_directory_for_reset(core: &Core) {
+    if !sharing_enabled(core)
+        || !core
+            .state
+            .config
+            .lock()
+            .team_sharing
+            .hosted_directory_enabled
+    {
+        return;
+    }
+    let _fence = enter_clearing_fence(core);
+    rpcs::stop_directory_reconcile_workers_for_root(&core.state.root);
+    let lock = rpcs::directory_host_clear_lock(&core.state.root);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let _guard = lock.lock().await;
+        // Drain every in-flight per-target share publication (`PUT /shares`, `PATCH /pause`,
+        // `DELETE /shares/{id}`) while `_fence` blocks new publications, so nothing can commit
+        // after our clear snapshot/call and survive session revocation.
+        rpcs::drain_directory_target_locks(&core.state.root).await;
+        let root = core.state.root.clone();
+        let target = tokio::task::spawn_blocking(move || {
+            TeamSharingDb::open_if_exists_read_only(&root)?
+                .and_then(|db| db.reset_host_clear_target().transpose())
+                .transpose()
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
+        let Some((host_id, clear_seq)) = target else {
+            return;
+        };
+        let core_for_avail = core.clone();
+        let avail: Vec<_> = tokio::task::spawn_blocking(move || {
+            directories()
+                .into_iter()
+                .filter(|d| d.is_available(&core_for_avail))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        for dir in avail {
+            if let Err(err) = dir.clear_host(core, &host_id, clear_seq).await {
+                tracing::warn!(
+                    directory = dir.id(),
+                    error = %format!("{err:#}"),
+                    "best-effort hosted directory clear before full reset deferred"
+                );
+            }
+        }
+    })
+    .await;
+    if res.is_err() {
+        tracing::warn!("best-effort hosted directory clear before full reset timed out");
+    }
 }
 
 pub(crate) fn on_thread_purged(root: &Path, thread_id: &str) -> Result<()> {
@@ -886,7 +1022,7 @@ pub(crate) fn on_warp_deleted(
     let revoked = rpcs::cancel_reqs(store, &share.id, None)?;
     let _ = store.cancel_external_team_requests_for_share(&share.id)?;
     let _ = db.revoke_share(&share.id)?;
-    set_fence_durable(store, db.has_any_shares()?)?;
+    set_fence_durable(store, db.requires_active_share_fence()?)?;
     Ok(revoked)
 }
 
@@ -2364,10 +2500,14 @@ pub fn enqueue_external_turn(
 }
 
 pub(crate) fn blocking_move_state(root: &Path) -> Result<Vec<String>> {
-    Ok(match TeamSharingDb::open_if_exists(root)? {
+    let mut out = match TeamSharingDb::open_if_exists(root)? {
         Some(db) => db.blocking_move_entries()?,
         None => Vec::new(),
-    })
+    };
+    if crate::local_history::hosted_history_delete_pending(root) {
+        out.push("1 pending hosted local-history deletion".into());
+    }
+    Ok(out)
 }
 
 pub(crate) fn clear_blocking_move_state(root: &Path) -> Result<Vec<String>> {
@@ -2454,6 +2594,16 @@ pub struct DirectoryMutationAck {
     pub revoked_version: Option<i64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostClearOutcome {
+    /// Exact local pending clear sequence confirmed by the server (`clear_seq`, or a bumped
+    /// sequence after catching up to a higher server watermark).
+    pub applied_seq: i64,
+    /// Server's durable `last_clear_seq` watermark after applying this clear.
+    pub server_clear_seq: i64,
+    pub already_applied: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DirectorySyncStatus {
@@ -2513,6 +2663,18 @@ pub trait TeamDirectory: Send + Sync + 'static {
         _core: &'a Core,
         _op: DirectoryShareMutation,
     ) -> BoxFuture<'a, Result<Option<DirectoryMutationAck>>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Atomically clears this host's remote presence and detaches/revokes its hosted shares on
+    /// the coordinator (using `POST /hosts/me/clear` when supported, or per-share detach +
+    /// `DELETE /hosts/me` on older coordinators). Returns `Ok(None)` when the directory does not
+    /// manage hosted host clears.
+    fn clear_host<'a>(
+        &'a self,
+        _core: &'a Core,
+        _host_id: &'a str,
+        _clear_seq: i64,
+    ) -> BoxFuture<'a, Result<Option<HostClearOutcome>>> {
         Box::pin(async { Ok(None) })
     }
     fn sync_now<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<DirectorySyncStatus>> {
@@ -2739,9 +2901,10 @@ pub async fn apply_directory_reconciliation_for_owner(
                 revocations,
             )
             .inspect_err(|_| {
-                let _ = set_fence_durable(&mut st, db.has_any_shares().unwrap_or(true));
+                let _ =
+                    set_fence_durable(&mut st, db.requires_active_share_fence().unwrap_or(true));
             })?;
-        set_fence_durable(&mut st, db.has_any_shares()?)?;
+        set_fence_durable(&mut st, db.requires_active_share_fence()?)?;
         let mut rev = RevokedExternalTurns::default();
         for sid in &res.revoked_share_ids {
             rev.extend(rpcs::cancel_reqs(&mut st, sid, None)?);

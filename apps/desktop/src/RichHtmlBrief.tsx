@@ -34,6 +34,7 @@ export function useDocumentTheme(): BriefTheme {
  */
 export function RichHtmlBrief({
   briefId,
+  scrollKey,
   html,
   title,
   host = null,
@@ -46,6 +47,8 @@ export function RichHtmlBrief({
 }: {
   /** Persisted brief artifact ID; absent on unsaved drafts (keeps replies & state off). */
   briefId?: string;
+  /** Where the brief's scroll position is kept (`keptScroll.ts`). */
+  scrollKey?: string;
   html: string;
   title: string;
   /** The owning thread's host (`null` for this machine). */
@@ -73,6 +76,7 @@ export function RichHtmlBrief({
   return (
     <HtmlPreview
       html={prepared}
+      scrollKey={scrollKey}
       name={title}
       path={briefPath}
       resolvedPath={briefPath}

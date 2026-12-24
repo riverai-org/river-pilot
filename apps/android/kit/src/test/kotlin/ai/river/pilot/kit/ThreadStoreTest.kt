@@ -1264,8 +1264,8 @@ class ThreadStoreTest {
             // The newest page is `u30` (before 30); then 10..29, then 5..9 and the end.
             val pages = history { before ->
                 when (before) {
-                    30L -> TranscriptPage("t0", (10..29).map { item("n$it", ItemKind.Assistant, seq = it.toLong(), thread = "t0") }, before = 10)
-                    else -> TranscriptPage("t0", (5..9).map { item("n$it", ItemKind.Assistant, seq = it.toLong(), thread = "t0") }, before = null)
+                    30L -> TranscriptPage("t0", (10..29).map { item("n$it", ItemKind.Assistant, seq = it.toLong(), thread = "t0", text = "Note $it") }, before = 10)
+                    else -> TranscriptPage("t0", (5..9).map { item("n$it", ItemKind.Assistant, seq = it.toLong(), thread = "t0", text = "Note $it") }, before = null)
                 }
             }
             val harness = Harness(this, responder = { frame -> if (frame.call() == "snapshot") FakeHost.result(frame, snapshot.toJson()) else pages(frame) })

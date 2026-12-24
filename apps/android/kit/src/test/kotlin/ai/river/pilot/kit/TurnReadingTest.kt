@@ -9,13 +9,34 @@ import kotlin.test.assertTrue
 
 /** How a turn reads: its conclusion, what answers what, and the line for a run of work. */
 class TurnReadingTest {
+    @Test
+    fun commandDurationsUseOnlyValidHostTimes() {
+        val start = "2026-01-15T12:00:00Z"
+        fun time(end: String?) = TurnReading.commandDuration(start, end)
+        assertNull(time(null))
+        assertNull(time("invalid"))
+        assertNull(time("2026-01-15T11:59:59Z"))
+        assertEquals("0ms", time(start))
+        assertEquals("420ms", time("2026-01-15T12:00:00.420Z"))
+        assertEquals("3.2s", time("2026-01-15T12:00:03.180Z"))
+        assertEquals("2m 5s", time("2026-01-15T12:02:05Z"))
+    }
+
+    @Test
+    fun liveWorkKeepsTickingAfterTheFirstMinute() {
+        val activity = TurnReading.WorkActivity(listOf(item("trace", ItemKind.Reasoning).copy(at = "1970-01-01T00:00:00Z")))
+        assertEquals("1s so far", activity.summaryLabel(true, 0).substringBefore(" ·"))
+        assertEquals("13m 02s so far", activity.summaryLabel(true, 782000).substringBefore(" ·"))
+        assertEquals("1h 01m 03s so far", activity.summaryLabel(true, 3663000).substringBefore(" ·"))
+    }
+
     private fun prompt(id: String) = item(id, ItemKind.User)
 
     private fun said(
         id: String,
         answers: String? = null,
         display: String? = null,
-    ) = item(id, ItemKind.Assistant, display = display).copy(answers = answers)
+    ) = item(id, ItemKind.Assistant, text = id, display = display).copy(answers = answers)
 
     private fun tool(
         id: String,

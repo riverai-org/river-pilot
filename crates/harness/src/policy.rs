@@ -1546,8 +1546,13 @@ fn classify_write_path_in_scope(
         }
         return Class::External;
     }
-    if !path_starts_with_mode(&walk.resolved, &scope.root, false) {
-        // Outside the workspace but inside the thread's own private `TMPDIR`.
+    // Inside the thread's own private `TMPDIR`: outside the workspace, or in a workspace that
+    // holds it, as the home directory does on Windows. A workspace inside it is a workspace.
+    let scratch = resolved_tmpdir.is_some_and(|tmpdir| {
+        path_starts_with_mode(&walk.resolved, tmpdir, false)
+            && !path_starts_with_mode(&scope.root, tmpdir, false)
+    });
+    if scratch || !path_starts_with_mode(&walk.resolved, &scope.root, false) {
         return Class::Scratch;
     }
     base_class
@@ -1562,7 +1567,7 @@ fn classify_write_path_in_scope(
 ///   never bypassed by a thread edit grant, silent under `auto/auto`) when an ordinary target
 ///   lies outside the workspace root and thread `TMPDIR`, or traverses outside them via `..`.
 /// - [`Class::Scratch`] (never waits for approval) for a target inside the thread's own
-///   private `TMPDIR` and outside the workspace.
+///   private `TMPDIR`, unless the workspace itself is in there.
 /// - `base_class` (typically [`Class::Edit`]) for ordinary in-workspace writes.
 pub fn classify_write_path(
     cwd: &Path,
@@ -2500,6 +2505,18 @@ mod tests {
             Class::Scratch
         );
         assert!(!ask_both.needs_approval(Class::Scratch));
+        // Also in a workspace that holds the TMPDIR, as the home directory does on Windows,
+        // where the rest stays an ordinary edit; a workspace inside the TMPDIR is a workspace.
+        let holding = tmpdir.parent().unwrap();
+        let write_from = |cwd: &Path, path: &Path| {
+            let path = path.to_str().unwrap();
+            classify_write_path(cwd, Some(&tmpdir), path, Class::Edit, &protected)
+        };
+        assert_eq!(write_from(holding, &scratch), Class::Scratch);
+        assert_eq!(write_from(holding, &holding.join("notes.txt")), Class::Edit);
+        let inner = tmpdir.join("clone");
+        fs_err::create_dir_all(inner.join(".git")).unwrap();
+        assert_eq!(write_from(&inner, &inner.join("main.rs")), Class::Edit);
         let edit_op = |paths: &[&str]| Operation::EditFile {
             edits: paths
                 .iter()

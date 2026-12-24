@@ -53,7 +53,8 @@ enum class ChildWork {
 private val RiverPilotThread.workForParent: ChildWork?
     get() {
         if (delegation == "finished" || placement == Placement.Retired) return null
-        val reviewer = role?.kind == "reviewer"
+        // A top-level reviewer has nothing to accept; a child reviewer is counted as any child.
+        val reviewer = role?.kind == "reviewer" && parent == null
         return when {
             !reviewer && indicator?.conversation == true -> null
             status.isBusy -> ChildWork.Working

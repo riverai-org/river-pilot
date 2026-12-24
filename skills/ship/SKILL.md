@@ -18,11 +18,11 @@ costs money, or touches production.
 Follow the repository's pre-PR requirements. Commit and push the branch.
 Start the independent review and any remaining required local validation in
 parallel; neither depends on the other's result. From inside a warp (create
-one and assign yourself if you have none):
+one and assign yourself if you have none), spawn the reviewer as your child:
 
 ```
 warp spawn {
-  relationship: "top_level",
+  relationship: "child",
   role: "reviewer",
   title: "Review: <branch>",
   prompt: <the brief below>
@@ -60,8 +60,9 @@ Fix blocking findings or provide evidence that addresses the reported
 failure. Ask the reviewer to reassess disputed blockers; unresolved blockers
 remain open. Batch or drop nits. Push the result.
 
-River Pilot retires the reviewer once its report has reached you; do not retire it
-yourself. For a re-review after changes, send the same reviewer a new
+Once its report has reached you, River Pilot accepts it as the child's result and
+retires the reviewer. If it still awaits your acceptance afterwards, accept it
+with `warp finish`; do not retire it yourself. For a re-review after changes, send the same reviewer a new
 `warp send { kind: "request" }` with what changed: it comes back to Active for
 that request and retires again when it reports.
 

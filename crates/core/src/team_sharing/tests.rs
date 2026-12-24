@@ -79,7 +79,6 @@ fn config_defaults_roundtrip_strict_and_disjoint_from_internal_team_toml() -> Re
         iroh_enabled: Some(false),
         hosted_directory_enabled: false,
         require_approval: true,
-        ..Default::default()
     };
     assert!(!disabled.iroh_active(true));
     assert!(
@@ -102,7 +101,6 @@ fn config_defaults_roundtrip_strict_and_disjoint_from_internal_team_toml() -> Re
         iroh_enabled: Some(false),
         hosted_directory_enabled: false,
         require_approval: false,
-        ..Default::default()
     };
     saved.save(&cfg_path)?;
     let raw = fs_err::read_to_string(dir.path().join(CONFIG_FILE))?;
@@ -115,27 +113,15 @@ fn config_defaults_roundtrip_strict_and_disjoint_from_internal_team_toml() -> Re
         "enabled = true\nrelay = \"wss://example.test\"\n"
     );
 
-    // Pre-activation gate refuses `hostedDirectoryEnabled = true` on save,
-    // and clamps it off fail-safe on load without failing the rest of config or rewriting the file.
-    assert!(
-        TeamSharingConfig {
-            hosted_directory_enabled: true,
-            ..saved
-        }
-        .save(&cfg_path)
-        .is_err()
-    );
-    let legacy_raw = "irohEnabled = true\nhostedDirectoryEnabled = true\nrequireApproval = false\n";
-    fs_err::write(dir.path().join(CONFIG_FILE), legacy_raw)?;
-    let loaded = TeamSharingConfig::load(&cfg_path)?;
-    assert_eq!(loaded.iroh_enabled, Some(true));
-    assert!(!loaded.hosted_directory_enabled);
-    assert!(!loaded.require_approval);
-    assert!(loaded.hosted_directory_gated);
-    assert_eq!(
-        fs_err::read_to_string(dir.path().join(CONFIG_FILE))?,
-        legacy_raw
-    );
+    // Explicit opt-in (`hostedDirectoryEnabled = true`) round-trips cleanly on save & load,
+    // while `Default::default()` keeps hosted team sharing off by default.
+    let opt_in = TeamSharingConfig {
+        iroh_enabled: Some(true),
+        hosted_directory_enabled: true,
+        require_approval: false,
+    };
+    opt_in.save(&cfg_path)?;
+    assert_eq!(TeamSharingConfig::load(&cfg_path)?, opt_in);
 
     // deny_unknown_fields rejects unknown keys.
     fs_err::write(dir.path().join(CONFIG_FILE), "unknownKey = true\n")?;
@@ -383,10 +369,27 @@ async fn sidecar_db_crud_constraints_monotonic_versions_and_lifecycle_hooks() ->
     }
     on_clear_local_history(root.path(), true)?;
     {
-        let db = TeamSharingDb::open_if_exists(root.path())?.unwrap();
+        let mut db = TeamSharingDb::open_if_exists(root.path())?.unwrap();
         assert!(!db.has_any_shares()?);
         assert_eq!(db.host_id()?.as_deref(), Some(host_a));
         assert!(db.share_set_version()? >= 8);
+        // Earlier `set_applied_version` simulated hosted state, so history clear arms pending host clear
+        // and blocks new hosted shares directly at the DB boundary until acknowledged.
+        assert_eq!(db.pending_host_clear()?, Some((host_a.into(), 1)));
+        assert!(
+            db.upsert_share(UpsertShareInput {
+                id: None,
+                target_kind: ShareTargetKind::Warp,
+                target_id: "warp-blocked".into(),
+                host_ids: vec![host_a.into()],
+                audience_kind: AudienceKind::Org,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: Vec::new(),
+            })
+            .is_err()
+        );
+        assert!(db.ack_host_clear(1, 1)?);
     }
     assert_eq!(
         fs_err::read(&sibling_internal_db)?,
@@ -1848,7 +1851,7 @@ credential = "none"
             self.0
         }
         fn is_available(&self, _core: &Core) -> bool {
-            true
+            false
         }
         fn list_peers<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryPeer>>> {
             Box::pin(async { Ok(Vec::new()) })

@@ -116,7 +116,14 @@ describe('Settings persistence', () => {
     const models = row.$('.provider-models');
     await models.waitForDisplayed();
     const trigger = models.$('button[aria-haspopup="dialog"]');
-    assert.equal(await trigger.$('.muted').getText(), String(count));
+    const remove = row.$('[aria-label="Remove openai"]');
+    const options = row.$('.provider-options summary');
+    assert.equal(await remove.isDisplayed(), false);
+    await options.click();
+    await remove.waitForDisplayed();
+    await options.click();
+    await remove.waitForDisplayed({ reverse: true });
+    assert.equal(await trigger.getText(), 'View models');
     assert.equal(await models.$('dialog').isExisting(), false);
     await browser.execute((button) => {
       button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }));

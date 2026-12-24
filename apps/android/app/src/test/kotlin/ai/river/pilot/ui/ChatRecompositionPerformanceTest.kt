@@ -337,7 +337,13 @@ class ChatRecompositionPerformanceTest {
     }
 
     @Test
-    fun streamingDeltasDoNotRecomposePriorMessagesOrFinishedWorkLines() {
+    fun streamingDeltasDoNotRecomposePriorMessagesOrFinishedWorkLines() =
+        checkStreaming(expandWork = false)
+
+    @Test
+    fun streamingLeavesAnExpandedWorkGroupAlone() = checkStreaming(expandWork = true)
+
+    private fun checkStreaming(expandWork: Boolean) {
         val observer = RecordingObserver()
         val (fixtureHost, appModel) = startApp(observer)
         val key = openThread(fixtureHost, appModel, fixtureHost.runningThread)
@@ -363,6 +369,10 @@ class ChatRecompositionPerformanceTest {
         compose.onNodeWithTag("assistant-perf-a2").assertIsDisplayed()
         compose.onNodeWithTag("work-perf-t3").assertIsDisplayed()
 
+        if (expandWork) {
+            compose.onNodeWithTag("work-perf-t3").performClick()
+            compose.onNodeWithTag("inline-tool-perf-t3").assertIsDisplayed()
+        }
         observer.reset()
 
         val buffer = StringBuilder("Streaming start")
@@ -390,6 +400,7 @@ class ChatRecompositionPerformanceTest {
 
         compose.onNodeWithTag("assistant-perf-a2").assertIsDisplayed()
         compose.onNodeWithTag("work-perf-t3").assertIsDisplayed()
+        if (expandWork) compose.onNodeWithTag("inline-tool-perf-t3").assertIsDisplayed()
         val priorMessageRecompositions =
             visiblePriorMessages.sumOf { observer.messages[it]?.get() ?: 0 }
         val finishedWorkRecompositions = visibleWorkLines.sumOf { observer.works[it]?.get() ?: 0 }

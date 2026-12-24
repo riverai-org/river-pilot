@@ -18,10 +18,11 @@ export function pageReplySource(
   return { workspace: page.path };
 }
 
-/** A question row's text to copy: each question with the answer it shows. */
+/** A question row's text to copy: each question with the answer it shows, and a form's note. */
 export function questionCopyText(item: Item): string {
   const questions = item.request?.questions ?? [];
   if (!questions.some((question) => question.answer)) return item.text;
+  const note = item.request?.form?.note;
   return questions
     .map((question) => {
       const answer = question.answer;
@@ -32,6 +33,7 @@ export function questionCopyText(item: Item): string {
             .join(' · ');
       return [question.question, value].filter(Boolean).join('\n');
     })
+    .concat(note ? [noteLine(note)] : [])
     .join('\n\n');
 }
 
@@ -78,6 +80,19 @@ export function answeredQuestions(item: Item, question?: Item) {
   if (own.length) return own;
   return question?.request?.questions ?? item.request?.questions ?? [];
 }
+
+/** The note for the whole form an answer carries, when its questions were asked as one. */
+export function answerNote(item: Item, question?: Item): string | undefined {
+  const message = messageOf(item);
+  return (
+    (message.type === 'answer' ? message.form?.note : undefined) ??
+    question?.request?.form?.note ??
+    item.request?.form?.note
+  );
+}
+
+/** How a form's note reads where its answers are copied. */
+export const noteLine = (note: string) => `Note: ${note}`;
 
 const PLAN_BUILD_PREFIX =
   'Implement this reviewed plan. Keep its task statuses current with update_plan (';
@@ -170,6 +185,7 @@ export function userMessageText(item: Item, question?: Item): string {
   const message = messageOf(item);
   if (message.type === 'answer' || question) {
     const questions = answeredQuestions(item, question);
+    const note = answerNote(item, question);
     return questions
       .flatMap((question) => {
         if (!question.answer) return [];
@@ -179,6 +195,7 @@ export function userMessageText(item: Item, question?: Item): string {
         if (questions.length > 1) parts.unshift(question.question);
         return parts.filter((part) => part.trim());
       })
+      .concat(note ? [noteLine(note)] : [])
       .join('\n\n');
   }
   const built = planBuildMessage(item, question);

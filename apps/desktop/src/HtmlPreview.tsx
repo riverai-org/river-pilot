@@ -57,6 +57,7 @@ import {
   type BriefCardDescriptor,
   type MatchedDecisionResolution,
 } from './briefDecisions';
+import { keptScroll, rememberScroll } from './keptScroll';
 import { onPagePreview, WORKSPACE_FRAME_INTERACT } from './pagePreview';
 import {
   answerRefused,
@@ -872,6 +873,7 @@ const replies = (count: number) => `${count} ${count === 1 ? 'reply' : 'replies'
  */
 export function HtmlPreview({
   html,
+  scrollKey,
   name,
   path,
   resolvedPath,
@@ -889,6 +891,8 @@ export function HtmlPreview({
   toolbar,
 }: {
   html: string;
+  /** Where the page's scroll position is kept (`keptScroll.ts`); without it, the page opens at its top. */
+  scrollKey?: string;
   name: string;
   /** File path shown as attribution for `river-pilot.reply`; defaults to `name`. */
   path?: string;
@@ -2094,6 +2098,10 @@ export function HtmlPreview({
     setAsking(draft);
   });
 
+  const scrolled = useEffectEvent((top: number) => {
+    if (scrollKey) rememberScroll(scrollKey, top);
+  });
+
   /** A trusted gesture the isolated world saw in the frame at `at`. */
   const gestured = useEffectEvent((session: string, at: number) => {
     if (!pageReplies || !shown || shown.session !== session) return;
@@ -2107,6 +2115,7 @@ export function HtmlPreview({
     return onPagePreview(shown.session, (event) => {
       if (event.kind === 'link') handleLink(event.href, event.external === true);
       else if (event.kind === 'selection') selection.current = event.text;
+      else if (event.kind === 'scroll') scrolled(event.top);
       else if (event.kind === 'interact') {
         if (frame.current?.closest('.document-pane')) {
           window.dispatchEvent(new Event(WORKSPACE_FRAME_INTERACT));
@@ -2654,6 +2663,8 @@ export function HtmlPreview({
     const targetFrame = frame.current;
     if (!targetFrame || !targetFrame.isConnected || !shown) return;
     if (activeSession.current !== shown.session) return;
+    const top = scrollKey ? keptScroll(scrollKey) : 0;
+    if (top) targetFrame.contentWindow?.postMessage({ type: 'river-pilot.scroll', top }, '*');
     const pendingFind = activeFind.current;
     if (pendingFind && !pendingFind.answered) {
       if (pendingFind.mode === 'literal') {

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    model::{Question, Request},
+    model::{Form, Question, Request},
     store::{Store, rows},
 };
 
@@ -179,6 +179,10 @@ pub enum Message {
         /// The thread that answered for the user, when one did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        /// The form the questions were asked as, with the user's note for
+        /// the whole form; `None` for questions asked one by one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<Form>,
     },
     /// Input River Pilot wrote: a tick, a reminder, a resume, a restart notice.
     Notice { notice: Notice },
@@ -218,6 +222,7 @@ impl Message {
             question,
             questions,
             via,
+            form,
             ..
         } = self
         else {
@@ -231,6 +236,7 @@ impl Message {
             skip_reason: None,
             dismissed: false,
             reason: None,
+            form: form.clone(),
         })
     }
 
@@ -245,6 +251,7 @@ impl Message {
                 AnswerVia::Question
             },
             from: from.map(str::to_owned),
+            form: request.form.clone(),
         }
     }
 
@@ -271,7 +278,15 @@ impl Message {
                 questions,
                 via,
                 from,
-            } => answer_body(store, question, questions, *via, from.as_deref())?,
+                form,
+            } => answer_body(
+                store,
+                question,
+                questions,
+                *via,
+                from.as_deref(),
+                form.as_ref(),
+            )?,
             Self::Notice { notice } => match notice {
                 Notice::Tick { minutes } => {
                     let tick_prompt = if external {
@@ -312,6 +327,7 @@ impl Message {
                     questions: Vec::new(),
                     via: AnswerVia::Question,
                     from: fields.from.map(str::to_owned),
+                    form: None,
                 },
             });
         }
@@ -475,6 +491,7 @@ fn answer_body(
     questions: &[Question],
     via: AnswerVia,
     from: Option<&str>,
+    form: Option<&Form>,
 ) -> Result<String> {
     let attribution = match (from, via) {
         // A thread moved here without its answerer reads as delegated, granting nothing.
@@ -507,8 +524,18 @@ fn answer_body(
             "Continue the task that asked these questions before moving on to queued requests."
         }
     };
+    let (asked_as, note) = match form {
+        Some(form) => (
+            format!(", asked as the form \"{}\"", form.title),
+            form.note
+                .as_deref()
+                .map(|note| format!("{}{note}\n\n", crate::questions::FORM_NOTE_LABEL))
+                .unwrap_or_default(),
+        ),
+        None => (String::new(), String::new()),
+    };
     Ok(format!(
-        "{attribution}Answers to your questions (ID {question}):\n\n{}\n\n{skipped}{continuation}",
+        "{attribution}Answers to your questions (ID {question}){asked_as}:\n\n{}\n\n{note}{skipped}{continuation}",
         serde_json::to_string_pretty(questions)?
     ))
 }

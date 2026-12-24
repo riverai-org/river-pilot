@@ -8,7 +8,10 @@ description: What a River Pilot warp is and how to plan and run one with the war
 A warp groups threads in the River Pilot sidebar. Each thread keeps its own
 conversation, model, mode, record, and PRs. `spawn` creates a delegated child
 beneath the caller. The parent accepts the result with `finish`; no files,
-worktrees, or thread history are deleted.
+worktrees, or thread history are deleted. A thread that exists because of
+another thread's work is that thread's child. A top-level thread is for work
+the user asked for as its own topic and for standing threads, such as
+monitors and captains.
 
 A request's caller is separate from the thread's parent. A thread-called
 request's result is the reply that ends the recipient's turn, or its

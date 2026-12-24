@@ -72,7 +72,10 @@ permissions. A request from a thread marked **Acts for me** carries the
 user's authorization only within the standing order it quotes.
 
 `warp spawn` defaults to a child accepted with `warp finish`.
-`relationship: "top_level"` makes an independent sibling. For review, use
+`relationship: "top_level"` makes an independent sibling. A thread that
+exists because of another thread's work is that thread's child; a top-level
+thread is for work the user asked for as its own topic and for standing
+threads, such as monitors and captains. For review, spawn a child with
 `role: "reviewer"`; omit `model` to use the configured pairing. Reuse that
 reviewer with a new request for changed code; River Pilot retires it after its
 report arrives.

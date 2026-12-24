@@ -13676,6 +13676,11 @@ async fn a_live_link_holds_an_edit_that_names_a_new_place() -> Result<()> {
     assert_eq!(sent(), "Still in /home/someone/Client Alpha");
     let held = view().await?;
     assert_eq!(held["localChanged"], true);
+    let input = json!({
+        "provider": "cloud-a", "targetKind": "brief", "targetRef": brief, "shareId": id,
+    });
+    let preview = share_op(&core, &tid, "share_preview", input).await?;
+    assert_eq!(preview["isBehind"], true);
     let reason = held["liveSyncError"].as_str().unwrap();
     assert!(reason.contains("names a place"), "{reason}");
     assert!(!reason.contains("someone"), "{reason}");

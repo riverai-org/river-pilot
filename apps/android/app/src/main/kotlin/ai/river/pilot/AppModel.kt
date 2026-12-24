@@ -2,6 +2,7 @@ package ai.river.pilot
 
 import ai.river.pilot.kit.ApkDownloadClient
 import ai.river.pilot.kit.BriefDetail
+import ai.river.pilot.kit.ConnectionNotice
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardStore
 import ai.river.pilot.kit.DocRef
@@ -637,6 +638,14 @@ class AppModel(
     }
 
     private var started = false
+    internal var startupGrace by mutableStateOf(false)
+        private set
+
+    internal val awaitingFirstSidebar: Boolean
+        get() = startupGrace && store.hosts.value.none {
+            (isUnifiedSidebar || it.id == orderingHost) && (it.snapshot != null || it.error != null)
+        }
+
     private var backgrounded = false
     private var pauseJob: Job? = null
     private var stopAllJob: Job? = null
@@ -1373,6 +1382,15 @@ class AppModel(
         started = true
         alerts.foreground()
         store.start()
+        // The socket can open before either the saved sidebar or the host list arrives.
+        // Allow the same grace period as the header, once per launch, not per reconnect.
+        if (connects) {
+            startupGrace = true
+            scope.launch {
+                delay(ConnectionNotice.OUTAGE_DELAY_MILLIS)
+                startupGrace = false
+            }
+        }
         updates.start()
         // The app's launch: one try at each River Pilot still being told it was forgotten.
         removals.attempt()
@@ -1636,6 +1654,7 @@ class AppModel(
     }
 
     fun chooseOrderingHost(id: String) {
+        if (orderingHost != id) startupGrace = false
         orderingHost = id
         preferences.edit { putString(ORDERING_HOST, id) }
         // Switching to a directly paired computer that is offline or suspended kicks a reconnect right away.

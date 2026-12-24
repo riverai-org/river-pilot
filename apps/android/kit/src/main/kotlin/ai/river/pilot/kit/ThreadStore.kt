@@ -290,7 +290,7 @@ class TranscriptState private constructor(
         if (!hasComputedEntries) return withItems(nextItems)
         if (!canIncrementallyReplace(oldItem, newItem)) return withItems(nextItems)
         val currentEntries = entries
-        if (newItem.isOpenAlert) return withEntriesLazy(nextItems, entriesLazy)
+        if (newItem.skippedInTranscript) return withEntriesLazy(nextItems, entriesLazy)
         if (newItem.showsInConversation) {
             for (e in currentEntries.lastIndex downTo 0) {
                 val entry = currentEntries[e]
@@ -338,7 +338,7 @@ class TranscriptState private constructor(
         if (newItem.showsRecordedAnswers || newItem.kind == ItemKind.User || newItem.kind == ItemKind.Peer) {
             return withItems(nextItems)
         }
-        if (newItem.isOpenAlert) return withEntriesLazy(nextItems, entriesLazy)
+        if (newItem.skippedInTranscript) return withEntriesLazy(nextItems, entriesLazy)
         val currentEntries = entries
         if (newItem.showsInConversation) {
             val nextEntries = ArrayList<TranscriptEntry>(currentEntries.size + 1).apply {
@@ -438,7 +438,7 @@ class TranscriptState private constructor(
         private fun canIncrementallyReplace(oldItem: Item, newItem: Item): Boolean {
             if (oldItem.id != newItem.id) return false
             if (oldItem.showsRecordedAnswers || newItem.showsRecordedAnswers) return false
-            if (oldItem.isOpenAlert != newItem.isOpenAlert) return false
+            if (oldItem.skippedInTranscript != newItem.skippedInTranscript) return false
             if (oldItem.showsInConversation != newItem.showsInConversation) return false
             val touchesReplySuppression =
                 oldItem.kind == ItemKind.User ||

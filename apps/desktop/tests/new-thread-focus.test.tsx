@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { App } from '../src/App';
 import { cachedComposerDraft } from '../src/composerDrafts';
+import { NEW_THREAD_ON, type NewThreadOn } from '../src/HostSegment';
 import { LINK_PREFIX } from '../src/linkError';
 import { waitCount } from '../src/provisional';
 import { debugErrors } from '../src/report';
@@ -57,6 +58,7 @@ vi.mock('../src/ChatgptControls', () => ({
   useChatgpt: () => native.chatgpt,
   useSignIn: () => native.chatgpt,
   useChatgptOffered: () => false,
+  useDesktopVendorSignIns: () => undefined,
 }));
 vi.mock('../src/UpdateControls', () => ({
   useUpdates: () => ({ status: null, open: false }),
@@ -68,7 +70,25 @@ let root: Root;
 /** Threads the host made after startup; every later rows read holds them. */
 const hosted: Thread[] = [];
 /** The host's warps. */
-const hostedWarps: { id: string; name: string; color: number }[] = [];
+const hostedWarps: { id: string; name: string; color: number; sharedHost?: string }[] = [];
+/** Initial threads seeded in rows (reset per test). */
+let initialThreads: Thread[] = [];
+/** Reply to `workflow('', 'projects')` (reset per test). */
+let knownProjects: { root: string; name: string }[] = [];
+/** Closable thread IDs returned by `views` (reset per test). */
+let closableIds: string[] = [];
+/** Reply to `backend('hosts')` (reset per test). */
+let hostsReply: {
+  self: { id: string; name: string };
+  hosts: {
+    name: string;
+    id: string;
+    state: string;
+    shared?: boolean;
+    daemon?: { shared?: boolean; capabilities?: string[] };
+  }[];
+  config: { defaultHost: string; hosts: { name: string; workspace?: string }[] };
+};
 let config: Config;
 /** What `tail_from` waits for; the bootstrap's warm-up runs after it. */
 let tail: Promise<unknown>;
@@ -147,6 +167,14 @@ function workflowReply(threadId: string, operation: string): unknown {
       return { transcript: `/exports/${threadId}.md`, record: `/exports/${threadId}.json` };
     case 'pr_index':
       return { prs: [], threads: [] };
+    case 'projects':
+      return knownProjects;
+    case 'import_candidates':
+      return [];
+    case 'project_root':
+      return knownProjects[0] ?? { root: '/tmp/project', name: 'project' };
+    case 'worktrees':
+      throw new Error('not a git repository');
     case 'workspace':
       return null;
     default:
@@ -170,7 +198,7 @@ function respond(command: string, args: Record<string, unknown> = {}): unknown {
     case 'rows':
       return {
         entries: [
-          ...[thread('selected'), thread('other'), ...hosted].map((t) => rowEntry(t)),
+          ...[...initialThreads, ...hosted].map((t) => rowEntry(t)),
           ...hostedWarps.map((warp) => ({
             tbl: 'warps',
             key: warp.id,
@@ -184,7 +212,7 @@ function respond(command: string, args: Record<string, unknown> = {}): unknown {
     case 'tail_from':
       return tail;
     case 'views':
-      return { outstandingRequests: [], closable: [] };
+      return { outstandingRequests: [], closable: closableIds };
     case 'transcript_page':
       return { threadId: args.threadId, items: [], before: null };
     case 'compose_send':
@@ -204,12 +232,7 @@ function respond(command: string, args: Record<string, unknown> = {}): unknown {
     case 'workflow':
       return workflowReply(String(args.threadId), String(args.operation));
     case 'backend':
-      if (args.method === 'hosts')
-        return {
-          self: { id: 'self', name: 'ada-mbp' },
-          hosts: [],
-          config: { defaultHost: '', hosts: [] },
-        };
+      if (args.method === 'hosts') return hostsReply;
       if (args.method === 'context') return { docs: [], skills: [], invalidSkills: [] };
       if (args.method === 'models') return { models: [], errors: [] };
       if (args.method === 'daily_moments') return [];
@@ -356,6 +379,14 @@ beforeEach(() => {
     removeEventListener() {},
   }));
   config = { ...defaultConfig, defaultWorkspace: '/tmp/project' };
+  initialThreads = [thread('selected'), thread('other')];
+  knownProjects = [];
+  closableIds = [];
+  hostsReply = {
+    self: { id: 'self', name: 'ada-mbp' },
+    hosts: [],
+    config: { defaultHost: '', hosts: [] },
+  };
   tail = Promise.resolve();
   create = async (id) => {
     const made = thread(id, { title: 'New thread', untitled: true });
@@ -1023,4 +1054,233 @@ it('keeps a newer context copy’s state when an older one is replaced', async (
     .filter(([command]) => command === 'set_thread_menu')
     .at(-1)!;
   expect(JSON.stringify(last[1])).not.toContain('Copying context reference');
+});
+
+const createInputs = () =>
+  native.invoke.mock.calls
+    .filter(([command, args]) => command === 'workflow' && args?.operation === 'create')
+    .map(([, args]) => args?.input as Record<string, unknown>);
+
+it('creates inside the active thread’s warp on ⌘N, including on a remote linked host with a local default workspace', async () => {
+  hostedWarps.push({ id: 'w1', name: 'Alpha', color: 0 });
+  hostsReply = {
+    self: { id: 'self', name: 'ada-mbp' },
+    hosts: [{ name: 'remote-vm', id: 'remote-id', state: 'connected' }],
+    config: { defaultHost: 'remote-vm', hosts: [{ name: 'remote-vm' }] },
+  };
+  initialThreads = [
+    thread('selected', { host: 'remote-id', cwd: '/srv/repo', warp: 'w1' }),
+    thread('other', { host: 'remote-id', cwd: '/srv/other', warp: null }),
+  ];
+  // Local defaultWorkspace is set on this desktop, while remote-vm has no host workspace configured.
+  config = { ...defaultConfig, defaultWorkspace: '/Users/dev/local-only' };
+  await start();
+  const held = heldCreate();
+  await pressNewThread();
+  expect(held.created).toHaveLength(1);
+  const [id] = held.created;
+  // Provisional row appears inside warp w1 immediately.
+  expect(container.querySelector(`[data-warp="w1"] [data-thread="${id}"]`)).not.toBeNull();
+  expect(createInputs()).toEqual([
+    expect.objectContaining({
+      host: 'remote-vm',
+      warp: 'w1',
+      fromThread: 'selected',
+      projectOf: undefined,
+      cwd: undefined,
+    }),
+  ]);
+});
+
+it('ignores the local defaultWorkspace on ⌘N for a remote linked host and inherits the remote thread’s project', async () => {
+  hostsReply = {
+    self: { id: 'self', name: 'ada-mbp' },
+    hosts: [{ name: 'remote-vm', id: 'remote-id', state: 'connected' }],
+    config: { defaultHost: 'remote-vm', hosts: [{ name: 'remote-vm' }] },
+  };
+  initialThreads = [
+    thread('selected', { host: 'remote-id', cwd: '/srv/repo', warp: null }),
+    thread('other', { host: 'self', cwd: '/Users/dev/local-only', warp: null }),
+  ];
+  config = { ...defaultConfig, defaultWorkspace: '/Users/dev/local-only' };
+  await start();
+  heldCreate();
+  await pressNewThread();
+  expect(createInputs()).toEqual([
+    expect.objectContaining({
+      host: 'remote-vm',
+      warp: undefined,
+      projectOf: 'selected',
+      fromThread: undefined,
+      cwd: undefined,
+    }),
+  ]);
+});
+
+it('does not inherit an incompatible shared-host warp or a warp while on a destination page on ⌘N', async () => {
+  hostedWarps.push(
+    { id: 'w-shared', name: 'Shared Warp', color: 0, sharedHost: 'shared-id' },
+    { id: 'w-personal', name: 'Personal Warp', color: 1 },
+  );
+  hostsReply = {
+    self: { id: 'self', name: 'ada-mbp' },
+    hosts: [{ name: 'team-box', id: 'shared-id', state: 'connected', shared: true }],
+    config: { defaultHost: '', hosts: [{ name: 'team-box' }] },
+  };
+  initialThreads = [
+    thread('selected', { host: 'shared-id', cwd: '/srv/shared', warp: 'w-shared' }),
+    thread('other', { host: 'self', cwd: '/tmp/project', warp: 'w-personal' }),
+  ];
+  await start();
+  // Viewing a shared-daemon warp thread while defaultHost is local: must not inherit shared warp.
+  heldCreate();
+  await pressNewThread();
+  expect(createInputs().at(-1)).toEqual(expect.objectContaining({ warp: undefined, host: '' }));
+  // Select the personal warp thread, then navigate to Inbox (a destination page): must not inherit warp.
+  await selectThread('other');
+  const inbox = container.querySelector<HTMLButtonElement>('button.destination[data-destination]');
+  expect(inbox).not.toBeNull();
+  await act(async () => inbox!.click());
+  heldCreate();
+  await pressNewThread();
+  expect(createInputs().at(-1)).toEqual(expect.objectContaining({ warp: undefined }));
+});
+
+it('offers Choose folder… beside Discard on a refused in-warp create and preserves host and warp through dialog submission', async () => {
+  hostedWarps.push({ id: 'w1', name: 'Alpha', color: 0 });
+  hostsReply = {
+    self: { id: 'self', name: 'ada-mbp' },
+    hosts: [{ name: 'remote-vm', id: 'remote-id', state: 'connected' }],
+    config: { defaultHost: 'remote-vm', hosts: [{ name: 'remote-vm' }] },
+  };
+  knownProjects = [{ root: '/srv/new-repo', name: 'new-repo' }];
+  initialThreads = [thread('selected', { host: 'remote-id', cwd: '/srv/gone', warp: 'w1' })];
+  await start();
+  const held = heldCreate();
+  await pressNewThread();
+  const [id] = held.created;
+  await held.refuse(new Error('opening workspace /srv/gone: no such folder'));
+  const alert = container.querySelector('.composer-error[role="alert"]')!;
+  const choose = [...alert.querySelectorAll('button')].find(
+    (b) => b.textContent === 'Choose folder…',
+  );
+  expect(choose).toBeDefined();
+  await act(async () => choose!.click());
+  await act(async () => {});
+  // Failed provisional row is discarded and New Thread opens on remote-vm with Alpha pre-checked.
+  expect(container.querySelector(`.thread-row[data-thread="${id}"]`)).toBeNull();
+  const dialog = document.querySelector<HTMLElement>('[aria-label="Cancel new thread"]');
+  expect(dialog).not.toBeNull();
+  const checkedHost = document.querySelector<HTMLButtonElement>(
+    '[role="radiogroup"][aria-label="Host"] [role="radio"][aria-checked="true"]',
+  );
+  expect(checkedHost?.textContent).toContain('remote-vm');
+  const joinWarp = document.querySelector<HTMLInputElement>('input[aria-label="Join warp"]');
+  expect(joinWarp?.checked).toBe(true);
+  // Submit the dialog and confirm the create request keeps both host and warp.
+  create = async (newId) => {
+    const made = thread(newId, {
+      title: 'Recovered',
+      host: 'remote-id',
+      cwd: '/srv/new-repo',
+      warp: 'w1',
+    });
+    hosted.push(made);
+    return made;
+  };
+  const titleInput = document.querySelector<HTMLInputElement>('input[aria-label="Thread name"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      titleInput,
+      'Recovered',
+    );
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const form = document.querySelector<HTMLFormElement>('form.new-thread-form')!;
+  await act(async () => {
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await act(async () => {});
+  expect(createInputs().at(-1)).toEqual(
+    expect.objectContaining({
+      title: 'Recovered',
+      host: 'remote-vm',
+      cwd: '/srv/new-repo',
+      warp: 'w1',
+    }),
+  );
+});
+
+it('keeps New Thread visible from Choose folder… when discarding the only remote thread leaves no local workspace', async () => {
+  hostsReply = {
+    self: { id: 'self', name: 'ada-mbp' },
+    hosts: [{ name: 'remote-vm', id: 'remote-id', state: 'connected' }],
+    config: { defaultHost: 'remote-vm', hosts: [{ name: 'remote-vm' }] },
+  };
+  initialThreads = [];
+  config = { ...defaultConfig, defaultWorkspace: '' };
+  await start();
+  const held = heldCreate();
+  await pressNewThread();
+  await held.refuse(new Error('opening workspace /srv/gone: no such folder'));
+  const alert = container.querySelector('.composer-error[role="alert"]')!;
+  const choose = [...alert.querySelectorAll('button')].find(
+    (b) => b.textContent === 'Choose folder…',
+  )!;
+  await act(async () => choose.click());
+  await act(async () => {});
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+});
+
+it('opens New Thread with the warp preselected instead of substituting defaultWorkspace while a warp’s setup is pending', async () => {
+  hostedWarps.push({ id: 'w-pending', name: 'Pending', color: 0 });
+  knownProjects = [{ root: '/tmp/project-a', name: 'project-a' }];
+  initialThreads = [
+    thread('selected', {
+      host: 'self',
+      cwd: '/tmp/project-a',
+      warp: 'w-pending',
+      setup: { state: 'preparing', detail: 'Creating worktree' },
+    }),
+    thread('other', { host: 'self', cwd: '/tmp/project-b', warp: null }),
+  ];
+  config = { ...defaultConfig, defaultWorkspace: '/tmp/project-b' };
+  await start();
+  heldCreate();
+  await pressNewThread();
+  await act(async () => {});
+  // Must NOT silently create in defaultWorkspace (/tmp/project-b) or unrelated thread 'other'.
+  expect(createInputs()).toEqual([]);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+  const joinWarp = document.querySelector<HTMLInputElement>('input[aria-label="Join warp"]');
+  expect(joinWarp?.checked).toBe(true);
+});
+
+it('preserves explicit local host and warp in the folder fallback when switching an unused remote thread to this computer', async () => {
+  hostedWarps.push({ id: 'w1', name: 'Alpha', color: 0 });
+  hostsReply = {
+    self: { id: 'self', name: 'ada-mbp' },
+    hosts: [{ name: 'remote-vm', id: 'remote-id', state: 'connected' }],
+    config: { defaultHost: 'remote-vm', hosts: [{ name: 'remote-vm' }] },
+  };
+  knownProjects = [{ root: '/tmp/local-repo', name: 'local-repo' }];
+  initialThreads = [
+    thread('selected', { host: 'remote-id', cwd: '/srv/repo', warp: 'w1', untitled: true }),
+  ];
+  closableIds = ['selected'];
+  config = { ...defaultConfig, defaultWorkspace: '' };
+  await start();
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent<NewThreadOn>(NEW_THREAD_ON, { detail: { host: '', thread: 'selected' } }),
+    );
+  });
+  await act(async () => {});
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+  const checkedHost = document.querySelector<HTMLButtonElement>(
+    '[role="radiogroup"][aria-label="Host"] [role="radio"][aria-checked="true"]',
+  );
+  expect(checkedHost?.textContent).toContain('ada-mbp');
+  const joinWarp = document.querySelector<HTMLInputElement>('input[aria-label="Join warp"]');
+  expect(joinWarp?.checked).toBe(true);
 });

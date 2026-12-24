@@ -7950,6 +7950,45 @@ sleep 30
         pending.abort();
     }
 
+    /// A computer on an older River Pilot, which cannot put one thread under
+    /// another, is refused with an update to make, and never sent the action.
+    #[tokio::test]
+    async fn set_parent_goes_only_to_a_daemon_that_runs_it() {
+        let set_parent = || Request::Act {
+            action: Action::SetParent {
+                id: "t".into(),
+                parent: "p".into(),
+            },
+        };
+        let older = link();
+        let (out, mut sent) = writer();
+        older.control_opened(out, &hello(&[KILL_THREAD_AND_TOOLS]));
+        let error = format!("{:#}", older.request(set_parent()).await.unwrap_err());
+        assert!(
+            error.contains(crate::link::SET_PARENT) && error.contains("update it"),
+            "{error}"
+        );
+        assert!(
+            std::iter::from_fn(|| sent.try_recv().ok()).all(|line| !line.contains("set_parent"))
+        );
+        let newer = link();
+        let (out, mut sent) = writer();
+        newer.control_opened(out, &hello(&[crate::link::SET_PARENT]));
+        let pending = tokio::spawn(async move { newer.request(set_parent()).await });
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), sent.recv())
+            .await
+            .expect("the call went out")
+            .expect("sender alive");
+        assert!(line.contains("set_parent"), "{line}");
+        pending.abort();
+        // The same for `warp act` forwarded to the thread's host.
+        let forwarded = Request::Warp {
+            caller: "c".into(),
+            input: serde_json::json!({"op": "act", "thread": "t", "action": {"action": "set_parent", "parent": "p"}}),
+        };
+        assert_eq!(forwarded.requires(), Some(crate::link::SET_PARENT));
+    }
+
     #[tokio::test]
     async fn an_error_report_to_a_daemon_without_report_error_is_refused_at_once() {
         let link = link();
@@ -8830,39 +8869,42 @@ while IFS= read -r _; do :; done
         }
         assert_eq!(link.state()["transport"], "ssh_fallback");
 
-        // Allow Iroh on the next dial, then hold `link.calls.lock()` on an OS
-        // thread to freeze Control inside `disconnected(Role::Control)` right
-        // after taking `control.writer` and before transitioning `state` to
-        // Reconnecting (without blocking any Tokio worker thread).
+        // Hold `link.calls`, allow Iroh, clear the fallback as `reconnect_now`
+        // does, and restart only Data. Data reconnects onto Iroh, publishes,
+        // and then restarts Control off the dying SSH fallback
+        // (`restart_other`). Control drops `control.writer` and blocks on
+        // `calls` in `disconnected(Role::Control)`, before `state` turns
+        // Reconnecting. Blocked there, it pins a runtime worker, and the
+        // runtime may then drive no timers or I/O. So Data is up before
+        // Control can block, and the window is watched from this OS thread,
+        // awaiting nothing until the lock is released.
         fs_err::write(dir.path().join("iroh-ok"), b"1").unwrap();
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let link_for_lock = link.clone();
         let holder = std::thread::spawn(move || {
-            let _guard = link_for_lock.calls.lock();
-            let _ = locked_tx.send(());
-            let _ = release_rx.recv();
-        });
-        locked_rx.recv().unwrap();
-        link.reconnect_now();
-
-        // Wait until Control has dropped its writer (`!up(Control)`) while Data
-        // has already reconnected onto Iroh (`up(Data)` & `!data.connected_on_fallback`).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
-            if !link.up(Role::Control)
-                && link.up(Role::Data)
-                && !link.data.connected_on_fallback.load(Ordering::Acquire)
+            let link = link_for_lock;
+            let calls = link.calls.lock();
             {
-                break;
+                let mut fb = link.fallback.lock();
+                fb.use_direct = false;
+                fb.fast_used = false;
+                fb.iroh_refused = false;
+                fb.iroh_error = None;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let ctl_down = !link.up(Role::Control);
-        let data_up = link.up(Role::Data);
-        let mid = link.state();
-        let _ = release_tx.send(());
-        holder.join().unwrap();
+            link.restart(Role::Data);
+            let in_window = || {
+                !link.up(Role::Control)
+                    && link.up(Role::Data)
+                    && !link.data.connected_on_fallback.load(Ordering::Acquire)
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !in_window() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let window = (!link.up(Role::Control), link.up(Role::Data), link.state());
+            drop(calls);
+            window
+        });
+        let (ctl_down, data_up, mid) = holder.join().unwrap();
 
         assert!(ctl_down, "control should be frozen mid-disconnect");
         assert!(data_up, "data should already be up on Iroh");

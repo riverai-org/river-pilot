@@ -948,28 +948,178 @@ async fn failed_sign_out_blocks_credentials_and_keeps_retry_available() {
     assert!(!Session::open(root.path()).unwrap().status().signed_in);
 }
 
+/// What the account shows for a saved session it cannot read.
+fn assert_unreadable(session: &Session) {
+    let status = session.status();
+    assert!(status.signed_in && status.requires_reauth, "{status:?}");
+    assert!(!status.ready && !status.can_retry, "{status:?}");
+    assert_eq!(
+        status.error.as_deref(),
+        Some("The saved ChatGPT session could not be read. Sign in to ChatGPT again.")
+    );
+}
+
 #[tokio::test]
-async fn insecure_or_corrupt_credentials_are_rejected() {
+async fn a_saved_session_that_cannot_be_read_waits_for_a_new_sign_in() {
+    for saved in [
+        b"not-json-secret".as_slice(),
+        b"\x01\x00\xd0\x8c",
+        b"{}",
+        br#"{"access_token":"","refresh_token":"r","account_id":"a","expires_at":1}"#,
+    ] {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("chatgpt-session.json");
+        crate::private_file::write(&path, saved, LABEL).unwrap();
+        let server = server(200, token_response("new"), None).await;
+        let session = open_session(&root, &server.issuer);
+        assert_unreadable(&session);
+        let error = session.credentials(None).await.unwrap_err();
+        assert!(error.to_string().contains("could not be read"), "{error}");
+        // What the log says never quotes the file.
+        let logged = format!("{:#}", session.storage.load().err().unwrap());
+        assert!(!logged.contains("secret"), "{logged}");
+
+        // Nothing but the user's own sign-in or sign-out touches the file.
+        assert!(!session.try_recover(true).await.unwrap());
+        session.begin().await.unwrap();
+        session.cancel();
+        assert_unreadable(&session);
+        assert_eq!(fs_err::read(&path).unwrap(), saved);
+
+        let url = Url::parse(&session.begin().await.unwrap()).unwrap();
+        assert_eq!(callback(&url, &parameter(&url, "state")).await, 200);
+        settled(&session).await;
+        assert!(session.status().ready);
+        assert_eq!(session.status().error, None);
+        assert!(Session::open(root.path()).unwrap().status().ready);
+
+        crate::private_file::write(&path, saved, LABEL).unwrap();
+        let session = Session::open(root.path()).unwrap();
+        session.sign_out().await.unwrap();
+        assert!(!session.status().signed_in && !session.status().requires_reauth);
+        assert!(!path.exists());
+    }
+}
+
+/// Coming back from a version that encrypts the saved session: still signed
+/// in, and the next save is one that every version reads.
+#[tokio::test]
+async fn an_encrypted_session_stays_signed_in_and_is_saved_plain_again() {
+    let root = TempDir::new().unwrap();
+    let keys = crate::saved_session::tests::keys_in(root.path());
+    let server = server(200, token_response("new"), None).await;
+    let session = open_session(&root, &server.issuer);
+    let old = seed(&session, now() + 3600).await;
+    let path = session.storage.path.clone();
+    keys.seal(&path);
+    assert!(serde_json::from_slice::<Stored>(&fs_err::read(&path).unwrap()).is_err());
+
+    let session = open_session(&root, &server.issuer);
+    assert!(session.status().ready, "{:?}", session.status());
+    let renewed = session.credentials(Some(&old)).await.unwrap();
+    assert_eq!(renewed.access_token, token("new"));
+    let saved: Stored = serde_json::from_slice(&fs_err::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.access_token, token("new"));
+}
+
+/// Cancelling at any moment, also while the new session is being saved,
+/// leaves either the file as it was or the new session, never neither.
+#[tokio::test]
+async fn cancelling_a_sign_in_never_loses_both_the_unreadable_file_and_the_new_session() {
+    let saved = b"not-json-secret".as_slice();
+    for step in 0..60 {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("chatgpt-session.json");
+        crate::private_file::write(&path, saved, LABEL).unwrap();
+        let mut server = server(200, token_response("new"), None).await;
+        let session = open_session(&root, &server.issuer);
+        let url = Url::parse(&session.begin().await.unwrap()).unwrap();
+        callback(&url, &parameter(&url, "state")).await;
+        server.requests.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_micros(150 * step)).await;
+        session.cancel();
+        settled(&session).await;
+        // The sign-in's task has ended once nothing else holds the session.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Arc::strong_count(&session) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if session.status().ready {
+            assert!(Session::open(root.path()).unwrap().status().ready);
+        } else {
+            assert_unreadable(&session);
+            assert_eq!(fs_err::read(&path).ok().as_deref(), Some(saved), "{step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_sign_in_leaves_an_unreadable_session_as_it_was() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("chatgpt-session.json");
+    crate::private_file::write(&path, b"not-json-secret", LABEL).unwrap();
+    let server = server(401, json!({}), None).await;
+    let session = open_session(&root, &server.issuer);
+    let url = Url::parse(&session.begin().await.unwrap()).unwrap();
+    callback(&url, &parameter(&url, "state")).await;
+    settled(&session).await;
+    let status = session.status();
+    assert!(status.requires_reauth && !status.ready, "{status:?}");
+    assert!(status.error.unwrap().contains("rejected"));
+    assert_eq!(fs_err::read(&path).unwrap(), b"not-json-secret");
+    session.begin().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_file_others_can_read_is_not_used() {
     let root = TempDir::new().unwrap();
     let session = Session::open(root.path()).unwrap();
     seed(&session, now() + 3600).await;
-    #[cfg(unix)]
-    {
-        fs_err::set_permissions(
-            &session.storage.path,
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        assert!(Session::open(root.path()).is_err());
-        fs_err::set_permissions(
-            &session.storage.path,
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
-    fs_err::write(&session.storage.path, b"not-json-secret").unwrap();
-    let error = Session::open(root.path()).err().unwrap().to_string();
-    assert!(!error.contains("not-json-secret"));
+    fs_err::set_permissions(
+        &session.storage.path,
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_unreadable(&Session::open(root.path()).unwrap());
+}
+
+#[tokio::test]
+async fn river_pilot_starts_with_a_chatgpt_session_it_cannot_read() {
+    let root = TempDir::new().unwrap();
+    crate::private_file::write(
+        &root.path().join("chatgpt-session.json"),
+        b"not-json-secret",
+        LABEL,
+    )
+    .unwrap();
+    let install = crate::app::Install {
+        root: root.path().into(),
+        resource_dir: root.path().into(),
+        system_config_dir: root.path().into(),
+        version: "test".into(),
+    };
+    let config = crate::config::Config {
+        provider_source: crate::provider::Source::Defaults,
+        ..Default::default()
+    };
+    let store = crate::store::Store::open(root.path()).unwrap();
+    let state = crate::app::State::new(install, store, config, None).unwrap();
+    // The provider stays listed, so Settings says to sign in again.
+    let config = state.config.lock();
+    let chatgpt = config
+        .providers
+        .iter()
+        .find(|provider| provider.account() == Some(crate::oauth::CHATGPT))
+        .expect("ChatGPT is listed");
+    let error = state.catalog.accounts.require_ready(chatgpt).unwrap_err();
+    assert!(
+        error.to_string().contains("Sign in to ChatGPT again"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

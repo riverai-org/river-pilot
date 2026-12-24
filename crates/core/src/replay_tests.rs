@@ -186,6 +186,7 @@ fn actions() -> Vec<Action> {
         json!({"action": "delete_warp", "warp": "w"}),
         json!({"action": "finish_delegation", "id": "t"}),
         json!({"action": "make_independent", "id": "t"}),
+        json!({"action": "set_parent", "id": "t", "parent": "p"}),
         json!({"action": "fork_thread", "id": "t"}),
         json!({"action": "fork_to_host", "id": "t", "host": "h"}),
         json!({"action": "close_thread", "id": "t"}),

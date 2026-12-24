@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class ReducerTest {
@@ -163,14 +164,61 @@ class ReducerTest {
     }
 
     @Test
+    fun silentRepliesDoNotSplitOrCountAsWorkButRealContentDoes() {
+        val before = item("before", ItemKind.Reasoning)
+        val after = item("after", ItemKind.Tool, ItemState.Running)
+        val silent = item("blank", text = " \u2063\u200B\u200D\uFE0F\n", reply = true)
+        val file = Attachment("/files/report.pdf", "report.pdf", "application/pdf")
+        for (text in listOf("", " \n", silent.text, "\u00ad\u034f\uFEFF", "\uDB40\uDD00")) {
+            val blank = silent.copy(text = text)
+            assertTrue(TranscriptEntry.blocks(listOf(blank)).isEmpty())
+            assertEquals(listOf(TranscriptEntry.Work("before", listOf("before", "after"), true)), TranscriptEntry.blocks(listOf(before, blank, after)))
+        }
+        for (visible in listOf(
+            silent.copy(text = "\u2063你好 👩‍💻"), silent.copy(text = "\u2063."),
+            silent.copy(state = ItemState.Running), silent.copy(textBytes = 4096),
+            silent.copy(text = "", attachments = listOf(file)), silent.copy(answers = "prompt"),
+            silent.copy(kind = ItemKind.User), silent.copy(kind = ItemKind.Approval, state = ItemState.Pending),
+            silent.copy(kind = ItemKind.Question, state = ItemState.Pending),
+            RiverPilotJson.decodeFromString<Item>("""{"id":"blank","threadId":"t","kind":"assistant","text":"","state":"complete","to":"peer"}"""),
+            RiverPilotJson.decodeFromString<Item>("""{"id":"blank","threadId":"t","kind":"assistant","text":"","state":"complete","needs":[{"kind":"decision"}]}"""),
+        )) {
+            assertEquals(listOf("work-before", "blank", "work-after"), TranscriptEntry.blocks(listOf(before, visible, after)).map { it.id }, visible.toString())
+        }
+    }
+
+    @Test
+    fun aSilentStreamCompletionRejoinsWorkAndLaterContentSplitsItAgain() {
+        val before = item("before", ItemKind.Tool)
+        val after = item("after", ItemKind.Tool)
+        val silent = item("blank", text = "\u2063")
+        val streaming = silent.copy(state = ItemState.Running)
+        val initial = TranscriptState(items = listOf(before), loaded = true)
+        val original = initial.entries
+        val hidden = initial.withAppendedItem(silent, listOf(before, silent))
+        assertSame(original, hidden.entries)
+        assertEquals(listOf(before, silent), hidden.items)
+        val all = hidden.withAppendedItem(after, hidden.items + after)
+        assertEquals(listOf(TranscriptEntry.Work("before", listOf("before", "after"), false)), all.entries)
+        val live = TranscriptState(items = listOf(before, streaming, after), loaded = true)
+        assertEquals(3, live.entries.size)
+        val finished = live.withReplacedItem(1, streaming, silent, all.items)
+        assertEquals(all.entries, finished.entries)
+        val visible = silent.copy(text = "Update")
+        val split = finished.withReplacedItem(1, silent, visible, listOf(before, visible, after))
+        assertEquals(listOf("work-before", "blank", "work-after"), split.entries.map { it.id })
+        assertEquals(setOf("blank"), TurnReading.conclusions(listOf(before, visible, silent.copy(id = "last")), unfinished = false))
+    }
+
+    @Test
     fun theConversationKeepsPromptsAgentProseAndPendingRequestsInTranscriptOrder() {
         val items =
             listOf(
                 item("u1", ItemKind.User, seq = 1),
                 item("r1", ItemKind.Reasoning, seq = 2),
                 item("t1", ItemKind.Tool, ItemState.Running, seq = 3),
-                item("n1", notification = true, seq = 4),
-                item("trace", display = "background", seq = 5),
+                item("n1", notification = true, seq = 4, text = "Progress"),
+                item("trace", display = "background", seq = 5, text = "Background step"),
                 item("peer", ItemKind.User, from = "other", seq = 6),
                 item("timer", ItemKind.User, scheduled = true, seq = 7),
                 item("progress", seq = 8, text = "Pushed; installing now."),
@@ -358,7 +406,7 @@ class ReducerTest {
         val items =
             listOf(
                 item("u1", ItemKind.User, seq = 1),
-                item("a1", ItemKind.Assistant, seq = 2),
+                item("a1", ItemKind.Assistant, seq = 2, text = "Reply"),
                 item("s1", ItemKind.System, ItemState.Complete, seq = 3),
                 item("s2", ItemKind.System, ItemState.Resolved, seq = 4),
             )

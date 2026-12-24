@@ -759,6 +759,11 @@ impl InteractionsClient {
             {
                 return Err(error.unavailable(status, &self.endpoint().base_url, repeatable));
             }
+            if serde_json::from_str::<Value>(&text)
+                .is_ok_and(|body| over_input_limit(&body["error"]))
+            {
+                return Err(RequestError::ContextLimit(message));
+            }
             return Err(if quota {
                 RequestError::Terminal(message)
             } else {
@@ -946,6 +951,18 @@ fn annotate(part: &mut Value, delta: &Value) -> Result<(), RequestError> {
         .ok_or_else(|| terminal("text annotations is not an array"))?
         .extend(annotations.iter().cloned());
     Ok(())
+}
+
+/// Gemini's refusal of a request over the model's input limit, streamed as an
+/// `invalid_request` error or answered as an HTTP 400 `INVALID_ARGUMENT`. It
+/// has no code of its own, so its fixed API message is what tells it apart
+/// from other invalid requests, as Anthropic's "prompt is too long" does in
+/// `messages.rs`. Classed as `ContextLimit`, the coordinator compacts and
+/// retries instead of failing every later turn on the same history.
+fn over_input_limit(error: &Value) -> bool {
+    error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("exceeds the maximum number of tokens allowed"))
 }
 
 fn terminal(error: impl std::fmt::Display) -> RequestError {
@@ -1451,7 +1468,9 @@ impl Steps {
                 if unusable_output {
                     self.output_error = Some(error.to_string());
                 }
-                return Err(if rate_limited {
+                return Err(if over_input_limit(error) {
+                    RequestError::ContextLimit(message)
+                } else if rate_limited {
                     RequestError::RateLimited {
                         message,
                         after: retry_delay(error),

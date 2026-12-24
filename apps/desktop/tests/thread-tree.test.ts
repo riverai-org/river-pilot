@@ -611,6 +611,13 @@ describe('reviewer sidebar', () => {
     expect(delegatedCounts(idle)).toEqual({ working: 0, ready: 0, blocked: 0 });
   });
 
+  it('counts an idle child reviewer still working or awaiting acceptance', () => {
+    const child = (delegation: Thread['delegation']) =>
+      threadTree([thread('author'), reviewer('r', 'author', { parent: 'author', delegation })])[0];
+    expect(delegatedCounts(child('working'))).toEqual({ working: 1, ready: 0, blocked: 0 });
+    expect(delegatedCounts(child('result_ready'))).toEqual({ working: 0, ready: 1, blocked: 0 });
+  });
+
   it('ignores finished or retired reviewers even when they ended failed or killed', () => {
     const [finishedRetired] = threadTree([
       thread('author'),

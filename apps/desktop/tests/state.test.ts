@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   applyEvent,
   applyIntent,
+  shareMoveOrder,
+  applyQueuedMove,
+  shareWarpOrder,
+  refuseMoveOrder,
+  settledMoveOrder,
   applyMetadataEvent,
   COMMAND_FOR_MS,
   commandOf,
@@ -567,6 +572,329 @@ describe('local-first intents', () => {
     receiveRow(held, pending, { ...thread('a'), title: 'C', rev: 3 });
     expect([...pending.keys()]).toEqual([]);
   });
+
+  it.each([true, false])(
+    'restores a refused family move with pending edits (host rows: %s)',
+    (hasRows) => {
+      const rows = [
+        { ...thread('a'), warp: 'source' },
+        { ...thread('b'), parent: 'a', warp: 'source' },
+        { ...thread('c'), parent: 'b', warp: 'source' },
+      ];
+      const held = new Map<string, Thread>();
+      if (hasRows) for (const row of rows) held.set(row.id, row);
+      const move: Intent = {
+        id: 'move',
+        threadId: 'a',
+        at: 1,
+        before: { warp: 'source' },
+        action: { action: 'move_thread', id: 'a', warp: 'target', position: 0 },
+      };
+      const rename: Intent = {
+        id: 'edit',
+        threadId: 'b',
+        at: 2,
+        action: { action: 'set_title', id: 'b', title: 'Edited' },
+      };
+      const pending = new Map([move, rename].map((i) => [i.id, i]));
+      const shown = reapplyPending(snapshot(rows), pending.values());
+      expect(shown.threads.map((t) => t.warp)).toEqual(['target', 'target', 'target']);
+      if (hasRows) {
+        const edited = refuse(shown, held, new Map(pending), rename);
+        expect(edited.threads.map((t) => t.warp)).toEqual(['target', 'target', 'target']);
+      }
+      const after = refuse(shown, held, pending, move);
+      expect(after.threads.map((t) => t.warp)).toEqual(['source', 'source', 'source']);
+      expect(after.threads.find((t) => t.id === 'b')?.title).toBe('Edited');
+    },
+  );
+
+  it.each([
+    ['adb', 'dba'],
+    ['nadb', 'ndba'],
+    ['adnb', 'dnba'],
+  ])(
+    'keeps earlier moves at their original indices when membership changes to %s',
+    (ids, expected) => {
+      const rows = (order: string) =>
+        [...order].map((id, position) => ({ ...thread(id), position }));
+      const pending = new Map<string, Intent>();
+      const move = (order: string, id: string, position: number) => {
+        const intent: Intent = {
+          id,
+          threadId: id,
+          at: pending.size,
+          action: { action: 'move_thread', id, position, warp: null },
+        };
+        pending.set(id, intent);
+        return applyQueuedMove(snapshot(rows(order)), pending, intent, new Set(['c']));
+      };
+      move('cabd', 'd', 2);
+      const streamed = snapshot(rows(ids));
+      const shown = move(ids, 'a', ids.length - 1);
+      expect(shown.threads.map((t) => t.id).join('')).toBe(expected);
+      const replay = JSON.parse(JSON.stringify([...pending.values()])) as Intent[];
+      expect(
+        reapplyPending(streamed, replay)
+          .threads.map((t) => t.id)
+          .join(''),
+      ).toBe(expected);
+      expect(
+        refuse(shown, new Map(streamed.threads.map((t) => [t.id, t])), pending, pending.get('a')!)
+          .threads.map((t) => t.id)
+          .join(''),
+      ).toBe(ids);
+    },
+  );
+
+  it.each([
+    ['s', 'w', 'adbc', null],
+    ['w', 's', 'dbac', null],
+    ['s', 'w', 'dcab', 'b'],
+  ] as const)(
+    'rebases warp drag after refused assignment from %s to %s (%s)',
+    (source, target, expected, before) => {
+      const rows = (order: string) =>
+        [...order].map((id, position) => ({
+          ...thread(id),
+          position,
+          warp: id === 'a' || id === before ? source : id === 'c' ? 'w' : null,
+        }));
+      const pending = new Map<string, Intent>();
+      let shown = snapshot(rows(before ? 'abcd' : 'acbd'));
+      for (const [id, position, warp] of [
+        ['a', before ? 2 : 0, target],
+        ['d', before ? 0 : 2, null],
+      ] as const) {
+        const edit: Intent = {
+          id,
+          threadId: id,
+          at: pending.size,
+          action: { action: 'move_thread', id, position, warp },
+        };
+        pending.set(id, edit);
+        shown = applyQueuedMove(shown, pending, edit, new Set());
+      }
+      shareWarpOrder(
+        shown.threads,
+        pending,
+        { action: 'move_warp', placement: 'active', warp: 'w', before },
+        'warp',
+      );
+      const replay = new Map<string, Intent>(JSON.parse(JSON.stringify([...pending])));
+      const host = snapshot(rows(expected));
+      const streamed = reapplyPending(host, replay.values());
+      const restored = refuse(
+        streamed,
+        new Map(host.threads.map((t) => [t.id, t])),
+        replay,
+        replay.get('a')!,
+      );
+      expect(restored.threads.map((t) => t.id)).toEqual([...expected]);
+    },
+  );
+
+  it('keeps a parent and its child together when a splice lands between them', () => {
+    const rows = [...'abc'].map((id, position) => ({
+      ...thread(id),
+      position,
+      parent: id === 'b' ? 'a' : null,
+      warp: null,
+    }));
+    const edit: Intent = {
+      id: 'move',
+      threadId: 'c',
+      at: 1,
+      action: { action: 'move_thread', id: 'c', position: 1, warp: null },
+    };
+    const pending = new Map([[edit.id, edit]]);
+    const shown = applyQueuedMove(snapshot(rows), pending, edit, new Set());
+    expect(shown.threads.map((t) => t.id)).toEqual([...'abc']);
+    expect(edit.moveOrder).toEqual([...'abc']);
+  });
+
+  it('groups rebased warps before computing the next drop position', () => {
+    const rows = (order: string, b: string) => {
+      const warps = new Map(Object.entries({ a: 's', b, c: 'x', d: 'w' }));
+      return [...order].map((id, position) => ({
+        ...thread(id),
+        position,
+        warp: warps.get(id) ?? null,
+      }));
+    };
+    const pending = new Map<string, Intent>();
+    let shown = snapshot(rows('abcdf', 'x'));
+    for (const [id, position] of [
+      ['a', 3],
+      ['b', 1],
+    ] as const) {
+      const edit: Intent = {
+        id,
+        threadId: id,
+        at: pending.size,
+        action: { action: 'move_thread', id, position, warp: 'w' },
+      };
+      pending.set(id, edit);
+      shown = applyQueuedMove(shown, pending, edit, new Set());
+    }
+    const host = snapshot(rows('abdcf', 'w'));
+    const streamed = reapplyPending(host, pending.values());
+    const restored = refuse(
+      streamed,
+      new Map(host.threads.map((t) => [t.id, t])),
+      pending,
+      pending.get('a')!,
+    );
+    expect(restored.threads.map((t) => t.id)).toEqual([...'abdcf']);
+    const position = restored.threads.findIndex((t) => t.id === 'c') + 1;
+    const edit: Intent = {
+      id: 'f',
+      threadId: 'f',
+      at: 3,
+      action: { action: 'move_thread', id: 'f', position, warp: 'x' },
+    };
+    pending.set(edit.id, edit);
+    const next = applyQueuedMove(restored, pending, edit, new Set());
+    expect(
+      reapplyPending(next, pending.values())
+        .threads.filter((t) => t.warp === 'x')
+        .map((t) => t.id),
+    ).toEqual(['c', 'f']);
+  });
+
+  it('preserves a populated warp dragged while a thread reorder awaits its reply', () => {
+    const rows = (order: string) =>
+      [...order].map((id, position) => ({
+        ...thread(id),
+        position,
+        warp: id === 'c' ? 'w' : null,
+      }));
+    const intent: Intent = {
+      id: 'first',
+      threadId: 'a',
+      action: { action: 'move_thread', id: 'a', position: 1, warp: null },
+      at: 1,
+    };
+    const pending = new Map([[intent.id, intent]]);
+    const shown = applyQueuedMove(snapshot(rows('abc')), pending, intent, new Set());
+    shareWarpOrder(
+      shown.threads,
+      pending,
+      { action: 'move_warp', placement: 'active', warp: 'w', before: 'b' },
+      'second',
+    );
+    const streamed = reapplyPending(snapshot(rows('cba')), pending.values());
+    expect(streamed.threads.map((t) => t.id)).toEqual(['c', 'b', 'a']);
+    refuseMoveOrder(pending, 'second');
+    expect(reapplyPending(streamed, pending.values()).threads.map((t) => t.id)).toEqual([
+      'b',
+      'a',
+      'c',
+    ]);
+  });
+
+  it('counts a hidden closing thread before and after streamed move rows arrive', () => {
+    const rows = (ids: string) =>
+      [...ids].map((id, position) => ({ ...thread(id), position, hubRev: 3, rev: 1 }));
+    const closing = new Set(['c']);
+    const intent: Intent = {
+      id: 'move',
+      threadId: 'd',
+      at: 1,
+      action: { action: 'move_thread', id: 'd', position: 2, warp: null },
+    };
+    const pending = new Map([[intent.id, intent]]);
+    const shown = applyQueuedMove(snapshot(rows('cabd')), pending, intent, closing);
+    expect(shown.threads.map((t) => t.id)).toEqual(['a', 'd', 'b']);
+    const landed = rows('cadb');
+    const held = new Map<string, Thread>();
+    for (const row of landed) receiveRow(held, pending, row);
+    const streamed = hideClosing(reapplyPending(snapshot(landed), pending.values()), closing);
+    expect(streamed.threads.map((t) => t.id)).toEqual(['a', 'd', 'b']);
+    receiveAnswer(held, pending, intent, landed);
+    expect(settledMoveOrder(streamed, held, pending, intent).threads.map((t) => t.id)).toEqual([
+      'a',
+      'd',
+      'b',
+    ]);
+  });
+
+  it.each([0, 1, 2])('keeps landed moves when gesture %i is refused before replies', (refused) => {
+    const rows = (ids: string) =>
+      [...ids].map((id, position) => ({
+        ...thread(id),
+        position,
+        warp: id === 'x' ? 'shared' : id === 'y' ? 'personal' : null,
+      }));
+    const held = new Map<string, Thread>();
+    const pending = new Map<string, Intent>();
+    let shown = snapshot(rows('abcdxy'));
+    const moves: [string, number][] = [
+      ['a', 2],
+      ['d', 1],
+    ];
+    moves.splice(refused, 0, ['x', 5]);
+    for (const [id, position] of moves) {
+      const action = {
+        action: 'move_thread',
+        id,
+        position,
+        warp: id === 'x' ? 'personal' : null,
+      } as const;
+      const intent: Intent = { id, threadId: id, action, at: pending.size };
+      pending.set(id, intent);
+      shareMoveOrder(shown, pending, intent);
+      shown = applyIntent(shown, action);
+    }
+    const landed = rows('bdcaxy');
+    for (const row of landed) receiveRow(held, pending, row);
+    shown = reapplyPending(snapshot(landed), pending.values());
+    const restored = refuse(shown, held, pending, pending.get('x')!);
+    expect(restored.threads.map((t) => t.id).join('')).toBe('bdcaxy');
+    expect(restored.threads[4].warp).toBe('shared');
+    expect(
+      reapplyPending(snapshot(landed), pending.values())
+        .threads.map((t) => t.id)
+        .join(''),
+    ).toBe('bdcaxy');
+  });
+
+  it.each([true, false])(
+    'does not splice landed moves twice when rows beat replies (reverse: %s)',
+    (reverse) => {
+      const rows = (ids: string) =>
+        [...ids].map((id, position) => ({ ...thread(id), position, rev: 1, hubRev: 3 }));
+      const held = new Map<string, Thread>();
+      const pending = new Map<string, Intent>();
+      let shown = snapshot(rows('abcd'));
+      for (const [id, position] of [
+        ['a', 2],
+        ['d', 1],
+      ] as const) {
+        const action = { action: 'move_thread', id, position, warp: null } as const;
+        const intent: Intent = { id, threadId: id, action, at: pending.size };
+        pending.set(id, intent);
+        shareMoveOrder(shown, pending, intent);
+        shown = applyIntent(shown, action);
+      }
+      const landed = rows('bdca');
+      for (const row of landed) receiveRow(held, pending, row);
+      const replies = [...pending.values()];
+      if (reverse) replies.reverse();
+      for (const intent of replies) {
+        const restored = JSON.parse(JSON.stringify([...pending.values()])) as Intent[];
+        expect(
+          reapplyPending(snapshot(landed), restored)
+            .threads.map((t) => t.id)
+            .join(''),
+        ).toBe('bdca');
+        receiveAnswer(held, pending, intent, landed);
+        shown = settledMoveOrder(shown, held, pending, intent);
+        expect(shown.threads.map((t) => t.id).join('')).toBe('bdca');
+      }
+      expect(pending.size).toBe(0);
+    },
+  );
 
   it('falls back to an accepted earlier edit when the newer one is refused', () => {
     const held = new Map<string, Thread>();

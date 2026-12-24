@@ -608,7 +608,7 @@ fn drop_option_null(schema: &mut Value) {
 
 pub fn builtin_specs() -> Vec<Spec> {
     let bash_description = if cfg!(windows) {
-        "Run a PowerShell command (pwsh or powershell.exe -NoProfile -NonInteractive -Command) in the workspace in the background. Independent commands may be issued as parallel tool calls in one turn. Child processes are killed when the command finishes or is canceled. For scratch files use `$env:TEMP`; never a fixed shared path."
+        "Run a PowerShell command (pwsh or powershell.exe -NoProfile -NonInteractive -Command) in the workspace in the background. Independent commands may be issued as parallel tool calls in one turn. Child processes are killed when the command finishes or is canceled. For scratch files use `$env:TMPDIR`, which a path in the file tools may start with too; never a fixed shared path."
     } else {
         "Run a shell command in the workspace in the background. Independent commands may be issued as parallel tool calls in one turn. Child processes are killed when the command finishes or is canceled. For scratch files use `$TMPDIR` or `mktemp`; never a fixed path under /tmp, which other threads share."
     };
@@ -757,7 +757,8 @@ pub fn confine(cwd: &std::path::Path, operation: &Operation) -> Result<(), Strin
 /// external-team `Write` turns).
 pub fn confine_workspace(cwd: &std::path::Path, operation: &Operation) -> Result<(), String> {
     if operation.names_tmpdir() {
-        return Err("paths under $TMPDIR are outside the workspace".to_owned());
+        let name = crate::tmpdir::NAME;
+        return Err(format!("paths under {name} are outside the workspace"));
     }
     let root = std::fs::canonicalize(cwd)
         .map_err(|error| format!("resolving the workspace {}: {error}", cwd.display()))?;

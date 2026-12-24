@@ -100,7 +100,7 @@ async function showSetup() {
   await installProviderFailure();
   await invoke('act', { action: { action: 'close_thread', id: temporary } });
   await setup().waitForDisplayed();
-  await setup().$('summary').waitForExist();
+  await browser.waitUntil(() => browser.execute(() => window.welcomeFixture.checks > 0));
   assert.equal(await $('.messages').isExisting(), false);
   assert.equal(await $('textarea[aria-label="Message"]').isExisting(), false);
   assert.equal(await $('main > [aria-label="Welcome setup"]').isExisting(), true);
@@ -111,23 +111,9 @@ describe('Welcome setup', () => {
   it('offers the first-run sign-in and your own providers, and keeps setup until a provider answers', async () => {
     await showSetup();
     try {
-      const choices = await browser.execute(() =>
-        [...document.querySelectorAll('[aria-label="Welcome setup"] button')].map((button) => ({
-          text: button.textContent,
-          className: button.className,
-        })),
-      );
-      assert.equal(choices.length, 2, JSON.stringify(choices));
-      assert.match(choices[0].text, /^Sign in to \S/);
-      assert.equal(choices[1].text, 'Use your own providers');
-      for (const choice of choices) assert.equal(choice.className, '', 'neither is chosen for you');
-      assert.equal(
-        await browser.execute(() => !!document.activeElement?.closest('.welcome-setup')),
-        false,
-      );
-      await setup().$('summary').click();
-      assert.match(await setup().$('pre').getText(), /OpenAI/);
-      await setup().$('button*=Sign in to').click();
+      await setup().$('button=Use your own providers').waitForDisplayed();
+      assert.equal((await invoke('snapshot')).welcome.dismissed, false);
+      await setup().$('button.primary').click();
       await browser.waitUntil(async () => (await setup().$('h2').getText()).includes('browser'));
       assert.equal(await browser.execute(() => window.welcomeFixture.begun), 1);
       // Signing in added the preset's providers, ahead of the others.
@@ -135,7 +121,10 @@ describe('Welcome setup', () => {
       const signIn = Object.keys(config.signIns ?? {});
       assert.equal(signIn.length, 1, signIn.join(', '));
       assert.equal(config.providers[0].credential, `session:${signIn[0]}`);
-      const before = await browser.execute(() => window.welcomeFixture.checks);
+      const before = await browser.execute(() => {
+        window.welcomeFixture.unreachable = false;
+        return window.welcomeFixture.checks;
+      });
       await browser.executeAsync((done) => {
         Object.assign(window.welcomeFixture.status, {
           signedIn: true,
@@ -145,13 +134,11 @@ describe('Welcome setup', () => {
         });
         window.__TAURI__.event.emit('river-pilot-sign-in', null).then(() => done());
       });
-      await setup().$('button=Try again').waitForEnabled();
+      await $('.setup-appearance button.primary').waitForDisplayed();
       assert.ok((await browser.execute(() => window.welcomeFixture.checks)) > before);
       assert.equal((await invoke('snapshot')).welcome.dismissed, false);
-      await browser.execute(() => {
-        window.welcomeFixture.unreachable = false;
-      });
-      await setup().$('button=Try again').click();
+      await $('.setup-appearance button.primary').click();
+      await $('.setup-import button.primary').click();
       await setup().waitForExist({ reverse: true });
       assert.equal((await invoke('snapshot')).welcome.dismissed, true);
     } finally {
@@ -165,13 +152,7 @@ describe('Welcome setup', () => {
   it('keeps a failed setup panel out of a selected thread and clears its flag on a successful response', async () => {
     const id = await showSetup();
     try {
-      await setup().$('button=Use your own providers').click();
-      await $('button[aria-label="Close settings"]').click();
-      await setup().$('button=Try again').click();
-      await browser.waitUntil(
-        async () => (await browser.execute(() => window.welcomeFixture.checks)) === 2,
-      );
-      await setup().$('button=Try again').waitForEnabled();
+      assert.ok(await setup().$('button=Use your own providers').isDisplayed());
       assert.equal((await invoke('snapshot')).welcome.dismissed, false);
       await $(`[data-thread="${id}"] .thread-select`).click();
       await $('.messages[data-history-loaded="true"]').waitForExist();

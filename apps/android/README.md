@@ -106,9 +106,10 @@ computers. Stop is available during a running turn on a connected computer.
   farther back. Drag the handle at the edge to jump between your turns.
   Select text and choose **Quote in chat** to append the message to your draft
   without sending it. A pending answer stays separate.
-- **Inspect work.** Tap a work row to see recent steps in place. Expand a tool
-  to preview its arguments or request its output. The list button opens the
-  full work details.
+- **Inspect work.** Tap the work summary to open or close the group. Tap
+  **Explored** to see individual reads and searches. Expand a command for its
+  output or use **Cancel this call** to stop only that tool. Press and hold
+  the summary to open the full step history, raw arguments and edit results.
 - **Open related work.** Tap the plan progress or pull request above the
   conversation for details. If the thread has several open pull requests, tap
   the count and use the arrows to move between them. **Plans & Briefs** in
@@ -585,6 +586,11 @@ certificate are refused.
   computers connected simultaneously in the foreground, multiplexing them into
   **Threads**, **Needs you**, **Pull Requests**, and **Search**. Forgetting a
   computer removes only that pairing and its cached previews.
+- **Opening Threads.** On a cold launch from the app icon, a paired phone can
+  hold the splash for up to 400 ms while the sidebar loads. Home shows saved
+  threads even when the computer is offline. Without a saved list, it shows
+  placeholder rows while connecting. The initial offline notice waits for the
+  same eight seconds as the header. Switching computers ends that grace period.
 - **Back from the background.** Android may freeze the app or block background
   sockets via its `APP_BACKGROUND` firewall. After 15 seconds in the background
   (unless a pairing confirmation is awaiting Allow), the app pauses settled

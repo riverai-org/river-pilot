@@ -1,4 +1,13 @@
-import { memo, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type KeyboardEvent,
+  memo,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import {
   answerDraftKey,
   answerPictures,
@@ -40,6 +49,13 @@ import {
   sendMessageMode,
 } from './sendMessage';
 import { answerRefused, dismissAnswer, settleAnswer, useAnswerState } from './outbox';
+import {
+  formNoteToSend,
+  restoreFormNote,
+  setFormNote,
+  settleFormNote,
+  useFormNote,
+} from './formNotes';
 import { focusElsewhereInPane } from './splitView';
 import type { Answer, Attachment, Item, Question } from './types';
 
@@ -85,6 +101,30 @@ export function ignoreDecisionClicked(ignore: () => void) {
   ignore();
 }
 
+/**
+ * Puts a newline in an answer box where the `newline` key asks for one: a plain
+ * Enter does it natively, any other binding here. The key goes no further.
+ */
+function newline(
+  event: KeyboardEvent<HTMLTextAreaElement>,
+  keys: Parameters<typeof resolveMessageKey>[0],
+  mode: Parameters<typeof resolveMessageKey>[1],
+  write: (text: string) => void,
+) {
+  if (resolveMessageKey(keys, mode, event.currentTarget.value, event.nativeEvent) !== 'newline')
+    return;
+  event.stopPropagation();
+  if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey) return;
+  event.preventDefault();
+  event.currentTarget.setRangeText(
+    '\n',
+    event.currentTarget.selectionStart,
+    event.currentTarget.selectionEnd,
+    'end',
+  );
+  write(event.currentTarget.value);
+}
+
 export function explainPrompt(item: Item): string {
   const asked = item.request?.questions?.map((question) => question.question) ?? [];
   const questions = asked.length ? asked : [item.text];
@@ -116,7 +156,13 @@ export const QuestionCard = memo(function QuestionCard({
 }) {
   const actions = useContext(Actions);
   const questions = item.request?.questions ?? noQuestions;
+  /** Set when the questions were asked as one form, which takes a note for all of them. */
+  const asked = item.request?.form;
   const key = `river-pilot:question:${item.threadId}:${item.id}`;
+  // One note for every card of the form and the dock (`formNotes`): no copy here.
+  const note = useFormNote(item);
+  const [submittedNote, setSubmittedNote] = useState<string>();
+  const direction = chatDir(useContext(ChatTextDirection));
   const [answers, setAnswers] = useState<Record<string, Answer>>(() =>
     Object.fromEntries(
       questions.map((question) => {
@@ -189,6 +235,10 @@ export const QuestionCard = memo(function QuestionCard({
         answer.attachments ?? [],
       );
   }, [refused, item.state, item.threadId]);
+  // Its note comes back through the form's note store, once per refusal.
+  useEffect(() => {
+    if (refused && item.state === 'pending') restoreFormNote(item, refused.id, refused.note);
+  }, [refused, item]);
   useEffect(() => {
     if (refused && item.state !== 'pending') void dismissAnswer(refused.id).catch(fail);
   }, [refused, item.state, fail]);
@@ -290,16 +340,30 @@ export const QuestionCard = memo(function QuestionCard({
     // Send waits for every picture, so only Ignore finds one still on its way.
     for (const question of questions) takeBackUploads(kept(question.id));
     try {
-      const id = await actions.answer(item.threadId, item.id, answers);
+      // A form's note goes with whichever reply is sent, Ignore included: what was
+      // typed reaches the thread.
+      // The note as it stands now, whichever card or the dock last changed it.
+      const noted = formNoteToSend(item);
+      const id = await actions.answer(
+        item.threadId,
+        item.id,
+        answers,
+        ...(noted === undefined ? [] : [noted]),
+      );
       // A refusal can arrive before the save returns; it must not be undone: it has
       // brought the answer back to the form, and its pictures with it.
       const accepted = typeof id !== 'string' || !answerRefused(id);
-      if (accepted) setSubmitted(answers);
+      if (accepted) {
+        setSubmitted(answers);
+        setSubmittedNote(noted);
+      }
       // The outbox holds the answer now, pictures and all.
       for (const question of questions) {
         dropAnswerDraft(kept(question.id), accepted);
         declineUpload(kept(question.id), '');
       }
+      // The outbox holds the note now; one typed, cleared or brought back since stays.
+      if (accepted) settleFormNote(item, noted);
       localStorage.removeItem(`${key}:collapsed`);
       localStorage.removeItem(`${key}:expanded`);
     } catch (error) {
@@ -320,6 +384,9 @@ export const QuestionCard = memo(function QuestionCard({
       <AnsweredQuestion
         item={item}
         answers={item.state === 'pending' ? reply : undefined}
+        note={
+          item.state === 'pending' && reply ? (held ? outgoing?.note : submittedNote) : undefined
+        }
         cwd={cwd}
         openDocument={openDocument}
         fail={fail}
@@ -385,6 +452,7 @@ export const QuestionCard = memo(function QuestionCard({
           sending={sending}
           expanded={expanded}
           skippable={questions.length > 1}
+          inForm={!!asked}
           onChange={(answer) => change(question.id, answer)}
           pictures={answerPictures(kept(question.id))}
           removePicture={(picture) =>
@@ -399,6 +467,23 @@ export const QuestionCard = memo(function QuestionCard({
           fail={fail}
         />
       ))}
+      {asked && (
+        <label className="question-note">
+          <span>Note for the whole form (optional)</span>
+          <textarea
+            dir={direction}
+            value={note}
+            rows={2}
+            disabled={sending}
+            placeholder="Anything that applies to every answer…"
+            onChange={(event) => setFormNote(item, event.target.value)}
+            onKeyDown={(event) => {
+              if (!imeKey(event.nativeEvent))
+                newline(event, keys, sendMode, (text) => setFormNote(item, text));
+            }}
+          />
+        </label>
+      )}
       {stranded && (
         <p className="question-attach-declined" role="alert">
           Pictures cannot be sent to this thread’s host right now. Take them out to send your answer
@@ -478,7 +563,7 @@ export const QuestionCard = memo(function QuestionCard({
       >
         {expanded && (
           <span>
-            Input needed
+            {asked ? withoutCitationMarkers(asked.title) : 'Input needed'}
             {questions.length > 1 ? ` · ${questions.length} questions` : ''}
           </span>
         )}
@@ -508,12 +593,15 @@ export const QuestionCard = memo(function QuestionCard({
 function AnsweredQuestion({
   item,
   answers,
+  note,
   cwd,
   openDocument,
   fail,
 }: {
   item: Item;
   answers?: Record<string, Answer>;
+  /** A form's note sent with `answers`; otherwise the item's own. */
+  note?: string;
   /** Dismissed on this device; the host has not echoed it yet. */
   cwd?: string;
   openDocument?(path: string): void;
@@ -525,10 +613,13 @@ function AnsweredQuestion({
   const answerOf = (question: Question) => answers?.[question.id] ?? question.answer;
   const skipped = questions.every((question) => answerOf(question)?.skipped);
   const notAnswered = item.request?.dismissed;
+  const asked = item.request?.form;
+  const formNote = answers ? note : asked?.note;
   return (
     <section className="question-answered" aria-label="Answered question">
       <p className="question-heading">
         {notAnswered ? 'Not answered' : skipped ? 'Skipped' : 'Answered'}
+        {asked && <> · {withoutCitationMarkers(asked.title)}</>}
         {item.from && <> by thread {item.from} on your behalf</>}
       </p>
       {item.request?.skipReason && (
@@ -565,6 +656,11 @@ function AnsweredQuestion({
           </div>
         );
       })}
+      {formNote && (
+        <p className="question-answered-note" dir={dir}>
+          <strong>Note:</strong> {formNote}
+        </p>
+      )}
     </section>
   );
 }
@@ -597,6 +693,7 @@ function QuestionFields({
   sending,
   expanded,
   skippable,
+  inForm,
   onChange,
   pictures,
   removePicture,
@@ -614,6 +711,8 @@ function QuestionFields({
   sending: boolean;
   expanded: boolean;
   skippable: boolean;
+  /** One of a form's questions, whose own recommendation no card line shows. */
+  inForm: boolean;
   onChange(answer: Answer): void;
   /** The pictures the answer will carry. */
   pictures: readonly Attachment[];
@@ -696,6 +795,12 @@ function QuestionFields({
           openDocument={openDocument}
         />
       </div>
+      {inForm && !question.options?.length && recommended.size > 0 && (
+        <p className="question-recommendation">
+          <strong>Recommended:</strong>{' '}
+          {recommendedOptions(question).map(withoutCitationMarkers).join(', ')}
+        </p>
+      )}
       {!!question.options?.length && (
         <p className="question-selection-hint">
           {question.multiple ? 'Select all that apply' : 'Choose one'}
@@ -767,22 +872,7 @@ function QuestionFields({
           }}
           onKeyDown={(event) => {
             if (imeKey(event.nativeEvent)) return;
-            if (
-              resolveMessageKey(keys, sendMode, event.currentTarget.value, event.nativeEvent) ===
-              'newline'
-            ) {
-              event.stopPropagation();
-              if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey)
-                return;
-              event.preventDefault();
-              event.currentTarget.setRangeText(
-                '\n',
-                event.currentTarget.selectionStart,
-                event.currentTarget.selectionEnd,
-                'end',
-              );
-              write(event.currentTarget.value);
-            }
+            newline(event, keys, sendMode, write);
             if (event.key === 'Escape' && question.options?.length) {
               event.preventDefault();
               event.stopPropagation();

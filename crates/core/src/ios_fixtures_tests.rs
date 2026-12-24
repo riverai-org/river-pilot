@@ -212,6 +212,7 @@ fn populate(store: &mut Store) -> Result<()> {
         skip_reason: None,
         dismissed: false,
         reason: None,
+        form: None,
     });
     store.event(&json!({"kind":"item","threadId":REVIEW,"item":question}))?;
     store.event(&json!({"kind":"status","threadId":REVIEW,"status":"waiting"}))?;
@@ -232,6 +233,7 @@ fn populate(store: &mut Store) -> Result<()> {
         skip_reason: None,
         dismissed: false,
         reason: None,
+        form: None,
     });
     store.event(&json!({"kind":"item","threadId":JANITOR,"item":approval}))?;
     store.event(&json!({"kind":"status","threadId":JANITOR,"status":"waiting"}))?;

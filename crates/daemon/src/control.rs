@@ -109,6 +109,46 @@ pub fn answered(result: &Result<Value>) -> bool {
     }
 }
 
+/// Calls `read` again whenever a signal interrupts it, each time with what is
+/// left of `wait`, so signals never make the wait longer.
+fn read_through_signals(
+    wait: Option<Duration>,
+    mut read: impl FnMut(Option<Duration>) -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    let started = Instant::now();
+    let mut left = wait;
+    loop {
+        match read(left) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                left = wait.map(|wait| wait.saturating_sub(started.elapsed()));
+                if left == Some(Duration::ZERO) {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+            }
+            done => return done,
+        }
+    }
+}
+
+/// The daemon's answer on `stream`, each read of it waiting up to `wait`.
+/// Linux never resumes a socket read that has a timeout after a signal, even
+/// one handled with `SA_RESTART`.
+struct AnswerReader<'a> {
+    stream: &'a LocalStream,
+    wait: Duration,
+}
+
+impl Read for AnswerReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        read_through_signals(Some(self.wait), |left| {
+            // macOS refuses a new timeout once the daemon has hung up; the
+            // read then returns at once, whatever its timeout.
+            let _ = self.stream.set_read_timeout(left);
+            self.stream.read(buf)
+        })
+    }
+}
+
 fn read_bounded_line_sync<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
@@ -154,7 +194,10 @@ fn exchange(mut stream: LocalStream, line: &str, what: &str, wait: Duration) -> 
     stream.set_write_timeout(Some(wait))?;
     stream.write_all(format!("{line}\n").as_bytes())?;
     stream.flush()?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(AnswerReader {
+        stream: &stream,
+        wait,
+    });
     let answer = read_bounded_line_sync(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES, what)?;
     if answer.trim().is_empty() {
         bail!("the daemon closed the control socket without answering {what}");
@@ -349,7 +392,7 @@ pub async fn attach(dirs: &Dirs, prefix: Option<&str>) -> Result<()> {
             let mut stdin = std::io::stdin().lock();
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
-                match stdin.read(&mut buffer) {
+                match read_through_signals(None, |_| stdin.read(&mut buffer)) {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
                         if lines.blocking_send(buffer[..read].to_vec()).is_err() {
@@ -416,7 +459,10 @@ pub fn hold_drain(dirs: &Dirs) -> Result<()> {
     stream.set_read_timeout(Some(CALL_TIMEOUT))?;
     stream.write_all(format!("{}\n", crate::run::DRAIN).as_bytes())?;
     stream.flush()?;
-    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(AnswerReader {
+        stream: &stream,
+        wait: CALL_TIMEOUT,
+    });
     let answer =
         read_bounded_line_sync(&mut reader, crate::run::MAX_HANDSHAKE_LINE_BYTES, "drain")?;
     let answer: Value =
@@ -438,7 +484,7 @@ pub fn hold_drain(dirs: &Dirs) -> Result<()> {
     });
     // The daemon closing the connection, as when it exits for the restart,
     // ends it too.
-    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    let _ = std::io::copy(&mut stream, &mut std::io::sink());
     Ok(())
 }
 
@@ -1513,6 +1559,64 @@ mod tests {
         let answer = call(&socket, crate::run::LOCAL_HISTORY).unwrap();
         daemon.join().unwrap();
         assert_eq!(answer, record);
+    }
+
+    /// Signals that keep interrupting the wait for an answer neither fail it
+    /// nor make it longer.
+    #[test]
+    fn signals_neither_fail_nor_prolong_the_wait_for_an_answer() -> Result<()> {
+        use nix::sys::{pthread, signal};
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SIGNALLED: Duration = Duration::from_secs(10);
+        extern "C" fn interrupt(_: i32) {}
+        // Without SA_RESTART. It stays: no other test uses this signal, and a
+        // program one starts gets the default back.
+        let action = signal::SigAction::new(
+            signal::SigHandler::Handler(interrupt),
+            signal::SaFlags::empty(),
+            signal::SigSet::empty(),
+        );
+        // SAFETY: the handler does nothing.
+        unsafe { signal::sigaction(signal::SIGUSR2, &action) }?;
+        let reader = pthread::pthread_self();
+        // An exchange on this thread, which alone gets a signal every 2 ms
+        // once the request is in, until it returns. Unanswered, the signals
+        // stop after `SIGNALLED`, so a wait they prolong ends too.
+        let exchange_under_signals = |wait, answers: bool| {
+            let (client, daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (started, returned) = (Instant::now(), AtomicBool::new(false));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _ = BufReader::new(&daemon).read_line(&mut String::new());
+                    for sent in 0.. {
+                        if returned.load(Ordering::SeqCst)
+                            || !answers && started.elapsed() > SIGNALLED
+                        {
+                            break;
+                        }
+                        if answers && sent == 50 {
+                            let _ = writeln!(&daemon, "{}", json!({ "up": true }));
+                        }
+                        pthread::pthread_kill(reader, signal::SIGUSR2).unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                let answer = exchange(LocalStream::from_unix(client), "status", "status", wait);
+                returned.store(true, Ordering::SeqCst);
+                (answer, started.elapsed())
+            })
+        };
+        let (answer, _) = exchange_under_signals(Duration::from_secs(60), true);
+        assert_eq!(answer?, json!({ "up": true }));
+        let wait = Duration::from_millis(300);
+        let (answer, waited) = exchange_under_signals(wait, false);
+        let error = answer.unwrap_err();
+        let kind = error.downcast_ref().map(std::io::Error::kind);
+        assert!(matches!(kind, Some(TimedOut | WouldBlock)), "{error:#}");
+        assert!(wait / 2 < waited && waited < SIGNALLED, "{waited:?}");
+        Ok(())
     }
 
     #[tokio::test]

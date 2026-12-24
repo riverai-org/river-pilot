@@ -725,6 +725,7 @@ fn answer(thread: &str, question: &str, text: &str) -> Result<OutgoingAnswer> {
         thread_id: thread.into(),
         question: question.into(),
         answers: serde_json::from_value(json!({(question): {"text": text}}))?,
+        note: None,
         created_at: chrono::Utc::now().to_rfc3339(),
         failed: None,
     })
@@ -1047,5 +1048,90 @@ async fn an_answer_with_pictures_waits_where_an_earlier_build_does_not_read() ->
     assert_eq!(names()?.len(), 2);
     compose.dismiss_answer(&pictured.id)?;
     assert_eq!(names()?, vec![format!("{}.json", plain.id)]);
+    Ok(())
+}
+
+/// A form's note waits under a name no build from before notes reads, and
+/// reaches the host whole: apart from the answers where the host takes
+/// notes, folded into an answer's text where it does not, never dropped.
+#[tokio::test]
+async fn a_forms_note_reaches_a_host_with_or_without_notes() -> Result<()> {
+    #[derive(Clone, Default)]
+    struct Noting {
+        notes: Arc<Mutex<Option<bool>>>,
+        handed: Arc<Mutex<Vec<Value>>>,
+    }
+    impl Transport for Noting {
+        fn host(&self) -> Option<String> {
+            Some("vm".into())
+        }
+        async fn act(&self, action: Action) -> Result<Value, Undelivered> {
+            panic!("unexpected action {action:?}")
+        }
+        fn retries_answers(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn takes_answer_notes(&self) -> Option<bool> {
+            *self.notes.lock()
+        }
+        async fn workflow(
+            &self,
+            _thread_id: String,
+            _operation: &'static str,
+            input: Value,
+        ) -> Result<Value, Undelivered> {
+            self.handed.lock().push(input);
+            Ok(Value::Null)
+        }
+    }
+    for notes in [true, false] {
+        let root = tempfile::tempdir()?;
+        let compose = Arc::new(Compose::open(root.path())?);
+        let noted = OutgoingAnswer {
+            note: Some("Two of us arrive late".into()),
+            ..answer("t", "q1", "Lakeside")?
+        };
+        compose.answer(noted.clone())?;
+        let names: Vec<String> = fs_err::read_dir(root.path().join("compose/answers"))?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(names, vec![format!("{}.noted", noted.id)]);
+        // This build reads it back whole after a restart.
+        drop(compose);
+        let compose = Arc::new(Compose::open(root.path())?);
+        assert_eq!(compose.answers(), vec![noted]);
+
+        // While the host's builds are not known, the answer waits, whole.
+        let host = Noting::default();
+        *host.notes.lock() = None;
+        let deliverer = tokio::spawn(compose.clone().deliver(host.clone()));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            host.handed.lock().is_empty(),
+            "nothing is folded before the hello"
+        );
+        assert_eq!(compose.answers().len(), 1);
+        *host.notes.lock() = Some(notes);
+        settle(&compose, |compose| compose.answers().is_empty()).await;
+        deliverer.abort();
+        let handed = host.handed.lock().clone();
+        assert_eq!(handed.len(), 1);
+        let text = handed[0]["answers"]["q1"]["text"]
+            .as_str()
+            .unwrap_or_default();
+        if notes {
+            assert_eq!(handed[0]["note"], "Two of us arrive late");
+            assert_eq!(text, "Lakeside");
+        } else {
+            assert!(handed[0].get("note").is_none(), "{:?}", handed[0]);
+            assert_eq!(
+                text,
+                format!(
+                    "Lakeside\n\n{}Two of us arrive late",
+                    crate::questions::FORM_NOTE_LABEL
+                )
+            );
+        }
+    }
     Ok(())
 }

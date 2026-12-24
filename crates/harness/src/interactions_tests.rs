@@ -2306,6 +2306,33 @@ async fn mid_stream_refusals_stay_terminal() {
     }
 }
 
+/// Gemini refuses a request over the model's input limit as an ordinary
+/// invalid request, streamed or as an HTTP 400. Either is a context limit,
+/// so the coordinator compacts instead of failing on the same history.
+#[tokio::test]
+async fn input_over_the_token_limit_is_a_context_limit() {
+    let message = "The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1069757.";
+    let http = json!({"error":{"code":400,"message":"The input token count (1069757) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}});
+    for response in [
+        failing_stream(json!({"message":message,"code":"invalid_request"})),
+        (StatusCode::BAD_REQUEST, http.to_string()),
+    ] {
+        let server = Server::start(vec![response]).await;
+        let client = InteractionsClient::new(server.endpoint.clone(), retries(4)).unwrap();
+        let (completion, retries) = run_retries(&client, &request()).await;
+        let error = completion.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::responses::RequestError>(),
+                Some(crate::responses::RequestError::ContextLimit(_))
+            ),
+            "{error:#}"
+        );
+        assert!(retries.is_empty());
+        assert_eq!(server.requests.lock().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn request_time_429_waits_out_gemini_retry_delay() {
     let limited = json!({"error":{"code":429,"message":"Resource exhausted.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.2s"}]}});

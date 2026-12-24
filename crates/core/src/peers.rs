@@ -1410,6 +1410,29 @@ pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value>
             link::LINK_ERROR
         );
     };
+    let request = match request {
+        // An owner from before notes takes a noted answer as one with the
+        // note in its text, rather than refusing it (`questions::fold_note`).
+        // While the owner's builds are not known, the answer waits: the
+        // window's outbox hands it over again.
+        Request::Workflow {
+            thread_id,
+            operation,
+            input: Some(mut input),
+        } if operation == "answer_question" => {
+            crate::questions::note_for_owner(
+                &mut input,
+                peer.capability(link::ANSWER_NOTE),
+                &peer.name,
+            )?;
+            Request::Workflow {
+                thread_id,
+                operation,
+                input: Some(input),
+            }
+        }
+        request => request,
+    };
     if let Request::Workflow { operation, .. } = &request
         && crate::artifact_shares::is_peer_share_workflow_op(operation)
     {
@@ -2238,6 +2261,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::KEEP_AWAKE_STATE,
     link::CLOSE_IF_UNTITLED,
     link::THREAD_DIFF,
+    link::SET_PARENT,
     link::THREAD_PRS,
     link::THREAD_ANSWERS,
     link::RESOLVED_DECISIONS,
@@ -2259,6 +2283,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     // It links to a shared daemon one way, as its client (`link::client`).
     link::ONE_WAY_SHARED_HOST,
     link::ANSWER_ATTACHMENTS,
+    link::ANSWER_NOTE,
     link::RIVER_PILOT_EVENTS,
     // Answered for this computer's own app only; a linked host's ask is
     // refused.

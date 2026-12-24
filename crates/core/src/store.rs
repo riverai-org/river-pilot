@@ -1329,7 +1329,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS workspaces(id INTEGER PRIMARY KEY, thread_id TEXT REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS artifact_revisions(id TEXT REFERENCES artifacts(id), revision INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,revision));
-            CREATE TABLE IF NOT EXISTS artifact_shares(id TEXT PRIMARY KEY, host TEXT NOT NULL, thread_id TEXT, provider TEXT NOT NULL, source_key TEXT NOT NULL, target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, canonical_path TEXT, resolution_cwd TEXT, title TEXT NOT NULL, remote_id TEXT, url TEXT NOT NULL DEFAULT '', audience_kind TEXT NOT NULL, audience_label TEXT NOT NULL DEFAULT '', audience_json TEXT NOT NULL DEFAULT '[]', live_sync INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, revoked_at_ms INTEGER, revoke_generation INTEGER NOT NULL DEFAULT 0, upload_in_flight INTEGER NOT NULL DEFAULT 0, audience_change_in_flight INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, upload_uncertain INTEGER NOT NULL DEFAULT 0, confirmed_paths TEXT NOT NULL DEFAULT '[]', edit_waits INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS artifact_shares(id TEXT PRIMARY KEY, host TEXT NOT NULL, thread_id TEXT, provider TEXT NOT NULL, source_key TEXT NOT NULL, target_kind TEXT NOT NULL, target_ref TEXT NOT NULL, canonical_path TEXT, resolution_cwd TEXT, title TEXT NOT NULL, remote_id TEXT, url TEXT NOT NULL DEFAULT '', audience_kind TEXT NOT NULL, audience_label TEXT NOT NULL DEFAULT '', audience_json TEXT NOT NULL DEFAULT '[]', live_sync INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, revoked_at_ms INTEGER, revoke_generation INTEGER NOT NULL DEFAULT 0, upload_in_flight INTEGER NOT NULL DEFAULT 0, audience_change_in_flight INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, upload_uncertain INTEGER NOT NULL DEFAULT 0, confirmed_paths TEXT NOT NULL DEFAULT '[]', edit_waits INTEGER NOT NULL DEFAULT 0, images_json TEXT NOT NULL DEFAULT '');
             -- Local-only, non-secret per-provider share state (owner bindings, remote IDs,
             -- revision watermarks) carried through snapshot/restore with artifact_shares;
             -- never store OAuth tokens, API keys, or other credentials here (`log::LOCAL`).
@@ -2023,6 +2023,7 @@ impl Store {
             ("upload_uncertain", "INTEGER NOT NULL DEFAULT 0"),
             ("confirmed_paths", "TEXT NOT NULL DEFAULT '[]'"),
             ("edit_waits", "INTEGER NOT NULL DEFAULT 0"),
+            ("images_json", "TEXT NOT NULL DEFAULT ''"),
         ] {
             if !existing.contains(col) {
                 conn.execute_batch(&format!(
@@ -6228,12 +6229,22 @@ impl Store {
             }
             thread.retire_on_idle = ready && needs_acceptance;
         }
+        // An open task (`open_task`) can hold the request open: nothing was
+        // delivered yet.
         if report_delivered
             && thread.status == Status::Idle
             && !thread.queue_paused
-            && !thread.delegated()
+            && !thread.delegate
+            && self.requests(id, RequestState::Active)?.is_empty()
             && self.retirement_ready(&thread)?
         {
+            // A child reviewer's report reached its parent: that is the
+            // accepted result, so nothing is left for the parent to finish.
+            if thread.delegated() {
+                thread.delegation = Some(crate::model::Delegation::Finished);
+                thread.delivery = None;
+                thread.acknowledged = None;
+            }
             retire.get_or_insert(JournalActor::System);
         }
         let at = self.now()?;
@@ -6319,10 +6330,12 @@ impl Store {
             && event["item"]["role"] == "user"
             && let Some(message_id) = event["item"]["id"].as_str()
         {
-            // A tick that joins a turn under way (`action::send` left the
-            // turn's request current) asks nothing of it: its request settles
-            // now, and the turn's request keeps its input and replies.
-            let joining_tick = thread.status.busy()
+            // A tick or reminder that joins a turn under way (`action::send`
+            // left the turn's request current) asks nothing of it: its
+            // request settles now, and the turn's request keeps its input and
+            // replies. A turn that ended before the session took it starts a
+            // turn of its own.
+            let joining = thread.status.busy()
                 && thread.status != Status::Delegating
                 && thread.request_id.as_deref() != Some(message_id)
                 && conn
@@ -6334,10 +6347,8 @@ impl Store {
                     .optional()?
                     .map(|body| serde_json::from_str::<crate::queue::QueuedMessage>(&body))
                     .transpose()?
-                    .is_some_and(|message| {
-                        crate::action::is_silent_fold_tick(&message, &message.attachments)
-                    });
-            if joining_tick {
+                    .is_some_and(|message| message.joins);
+            if joining {
                 conn.execute("UPDATE requests SET body=json_set(body,'$.state','completed','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='queued'", params![message_id,id,seq])?;
             } else {
                 if conn.execute("UPDATE requests SET body=json_set(body,'$.state','active','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='queued'", params![message_id,id,seq])? > 0 {

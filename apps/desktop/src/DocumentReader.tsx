@@ -4,6 +4,7 @@ import { copyShownRichText, CopyIcon, SaveIcon } from './contentActions';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { DocumentReaderLayout } from './DocumentOutline';
 import { hostName, hostOf, hostOffline, useHosts } from './hosts';
+import { useKeptScroll } from './keptScroll';
 import { Markdown } from './Markdown';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 import { saveReaderAsBrief, useReaderDocument, useReaderSaving } from './readerStore';
@@ -43,6 +44,7 @@ export const DocumentReader = memo(function DocumentReader({
   const saving = useReaderSaving(threadId, itemId);
   const hosts = useHosts();
   const scroller = useRef<HTMLDivElement>(null);
+  const scrollerRef = useKeptScroll(scroller, `river-pilot-reader-scroll-${threadId}-${itemId}`);
   const contentMenu = useRef<ContentContextMenuHandle>(null);
   const copyButton = useRef<HTMLButtonElement>(null);
   const docTextRef = useRef(doc?.text ?? '');
@@ -147,7 +149,7 @@ export const DocumentReader = memo(function DocumentReader({
       <DocumentReaderLayout scroller={scroller} contentKey={`${doc.itemId}:${doc.text.length}`}>
         <div
           className="document-body reader-preview"
-          ref={scroller}
+          ref={scrollerRef}
           tabIndex={0}
           onCopy={copyRichSelection}
           onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}

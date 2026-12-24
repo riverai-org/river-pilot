@@ -539,6 +539,20 @@ impl Core {
                             crate::artifact_shares::notify_providers_changed(&shares_core);
                         });
                     }
+                    if core
+                        .state
+                        .config
+                        .lock()
+                        .team_sharing
+                        .hosted_directory_enabled
+                        && !crate::team_sharing::directories().is_empty()
+                    {
+                        let phones_core = core.clone();
+                        core.runtime().spawn_blocking(move || {
+                            crate::phones::configure(&phones_core);
+                        });
+                    }
+                    crate::team_sharing::sync_directory_reconcile_worker(&core);
                     let changed = crate::providers::sync_session_source(&core, account, || {
                         match core.state.sign_ins.get(account) {
                             Ok(session) => session.source_revision(),

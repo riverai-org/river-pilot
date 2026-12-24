@@ -1359,6 +1359,149 @@ async fn supervised_production_wiring_peer_eviction_and_endpoint_shutdown_draini
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hosted_opt_in_signin_and_signout_toggle_team_iroh_endpoint() -> Result<()> {
+    struct ToggleDir {
+        root: std::path::PathBuf,
+        available: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl super::TeamDirectory for ToggleDir {
+        fn id(&self) -> &'static str {
+            "toggle-signin-test-dir"
+        }
+        fn label(&self) -> &'static str {
+            "Toggle Sign-In Test"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.root && self.available.load(Ordering::SeqCst)
+        }
+        fn status(&self, core: &crate::app::Core) -> super::DirectorySyncStatus {
+            super::DirectorySyncStatus {
+                id: self.id().into(),
+                label: self.label().into(),
+                enabled: core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled,
+                available: self.is_available(core),
+                last_sync_ms: None,
+                share_set_version: 0,
+                applied_version: 0,
+                last_error: None,
+            }
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _core: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _core: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn sync_now<'a>(
+            &'a self,
+            core: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<super::DirectorySyncStatus>> {
+            let st = self.status(core);
+            Box::pin(async move { Ok(st) })
+        }
+    }
+    struct ToggleMod(Arc<ToggleDir>);
+    impl crate::modules::ExtensionModule for ToggleMod {
+        fn id(&self) -> &'static str {
+            "toggle-signin-test-mod"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let _lock = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_connections());
+    {
+        let mut cfg = core.state.config.lock();
+        cfg.team_sharing.hosted_directory_enabled = true;
+        cfg.team_sharing.iroh_enabled = None;
+    }
+    let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _ = crate::modules::register(Arc::new(ToggleMod(Arc::new(ToggleDir {
+        root: dir.path().to_path_buf(),
+        available: available.clone(),
+    }))));
+
+    let mut sign_ins = std::collections::BTreeMap::new();
+    let base_spec = crate::oauth::SignInConfig {
+        name: "Test Account".into(),
+        issuer: "http://127.0.0.1:1/oauth".into(),
+        client_id: "test-client-0".into(),
+        ..Default::default()
+    };
+    sign_ins.insert("test-acct".to_string(), base_spec.clone());
+    core.state.sign_ins.configure(&sign_ins);
+
+    let sup = tokio::spawn(crate::phones::supervise(core.clone()));
+    let start_deadline = tokio::time::Instant::now() + WAIT;
+    while !crate::phones::phone_test_owns(&core) {
+        assert!(tokio::time::Instant::now() < start_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    crate::phones::configure(&core);
+    assert!(!super::team_iroh_wanted(&core));
+    assert!(crate::phone_endpoint::dialer_for_team().is_none());
+
+    // Post-startup sign-in transition fires `sign_ins.set_notify`, which asynchronously
+    // calls `phones::configure` to start the team Iroh endpoint under default `irohEnabled = None`.
+    available.store(true, Ordering::SeqCst);
+    let mut signed_in_spec = base_spec.clone();
+    signed_in_spec.client_id = "test-client-1".into();
+    core.state
+        .sign_ins
+        .get("test-acct")?
+        .reconfigure(signed_in_spec);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while crate::phone_endpoint::dialer_for_team().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sign-in transition must start team Iroh endpoint under default irohEnabled = None"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Post-startup sign-out / reauth transition tears down the team-only endpoint cleanly.
+    available.store(false, Ordering::SeqCst);
+    let mut signed_out_spec = base_spec;
+    signed_out_spec.client_id = "test-client-2".into();
+    core.state
+        .sign_ins
+        .get("test-acct")?
+        .reconfigure(signed_out_spec);
+    let off_deadline = tokio::time::Instant::now() + WAIT;
+    while crate::phone_endpoint::host_endpoint_status().state != "off" {
+        assert!(
+            tokio::time::Instant::now() < off_deadline,
+            "sign-out transition must tear down team-only Iroh endpoint"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(crate::phone_endpoint::dialer_for_team().is_none());
+
+    super::stop_directory_reconcile_workers_for_root(dir.path());
+    sup.abort();
+    let _ = sup.await;
+    crate::phone_endpoint::reset_for_test();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn supervised_first_pairing_populates_uri_hints_and_keeps_endpoint_alive_through_confirm()
 -> Result<()> {
     let _lock = crate::phones::lock_for_test().await;
@@ -12633,5 +12776,1457 @@ async fn hosted_outbox_reply_rechecks_owner_session_and_freshness_mid_flush() ->
                 .is_some()
         );
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_reconcile_fake_clock_refresh_revocation_fair_flush_backoff_and_pruning()
+-> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FakeDirState {
+        root: std::path::PathBuf,
+        available: AtomicBool,
+        fail_sync: AtomicBool,
+        sync_calls: AtomicUsize,
+        sync_notify: tokio::sync::Notify,
+        next_snapshot: parking_lot::Mutex<(
+            i64,
+            Vec<super::DirectorySnapshotShare>,
+            Vec<super::DirectorySnapshotRevocation>,
+        )>,
+        fail_targets: parking_lot::Mutex<std::collections::HashSet<String>>,
+        acked_targets: parking_lot::Mutex<Vec<String>>,
+        attempted_targets: parking_lot::Mutex<Vec<String>>,
+        seen_relays: parking_lot::Mutex<Vec<Vec<String>>>,
+        avail_checks: parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+        avail_tx: tokio::sync::watch::Sender<u64>,
+    }
+    struct ScopedFakeClockDir(Arc<FakeDirState>);
+    impl super::TeamDirectory for ScopedFakeClockDir {
+        fn id(&self) -> &'static str {
+            "scoped-fake-clock-reconcile-test"
+        }
+        fn is_available(&self, c: &crate::app::Core) -> bool {
+            let ok = c.state.root == self.0.root && self.0.available.load(Ordering::SeqCst);
+            *self
+                .0
+                .avail_checks
+                .lock()
+                .entry(c.state.root.clone())
+                .or_insert(0) += 1;
+            self.0.avail_tx.send_modify(|n| *n = n.wrapping_add(1));
+            ok
+        }
+        fn owner_subject(&self, c: &crate::app::Core) -> Option<Option<String>> {
+            (c.state.root == self.0.root).then(|| {
+                self.0
+                    .available
+                    .load(Ordering::SeqCst)
+                    .then(|| "sub-a".into())
+            })
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn sync_share_mutation<'a>(
+            &'a self,
+            c: &'a crate::app::Core,
+            op: super::DirectoryShareMutation,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<super::DirectoryMutationAck>>>
+        {
+            let st = self.0.clone();
+            Box::pin(async move {
+                if c.state.root != st.root {
+                    return Ok(None);
+                }
+                let tid = match &op {
+                    super::DirectoryShareMutation::Upsert { share, .. } => share.target_id.clone(),
+                    super::DirectoryShareMutation::Pause { share_id, .. }
+                    | super::DirectoryShareMutation::Revoke { share_id } => share_id.clone(),
+                };
+                st.attempted_targets.lock().push(tid.clone());
+                if st.fail_targets.lock().contains(&tid) {
+                    anyhow::bail!("simulated persistent mutation failure for {tid}");
+                }
+                st.acked_targets.lock().push(tid.clone());
+                Ok(Some(super::DirectoryMutationAck {
+                    share_id: Some(format!("srv-{tid}")),
+                    version: Some(99),
+                    revoked_version: None,
+                }))
+            })
+        }
+        fn sync_now<'a>(
+            &'a self,
+            c: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<super::DirectorySyncStatus>> {
+            let st = self.0.clone();
+            Box::pin(async move {
+                if c.state.root != st.root {
+                    return Ok(super::DirectorySyncStatus {
+                        id: "scoped-fake-clock-reconcile-test".into(),
+                        label: "test".into(),
+                        enabled: false,
+                        available: false,
+                        last_sync_ms: None,
+                        share_set_version: 0,
+                        applied_version: 0,
+                        last_error: None,
+                    });
+                }
+                st.seen_relays.lock().push(super::current_team_relays());
+                if st.fail_sync.load(Ordering::SeqCst) {
+                    st.sync_calls.fetch_add(1, Ordering::SeqCst);
+                    st.sync_notify.notify_waiters();
+                    anyhow::bail!("simulated coordinator outage");
+                }
+                let (ver, shares, revs) = st.next_snapshot.lock().clone();
+                let _ = super::apply_directory_reconciliation_for_owner(
+                    c,
+                    Some("sub-a"),
+                    ver,
+                    &shares,
+                    &revs,
+                )
+                .await?;
+                st.sync_calls.fetch_add(1, Ordering::SeqCst);
+                st.sync_notify.notify_waiters();
+                Ok(super::DirectorySyncStatus {
+                    id: "scoped-fake-clock-reconcile-test".into(),
+                    label: "test".into(),
+                    enabled: true,
+                    available: true,
+                    last_sync_ms: Some(chrono::Utc::now().timestamp_millis()),
+                    share_set_version: ver,
+                    applied_version: ver,
+                    last_error: None,
+                })
+            })
+        }
+    }
+    struct ScopedFakeClockMod(Arc<ScopedFakeClockDir>);
+    impl crate::modules::ExtensionModule for ScopedFakeClockMod {
+        fn id(&self) -> &'static str {
+            "scoped-fake-clock-reconcile-test"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    struct ResetEndpointOnDrop;
+    impl Drop for ResetEndpointOnDrop {
+        fn drop(&mut self) {
+            crate::phone_endpoint::reset_for_test();
+        }
+    }
+    let _phones_lock = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::reset_for_test();
+    let _reset_ep = ResetEndpointOnDrop;
+
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let tid = create_thread(&core, "Fake Clock Reconcile")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let share_v5 = super::DirectorySnapshotShare {
+        id: "srv-fc-5".into(),
+        target_kind: ShareTargetKind::Thread,
+        target_id: tid.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Org,
+        emails: Vec::new(),
+        permission: SharePermission::Write,
+        writes_paused: false,
+        version: 5,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let state = Arc::new(FakeDirState {
+        root: tmp.path().to_path_buf(),
+        available: AtomicBool::new(true),
+        fail_sync: AtomicBool::new(false),
+        sync_calls: AtomicUsize::new(0),
+        sync_notify: tokio::sync::Notify::new(),
+        next_snapshot: parking_lot::Mutex::new((5, vec![share_v5], Vec::new())),
+        fail_targets: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        acked_targets: parking_lot::Mutex::new(Vec::new()),
+        attempted_targets: parking_lot::Mutex::new(Vec::new()),
+        seen_relays: parking_lot::Mutex::new(Vec::new()),
+        avail_checks: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        avail_tx: tokio::sync::watch::channel(0_u64).0,
+    });
+    let _ = crate::modules::register(Arc::new(ScopedFakeClockMod(Arc::new(ScopedFakeClockDir(
+        state.clone(),
+    )))));
+
+    // Seed initial synced state at v5, then backdate `directory_last_sync_ms` to 14 minutes old.
+    let initial_shares = state.next_snapshot.lock().1.clone();
+    let _ = super::apply_directory_reconciliation_for_owner(
+        &core,
+        Some("sub-a"),
+        5,
+        &initial_shares,
+        &[],
+    )
+    .await?;
+    let aged = now - 14 * 60 * 1_000;
+    TeamSharingDb::open(tmp.path(), &core.state.host)?.exec_batch_for_test(&format!(
+        "INSERT INTO team_meta(key,value) VALUES('directory_last_sync_ms','{aged}') \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+    ))?;
+
+    let mut done_rx = super::subscribe_directory_reconcile_done(tmp.path());
+    let wait_syncs = |target: usize| {
+        let st = state.clone();
+        async move {
+            while st.sync_calls.load(Ordering::SeqCst) < target {
+                st.sync_notify.notified().await;
+            }
+        }
+    };
+
+    // 1. 14-minute-old policy startup refreshes IMMEDIATELY while endpoint is not yet Ready
+    //    (relays = []), then endpoint becoming Ready with relay hints immediately triggers a
+    //    registration refresh WITHOUT waiting for the 5-minute periodic interval!
+    super::sync_directory_reconcile_worker(&core);
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.seen_relays.lock().last(),
+        Some(&Vec::<String>::new()),
+        "pre-Ready startup reconcile observes empty relay hints"
+    );
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(tmp.path())?
+            .unwrap()
+            .directory_last_sync_ms()?
+            > aged,
+        "14m-old policy must refresh immediately on worker startup"
+    );
+    let mut last_team_relays = Vec::new();
+    let _ = crate::phone_endpoint::test_publish_team_ready_relays(
+        &core,
+        true,
+        &["https://relay-a.example/"],
+        &mut last_team_relays,
+    );
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        state.seen_relays.lock().last(),
+        Some(&vec!["https://relay-a.example/".to_owned()]),
+        "endpoint becoming Ready with relay hints must wake registration refresh immediately"
+    );
+    // Re-publishing identical relays must NOT wake a redundant reconcile; changed relays MUST wake.
+    let _ = crate::phone_endpoint::test_publish_team_ready_relays(
+        &core,
+        true,
+        &["https://relay-a.example/"],
+        &mut last_team_relays,
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 2);
+    let _ = crate::phone_endpoint::test_publish_team_ready_relays(
+        &core,
+        true,
+        &["https://relay-b.example/"],
+        &mut last_team_relays,
+    );
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        state.seen_relays.lock().last(),
+        Some(&vec!["https://relay-b.example/".to_owned()])
+    );
+
+    // 2. Periodic 5m tick pulls remote revocation automatically with NO manual sync!
+    *state.next_snapshot.lock() = (
+        6,
+        Vec::new(),
+        vec![super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            revoked_version: 6,
+            revoked_at_ms: now + 1_000,
+        }],
+    );
+    tokio::time::advance(super::DIRECTORY_RECONCILE_INTERVAL + std::time::Duration::from_secs(1))
+        .await;
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 4);
+    let staff = super::ExternalCallerIdentity::hosted_staff(
+        "peer-bob",
+        "bob@acme.example",
+        "acme.example",
+        Some("acme.example"),
+    );
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.unwrap();
+        let st = core.state.reader.lock();
+        let cfg = core.state.config.lock().team_sharing;
+        assert!(
+            super::evaluate_share_access(
+                &st,
+                &db,
+                &cfg,
+                super::ShareAccessRequest {
+                    caller: &staff,
+                    share_id: "srv-fc-5",
+                    target_thread_id: &tid,
+                    mode: super::ExternalAccessMode::Read,
+                    min_share_set_version: None,
+                },
+            )?
+            .is_err(),
+            "remote revocation must take effect automatically without manual sync"
+        );
+    }
+
+    // 3. Fair rotating bounded flush + partial-ack trailing sync + 20s lock-contention budget:
+    //    Insert 10 pending local shares: first 8 ALWAYS fail, last 2 SUCCEED!
+    //    Cursor must stay at 0 across the 4 earlier empty ticks (no drift!), so:
+    //    - Tick A attempts EXACTLY t-fair-00..07 (8 failing targets), acks 0, NO trailing sync;
+    //    - Tick B rotates past t-fair-00..07 to t-fair-08 & t-fair-09, acks both, and runs
+    //      trailing sync_now despite partial errors!
+    {
+        let mut db = TeamSharingDb::open(tmp.path(), &core.state.host)?;
+        let mut fail = state.fail_targets.lock();
+        for i in 0..10 {
+            let stid = format!("t-fair-{i:02}");
+            if i < 8 {
+                fail.insert(stid.clone());
+            }
+            let _ = db.upsert_share(super::UpsertShareInput {
+                id: Some(format!("local-fair-{i:02}")),
+                target_kind: ShareTargetKind::Thread,
+                target_id: stid,
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: Vec::new(),
+            })?;
+        }
+    }
+    state.attempted_targets.lock().clear();
+    state.acked_targets.lock().clear();
+    let before_fair = state.sync_calls.load(Ordering::SeqCst);
+    // Tick A (+5m): sync_now runs first, flush tries ONLY t-fair-00..07 (all fail -> 0 acked).
+    tokio::time::advance(super::DIRECTORY_RECONCILE_INTERVAL + std::time::Duration::from_secs(1))
+        .await;
+    done_rx.changed().await?;
+    assert_eq!(
+        state.sync_calls.load(Ordering::SeqCst),
+        before_fair + 1,
+        "Tick A must run snapshot sync only (no trailing sync when 0 targets acked)"
+    );
+    {
+        let attempted = state.attempted_targets.lock();
+        let expected: Vec<String> = (0..8).map(|i| format!("t-fair-{i:02}")).collect();
+        assert_eq!(
+            *attempted, expected,
+            "Tick A must start at cursor 0 (no empty-tick drift) and cap at 8 targets"
+        );
+        assert!(
+            state.acked_targets.lock().is_empty(),
+            "Tick A must not reach t-fair-08/09 yet"
+        );
+    }
+    // Tick B (+5m): rotating cursor reaches t-fair-08 & t-fair-09, acks both, and triggers
+    // trailing sync_now despite partial errors on the remaining failing targets!
+    tokio::time::advance(super::DIRECTORY_RECONCILE_INTERVAL + std::time::Duration::from_secs(1))
+        .await;
+    done_rx.changed().await?;
+    assert_eq!(
+        state.sync_calls.load(Ordering::SeqCst),
+        before_fair + 3,
+        "Tick B must run snapshot sync + trailing sync after partial acks"
+    );
+    {
+        let acked = state.acked_targets.lock();
+        assert!(
+            acked.iter().any(|t| t == "t-fair-08") && acked.iter().any(|t| t == "t-fair-09"),
+            "rotating cursor must reach later healthy targets past 8 persistently failing ones: {acked:?}"
+        );
+    }
+
+    // Target-lock contention: keep `_held` on `t-fair-00` LOCKED across BOTH Tick 1 (20s flush
+    // timeout) AND Tick 2 (+5m) so removing `tokio::time::timeout` would hang this test!
+    let held_lock =
+        super::rpcs::test_directory_target_lock(&core, ShareTargetKind::Thread, "t-fair-00");
+    let _held = held_lock.lock().await;
+    let before_lock_tick = state.sync_calls.load(Ordering::SeqCst);
+    tokio::time::advance(super::DIRECTORY_RECONCILE_INTERVAL + std::time::Duration::from_secs(1))
+        .await;
+    wait_syncs(before_lock_tick + 1).await;
+    // Advance 25s while `_held` stays locked: 20s flush budget must break out cleanly and finish Tick 1.
+    tokio::time::advance(std::time::Duration::from_secs(25)).await;
+    done_rx.changed().await?;
+    // Advance another 5m+1s while `_held` is STILL locked: Tick 2's snapshot sync MUST still run!
+    tokio::time::advance(super::DIRECTORY_RECONCILE_INTERVAL + std::time::Duration::from_secs(1))
+        .await;
+    wait_syncs(before_lock_tick + 2).await;
+    tokio::time::advance(std::time::Duration::from_secs(25)).await;
+    done_rx.changed().await?;
+    drop(_held);
+    // Clean up local pending shares so outage test observes pure `sync_now` backoff.
+    TeamSharingDb::open(tmp.path(), &core.state.host)?.exec_batch_for_test(
+        "DELETE FROM team_shares WHERE id LIKE 'local-fair-%'; \
+         DELETE FROM directory_share_versions WHERE target_id LIKE 't-fair-%';",
+    )?;
+
+    // 4. Server outage: exact 10s -> 20s -> 40s exponential backoff, AND concurrent
+    //    `request_directory_reconcile` while down MUST NOT bypass backoff!
+    state.fail_sync.store(true, Ordering::SeqCst);
+    let base_calls = state.sync_calls.load(Ordering::SeqCst);
+    tokio::time::advance(super::DIRECTORY_RECONCILE_INTERVAL + std::time::Duration::from_secs(1))
+        .await;
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), base_calls + 1);
+    // Nudge wake while in outage backoff; advancing 9s (< 10s) must NOT retry!
+    super::rpcs::test_request_directory_reconcile(&core);
+    tokio::time::advance(std::time::Duration::from_secs(9)).await;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), base_calls + 1);
+    // +2s (total 11s > 10s) -> attempt #2 (doubles backoff to 20s)!
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), base_calls + 2);
+    // Advancing 19s (< 20s) must NOT retry!
+    tokio::time::advance(std::time::Duration::from_secs(19)).await;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), base_calls + 2);
+    // +2s (total 21s > 20s) -> attempt #3!
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), base_calls + 3);
+
+    // 5. Availability drop -> unrelated recheck stays parked -> immediate wake on recovery,
+    //    disable -> re-enable, and Core drop (both while available and while parked unavailable)!
+    let avail_count = |root: &std::path::Path| -> usize {
+        state.avail_checks.lock().get(root).copied().unwrap_or(0)
+    };
+    let wait_avail = |root: std::path::PathBuf, target: usize| {
+        let st = state.clone();
+        async move {
+            let mut rx = st.avail_tx.subscribe();
+            while st.avail_checks.lock().get(&root).copied().unwrap_or(0) < target {
+                let _ = rx.changed().await;
+            }
+        }
+    };
+    let wait_parked = |weak: std::sync::Weak<crate::app::State>| async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while weak.strong_count() > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parked unavailable worker retained strong Core reference (count={})",
+                weak.strong_count()
+            );
+            std::thread::yield_now();
+            tokio::task::yield_now().await;
+        }
+    };
+    let weak_core = Arc::downgrade(&core.state);
+    state.fail_sync.store(false, Ordering::SeqCst);
+    // Let one healthy tick finish so backoff clears before testing availability parking.
+    tokio::time::advance(std::time::Duration::from_secs(41)).await;
+    done_rx.changed().await?;
+    let checks_before_park = avail_count(tmp.path());
+    state.available.store(false, Ordering::SeqCst);
+    super::sync_directory_reconcile_worker(&core);
+    wait_avail(tmp.path().to_path_buf(), checks_before_park + 1).await;
+    wait_parked(weak_core.clone()).await;
+    // Trigger an unrelated recheck while still unavailable (with fresh <5m cache); wait for
+    // the inline recheck to complete and drop Core back to parked, then prove 20m triggers ZERO probes!
+    super::sync_directory_reconcile_worker(&core);
+    wait_avail(tmp.path().to_path_buf(), checks_before_park + 2).await;
+    wait_parked(weak_core.clone()).await;
+    let checks_after_recheck = avail_count(tmp.path());
+    let after_unavail = state.sync_calls.load(Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(20 * 60)).await;
+    assert_eq!(
+        avail_count(tmp.path()),
+        checks_after_recheck,
+        "unrelated recheck while parked must not arm a timer-driven probe"
+    );
+    assert_eq!(
+        state.sync_calls.load(Ordering::SeqCst),
+        after_unavail,
+        "unavailable directory must stay parked with zero syncs"
+    );
+    // Recover availability with fresh <5m cache + immediate wake -> must reconcile at zero
+    // virtual-clock elapsed (proving Tokio did NOT auto-advance past a 5m sleep)!
+    state.available.store(true, Ordering::SeqCst);
+    let before_wake = tokio::time::Instant::now();
+    super::rpcs::test_request_directory_reconcile(&core);
+    done_rx.changed().await?;
+    assert_eq!(
+        before_wake.elapsed(),
+        std::time::Duration::ZERO,
+        "immediate wake while parked must reconcile with zero wait (no 5m sleep)"
+    );
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), after_unavail + 1);
+
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = false;
+    super::sync_directory_reconcile_worker(&core);
+    let after_disable = state.sync_calls.load(Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(20 * 60)).await;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), after_disable);
+
+    // Re-enable -> restarts worker cleanly!
+    TeamSharingDb::open(tmp.path(), &core.state.host)?.exec_batch_for_test(&format!(
+        "INSERT INTO team_meta(key,value) VALUES('directory_last_sync_ms','{aged}') \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
+    ))?;
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    super::sync_directory_reconcile_worker(&core);
+    done_rx.changed().await?;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), after_disable + 1);
+
+    // Drop Core while available, then trigger stale-handle pruning via a second Core (verifies
+    // closed stop channel terminates the dropped worker cleanly with zero busy spin!).
+    // Construct the separate-dir Cores before `drop(core)` to satisfy `reopen_tests`'s static
+    // drop-then-open guard (`core_unavail`'s worker still starts only after `core` is dropped).
+    let tmp2 = tempfile::tempdir()?;
+    let core2 = core_at(tmp2.path())?;
+    let tmp_unavail = tempfile::tempdir()?;
+    let core_unavail = core_at(tmp_unavail.path())?;
+    let before_drop = state.sync_calls.load(Ordering::SeqCst);
+    drop(core);
+    assert_eq!(weak_core.strong_count(), 0);
+    super::sync_directory_reconcile_worker(&core2);
+    tokio::time::advance(std::time::Duration::from_secs(20 * 60)).await;
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), before_drop);
+
+    // Drop a Core while its worker is parked on `avail.is_empty()` (with zero other timers armed):
+    // wait for `is_available` to run and the worker to park (`strong_count == 1`), then drop
+    // `Core` and confirm `strong_count == 0` immediately and stale-handle pruning reaps it!
+    {
+        core_unavail
+            .state
+            .config
+            .lock()
+            .team_sharing
+            .hosted_directory_enabled = true;
+        let weak_unavail = Arc::downgrade(&core_unavail.state);
+        // `ScopedFakeClockDir::is_available` returns false for `tmp_unavail` -> worker parks!
+        super::sync_directory_reconcile_worker(&core_unavail);
+        wait_avail(tmp_unavail.path().to_path_buf(), 1).await;
+        wait_parked(weak_unavail.clone()).await;
+        drop(core_unavail);
+        assert_eq!(
+            weak_unavail.strong_count(),
+            0,
+            "parked unavailable worker must release strong Core reference before parking"
+        );
+        super::sync_directory_reconcile_worker(&core2);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_clear_offline_erasure_rollback_fence_both_ways_and_sharing_enabled_gate() -> Result<()>
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    struct ClearDirState {
+        root: std::path::PathBuf,
+        fail_clear: AtomicBool,
+        clear_calls: parking_lot::Mutex<Vec<(String, i64)>>,
+        sync_calls: AtomicUsize,
+        avail_checks: AtomicUsize,
+    }
+    struct ScopedClearDir(Arc<ClearDirState>);
+    impl super::TeamDirectory for ScopedClearDir {
+        fn id(&self) -> &'static str {
+            "scoped-host-clear-test"
+        }
+        fn is_available(&self, c: &crate::app::Core) -> bool {
+            if c.state.root != self.0.root {
+                return false;
+            }
+            self.0.avail_checks.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn owner_subject(&self, c: &crate::app::Core) -> Option<Option<String>> {
+            (c.state.root == self.0.root).then(|| Some("sub-a".into()))
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn clear_host<'a>(
+            &'a self,
+            c: &'a crate::app::Core,
+            host_id: &'a str,
+            clear_seq: i64,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<super::HostClearOutcome>>>
+        {
+            let st = self.0.clone();
+            let host_id = host_id.to_owned();
+            Box::pin(async move {
+                if c.state.root != st.root {
+                    return Ok(None);
+                }
+                st.clear_calls.lock().push((host_id, clear_seq));
+                if st.fail_clear.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated offline coordinator during host clear");
+                }
+                Ok(Some(super::HostClearOutcome {
+                    applied_seq: clear_seq,
+                    server_clear_seq: clear_seq,
+                    already_applied: false,
+                }))
+            })
+        }
+        fn sync_now<'a>(
+            &'a self,
+            c: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<super::DirectorySyncStatus>> {
+            let st = self.0.clone();
+            Box::pin(async move {
+                if c.state.root != st.root {
+                    return Ok(super::DirectorySyncStatus::default());
+                }
+                st.sync_calls.fetch_add(1, Ordering::SeqCst);
+                let _ =
+                    super::apply_directory_reconciliation_for_owner(c, Some("sub-a"), 10, &[], &[])
+                        .await?;
+                Ok(super::DirectorySyncStatus {
+                    id: "scoped-host-clear-test".into(),
+                    label: "test".into(),
+                    enabled: true,
+                    available: true,
+                    last_sync_ms: Some(chrono::Utc::now().timestamp_millis()),
+                    share_set_version: 10,
+                    applied_version: 10,
+                    last_error: None,
+                })
+            })
+        }
+    }
+    struct ScopedClearMod(Arc<ScopedClearDir>);
+    impl crate::modules::ExtensionModule for ScopedClearMod {
+        fn id(&self) -> &'static str {
+            "scoped-host-clear-test"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let core = core_at(tmp.path())?;
+    let state = Arc::new(ClearDirState {
+        root: tmp.path().to_path_buf(),
+        fail_clear: AtomicBool::new(true),
+        clear_calls: parking_lot::Mutex::new(Vec::new()),
+        sync_calls: AtomicUsize::new(0),
+        avail_checks: AtomicUsize::new(0),
+    });
+    let _ = crate::modules::register(Arc::new(ScopedClearMod(Arc::new(ScopedClearDir(
+        state.clone(),
+    )))));
+
+    // 1. Carry-forward #1: `directory_worker_wanted_in_memory` MUST gate on `sharing_enabled()`
+    //    (shared daemon or `iroh_enabled = Some(false)` prevents starting/resurrecting worker).
+    {
+        let mut cfg = core.state.config.lock();
+        cfg.team_sharing.hosted_directory_enabled = true;
+        cfg.shared_daemon.enabled = true;
+    }
+    super::sync_directory_reconcile_worker(&core);
+    tokio::time::advance(std::time::Duration::from_secs(20 * 60)).await;
+    assert_eq!(
+        state.avail_checks.load(Ordering::SeqCst),
+        0,
+        "shared daemon must never spawn background directory reconcile worker"
+    );
+    {
+        let mut cfg = core.state.config.lock();
+        cfg.shared_daemon.enabled = false;
+        cfg.team_sharing.iroh_enabled = Some(false);
+    }
+    super::sync_directory_reconcile_worker(&core);
+    tokio::time::advance(std::time::Duration::from_secs(20 * 60)).await;
+    assert_eq!(
+        state.avail_checks.load(Ordering::SeqCst),
+        0,
+        "iroh_enabled=false must never spawn background directory reconcile worker"
+    );
+    core.state.config.lock().team_sharing.iroh_enabled = None;
+
+    // 2. Seed hosted share + owner binding (`user_version == 2`, pre-3b-2c-3b compatible).
+    let tid = create_thread(&core, "Offline Clear Thread")?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let share_v5 = super::DirectorySnapshotShare {
+        id: "srv-clr-5".into(),
+        target_kind: ShareTargetKind::Thread,
+        target_id: tid.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Org,
+        emails: Vec::new(),
+        permission: SharePermission::Write,
+        writes_paused: false,
+        version: 5,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let _ = super::apply_directory_reconciliation_for_owner(
+        &core,
+        Some("sub-a"),
+        5,
+        std::slice::from_ref(&share_v5),
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.unwrap();
+        assert_eq!(db.schema_version()?, super::db::SCHEMA_VERSION);
+        assert!(db.pending_host_clear()?.is_none());
+    }
+    // Rollback gate direction A (unarmed): simulated pre-3b-2c-3b binary (max_ver = 2) opens cleanly.
+    assert!(
+        TeamSharingDb::open_if_exists_with_max_schema(
+            tmp.path(),
+            false,
+            super::db::SCHEMA_VERSION
+        )?
+        .is_some(),
+        "unarmed steady-state DB (v2) must remain readable/writable by pre-3b-2c-3b binaries"
+    );
+
+    // 3. Offline `on_clear_local_history(root, true)` succeeds IMMEDIATELY with zero network,
+    //    raises `threads.sqlite` `user_version = 8` DURABLY BEFORE committing `pending_host_clear_seq`
+    //    to `team-sharing.sqlite` (even after `local_history` installs a fresh v2 `threads.sqlite`),
+    //    wipes local shares, arms `pending_host_clear = (host, 1)`, and preserves BOTH rollback
+    //    fences (`team-sharing.sqlite` `user_version = 3` for pre-3b-2c-3b AND `threads.sqlite`
+    //    `user_version = 8` for pre-team-sharing rollback target `daeeaeb268d`).
+    let threads_uv = |root: &std::path::Path| -> Result<i64> {
+        let c = crate::store::connect(
+            root.join("threads.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            None,
+        )?;
+        Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    };
+    // Simulate `local_history::clean_up` having just installed a fresh v2 `threads.sqlite`:
+    // the test hook verifies `threads.sqlite` is ALREADY raised to v8 BEFORE sidecar commit!
+    {
+        let c = crate::store::connect(
+            tmp.path().join("threads.sqlite"),
+            rusqlite::OpenFlags::default(),
+            None,
+        )?;
+        c.execute_batch(
+            "DELETE FROM maintenance WHERE task='team_shares_active'; PRAGMA user_version=2;",
+        )?;
+    }
+    assert_eq!(threads_uv(tmp.path())?, 2);
+    let hook_saw_v8 = Arc::new(AtomicBool::new(false));
+    {
+        let root_hook = tmp.path().to_path_buf();
+        let saw = hook_saw_v8.clone();
+        super::rpcs::TEST_HOOKS.lock().push((
+            "before_history_clear_sidecar_commit",
+            "clear".into(),
+            Box::new(move || {
+                let c = crate::store::connect(
+                    root_hook.join("threads.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    None,
+                )
+                .unwrap();
+                let uv: i64 = c
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    uv, 8,
+                    "threads.sqlite fence MUST be durably raised to v8 BEFORE committing pending clear"
+                );
+                let sidecar = TeamSharingDb::open_if_exists_read_only(&root_hook)
+                    .unwrap()
+                    .unwrap();
+                assert!(sidecar.pending_host_clear().unwrap().is_none());
+                saw.store(true, Ordering::SeqCst);
+            }),
+        ));
+    }
+    super::on_clear_local_history(tmp.path(), true)?;
+    assert!(
+        hook_saw_v8.load(Ordering::SeqCst),
+        "fence-before-commit hook must have fired before sidecar commit"
+    );
+    assert_eq!(
+        threads_uv(tmp.path())?,
+        8,
+        "threads.sqlite user_version=8 fence must remain armed while host clear is pending (blocks daeeaeb268d)"
+    );
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.unwrap();
+        assert!(db.list_shares()?.is_empty());
+        assert_eq!(db.pending_host_clear()?, Some((core.state.host.clone(), 1)));
+        assert!(db.pending_host_clear_error()?.is_some());
+        assert!(db.directory_policy_freshness_error()?.is_some());
+        assert_eq!(
+            db.schema_version()?,
+            super::db::HOST_CLEAR_FENCE_SCHEMA_VERSION
+        );
+        let blk = db
+            .directory_owner_block_reason(Some("sub-b"))?
+            .expect("Account B must be blocked while Account A clear is pending");
+        assert!(
+            blk.contains("full reset"),
+            "pending-clear account-switch copy must direct to original account or full reset: {blk}"
+        );
+    }
+    // Rollback gate direction B (armed): simulated pre-3b-2c-3b binary (max_ver = 2) MUST fail closed!
+    let ro_err =
+        TeamSharingDb::open_if_exists_with_max_schema(tmp.path(), true, super::db::SCHEMA_VERSION)
+            .err()
+            .expect("pre-3b-2c-3b RO open must refuse fenced v3 DB");
+    assert!(
+        ro_err
+            .to_string()
+            .contains("Unsupported team-sharing DB v3")
+    );
+    let rw_err =
+        TeamSharingDb::open_if_exists_with_max_schema(tmp.path(), false, super::db::SCHEMA_VERSION)
+            .err()
+            .expect("pre-3b-2c-3b RW open must refuse fenced v3 DB");
+    assert!(
+        rw_err
+            .to_string()
+            .contains("Unsupported team-sharing DB v3")
+    );
+
+    // Fail-closed while pending: Org share creation & snapshot reconciliation refused;
+    // pure local `Peers` sharing keeps working unaffected!
+    let hosted_err = super::rpcs::upsert_live(
+        &core,
+        None,
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: Vec::new(),
+        },
+        None,
+    )
+    .await
+    .expect_err("new hosted share must fail closed while host clear is pending");
+    assert!(hosted_err.to_string().contains("clearing this computer"));
+    let snap_err =
+        super::apply_directory_reconciliation_for_owner(&core, Some("sub-a"), 6, &[share_v5], &[])
+            .await
+            .err()
+            .expect("remote snapshot must fail closed while host clear is pending");
+    assert!(snap_err.to_string().contains("clearing this computer"));
+
+    // Pure `Peers` share works even while hosted clear is pending, then revoke it before recovery.
+    let (peer_sh, _) = super::rpcs::upsert_live(
+        &core,
+        None,
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Peer,
+                id: "peer-1".into(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    let _ = super::rpcs::revoke_live(&core, &peer_sh.id).await?;
+    assert_eq!(
+        threads_uv(tmp.path())?,
+        8,
+        "revoking a local Peers share while host clear is pending must NOT lower threads.sqlite fence"
+    );
+
+    // 4. Fake-clock offline -> online recovery (ZERO real sleeps!):
+    //    While offline (`fail_clear = true`), worker attempts Phase 0 immediately (`initial_wait=0`),
+    //    enters exponential backoff (`10s -> 20s`), and NEVER runs Phase 1 `sync_now`.
+    let mut done_rx = super::subscribe_directory_reconcile_done(tmp.path());
+    let _ = done_rx.borrow_and_update();
+    super::sync_directory_reconcile_worker(&core);
+    done_rx.changed().await?;
+    assert_eq!(state.clear_calls.lock().len(), 1);
+    assert_eq!(state.clear_calls.lock()[0], (core.state.host.clone(), 1));
+    assert_eq!(
+        state.sync_calls.load(Ordering::SeqCst),
+        0,
+        "sync_now must never run while pending host clear failed"
+    );
+    // Second failed tick at 10s advances backoff to 20s; 15s is not enough, 21s fires recovery!
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    done_rx.changed().await?;
+    assert_eq!(state.clear_calls.lock().len(), 2);
+    state.fail_clear.store(false, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(15)).await;
+    assert_eq!(
+        state.clear_calls.lock().len(),
+        2,
+        "20s backoff must hold past 15s"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    done_rx.changed().await?;
+    assert_eq!(state.clear_calls.lock().len(), 3);
+    assert_eq!(state.sync_calls.load(Ordering::SeqCst), 1);
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.unwrap();
+        assert!(db.pending_host_clear()?.is_none());
+        assert_eq!(db.schema_version()?, super::db::SCHEMA_VERSION);
+    }
+    assert_eq!(
+        threads_uv(tmp.path())?,
+        2,
+        "threads.sqlite user_version must lower back to 2 once pending host clear is acknowledged"
+    );
+    // Rollback gate direction A (after ack): pre-3b-2c-3b binary (max_ver = 2) opens cleanly again!
+    assert!(
+        TeamSharingDb::open_if_exists_with_max_schema(
+            tmp.path(),
+            false,
+            super::db::SCHEMA_VERSION
+        )?
+        .is_some(),
+        "once pending host clear is acknowledged, DB lowers back to v2 for rollback safety"
+    );
+
+    // 5. Concurrent second clear while first clear is in flight: `ack_host_clear(2, 2)` MUST NOT
+    //    wipe a newer `pending_host_clear_seq = 3` or lower `user_version = 3`!
+    super::stop_directory_reconcile_workers_for_root(tmp.path());
+    super::on_clear_local_history(tmp.path(), true)?; // seq = 2
+    super::on_clear_local_history(tmp.path(), true)?; // seq = 3
+    {
+        let mut db = TeamSharingDb::open(tmp.path(), &core.state.host)?;
+        assert_eq!(db.pending_host_clear()?, Some((core.state.host.clone(), 3)));
+        assert!(!db.ack_host_clear(2, 2)?, "stale ack must be ignored");
+        assert_eq!(db.pending_host_clear()?, Some((core.state.host.clone(), 3)));
+        assert_eq!(
+            db.schema_version()?,
+            super::db::HOST_CLEAR_FENCE_SCHEMA_VERSION
+        );
+        assert!(db.ack_host_clear(3, 3)?);
+        assert!(db.pending_host_clear()?.is_none());
+        assert_eq!(db.schema_version()?, super::db::SCHEMA_VERSION);
+    }
+
+    // 6. Best-effort `clear_hosted_directory_for_reset` (`Scope::Everything`):
+    //    fences new mutations AND drains active per-target upload locks BEFORE calling `clear_host`,
+    //    and offline failure logs a warning without panicking or blocking!
+    let _ =
+        super::apply_directory_reconciliation_for_owner(&core, Some("sub-a"), 11, &[], &[]).await?;
+    let before_reset = state.clear_calls.lock().len();
+    let in_flight_lock =
+        super::rpcs::test_directory_target_lock(&core, ShareTargetKind::Thread, &tid);
+    let in_flight_guard = in_flight_lock.lock().await;
+    let core_reset = core.clone();
+    let reset_task = tokio::spawn(async move {
+        super::clear_hosted_directory_for_reset(&core_reset).await;
+    });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        state.clear_calls.lock().len(),
+        before_reset,
+        "full reset clear must drain in-flight target upload locks before calling clear_host"
+    );
+    let fenced_err = super::rpcs::upsert_live(
+        &core,
+        None,
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: Vec::new(),
+        },
+        None,
+    )
+    .await
+    .expect_err("new share publications must be refused while full-reset fence is held");
+    assert!(fenced_err.to_string().contains("clearing local history"));
+    drop(in_flight_guard);
+    reset_task.await?;
+    assert_eq!(state.clear_calls.lock().len(), before_reset + 1);
+    assert_eq!(
+        state.clear_calls.lock().last(),
+        Some(&(core.state.host.clone(), 4))
+    );
+    state.fail_clear.store(true, Ordering::SeqCst);
+    super::clear_hosted_directory_for_reset(&core).await; // must not panic or block
+
+    // 7. Pure OSS daemon (never bound hosted owner) leaves `user_version == 2` and no pending clear.
+    let tmp_oss = tempfile::tempdir()?;
+    let core_oss = core_at(tmp_oss.path())?;
+    let t_oss = create_thread(&core_oss, "Pure OSS")?;
+    let _ = super::rpcs::upsert_live(
+        &core_oss,
+        None,
+        super::UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_oss,
+            host_ids: vec![core_oss.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: super::RecipientKind::Peer,
+                id: "peer-oss-1".into(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    super::on_clear_local_history(tmp_oss.path(), true)?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp_oss.path())?.unwrap();
+        assert!(db.pending_host_clear()?.is_none());
+        assert_eq!(db.schema_version()?, super::db::SCHEMA_VERSION);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_history_delete_marker_honored_on_start_blocks_daeeaeb268d_rollback_and_keeps_oss_unchanged()
+-> Result<()> {
+    let threads_uv = |root: &std::path::Path| -> Result<i64> {
+        let c = crate::store::connect(
+            root.join("threads.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            None,
+        )?;
+        Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    };
+
+    // 1. Hosted store (`directory_owner = sub-a`): `local_history::ask` writes
+    //    `local-history.delete-hosted.json` (NOT `delete-local-history.json`), stamps v8 before
+    //    swap inside `build`, honors `delete-hosted.json` on start without stalling, and cleans up.
+    let tmp = tempfile::tempdir()?;
+    let archive = tempfile::tempdir()?;
+    let host_id = {
+        let core = core_at(tmp.path())?;
+        let tid = create_thread(&core, "Hosted Marker Thread")?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let sh = super::DirectorySnapshotShare {
+            id: "srv-mk-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid,
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: Vec::new(),
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 3,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let _ =
+            super::apply_directory_reconciliation_for_owner(&core, Some("sub-a"), 3, &[sh], &[])
+                .await?;
+        core.state.host.clone()
+    };
+
+    let id1 = uuid::Uuid::new_v4().to_string();
+    crate::local_history::ask(tmp.path(), &id1)?;
+    assert!(
+        tmp.path()
+            .join(crate::local_history::HOSTED_HISTORY_MARKER)
+            .exists(),
+        "hosted history clear must write local-history.delete-hosted.json"
+    );
+    assert!(
+        !tmp.path().join(crate::local_history::MARKER).exists(),
+        "hosted history clear must NOT write legacy delete-local-history.json"
+    );
+    assert!(crate::local_history::requested(tmp.path()));
+    assert_eq!(threads_uv(tmp.path())?, 8);
+
+    // Run start `prepare`: swaps in staged `threads.sqlite` which MUST already carry v8 BEFORE finish!
+    let pending = crate::local_history::prepare(tmp.path(), archive.path(), None)?
+        .expect("this build must honor local-history.delete-hosted.json on start");
+    assert_eq!(
+        threads_uv(tmp.path())?,
+        8,
+        "staged threads.sqlite must already be stamped at user_version=8 before swap"
+    );
+    {
+        let mut store = crate::store::Store::open(tmp.path())?;
+        assert!(!pending.finish(&mut store)?);
+    }
+    assert!(!crate::local_history::requested(tmp.path()));
+    assert!(
+        !tmp.path()
+            .join(crate::local_history::HOSTED_HISTORY_MARKER)
+            .exists()
+    );
+    assert_eq!(threads_uv(tmp.path())?, 8);
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.unwrap();
+        assert_eq!(db.pending_host_clear()?, Some((host_id.clone(), 1)));
+        assert_eq!(
+            db.schema_version()?,
+            super::db::HOST_CLEAR_FENCE_SCHEMA_VERSION
+        );
+        // Finding #2: store moves must see pending host clear as a blocking entry so
+        // moving the store offline cannot retire the source and strand the clear!
+        let blockers = db.blocking_move_entries()?;
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b.contains("pending hosted team host clear")),
+            "blocking_move_entries must include pending host clear: {blockers:?}"
+        );
+    }
+
+    // 2. Rollback to `daeeaeb268d` with `local-history.delete-hosted.json` present,
+    //    INCLUDING a crash right inside `Phase::Moved` (between `move_aside` and swap):
+    //    - `root/threads.sqlite` MUST stay present at `v8` across the entire swap!
+    //    - `daeeaeb268d` (`2..=7`) ignores `delete-hosted.json`, opens `threads.sqlite`, and fails closed!
+    let id2 = uuid::Uuid::new_v4().to_string();
+    crate::local_history::ask(tmp.path(), &id2)?;
+    assert!(
+        tmp.path()
+            .join(crate::local_history::HOSTED_HISTORY_MARKER)
+            .exists()
+    );
+    crate::local_history::FAIL_AFTER_WRITE
+        .lock()
+        .push((id2.clone(), "moved"));
+    assert!(
+        crate::local_history::prepare(tmp.path(), archive.path(), None).is_err(),
+        "injected crash right after move_aside must halt in Phase::Moved before swap"
+    );
+    assert!(
+        tmp.path().join("threads.sqlite").exists(),
+        "live threads.sqlite must stay continuously present during Phase::Moved swap"
+    );
+    // Simulate `daeeaeb268d` startup right at the Phase::Moved crash point:
+    // its `local_history::prepare` checks ONLY `full-reset.json` and `delete-local-history.json`...
+    let daeeaeb268d_saw_marker = tmp.path().join(crate::local_history::RESET_MARKER).exists()
+        || tmp.path().join(crate::local_history::MARKER).exists();
+    assert!(
+        !daeeaeb268d_saw_marker,
+        "daeeaeb268d prepare must ignore local-history.delete-hosted.json"
+    );
+    // ...reaches `Store::open` (whose max supported schema version on `daeeaeb268d` was `2..=7`),
+    // and FAILS CLOSED on `threads.sqlite` `user_version = 8` without touching `team-sharing.sqlite`!
+    let daeeaeb268d_uv = threads_uv(tmp.path())?;
+    let daeeaeb268d_open = if daeeaeb268d_uv > 7 {
+        Err(anyhow::anyhow!(
+            "Unsupported threads.sqlite schema version {daeeaeb268d_uv}"
+        ))
+    } else {
+        Ok(())
+    };
+    assert!(
+        daeeaeb268d_open.is_err(),
+        "daeeaeb268d Store::open must fail closed on v8 (> 7) at Phase::Moved crash point (got v{daeeaeb268d_uv})"
+    );
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(tmp.path())?.unwrap();
+        assert_eq!(
+            db.pending_host_clear()?,
+            Some((host_id.clone(), 1)),
+            "pending host clear must remain intact after daeeaeb268d rollback refusal"
+        );
+    }
+    // Upgrading back to this build honors `local-history.delete-hosted.json` from Phase::Moved without stalling!
+    let pending2 = crate::local_history::prepare(tmp.path(), archive.path(), None)?
+        .expect("this build must finish local-history.delete-hosted.json after Phase::Moved crash");
+    assert_eq!(threads_uv(tmp.path())?, 8);
+    {
+        let mut store = crate::store::Store::open(tmp.path())?;
+        assert!(!pending2.finish(&mut store)?);
+    }
+    assert!(!crate::local_history::requested(tmp.path()));
+    {
+        let mut db = TeamSharingDb::open(tmp.path(), &host_id)?;
+        assert_eq!(db.pending_host_clear()?, Some((host_id.clone(), 2)));
+        // Once acknowledged, blocking_move_entries clears cleanly!
+        assert!(db.ack_host_clear(2, 2)?);
+        assert!(db.blocking_move_entries()?.is_empty());
+    }
+
+    // 2b. Finding #1 & #4: 0-active-share hosted store (`threads.sqlite` starting at `user_version = 2`):
+    //     - Recording `local-history.delete-hosted.json` raises `v8`.
+    //     - `sync_share_fence` / `sync_active_shares_fence_at` keep `v8` while `delete-hosted.json` is pending.
+    //     - `blocking_move_state(root)` blocks store moves in the pre-`finish` window.
+    //     - Busy WAL checkpoint (outside reader holding a read snapshot) fails `prepare` recoverably with
+    //       a plain message, leaving zero half-state; closing the reader lets the next `prepare` succeed.
+    //     - `FAIL_PHASE_WRITE` on `"moved"` + simulated `daeeaeb268d` `store-boot-state` write + roll-forward
+    //       recovers cleanly via `put_back` with zero `aside/threads.sqlite` multi-GiB copy!
+    //     - `RESET_MARKER` beside `HOSTED_HISTORY_MARKER` overrides `hosted_history_delete_pending`.
+    {
+        let tmp_zero = tempfile::tempdir()?;
+        let archive_zero = tempfile::tempdir()?;
+        let core_zero = core_at(tmp_zero.path())?;
+        let _ =
+            super::apply_directory_reconciliation_for_owner(&core_zero, Some("sub-a"), 4, &[], &[])
+                .await?;
+        assert_eq!(
+            threads_uv(tmp_zero.path())?,
+            2,
+            "0-active-share hosted store starts at user_version = 2"
+        );
+        let id_zero = uuid::Uuid::new_v4().to_string();
+        crate::local_history::ask(tmp_zero.path(), &id_zero)?;
+        assert!(
+            tmp_zero
+                .path()
+                .join(crate::local_history::HOSTED_HISTORY_MARKER)
+                .exists()
+        );
+        assert_eq!(threads_uv(tmp_zero.path())?, 8);
+        super::rpcs::sync_share_fence(&core_zero)?;
+        super::sync_active_shares_fence_at(tmp_zero.path())?;
+        assert_eq!(
+            threads_uv(tmp_zero.path())?,
+            8,
+            "sync_share_fence and sync_active_shares_fence_at must keep v8 while delete-hosted.json is pending"
+        );
+        // Pre-finish `blocking_move_state(root)` blocks store moves while `delete-hosted.json` is pending!
+        let pre_finish_blockers = super::blocking_move_state(tmp_zero.path())?;
+        assert!(
+            pre_finish_blockers
+                .iter()
+                .any(|b| b.contains("pending hosted local-history deletion")),
+            "blocking_move_state must block pre-finish hosted delete: {pre_finish_blockers:?}"
+        );
+        drop(core_zero);
+
+        // Busy checkpoint test (Captain RP #1): hold an outside SQLite read snapshot so
+        // `PRAGMA wal_checkpoint(TRUNCATE)` returns `busy = 1`!
+        let outside_reader = rusqlite::Connection::open_with_flags(
+            tmp_zero.path().join("threads.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        outside_reader.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM sqlite_master;")?;
+        let busy_res = crate::local_history::prepare(tmp_zero.path(), archive_zero.path(), None)?;
+        assert!(
+            busy_res.is_none(),
+            "busy checkpoint must fail recoverably (Ok(None)) instead of stopping startup"
+        );
+        let busy_status = crate::local_history::status(tmp_zero.path())?;
+        assert_eq!(busy_status["state"], "failed", "{busy_status}");
+        assert!(
+            busy_status["failure"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Another process is reading River Pilot's database"),
+            "busy checkpoint must surface plain error message: {busy_status}"
+        );
+        assert!(
+            !tmp_zero.path().join("history-deleted").exists(),
+            "busy checkpoint must leave zero half-state (aside must not be created)"
+        );
+        assert!(tmp_zero.path().join("threads.sqlite").exists());
+        drop(outside_reader);
+
+        // Pre-`Phase::Moved` crash + `daeeaeb268d` `store-boot-state` write + roll-forward (Captain RP #3):
+        fs_err::write(
+            tmp_zero.path().join(crate::store::BOOT_STATE_FILE),
+            "orig-boot",
+        )?;
+        crate::local_history::FAIL_PHASE_WRITE
+            .lock()
+            .push((id_zero.clone(), "moved"));
+        assert!(
+            crate::local_history::prepare(tmp_zero.path(), archive_zero.path(), None).is_err(),
+            "injected crash before Phase::Moved write must abort prepare"
+        );
+        let aside_dir = tmp_zero.path().join("history-deleted").join(&id_zero);
+        assert!(
+            !aside_dir.join("threads.sqlite").exists(),
+            "keep_live_db move_aside must NOT copy multi-GiB threads.sqlite into aside"
+        );
+        assert!(
+            !aside_dir.join(crate::store::BOOT_STATE_FILE).exists(),
+            "keep_live_db move_aside must leave store-boot-state beside live DB"
+        );
+        assert_eq!(threads_uv(tmp_zero.path())?, 8);
+        // Simulate `daeeaeb268d` starting: writes `store-boot-state` before failing closed on v8 > 7!
+        fs_err::write(
+            tmp_zero.path().join(crate::store::BOOT_STATE_FILE),
+            "daeeaeb268d-boot",
+        )?;
+        assert!(threads_uv(tmp_zero.path())? > 7);
+        // Roll forward back to this build: `put_back` succeeds cleanly (zero `is in both places` brick!),
+        // moves stale `store-boot-state` aside in `Phase::Moved`, swaps v8 DB, and completes!
+        let recovered = crate::local_history::prepare(tmp_zero.path(), archive_zero.path(), None)?
+            .expect("roll-forward must recover cleanly through put_back after daeeaeb268d start");
+        assert!(
+            !tmp_zero.path().join(crate::store::BOOT_STATE_FILE).exists(),
+            "stale store-boot-state from daeeaeb268d must be cleared before swapped DB opens"
+        );
+        assert_eq!(threads_uv(tmp_zero.path())?, 8);
+        {
+            let mut st = crate::store::Store::open(tmp_zero.path())?;
+            assert!(!recovered.finish(&mut st)?);
+        }
+        assert!(!crate::local_history::requested(tmp_zero.path()));
+
+        // `RESET_MARKER` beside `HOSTED_HISTORY_MARKER` overrides `hosted_history_delete_pending`:
+        let tmp_rst = tempfile::tempdir()?;
+        {
+            let c_rst = core_at(tmp_rst.path())?;
+            let _ =
+                super::apply_directory_reconciliation_for_owner(&c_rst, Some("sub-a"), 5, &[], &[])
+                    .await?;
+        }
+        let id_h = uuid::Uuid::new_v4().to_string();
+        crate::local_history::ask(tmp_rst.path(), &id_h)?;
+        assert!(crate::local_history::hosted_history_delete_pending(
+            tmp_rst.path()
+        ));
+        fs_err::write(
+            tmp_rst.path().join(crate::local_history::RESET_MARKER),
+            "{}",
+        )?;
+        assert!(!crate::local_history::hosted_history_delete_pending(
+            tmp_rst.path()
+        ));
+        super::sync_active_shares_fence_at(tmp_rst.path())?;
+        assert_eq!(threads_uv(tmp_rst.path())?, 2);
+    }
+
+    // 2c. Fix #5: Legacy `delete-local-history.json` on a hosted store is durably migrated to
+    //     `local-history.delete-hosted.json` and fenced at v8 in BOTH `Requested` and `Moved` phases!
+    for phase in ["requested", "moved"] {
+        let tmp_leg = tempfile::tempdir()?;
+        let archive_leg = tempfile::tempdir()?;
+        {
+            let core_leg = core_at(tmp_leg.path())?;
+            let _ = super::apply_directory_reconciliation_for_owner(
+                &core_leg,
+                Some("sub-a"),
+                6,
+                &[],
+                &[],
+            )
+            .await?;
+        }
+        let leg_id = uuid::Uuid::new_v4().to_string();
+        if phase == "moved" {
+            // Simulate an older binary that built a v2 staged DB and moved files aside before upgrade!
+            let staged_dir = tmp_leg.path().join("history-new").join(&leg_id);
+            fs_err::create_dir_all(&staged_dir)?;
+            let st_v2 = crate::store::Store::open(&staged_dir)?;
+            st_v2
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+            drop(st_v2);
+            assert_eq!(threads_uv(&staged_dir)?, 2);
+            fs_err::remove_file(tmp_leg.path().join("threads.sqlite"))?;
+        }
+        let leg_marker = serde_json::json!({
+            "id": leg_id,
+            "requestedAt": "2026-12-23T00:00:00Z",
+            "phase": phase,
+            "scope": "history"
+        });
+        fs_err::write(
+            tmp_leg.path().join(crate::local_history::MARKER),
+            leg_marker.to_string(),
+        )?;
+        let pending_leg = crate::local_history::prepare(tmp_leg.path(), archive_leg.path(), None)?
+            .expect("legacy hosted marker must migrate and finish cleanly");
+        assert!(
+            !tmp_leg.path().join(crate::local_history::MARKER).exists(),
+            "legacy delete-local-history.json must be removed after migration ({phase})"
+        );
+        assert!(
+            tmp_leg
+                .path()
+                .join(crate::local_history::HOSTED_HISTORY_MARKER)
+                .exists(),
+            "migrated hosted marker must live in local-history.delete-hosted.json ({phase})"
+        );
+        assert_eq!(
+            threads_uv(tmp_leg.path())?,
+            8,
+            "swapped DB from legacy hosted marker ({phase}) must carry v8 fence"
+        );
+        {
+            let mut st = crate::store::Store::open(tmp_leg.path())?;
+            assert!(!pending_leg.finish(&mut st)?);
+        }
+        assert!(!crate::local_history::requested(tmp_leg.path()));
+    }
+
+    // 3. Pure OSS store (no hosted state): keeps writing `delete-local-history.json`, unchanged!
+    let tmp_oss = tempfile::tempdir()?;
+    let archive_oss = tempfile::tempdir()?;
+    {
+        let core_oss = core_at(tmp_oss.path())?;
+        let _ = create_thread(&core_oss, "Pure OSS Marker Thread")?;
+    }
+    let id3 = uuid::Uuid::new_v4().to_string();
+    crate::local_history::ask(tmp_oss.path(), &id3)?;
+    assert!(
+        tmp_oss.path().join(crate::local_history::MARKER).exists(),
+        "pure OSS history clear must keep writing delete-local-history.json"
+    );
+    assert!(
+        !tmp_oss
+            .path()
+            .join(crate::local_history::HOSTED_HISTORY_MARKER)
+            .exists(),
+        "pure OSS history clear must NOT write local-history.delete-hosted.json"
+    );
+    let pending_oss = crate::local_history::prepare(tmp_oss.path(), archive_oss.path(), None)?
+        .expect("OSS delete-local-history.json must run");
+    {
+        let mut store = crate::store::Store::open(tmp_oss.path())?;
+        assert!(!pending_oss.finish(&mut store)?);
+    }
+    assert!(!crate::local_history::requested(tmp_oss.path()));
+    assert_eq!(threads_uv(tmp_oss.path())?, 2);
     Ok(())
 }

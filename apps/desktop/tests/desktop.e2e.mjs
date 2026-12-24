@@ -1475,10 +1475,9 @@ describe('River Pilot desktop', () => {
       0,
       'local provider listings have no errors',
     );
-    // Signed out is no failure: one quiet line says what to do.
-    assert.deepEqual(await $$('.palette-errors li[role="status"]').map((line) => line.getText()), [
-      'ChatGPT: Sign in to ChatGPT in Settings to use this provider',
-    ]);
+    // Signing in is available without leaving the model picker.
+    await $('.palette-errors button[aria-label="Sign in to ChatGPT"]').waitForClickable();
+    assert.equal((await $$('.palette-errors li[role="status"]')).length, 1);
     await $('.palette .segmented').$('button=low').click();
     await $('[aria-label="Model search"]').setValue('mini');
     await browser.keys('Enter');

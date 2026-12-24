@@ -15,6 +15,7 @@ import ai.river.pilot.kit.RiverPilotJson
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.SidebarThread
 import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WebSocketConnection
 import android.app.Application
@@ -27,6 +28,7 @@ import androidx.compose.runtime.snapshots.Snapshot as ComposeSnapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -401,6 +403,159 @@ class SyncUiTest {
         assertEquals("Offline", statusAt(8_000))
     }
 
+    private fun showWithLivePeer(
+        host: () -> HostState,
+        opening: () -> Boolean,
+        replicated: Snapshot? = null,
+    ) {
+        val ready =
+            HostState(
+                "second",
+                "Laptop",
+                true,
+                0L,
+                replicated ?: Snapshot(emptyList(), emptyList(), emptyList(), emptyMap()),
+                syncGeneration = 1,
+            )
+        compose.setContent {
+            val entries = listOf(ready, host())
+            RiverPilotTheme {
+                ThreadListContent(
+                    ThreadComputers(
+                        entries.filter { it.snapshot != null },
+                        entries,
+                        ThreadGrouping.ALL_HOSTS,
+                        entries.associate { it.id to it.name },
+                        ConnectionState.Open,
+                        emptyMap(),
+                        emptyMap(),
+                    ),
+                    Placement.Active,
+                    0.dp,
+                    ThreadRowActions({ null }, {}, {}, {}, { null }),
+                    preferredHostId = null,
+                    pullRequests = emptyMap(),
+                    busy = emptySet(),
+                    collapsed = emptySet(),
+                    foldIdle = false,
+                    onShowActive = {},
+                    onRefresh = {},
+                    onReconnect = {},
+                    onToggle = {},
+                    onStart = { _, _ -> },
+                    onArrange = { _, _ -> },
+                    onAction = { _, _ -> },
+                    onSetPlacement = { _, _, _ -> },
+                    opening = opening(),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun unifiedListWaitsForDelayedComputerBeforeClaimingItIsEmpty() {
+        val delayed = mutableStateOf(HostState(vmId, "Build VM", false, 0L))
+        showWithLivePeer({ delayed.value }, { true })
+        compose.onNodeWithTag("threads-empty").assertDoesNotExist()
+        compose.onNodeWithTag("threads-loading").assertIsDisplayed()
+        compose.runOnUiThread {
+            delayed.value =
+                delayed.value.copy(
+                    online = true,
+                    snapshot = snapshotWithThread("late", "Late task"),
+                    syncGeneration = 1,
+                )
+        }
+        compose.onNodeWithTag("thread-late").assertIsDisplayed()
+        compose.onNodeWithTag("threads-loading").assertDoesNotExist()
+    }
+
+    @Test
+    fun replicatedSidebarWaitsForThePairedOwnerToAnnounceItself() {
+        val pending = HostState(vmId, "Build VM", false, 0L)
+        val replicated = snapshotWithThread("stub", "Remote task").copy(threads = emptyList())
+        showWithLivePeer({ pending }, { true }, replicated)
+        val row = compose.onNodeWithTag("thread-stub").assertIsDisplayed().fetchSemanticsNode()
+        assertFalse(row.config[SemanticsProperties.StateDescription].contains("Offline"))
+        compose
+            .onNodeWithText("Offline", substring = true, useUnmergedTree = true)
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun mixedListOnlyLabelsCachedRowsOfflineAfterStartupGrace() {
+        val cached =
+            HostState(vmId, "Build VM", false, 0L, snapshotWithThread("saved", "Saved task"))
+        val opening = mutableStateOf(true)
+        showWithLivePeer({ cached }, { opening.value })
+        val row = compose.onNodeWithTag("thread-saved")
+        fun offline() =
+            row.fetchSemanticsNode()
+                .config[SemanticsProperties.StateDescription]
+                .contains("Offline")
+        row.assertIsDisplayed()
+        assertFalse(offline())
+        compose
+            .onNodeWithText("Offline", substring = true, useUnmergedTree = true)
+            .assertDoesNotExist()
+        compose.runOnUiThread { opening.value = false }
+        assertTrue(offline())
+        compose.onNodeWithText("Offline", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun aSecondComputerCanAnnounceLaterWithoutFlashingOfflineOverTheSavedList() {
+        saveThreadsForNextLaunch()
+        val other = vmPairing.copy(hostId = "second", hostName = "Work laptop")
+        PairingPreferences(app).saveAll(listOf(vmPairing, other))
+        val model =
+            track(
+                AppModel(
+                    app,
+                    network = {},
+                    relayClient =
+                        relayWithSocket(scriptedSocket(vmId, "Build VM", announceHost = false)),
+                )
+            )
+        compose.runOnUiThread { model.start() }
+        settled {
+            model.store.connection.value == ConnectionState.Open && model.store.cacheRestored.value
+        }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        compose.onNodeWithTag("thread-t-cached").assertIsDisplayed()
+        compose.onNodeWithTag("sync-banner").assertDoesNotExist()
+        compose.runOnUiThread { model.chooseOrderingHost(other.hostId) }
+        compose.onNodeWithTag("thread-t-cached").assertDoesNotExist()
+        compose.onNodeWithTag("threads-retry").assertIsDisplayed()
+        assertFalse(model.startupGrace)
+    }
+
+    @Test
+    fun openingWithoutAHostListShowsPlaceholdersThenOffersRetry() {
+        PairingPreferences(app).saveAll(listOf(vmPairing))
+        val model =
+            track(
+                AppModel(
+                    app,
+                    network = {},
+                    relayClient =
+                        relayWithSocket(scriptedSocket(vmId, "Build VM", announceHost = false)),
+                )
+            )
+        compose.runOnUiThread { model.start() }
+        settled {
+            model.store.connection.value == ConnectionState.Open && model.store.cacheRestored.value
+        }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        compose.onNodeWithTag("threads-loading").assertIsDisplayed()
+        compose.onNodeWithTag("threads-unavailable").assertDoesNotExist()
+        compose.onNodeWithTag("threads-empty").assertDoesNotExist()
+        ShadowLooper.idleMainLooper(8_000, TimeUnit.MILLISECONDS)
+        compose.waitForIdle()
+        compose.onNodeWithTag("threads-loading").assertDoesNotExist()
+        compose.onNodeWithTag("threads-retry").assertIsDisplayed()
+    }
+
     @Test
     fun emptyStateNeverShowsNoThreadsWithoutSyncedSnapshotAndSuppressesDuplicateSyncBanner() {
         // Pure resolver checks across connecting, offline, syncing, errored, and synced empty.
@@ -532,10 +687,7 @@ class SyncUiTest {
             ),
         )
 
-        // End-to-end UI check: while open & syncing with snapshot == null, shows only the empty
-        // state "Syncing threads…" (NO duplicate sync-banner and NO "No active threads"); once
-        // synced with
-        // 0 threads, shows "No active threads".
+        // Announce the skeleton once, then show the empty state only after a real snapshot.
         PairingPreferences(app).saveAll(listOf(vmPairing))
         val gate = CompletableDeferred<Snapshot?>()
         val model =
@@ -551,8 +703,11 @@ class SyncUiTest {
 
         settled { model.store.host(vmId)?.syncing == true }
         compose.waitForIdle()
-        compose.onNodeWithTag("threads-loading").assertIsDisplayed()
-        compose.onNodeWithText("Syncing threads…").assertIsDisplayed()
+        compose
+            .onNodeWithTag("threads-loading")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("Syncing threads…")
+        compose.onNodeWithText("Syncing threads…").assertDoesNotExist()
         compose.onNodeWithTag("sync-banner").assertDoesNotExist()
         compose.onNodeWithText("No active threads").assertDoesNotExist()
         compose.onNodeWithTag("threads-empty").assertDoesNotExist()
@@ -615,8 +770,7 @@ class SyncUiTest {
         }
     }
 
-    @Test
-    fun cachedThreadsKeepTheirPositionWhileOnlyTheComputerRingShowsSyncActivity() {
+    private fun saveThreadsForNextLaunch() {
         PairingPreferences(app).saveAll(listOf(vmPairing))
         val cachedSnapshot = snapshotWithThread("t-cached", "Cached VM task")
         val first =
@@ -637,6 +791,36 @@ class SyncUiTest {
             }
         }
 
+        runBlocking { first.close() }
+        models.remove(first)
+    }
+
+    @Test
+    fun coldLaunchKeepsSavedRowsAfterConnectionFailure() {
+        saveThreadsForNextLaunch()
+        val relay =
+            RelayClient(
+                url = "wss://fixture.invalid/client",
+                opener = { throw java.io.IOException("Computer unreachable") },
+                dispatcher = Dispatchers.Default,
+            )
+        val model = track(AppModel(app, relayClient = relay, network = {}))
+        compose.runOnUiThread { model.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        settled { model.store.cacheRestored.value && model.store.lastFailure.value != null }
+        assertFalse(model.awaitingFirstSidebar)
+        assertFalse(checkNotNull(model.store.host(vmId)).hasCurrentSnapshot)
+        ShadowLooper.idleMainLooper(9_000, TimeUnit.MILLISECONDS)
+        compose.waitForIdle()
+        compose.onNodeWithTag("thread-t-cached").assertIsDisplayed()
+        compose.onNodeWithTag("threads-loading").assertDoesNotExist()
+        compose.onNodeWithTag("threads-unavailable").assertDoesNotExist()
+        compose.onNodeWithTag("threads-empty").assertDoesNotExist()
+    }
+
+    @Test
+    fun cachedThreadsKeepTheirPositionWhileOnlyTheComputerRingShowsSyncActivity() {
+        saveThreadsForNextLaunch()
         // Keep the cached row visible while the header indicates an in-flight snapshot.
         val gate = CompletableDeferred<Snapshot?>()
         val second =
@@ -647,13 +831,15 @@ class SyncUiTest {
                         relayWithSocket(scriptedSocket(vmId, "Build VM", snapshotGate = gate)),
                 )
             )
-        compose.runOnUiThread { second.store.start() }
+        compose.runOnUiThread { second.start() }
         compose.setContent { RiverPilotTheme { RootScreen(second) } }
 
         settled {
             second.store.host(vmId)?.let { it.online && it.syncing && it.snapshot != null } == true
         }
         compose.waitForIdle()
+        assertFalse(second.awaitingFirstSidebar)
+        compose.onNodeWithTag("threads-loading").assertDoesNotExist()
         compose.onNodeWithText("Cached VM task").assertIsDisplayed()
         compose
             .onNodeWithText("Syncing", substring = true, useUnmergedTree = true)
@@ -688,6 +874,7 @@ class SyncUiTest {
         settled { second.store.host(vmId)?.hasCurrentSnapshot == true }
         compose.waitForIdle()
         compose.onNodeWithText("Live VM task").assertIsDisplayed()
+        compose.onNodeWithTag("thread-t-cached").assertDoesNotExist()
         assertEquals(
             cachedHeight,
             compose.onNodeWithTag("thread-t-live").fetchSemanticsNode().boundsInRoot.height,

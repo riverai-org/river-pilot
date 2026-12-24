@@ -1,7 +1,7 @@
 # Onboarding: first five minutes
 
 River Pilot's public first-run path has one status contract, exposed by
-`river-pilot-daemon onboard doctor`, and two entry points:
+`river-pilot-daemon onboard doctor`, and four setup tasks:
 
 1. **Model provider** — sign in to a hosted account (from a shell, with the
    `sign-in code` command `onboard doctor` prints), or add at least one of
@@ -12,12 +12,13 @@ River Pilot's public first-run path has one status contract, exposed by
 2. **GitHub** — optional. Skip it during first run, or install GitHub CLI
    (`gh`) and run `gh auth login` later for PR tools;
    `river-pilot-daemon onboard doctor` verifies `gh` when present.
-3. **Workspace** — choose the folder new threads run in.
-4. **First thread** — the desktop wizard ends by opening an empty thread for your own
-   first task; the CLI demo script starts one that creates `hello-river-pilot.txt` with the
+3. **Workspace** — the desktop app sets up a folder for new threads automatically.
+   In the CLI, choose one with `onboard workspace`.
+4. **First thread** — start a new thread or import recent sessions on desktop.
+   The CLI demo script starts a thread that creates `hello-river-pilot.txt` with the
    line `River Pilot onboarding works.`
 
-The desktop first launch is one wizard: folder → theme → model access → first thread, where
+The desktop first launch is one wizard: Connect → Appearance → First thread, where
 recent Claude Code and Codex sessions can be brought over instead. The window's own Back, in
 the title bar or on its shortcut, goes back one step. The wizard has the window to itself: the
 thread list and a nearly full disk's card wait until it is over.
@@ -69,11 +70,32 @@ river-pilot-daemon onboard doctor
 
 ## Desktop first launch
 
-On first launch, River Pilot asks for a working folder, then model access. Adding an
-API-key provider in **Settings → Providers** checks the provider by listing its
-models before saving. When a provider answers, the wizard's last step offers
-**Start first thread**, which opens an empty thread in the folder you chose, and,
-under it, your recent Claude Code and Codex sessions to bring over instead.
+<details>
+<summary>See the full setup flow in the Mac theme</summary>
+
+![Connect a provider, preview the Mac theme, then start a thread or import recent sessions.](assets/onboarding-flow.png)
+
+</details>
+
+River Pilot starts at **Connect**. Sign in, add a provider, or choose **Set up later**.
+If a provider already works, River Pilot goes straight to **Appearance**.
+It creates `~/River Pilot` for new threads
+unless you opened a project or already have a default working folder. Change
+it later in **Settings**. If setup can’t create the folder, choose another one.
+
+For repository work, the agent looks for an existing checkout first. If you ask
+it to clone a repository, it uses a separate project folder unless you specify
+another location.
+
+Hover over a theme or focus it with the keyboard to preview the sidebar and
+conversation. Select it to apply it, then choose **Continue**. You can add another provider later from
+**Add provider** in the local model selector or from **Settings → Providers**.
+River Pilot checks API keys by listing the provider's models before saving.
+
+On the last step, **Start new** opens an empty thread in your working folder.
+If you have recent sessions, you can select **Import sessions**
+instead. Choose which sessions to bring over, then click **Continue**. Each
+session opens as a thread in its original folder.
 
 ## Isolated rehearsal profile
 

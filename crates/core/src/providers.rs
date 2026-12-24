@@ -1722,6 +1722,65 @@ impl Catalog {
         }
     }
 
+    /// The model new threads start on, with its provider, as creating one
+    /// finds it (`default_for_create`). Where no provider lists it now, the
+    /// first that did when it last answered: proof enough of a model in use,
+    /// though not to pick another by. None is run to tell. `None` when no
+    /// provider is known to serve one.
+    pub(crate) async fn in_use(&self, config: &Config) -> Option<String> {
+        // Boxed: every backend call's future has room for this one.
+        let model = Box::pin(self.default_for_create(config)).await.ok()?;
+        if let Some((provider, id)) = crate::provider::split(&config.providers, &model) {
+            // An automatic default its own provider refuses is in no use.
+            let refused = !config.default_model_explicit && self.excludes_fixed(provider, id);
+            return (!refused).then_some(model);
+        }
+        let mut named = config.providers.iter().map(|p| format!("{}/{model}", p.id));
+        named.find(|reference| self.listed_before(config, reference))
+    }
+
+    /// What new threads start on without `account`, if that is known, and
+    /// whether the default must be unset for it: only the account serves the
+    /// one chosen, and there is another provider to pick from.
+    pub(crate) async fn without(&self, config: &Config, account: &str) -> (Option<String>, bool) {
+        let mut config = config.clone();
+        let theirs = on_account(&config, &config.default_model, account);
+        let others = |provider: &Provider| provider.account() != Some(account);
+        config.providers.retain(others);
+        if !theirs && let Some(model) = self.in_use(&config).await {
+            return (Some(model), false);
+        }
+        if !config.default_model_explicit || self.usable(&config.providers).is_empty() {
+            return (None, false);
+        }
+        config.default_model = Config::default().default_model;
+        config.default_model_explicit = false;
+        (self.in_use(&config).await, true)
+    }
+
+    /// Whether `config`'s default, which nobody is known to serve, can only be
+    /// `account`'s: every other provider is usable, answered when it was last
+    /// asked (`without`), and lists it not.
+    pub(crate) fn only_on(&self, config: &Config, account: &str) -> bool {
+        let lacks = |provider: &Provider| {
+            // For want of an answer an old one is known, or the fixed models.
+            let listing = || self.listings.lock().get(&listing_key(provider)).cloned();
+            let answered = !(provider.models.listed() || seat_listing_url(provider).is_some())
+                || listing().is_some_and(|slot| {
+                    let cached = slot.cached.read();
+                    cached
+                        .as_ref()
+                        .is_some_and(|l| l.loaded.elapsed() < LISTING_TTL)
+                });
+            let known = self.known_models(provider).filter(|_| answered);
+            !self.usable(std::slice::from_ref(provider)).is_empty()
+                && known.is_some_and(|all| all.iter().all(|entry| entry.id != config.default_model))
+        };
+        let on = |provider: &&Provider| provider.account() == Some(account);
+        let (theirs, others): (Vec<_>, Vec<_>) = config.providers.iter().partition(on);
+        !theirs.is_empty() && others.into_iter().all(lacks)
+    }
+
     /// The providers that can offer models now: set up, and not waiting for
     /// a sign-in.
     fn usable<'a>(&self, providers: &'a [Provider]) -> Vec<&'a Provider> {
@@ -2106,6 +2165,12 @@ pub enum Asking {
     /// The first listing finished. Use the providers that answered even
     /// when another failed, without issuing a second round of requests.
     Listed,
+}
+
+/// Whether `reference` names a provider on `account`.
+pub(crate) fn on_account(config: &Config, reference: &str, account: &str) -> bool {
+    crate::provider::split(&config.providers, reference)
+        .is_some_and(|(provider, _)| provider.account() == Some(account))
 }
 
 /// The provider `reference`'s first segment names, when it reads as

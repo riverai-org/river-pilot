@@ -32,11 +32,83 @@ struct TranscriptPresentationTests {
         #expect(TranscriptEntry.blocks(items) == [
             .item(prompt), .work(id: "thinking", itemIDs: ["thinking"], running: false), .item(progress),
             .work(id: "tool", itemIDs: ["tool"], running: false), .item(notification),
-            .work(id: "background", itemIDs: ["background", "silent"], running: false), .item(final),
+            .work(id: "background", itemIDs: ["background"], running: false), .item(final),
             .work(id: "peer", itemIDs: ["peer", "peer-prompt"], running: false), .item(system), .item(error),
             .work(id: "compaction", itemIDs: ["compaction"], running: false),
             .item(question), .item(approval), .item(answered), .item(approved),
         ])
+    }
+
+    @Test func completedInvisibleRepliesAreNeitherBoundariesNorWorkSteps() throws {
+        var first = item("first", .tool)
+        first.at = "2026-01-01T00:00:00Z"
+        var last = item("last", .tool)
+        last.doneAt = "2026-01-01T00:00:27Z"
+        let gaps = ["", " \n", "\u{2063}", "\t\u{200b}\u{200d}\u{fe0f}\u{e0100}\u{3000}"].enumerated().map { index, text in
+            Item(id: "gap-\(index)", threadId: "thread", kind: .assistant, text: text, state: .complete, display: "reply")
+        }
+        #expect(TranscriptEntry.blocks(gaps).isEmpty)
+        let items = [first] + gaps + [last]
+        var transcript = TranscriptState()
+        transcript.items = try JSONValue(encoding: items).decode()
+        #expect(transcript.items == items)
+        #expect(transcript.shown == [.work(id: first.id, itemIDs: [first.id, last.id], running: false)])
+        guard case .work(_, let ids, _) = transcript.shown.first else { return }
+        let work = transcript.items.filter { ids.contains($0.id) }
+        #expect(WorkStep.steps(work).map(\.id) == [first.id, last.id])
+        #expect(WorkSummary(items: work).duration == 27)
+    }
+
+    @Test func visibleOrStructuredRepliesStayInTheConversation() throws {
+        let base: [String: JSONValue] = [
+            "id": "a", "threadId": "t", "kind": "assistant", "state": "complete", "text": "\u{2063}",
+        ]
+        let variants: [[String: JSONValue]] = [
+            ["text": "\u{2063}你好 👩‍💻"], ["text": "\u{0301}"], ["textBytes": 4096],
+            ["attachments": [["name": "chart", "path": "chart.png", "mediaType": "image/png"]]],
+            ["needs": [["kind": "decision", "url": "thread:t", "title": "Review"]]],
+            ["answers": "prompt"], ["to": "caller"], ["from": "source"], ["state": "pending"],
+        ]
+        for fields in variants {
+            let wire = JSONValue.object(base.merging(fields) { _, value in value })
+            let reply = try wire.decode(Item.self)
+            #expect(TranscriptEntry.blocks([reply]) == [.item(reply)], "\(fields)")
+            #expect(try JSONValue(encoding: reply) == wire)
+        }
+    }
+
+    @Test func aLiveReplyAddressRestoresTheSameRowAsAnAddressedHistoryItem() throws {
+        let blank = Item(id: "a", threadId: "thread", kind: .assistant, text: "\u{2063}", state: .complete)
+        let event: JSONValue = ["kind": "reply", "threadId": "thread", "itemId": "a", "to": "caller"]
+        var transcript = TranscriptState()
+        transcript.items = [blank]
+        #expect(transcript.shown.isEmpty)
+        transcript.items = TranscriptReducer.apply(transcript.items, event: try event.decode())
+        var addressed = blank
+        addressed.to = "caller"
+        #expect(transcript.shown == [.item(addressed)])
+        transcript.items = TranscriptReducer.merge(transcript.items, [blank])
+        #expect(transcript.shown == [.item(addressed)])
+    }
+
+    @Test func inPlaceTransitionsRegroupSilentRepliesEvenInsideBackgroundWork() {
+        let first = item("first", .tool)
+        let last = item("last", .tool, state: .running)
+        var reply = Item(id: "a", threadId: "thread", kind: .assistant, text: "\u{2063}", state: .running)
+        var transcript = TranscriptState()
+        transcript.items = [first, reply, last]
+        #expect(transcript.entries.map(\.id) == ["work-first", "a", "work-last"])
+        reply.state = .complete
+        transcript.items = TranscriptReducer.apply(transcript.items, event: RuntimeEvent(kind: "item", threadId: "thread", item: reply))
+        #expect(transcript.shown == [.work(id: "first", itemIDs: ["first", "last"], running: true)])
+        transcript.items[1].display = "background"
+        transcript.items[1].text += "Checking"
+        #expect(transcript.shown == [.work(id: "first", itemIDs: ["first", "a", "last"], running: true)])
+        transcript.items[1].text = "\u{2063}"
+        #expect(transcript.shown == [.work(id: "first", itemIDs: ["first", "last"], running: true)])
+        transcript.items[1].display = "reply"
+        transcript.items[1].text += "Done"
+        #expect(transcript.entries.map(\.id) == ["work-first", "a", "work-last"])
     }
 
     @Test func aPersistentThreadShowsEveryReplyOutsideWorking() throws {
@@ -170,12 +242,31 @@ struct TranscriptPresentationTests {
         reply.state = .complete
         let updated = [tool, reply]
         let restored = try #require(anchor.restored(items: updated, entries: TranscriptEntry.blocks(updated)))
-        #expect(restored.itemID == reply.id)
+        // The finished reply has no visible row or step. Follow the nearest visible item.
+        #expect(restored.itemID == tool.id)
         #expect(restored.entryID == "work-tool")
-        #expect(restored.seq == 7)
+        #expect(restored.seq == 6)
         let work = try #require(TranscriptAnchor.capture(entryID: restored.entryID, items: updated, entries: TranscriptEntry.blocks(updated)))
         #expect(work.itemID == tool.id)
         #expect(work.seq == 6)
+    }
+
+    @Test func aDisappearingReplySkipsAnAnswerFoldedIntoItsQuestion() throws {
+        var question = item("q", .question, state: .resolved)
+        question.seq = 1
+        question.request = ItemRequest(id: "q", question: true, questions: [
+            Question(id: "q", question: "Which caches may go?", answer: Answer(selected: ["Keep everything"])),
+        ])
+        var folded = try answer(to: question.id)
+        folded.seq = 5
+        var reply = Item(id: "reply", seq: 6, threadId: "thread", kind: .assistant, text: "\u{2063}", state: .running)
+        let original = [question, folded, reply]
+        let anchor = try #require(TranscriptAnchor.capture(entryID: reply.id, items: original, entries: TranscriptEntry.blocks(original)))
+        reply.state = .complete
+        let updated = [question, folded, reply]
+        let entries = TranscriptEntry.blocks(updated)
+        #expect(entries == [.item(question)])
+        #expect(anchor.restored(items: updated, entries: entries)?.itemID == question.id)
     }
 
     @Test func workAnchorsCaptureTheVisibleDetailRatherThanTheFirstGroupItem() throws {

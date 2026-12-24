@@ -26,6 +26,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -265,13 +266,24 @@ class ChatContextTest : RiverPilotJourneyBase() {
         val detail = compose.onNodeWithTag("inline-tool-edit")
         detail.assertDoesNotExist()
         work.performClick()
-        compose.onNodeWithText("Collapse work").performClick()
+        compose.onNodeWithText("Collapse work").assertDoesNotExist()
+        work.performClick()
         detail.assertDoesNotExist()
         host.publishItem(key.thread, "reply", "assistant", "Continued\n\n".repeat(12), 102)
         settled { model.store.transcript(key).items.last().text.length > 100 }
         compose.onNodeWithTag("jump-to-latest").assertDoesNotExist()
         val top = work.getBoundsInRoot().top
         work.performClick()
+        compose.onNodeWithText("− before\n+ after").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Wrap").performClick()
+        compose.onNodeWithTag("work-expand").performClick()
+        compose.onNodeWithTag("work-full-diff").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Close code").performClick()
+        compose.onNodeWithTag("work-full-diff").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Unwrap").assertIsDisplayed()
+        detail.assertIsDisplayed().assertTextContains("sample.kt")
+        detail.performClick()
+        compose.onNodeWithText("− before\n+ after").assertDoesNotExist()
         detail.performClick()
         compose.onNodeWithText("− before\n+ after").assertIsDisplayed()
         assertTrue(host.bodyReads.isEmpty())
@@ -289,7 +301,7 @@ class ChatContextTest : RiverPilotJourneyBase() {
         settled { model.store.transcript(key).items.last().text.length > 800 }
         compose.onNodeWithTag("jump-to-latest").assertIsDisplayed()
         work.performScrollTo().performClick()
-        compose.onNodeWithTag("work-sheet-work-edit").performScrollTo().performClick()
+        work.performScrollTo().performTouchInput { longClick() }
         compose.onNodeWithTag("work-details").assertIsDisplayed()
     }
 }

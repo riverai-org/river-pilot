@@ -2447,12 +2447,13 @@ async fn execute_inner(
             let epochs = state.agent.epochs(id);
             #[cfg(test)]
             crate::action::action_pause::at(id, "sampled").await;
-            crate::queue::answer_question(
+            crate::queue::answer_noted(
                 core,
                 id,
                 required(&input, "id")?,
                 serde_json::from_value(input["answers"].clone())
                     .context("Invalid question answers")?,
+                input["note"].as_str().map(str::to_owned),
                 None,
                 epochs,
             )?;
@@ -3814,9 +3815,7 @@ pub(crate) async fn create_thread(
         Some(parent) => {
             let ws = quick_workspace(&state.store.lock(), parent, warp)?;
             let m = format!("starting a thread in the project of thread {parent}");
-            if warp.is_none() {
-                Machine.directory(&ws.cwd).await.context(m)?;
-            }
+            Machine.directory(&ws.cwd).await.context(m)?;
             ws
         }
         None => {
@@ -3825,8 +3824,8 @@ pub(crate) async fn create_thread(
                 .as_str()
                 .filter(|c| !c.is_empty())
                 .map_or_else(def, str::to_owned);
-            let m1 = "Choose a default working folder in Settings before starting a thread";
-            anyhow::ensure!(!cwd.is_empty(), "{m1}");
+            let m1 = || no_folder(crate::instance::own_command());
+            anyhow::ensure!(!cwd.is_empty(), m1());
             let path = Machine.directory(&cwd).await?;
             let m2 = "Choose a working folder, not the filesystem root";
             anyhow::ensure!(Path::new(&path).parent().is_some(), "{m2}");
@@ -3976,6 +3975,9 @@ fn workflow_markdown_texts(operation: &str, input: &Value) -> Vec<String> {
             push(input["blocked_on"].as_str());
         }
         "ask_question" => {
+            push(input["form"]["title"].as_str());
+            push(input["form"]["context"].as_str());
+            push(input["form"]["blocked_on"].as_str());
             if let Some(questions) = input["questions"].as_array() {
                 for question in questions {
                     push(question["context"].as_str());
@@ -5135,6 +5137,14 @@ pub(crate) async fn checked_out(machine: &Machine, operation: &Operation, path: 
     Path::new(path).join(index.trim()).is_file()
 }
 
+/// Says no folder is set for a new thread, naming the command of the `daemon`
+/// this process is.
+pub(crate) fn no_folder(daemon: Option<&str>) -> String {
+    let command = daemon.map(|daemon| format!(", or with `{daemon} onboard workspace <folder>`,"));
+    let command = command.unwrap_or_default();
+    format!("Choose a default working folder in Settings{command} before starting a thread")
+}
+
 async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value> {
     let config = state.config.lock().clone();
     // An automatic default belongs to the computer running the thread.
@@ -5722,6 +5732,20 @@ pub(crate) fn gh_at_env<'a>(
             .await
             .map(|s| s.trim().into())
     })
+}
+
+/// `git` with bytes on its standard input, which hears only `envs` of the
+/// variables that tell it what to do, and none this process was started with.
+pub(crate) async fn git_with_stdin(
+    operation: &Operation,
+    limit: Duration,
+    cwd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: Option<&[u8]>,
+) -> Result<String> {
+    let run = run_raw_with_stdin(operation, limit, "git", cwd, args, envs, stdin);
+    ONLY_GIVEN_GIT_ENV.scope((), run).await
 }
 
 /// `gh_at` without trimming the output: file contents as they are.
@@ -6385,6 +6409,33 @@ tokio::task_local! {
     /// call (`RiverPilotHost::call`) and given to work it hands to another task
     /// (`spawn_owned`), since a task-local does not follow a spawn.
     pub(crate) static TOOL_OWNER: ToolOwner;
+
+    /// Set around a `git` that must not hear what this process was started with.
+    static ONLY_GIVEN_GIT_ENV: ();
+}
+
+/// Whether `name` is a variable that tells Git, or a helper it starts, what to
+/// do: a folder, a setting, a program to run, a file to trace to. Not one that
+/// only says which certificates to trust.
+fn steers_git(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    let steers = ["GIT_", "GCM_", "SSH_ASKPASS"]
+        .iter()
+        .any(|start| name.starts_with(start));
+    steers && !matches!(&*name, "GIT_SSL_CAINFO" | "GIT_SSL_CAPATH")
+}
+
+/// Whether the command being run is one of [`git_with_stdin`] and does not get
+/// `name` from this process.
+pub(crate) fn is_kept_from_git(name: &std::ffi::OsStr) -> bool {
+    ONLY_GIVEN_GIT_ENV.try_with(|()| ()).is_ok() && steers_git(name)
+}
+
+/// Takes from `command` what [`is_kept_from_git`].
+pub(crate) fn drop_outer_git_env(command: &mut river_pilot_harness::environment::Grouped) {
+    for (name, _) in std::env::vars_os().filter(|(name, _)| is_kept_from_git(name)) {
+        command.env_remove(name);
+    }
 }
 
 /// Runs `task` on its own, for thread `thread_id`: the owner is taken here,
@@ -6464,6 +6515,7 @@ async fn run_raw_with_stdin(
     let before = operation.before(program, args, cwd, envs).await;
     let mut command = river_pilot_harness::environment::grouped(program).await?;
     let cwd_dir = river_pilot_installer::ipc::strip_windows_verbatim(std::path::PathBuf::from(cwd));
+    drop_outer_git_env(&mut command);
     command
         .args(args)
         .envs(envs.iter().copied())

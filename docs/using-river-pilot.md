@@ -334,7 +334,7 @@ Markdown and HTML files, plans, and briefs open in the workspace pane as a previ
 One button at the right of the document's header row switches between the preview and
 the source: **Editor** shows the source and **Preview** returns to the rendered view.
 The preview follows every change, unsaved edits included, and keeps its outline. Each
-document remembers its view.
+document remembers its view and how far you scrolled the preview, HTML pages included.
 
 HTML renders in a sandboxed frame without scripts, forms, or network access, isolated
 from River Pilot, so pages with inline styles and `data:` images display fully, while
@@ -414,6 +414,36 @@ it waits on tools, and each answer arrives exactly once. If the host refuses an 
 
 A batch another client closed without an answer reads **Not answered**; the
 question item records `request.dismissed: true` with no answers.
+
+### Forms
+
+`ask_question` with `form` posts all its questions on one card instead of one
+card each: a form. The card is titled by the form's title and carries the
+form's context, blocked-on line and priority; each question keeps its own
+choices (single or multiple), recommendation, free-text answer and **Skip this
+question**. Below the last question, one **Note for the whole form** box takes
+anything that applies to every answer. **Send** waits until every question is
+answered or skipped, then delivers the answers and the note to the thread as
+one answer; **Ignore** skips them all and still sends a note you typed. The
+same form asked again replaces its card. Without `form`, `ask_question` works
+as before.
+
+The question item records the form as `request.form` (`title`, and `note` once
+answered), and the answer message carries the same `form`. Across versions:
+
+- A note needs a build that takes it on the thread's host and on this window's
+  daemon (the `answer_note` capability). Where either lacks it, the note is
+  folded into one answer's text, labelled "Note for the whole form:", rather
+  than dropped or refused. An unsent noted answer waits in the outbox where a
+  build from before notes does not read it.
+- A daemon rolled back before the thread reads the answer still gives its agent
+  the note, as text.
+- An older app shows a form as a batch of questions on one card, without its
+  title or the note box.
+- The phone apps show a form as a batch: one question at a time with a
+  progress bar, titled by its first question, answered together with **Send**
+  and without a note. A phone from before batches cannot answer it and says to
+  update or answer on the desktop.
 
 Retiring a thread skips any pending batch; **Stop** and **Kill** leave it
 pending, and its answer resumes the thread. A thread you retire while it waits

@@ -11,10 +11,15 @@ import ai.river.pilot.ui.fastRelayTiming
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.View
+import java.time.Duration
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,6 +27,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = RiverPilotApplication::class, qualifiers = "w411dp-h891dp")
@@ -109,6 +115,39 @@ class MainActivityTest {
             UsageEvent.ThemeSetting.entries.map { UsageEvent.ThemeChanged(it) },
             events.drop(2),
         )
+    }
+
+    @Test
+    fun firstDrawIsReleasedAsSoonAsReadyAndCannotWaitPastTheDeadline() {
+        val ready = View(app)
+        var loading = true
+        val start = SystemClock.uptimeMillis()
+        val launcher = Intent(Intent.ACTION_MAIN)
+        ready.holdStartupSplash(start, true, launcher) { loading }
+        // dispatchOnPreDraw returns true if a listener cancelled this draw.
+        assertTrue(ready.viewTreeObserver.dispatchOnPreDraw())
+        loading = false
+        assertFalse(ready.viewTreeObserver.dispatchOnPreDraw())
+        loading = true
+        assertFalse(ready.viewTreeObserver.dispatchOnPreDraw())
+
+        val stalled = View(app)
+        stalled.holdStartupSplash(start, true, launcher) { true }
+        ShadowSystemClock.advanceBy(Duration.ofMillis(399))
+        assertTrue(stalled.viewTreeObserver.dispatchOnPreDraw())
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1))
+        assertFalse(stalled.viewTreeObserver.dispatchOnPreDraw())
+    }
+
+    @Test
+    fun warmLaunchesAndExternalDestinationsNeverHoldTheFirstFrame() {
+        val view = View(app)
+        val start = SystemClock.uptimeMillis()
+        view.holdStartupSplash(start, false, Intent(Intent.ACTION_MAIN)) { true }
+        view.holdStartupSplash(start, true, Intent(Intent.ACTION_VIEW)) { true }
+        view.holdStartupSplash(start, true, Intent("ai.river.pilot.OPEN_THREAD.test")) { true }
+        view.holdStartupSplash(start, true, Intent(Intent.ACTION_MAIN)) { false }
+        assertFalse(view.viewTreeObserver.dispatchOnPreDraw())
     }
 
     @Test

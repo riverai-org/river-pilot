@@ -97,7 +97,8 @@ extension RiverPilotThread {
 
     fileprivate var workForParent: ChildWork? {
         if delegation == "finished" || placement == .retired { return nil }
-        let reviewer = role?.kind == "reviewer"
+        // A top-level reviewer has nothing to accept; a child reviewer is counted as any child.
+        let reviewer = role?.kind == "reviewer" && parent == nil
         if !reviewer && indicator?.conversation == true { return nil }
         if status.isBusy { return .working }
         if status != .idle { return .blocked }

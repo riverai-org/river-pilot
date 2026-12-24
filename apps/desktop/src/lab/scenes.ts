@@ -467,14 +467,17 @@ function documentScene(kind: 'plan' | 'brief'): Scene {
   };
 }
 
-/** The sample brief with two pictures and two paths, on a host that shares by a public link. */
+/** The sample brief with images and two paths, on a host that shares by a public link. */
 function shareScene(): Scene {
   const base = documentScene('brief');
   const attach = base.backend.attach as typeof recorded.backend.attach;
-  const reason = 'GitHub · Gist links can’t include images yet.';
+  const drawing = (color: string, line: string) =>
+    `data:image/svg+xml,${encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><rect width="160" height="90" fill="#f7f7f5"/><path d="${line}" fill="none" stroke="${color}" stroke-width="3"/></svg>`,
+    )}`;
   return {
     ...base,
-    about: 'A brief with two pictures and two paths, to open Share on.',
+    about: 'A brief with images and two paths, to open Share on.',
     backend: {
       ...base.backend,
       attach: {
@@ -499,13 +502,53 @@ function shareScene(): Scene {
               audienceLabel: 'Anyone with the link',
               capabilities: { liveUpdates: true, supportsEmailAcl: false },
               status: { kind: 'ready' },
+              historyNote:
+                'Anyone with the link can also open earlier versions, with their images, until you revoke it.',
             },
           ],
         },
         share_preview: {
+          images: [
+            {
+              sha256: 'range',
+              name: 'range.png',
+              alt: 'Tidal range at the three stations',
+              path: '~/tides/figures/range.png',
+              elsewhere: false,
+              sizeBytes: 48_200,
+              thumbnail: drawing('#2f7f86', 'M8 60Q28 10 48 50T88 45T128 40T152 30'),
+              isNew: true,
+              picked: true,
+            },
+            {
+              sha256: 'map',
+              name: 'map.png',
+              alt: 'Where the stations are',
+              path: '~/tides/figures/map.png',
+              elsewhere: false,
+              sizeBytes: 91_500,
+              thumbnail: drawing('#8a5a2b', 'M10 80L40 50L60 62L95 20L120 45L150 12'),
+              isNew: true,
+              picked: true,
+            },
+            {
+              sha256: 'harbour',
+              name: 'harbour.jpg',
+              alt: 'The harbour at low water',
+              path: '~/Pictures/harbour.jpg',
+              elsewhere: true,
+              sizeBytes: 310_000,
+              thumbnail: drawing('#4a6fa5', 'M5 65H155M30 65V35L55 65M95 65V25L130 65'),
+              isNew: true,
+              picked: false,
+            },
+          ],
           leftOut: [
-            { name: 'range.png', alt: 'Tidal range at the three stations', reason },
-            { name: 'map.png', alt: 'Where the stations are', reason },
+            {
+              name: 'flow.svg',
+              alt: 'How the readings are joined',
+              reason: 'SVG drawings can’t be included yet.',
+            },
           ],
           paths: ['/Users/ann/tides/raw/2026.csv', '~/tides/notes.md'],
         },
@@ -1178,9 +1221,10 @@ export const scenes = {
     },
   ),
   'first-run': scene(
-    'A new install, before a working folder is chosen, with Claude Code and Codex sessions to bring in.',
+    'A new install with automatic workspace setup and sessions available to import.',
     {
       ...none,
+      commands: { prepare_default_workspace: `${snapshot.home}/River Pilot` },
       snapshot: {
         ...snapshot,
         config: { ...snapshot.config, defaultWorkspace: '' },
@@ -1189,7 +1233,7 @@ export const scenes = {
       },
     },
   ),
-  connect: scene('Setup after the folder is chosen: the wizard goes on in the same frame.', {
+  connect: scene('Provider setup before choosing a theme.', {
     ...none,
     snapshot: { ...snapshot, threads: [], welcome: { threadId: null, dismissed: false } },
   }),

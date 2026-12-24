@@ -3800,6 +3800,7 @@ async fn peer_and_non_user_actors_are_restricted_to_backend_allowlist() -> Resul
         "sign_in_relay_finish",
         "sign_in_code_begin",
         "sign_in_code_finish",
+        "sign_in_default",
         "sign_in_relay_fail",
         "sign_in_cancel",
         "sign_in_sign_out",

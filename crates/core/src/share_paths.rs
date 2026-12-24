@@ -1,26 +1,37 @@
 //! Keeps this computer's files out of a shared document, or tells the user.
 //!
 //! Agents write briefs and plans in Markdown, with pictures and links that lead
-//! to files on the computer they work on. [`Names::without_local_files`]
-//! writes those as words. Everything else is sent as it is written, so
-//! [`Names::paths_in`] reads the exact text that is about to be sent, in any
-//! format, and lists each path left in it that says something about its user,
-//! for them to decide on.
+//! to files on the computer they work on. [`Names::without_local_files`] writes
+//! those as words, but for the pictures sent with it. Everything else is sent
+//! as it is written, so [`Names::paths_in`] reads the exact text that is about
+//! to be sent, in any format, and lists each path left in it that says
+//! something about its user, for them to decide on.
 
 use std::{collections::BTreeSet, ops::Range, path::Path, sync::LazyLock};
 
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 
-use crate::{app::Core, briefs::decode_html_entities, markdown_images::normalize_local_image_ref};
+use crate::{
+    app::Core,
+    briefs::decode_html_entities,
+    markdown_images::{image_dest, normalize_local_image_ref},
+};
 
 /// A picture the document shows from a file on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocalImage {
+    /// The file, as the document names it.
+    pub(crate) path: String,
     /// The file's name, without the folders it is in.
     pub(crate) name: String,
     /// The description written for it, which a reader sees in its place.
     pub(crate) alt: String,
+}
+
+enum Edit {
+    Words(&'static str),
+    Picture(LocalImage),
 }
 
 /// What says whose computer this is, besides the folders every system has.
@@ -308,20 +319,25 @@ impl Names {
             .any(|path| address.trim_start().starts_with(path))
     }
 
-    /// `markdown` with each local picture written as its description and each link
-    /// to a local file as its words, and those pictures.
-    pub(crate) fn without_local_files(&self, markdown: &str) -> (String, Vec<LocalImage>) {
-        struct Open {
+    /// `markdown` with each link to a local file written as its words, and each
+    /// local picture as its description, or shown under the name `send` gives it.
+    /// Also where the text holds those names.
+    pub(crate) fn without_local_files(
+        &self,
+        markdown: &str,
+        mut send: impl FnMut(LocalImage) -> Option<String>,
+    ) -> (String, Vec<Range<usize>>) {
+        struct Open<'a> {
             range: Range<usize>,
             /// The file it leads to, if that is here.
             local: Option<String>,
             is_image: bool,
+            address: (LinkType, CowStr<'a>, CowStr<'a>),
             /// Where its words start in `words`, and end in the document.
             words: usize,
             end: Option<usize>,
         }
-        let mut images = Vec::new();
-        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut edits: Vec<(Range<usize>, Edit)> = Vec::new();
         let mut open: Vec<Open> = Vec::new();
         let mut words = String::new();
         // How many local pictures are open. The outermost stands for all in it.
@@ -349,28 +365,48 @@ impl Names {
                     if label.is_image && label.local.is_some() {
                         pictures -= 1;
                     }
-                    if let Some(path) = label.local.filter(|_| pictures == 0) {
+                    let (link_type, dest, id) = &label.address;
+                    let definitions = parser.reference_definitions();
+                    let restored = label.is_image.then(|| {
+                        // From the end of its words, so that no nest is read twice.
+                        let words_end = label.end.unwrap_or(label.range.start + 2);
+                        let rest = markdown.get(words_end..label.range.end);
+                        let close = rest
+                            .filter(|_| *link_type == LinkType::Inline)
+                            .and_then(|rest| rest.find("]("));
+                        let at = close.map(|close| words_end + close + 2);
+                        image_dest(markdown, at, *link_type, dest, id, definitions)?.0
+                    });
+                    let restored = restored.flatten();
+                    let local = restored.as_deref().and_then(local_image).or(label.local);
+                    if local.is_some()
+                        && let Some(definition) = definitions.get(id)
+                    {
+                        edits.push((definition.span.clone(), Edit::Words("")));
+                    }
+                    if let Some(path) = local.filter(|_| pictures == 0) {
                         let own_words = &words[label.words..];
                         let names_path = !self.paths_in(own_words).is_empty();
                         if label.is_image {
                             let is_path = names_path || own_words.contains(&path);
                             let alt = if is_path { "" } else { own_words.trim() };
-                            edits.push((label.range, description(alt)));
                             let name = path.rsplit(['/', '\\']).next();
-                            images.push(LocalImage {
+                            let image = LocalImage {
                                 name: name.unwrap_or_default().to_owned(),
                                 alt: alt.to_owned(),
-                            });
+                                path,
+                            };
+                            edits.push((label.range, Edit::Picture(image)));
                         } else if let Some(end) = label.end.filter(|_| !names_path) {
                             let close = markdown[end..label.range.end]
                                 .find(']')
                                 .map_or(end, |at| end + at);
                             let start = label.range.start;
-                            edits.push((start..start + 1, String::new()));
-                            edits.push((close..label.range.end, String::new()));
+                            edits.push((start..start + 1, Edit::Words("")));
+                            edits.push((close..label.range.end, Edit::Words("")));
                         } else {
                             // Its words are the path, or it has none.
-                            edits.push((label.range, "a local file".to_owned()));
+                            edits.push((label.range, Edit::Words("a local file")));
                         }
                     }
                     if open.is_empty() {
@@ -390,18 +426,12 @@ impl Names {
                     continue;
                 }
             };
-            let definitions = parser.reference_definitions();
             let local = if is_image {
                 local_image(&dest)
             } else {
                 (link_type != LinkType::Email && self.is_personal_address(&dest))
                     .then(|| dest.to_string())
             };
-            if local.is_some()
-                && let Some(definition) = definitions.get(&id)
-            {
-                edits.push((definition.span.clone(), String::new()));
-            }
             // The parser's range for `[label][]` ends before the empty label.
             let empty_label =
                 matches!(link_type, LinkType::Collapsed) && markdown[range.end..].starts_with("[]");
@@ -412,6 +442,7 @@ impl Names {
                 range: range.start..range.end + if empty_label { 2 } else { 0 },
                 local,
                 is_image,
+                address: (link_type, dest, id),
                 words: words.len(),
                 end: None,
             });
@@ -419,16 +450,32 @@ impl Names {
         // The outermost change of a nest stands for all of it.
         edits.sort_by_key(|(at, _)| (at.start, std::cmp::Reverse(at.end)));
         let mut out = String::with_capacity(markdown.len());
+        let mut names = Vec::new();
         let mut done = 0;
-        for (at, with) in &edits {
+        for (at, edit) in edits {
             if at.start >= done {
                 out.push_str(&markdown[done..at.start]);
-                out.push_str(with);
+                match edit {
+                    Edit::Words(words) => out.push_str(words),
+                    Edit::Picture(image) => {
+                        let alt = as_words(&image.alt);
+                        if let Some(name) = send(image) {
+                            out.push_str(&format!("![{alt}]("));
+                            names.push(out.len()..out.len() + name.len());
+                            out.push_str(&name);
+                            out.push(')');
+                        } else if alt.is_empty() {
+                            out.push_str(r"\[Image\]");
+                        } else {
+                            out.push_str(&format!(r"\[Image: {alt}\]"));
+                        }
+                    }
+                }
             }
             done = done.max(at.end);
         }
         out.push_str(&markdown[done..]);
-        (out, images)
+        (out, names)
     }
 }
 
@@ -447,7 +494,13 @@ fn local_image(address: &str) -> Option<String> {
         let scheme = address.get(..5);
         scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
     };
-    normalize_local_image_ref(address).or_else(|| Some(address).filter(is_file).map(str::to_owned))
+    // `C:_a.png` is what the parser leaves of `C:\_a.png`.
+    let is_drive = |address: &&str| {
+        let bytes = address.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':')
+    };
+    let is_local = |address: &&str| is_file(address) || is_drive(address);
+    normalize_local_image_ref(address).or_else(|| Some(address).filter(is_local).map(str::to_owned))
 }
 
 /// Whether `path` ends as a folder, the name of a file or a sentence does: `a/`,
@@ -471,14 +524,14 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&urlencoding::decode_binary(text.as_bytes())).into_owned()
 }
 
-fn description(alt: &str) -> String {
-    let mut out = r"\[Image".to_owned();
-    for (index, c) in alt.chars().enumerate() {
-        out.push_str(if index == 0 { ": " } else { "" });
+/// `words` written so that Markdown shows them as they are.
+fn as_words(words: &str) -> String {
+    let mut out = String::with_capacity(words.len());
+    for c in words.chars() {
         if c.is_ascii_punctuation() {
             out.push('\\');
         }
         out.push(c);
     }
-    out + r"\]"
+    out
 }

@@ -45,6 +45,36 @@ class WorkPreviewTest {
     }
 
     @Test
+    fun unchangedMiddleLinesDoNotContributeToEditCounts() {
+        fun preview(old: String, new: String) = ToolCall("edit_file", buildJsonObject {
+            put("old_string", old)
+            put("new_string", new)
+        }).workPreviews().single()
+        val lines = preview("a\nsame\nb", "A\nsame\nB").lines
+        assertEquals(listOf("a", "b"), lines.filter { it.change == WorkPreview.Change.Removed }.map { it.text })
+        assertEquals(listOf("A", "B"), lines.filter { it.change == WorkPreview.Change.Added }.map { it.text })
+        assertEquals(listOf("same"), lines.filter { it.change == WorkPreview.Change.Context }.map { it.text })
+        val repeated = preview("x\nx\ny", "x\ny\nx").lines
+        assertEquals(1, repeated.count { it.change == WorkPreview.Change.Added })
+        assertEquals(1, repeated.count { it.change == WorkPreview.Change.Removed })
+        val write = ToolCall("write_file", buildJsonObject { put("content", "first\nsecond\n") }).workPreviews().single()
+        assertEquals(listOf("first", "second"), write.lines.map { it.text })
+        assertTrue(write.lines.all { it.change == WorkPreview.Change.Added })
+    }
+
+    @Test
+    fun aFinalNewlineChangeIsNotAnEmptyDiff() {
+        for ((before, after) in listOf("a" to "a\n", "a\n" to "a")) {
+            val edit = ToolCall("edit_file", buildJsonObject {
+                put("old_string", before)
+                put("new_string", after)
+            }).workPreviews().single()
+            assertEquals(listOf(WorkPreview.Change.Removed, WorkPreview.Change.Added), edit.lines.map { it.change })
+            assertTrue(edit.lines.first().text != edit.lines.last().text)
+        }
+    }
+
+    @Test
     fun largeArgumentsAreClippedAndDoNotExposeOutput() {
         val write =
             ToolCall(

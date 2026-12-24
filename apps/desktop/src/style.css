@@ -2026,6 +2026,8 @@ nav {
 .answer-value[dir='auto'],
 .question-answered-value[dir='rtl'],
 .question-answered-value[dir='auto'],
+.question-answered-note[dir='rtl'],
+.question-answered-note[dir='auto'],
 .plan-task > span[dir='rtl'],
 .plan-task > span[dir='auto'] {
   text-align: start;
@@ -2073,7 +2075,8 @@ nav {
 .mention-input > textarea[dir],
 .mention-overlay[dir],
 .new-thread-bar textarea[dir],
-.question-reply textarea[dir] {
+.question-reply textarea[dir],
+.question-note textarea[dir] {
   text-align: start;
 }
 /* Match textarea's per-paragraph dir="auto" bidi algorithm in the backdrop overlay so chips stay aligned. */
@@ -4664,6 +4667,28 @@ a.pr-status-token:hover {
   margin: 6px 0 0;
   color: var(--error);
 }
+/* A form's note: one for all its questions, under the last. */
+.question-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 16px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.question-note > span,
+.question-recommendation {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.question-note > span {
+  margin: 0;
+}
+.question-answered-note {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+}
 .document-pane {
   position: relative;
   overflow: hidden;
@@ -6480,7 +6505,7 @@ body,
   color: var(--muted);
   line-height: 1.45;
 }
-/* The note sits beside Continue instead of over the choices. */
+/* The note sits beside the confirmation button. */
 .usage-prompt .row {
   align-items: center;
   justify-content: space-between;
@@ -7805,6 +7830,17 @@ body,
     border-left: 0;
     border-top: 1px solid var(--border);
   }
+  .model-palette .palette-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .model-palette .palette-actions .palette-hint {
+    order: -1;
+    flex: 1 0 100%;
+  }
+  .model-palette .palette-add-provider {
+    margin-right: auto;
+  }
 }
 .model-palette .palette-side .model-sharing {
   flex: none;
@@ -8197,6 +8233,11 @@ body,
 }
 .palette-actions .palette-hint {
   flex: 1;
+  min-width: 0;
+}
+.palette-add-provider {
+  flex: none;
+  white-space: nowrap;
 }
 .palette-refresh {
   box-sizing: border-box;

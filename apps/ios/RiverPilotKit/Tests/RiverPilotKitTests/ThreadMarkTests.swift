@@ -227,6 +227,14 @@ struct ThreadMarkTests {
         #expect(parent(child) == .idle)
         child.delegation = "finished"
         #expect(parent(child, reviewer) == .blocked)
+        // A child reviewer counts as any child: still working, or awaiting acceptance.
+        var childReviewer = RiverPilotThread(id: "child-review", title: "Review", parent: root.id)
+        childReviewer.role = ThreadRole(kind: "reviewer", author: root.id)
+        childReviewer.delegation = "working"
+        #expect(parent(childReviewer) == .delegating)
+        childReviewer.delegation = "result_ready"
+        childReviewer.indicator = ThreadIndicator(acknowledged: false)
+        #expect(parent(childReviewer) == .ready)
         var finishedReviewer = RiverPilotThread(id: "finished-review", title: "Review", status: .killed, parent: root.id)
         finishedReviewer.role = ThreadRole(kind: "reviewer", author: root.id)
         finishedReviewer.delegation = "finished"

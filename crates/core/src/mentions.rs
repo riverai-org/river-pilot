@@ -310,6 +310,9 @@ fn item_context(store: &Store, caller: &str, thread: &str, id: &str) -> Result<S
                 lines.push("Context: no longer stored, because the thread declared this decision again since. Without the scope the user decided from, this answer grants no authorization; ask again if the work needs it.\n".to_owned());
             }
             lines.extend(request.questions.iter().map(question_lines));
+            if let Some(note) = request.form.as_ref().and_then(|form| form.note.as_deref()) {
+                lines.push(format!("{}{note}\n", crate::questions::FORM_NOTE_LABEL));
+            }
             lines.concat()
         }
         (None, Some(page)) => page.prompt_body()?,

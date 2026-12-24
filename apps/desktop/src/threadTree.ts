@@ -284,7 +284,9 @@ export function delegatedCounts(branch: ThreadBranch): {
   let blocked = 0;
   for (const child of branch.children) {
     if (child.thread.delegation !== 'finished' && child.thread.placement !== 'retired') {
-      if (child.thread.role?.kind === 'reviewer') {
+      // A top-level reviewer has nothing to accept; a child reviewer's result is
+      // counted as any child's.
+      if (child.thread.role?.kind === 'reviewer' && !child.thread.parent) {
         if (isRunning(child.thread.status) || child.thread.status === 'delegating') working++;
         else if (child.thread.status !== 'idle') blocked++;
       } else if (!child.thread.published) {

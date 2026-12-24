@@ -158,6 +158,17 @@ export function installHost(scene: Scene): LabReport {
         return scene.transcripts[threadId] ?? { threadId, items: [], related: [], before: null };
       }
       const action = command === 'act' ? (args.action as Action | undefined) : undefined;
+      if (
+        action?.action === 'set_config' &&
+        typeof action.patch === 'object' &&
+        action.patch !== null &&
+        'defaultWorkspace' in action.patch &&
+        'prepare_default_workspace' in scene.commands
+      ) {
+        const { config } = scene.commands.snapshot as { config: object };
+        void emit('river-pilot-config', { ...config, ...action.patch });
+        return null;
+      }
       if (held && action?.action === 'move_thread') {
         const moved = moveRows(held, action);
         const latest = new Map(moved.entries.map((entry) => [entry.key, entry]));

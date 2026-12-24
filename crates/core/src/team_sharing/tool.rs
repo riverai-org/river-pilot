@@ -230,6 +230,13 @@ async fn upsert_tool(c: &Core, thread: &str, a: TeamShareArgs) -> Result<Value> 
         host_ids,
         acl,
     };
+    if aud != AudienceKind::Peers
+        && let Some(reason) = TeamSharingDb::open_if_exists_read_only(&c.state.root)?
+            .and_then(|d| d.pending_host_clear_error().transpose())
+            .transpose()?
+    {
+        bail!("{reason}");
+    }
     if requires_widening_approval(p, &up) {
         let op = if upd { "update" } else { "share" };
         let summary = share_prompt_summary(tk, &title, &up);

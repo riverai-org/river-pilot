@@ -385,12 +385,7 @@ fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool)
     let mut signed = false;
     head.iter()
         .map(|item| {
-            signed = match item {
-                Item::Reasoning(reasoning) => reasoning.native_step.as_ref().is_some_and(|step| step["reasoning_details"].is_array()),
-                Item::FunctionCall(_) => signed,
-                Item::Message(message) if message.role == Role::Assistant => signed,
-                _ => false,
-            };
+            signed = signed_after(item, signed);
             (item, signed)
         })
         .enumerate()
@@ -451,9 +446,12 @@ pub fn trim(head: &[Item]) -> Vec<Item> {
 }
 
 /// Drops whole turns from the front until the estimate fits `max_tokens`,
-/// leaving a note in place of what was dropped. An output whose call went
-/// with a dropped turn (a steer can put a user message between the two) is
-/// dropped as well, so what remains stays a valid request.
+/// leaving a note in place of what was dropped. When one turn is left and
+/// it alone is over, as in a long-running turn of tool calls, its oldest
+/// items after the message that opened it go next, so the turn keeps its
+/// request and its newest work. An output whose call was dropped (a steer
+/// can put a user message between the two) is dropped as well, so what
+/// remains stays a valid request.
 pub fn bound(items: Vec<Item>, max_tokens: u64) -> Vec<Item> {
     let mut sized: Vec<(Item, u64)> = items
         .into_iter()
@@ -462,18 +460,34 @@ pub fn bound(items: Vec<Item>, max_tokens: u64) -> Vec<Item> {
             (item, tokens)
         })
         .collect();
-    let mut dropped = false;
-    while sized.iter().map(|(_, tokens)| tokens).sum::<u64>() > max_tokens {
+    let mut dropped_turns = false;
+    let mut dropped_within = false;
+    loop {
+        let total: u64 = sized.iter().map(|(_, tokens)| tokens).sum();
+        if total <= max_tokens {
+            break;
+        }
         let mut turns = sized
             .iter()
             .enumerate()
             .filter(|(_, (item, _))| is_user_message(item))
             .map(|(index, _)| index);
-        let (Some(first), Some(second)) = (turns.next(), turns.next()) else {
-            break;
+        let range = match (turns.next(), turns.next()) {
+            (Some(first), Some(second)) => {
+                dropped_turns = true;
+                first..second
+            }
+            (opening, None) => {
+                let start = opening.map_or(0, |first| first + 1);
+                let Some(stop) = turn_cut(&sized, start, total, max_tokens) else {
+                    break;
+                };
+                dropped_within = true;
+                start..stop
+            }
+            (None, Some(_)) => unreachable!("a second turn implies a first"),
         };
-        sized.drain(first..second);
-        dropped = true;
+        sized.drain(range);
         let calls: HashSet<String> = sized
             .iter()
             .filter_map(|(item, _)| match item {
@@ -487,17 +501,114 @@ pub fn bound(items: Vec<Item>, max_tokens: u64) -> Vec<Item> {
         });
     }
     let mut items: Vec<Item> = sized.into_iter().map(|(item, _)| item).collect();
-    if dropped {
-        let first = items.iter().position(is_user_message).unwrap_or(0);
-        items.insert(first, Item::developer_text(DROP_NOTICE));
+    let opening = items.iter().position(is_user_message);
+    if dropped_within {
+        insert_drop_notice(&mut items, opening.map_or(0, |first| first + 1));
+    }
+    if dropped_turns {
+        insert_drop_notice(&mut items, opening.unwrap_or(0));
     }
     items
 }
 
+/// Whether a Chat reasoning signature covers `item`, given whether it covered
+/// the item before: a signed reasoning step opens a batch, and the calls and
+/// assistant text after it stay in that batch until anything else comes.
+fn signed_after(item: &Item, signed: bool) -> bool {
+    match item {
+        Item::Reasoning(reasoning) => reasoning
+            .native_step
+            .as_ref()
+            .is_some_and(|step| step["reasoning_details"].is_array()),
+        Item::FunctionCall(_) => signed,
+        Item::Message(message) if message.role == Role::Assistant => signed,
+        _ => false,
+    }
+}
+
+/// Where the newest work of a turn begins, which a cut keeps whole: the last
+/// item, back to the call a trailing output answers, and back over the rest
+/// of that model response to the reasoning that opened it. Never before
+/// `start`.
+fn newest_work(sized: &[(Item, u64)], start: usize) -> Option<usize> {
+    let mut from = sized.len().checked_sub(1).filter(|&last| last >= start)?;
+    if let Item::FunctionCallOutput(output) = &sized[from].0
+        && let Some(call) = sized[start..from].iter().position(
+            |(item, _)| matches!(item, Item::FunctionCall(call) if call.call_id == output.call_id),
+        )
+    {
+        from = start + call;
+    }
+    let in_response = |item: &Item| {
+        matches!(item, Item::FunctionCall(_))
+            || matches!(item, Item::Message(message) if message.role == Role::Assistant)
+    };
+    while from > start && in_response(&sized[from].0) {
+        match &sized[from - 1].0 {
+            Item::Reasoning(_) => {
+                from -= 1;
+                break;
+            }
+            previous if in_response(previous) => from -= 1,
+            _ => break,
+        }
+    }
+    Some(from)
+}
+
+/// Where to cut the one turn left so it fits `max_tokens`: `start..stop`, its
+/// oldest work after the opening, goes. The newest work stays whole, and a
+/// cut never splits a signed batch (see `signed_after`), whose calls the
+/// provider refuses without the signature that came ahead of them. `None`
+/// when no cut both fits and keeps the newest work, as when the opening
+/// message alone is over: the turn is left whole rather than emptied, so a
+/// model summary still sees it.
+fn turn_cut(sized: &[(Item, u64)], start: usize, total: u64, max_tokens: u64) -> Option<usize> {
+    let newest = newest_work(sized, start)?;
+    let kept: u64 = sized[..start]
+        .iter()
+        .chain(&sized[newest..])
+        .map(|(_, tokens)| tokens)
+        .sum();
+    if kept > max_tokens {
+        return None;
+    }
+    // Whether `item` belongs to the signed batch before it.
+    let continues = |item: &Item, signed: bool| {
+        signed && !matches!(item, Item::Reasoning(_)) && signed_after(item, signed)
+    };
+    let excess = total - max_tokens;
+    let mut freed = 0;
+    let mut signed = false;
+    let mut stop = start;
+    while stop < newest && (freed < excess || continues(&sized[stop].0, signed)) {
+        signed = signed_after(&sized[stop].0, signed);
+        freed += sized[stop].1;
+        stop += 1;
+    }
+    let splits_batch = sized
+        .get(stop)
+        .is_some_and(|(item, _)| continues(item, signed));
+    (stop > start && !splits_batch).then_some(stop)
+}
+
+/// Puts `DROP_NOTICE` at `index` unless the item just before already is one,
+/// so repeated compactions leave a single note rather than a stack of them.
+fn insert_drop_notice(items: &mut Vec<Item>, index: usize) {
+    let notice = Item::developer_text(DROP_NOTICE);
+    let already = index
+        .checked_sub(1)
+        .and_then(|before| items.get(before))
+        .is_some_and(|before| before == &notice);
+    if !already {
+        items.insert(index, notice);
+    }
+}
+
 /// Bounds a cleared head to `MAX_HEAD_TOKENS`. Turns in the newest half of the
 /// budget keep their cleared tool activity; older turns keep only user and
-/// assistant text, and the oldest of those are dropped until the head fits or
-/// only one turn is left, which may still exceed the cap.
+/// assistant text, and the oldest of those are dropped until the head fits;
+/// a last turn still over the cap loses its oldest items (see `bound`).
 pub fn cap(cleared: Vec<Item>) -> Vec<Item> {
     if estimate_total(&cleared) <= MAX_HEAD_TOKENS {
         return cleared;
@@ -1269,7 +1380,12 @@ mod tests {
             assistant("noted"),
             Item::user_text("compact now"),
         ];
-        let plan = requested_plan(&history, history.len(), &budget(20_000, 1)).expect("a plan");
+        // A window whose trigger holds the whole head, so nothing is bounded away.
+        let budget = Budget {
+            window: 10_000,
+            ..budget(20_000, 1)
+        };
+        let plan = requested_plan(&history, history.len(), &budget).expect("a plan");
         let Summary::Model { input, fallback } = plan.summary else {
             panic!(
                 "stripping durable copies that are immediately re-appended must not short-circuit requested compaction to Summary::Local"
@@ -1671,6 +1787,82 @@ mod tests {
         );
         assert!(text.contains("user 3") && text.contains("user 4"), "{text}");
         assert_eq!(bound(history.clone(), u64::MAX), history);
+    }
+
+    /// One request worked on through many tool steps, as a persistent
+    /// coordinator's turn can run for days.
+    fn long_turn(steps: usize, output_chars: usize) -> Vec<Item> {
+        let mut items = vec![Item::user_text("the request")];
+        for n in 0..steps {
+            items.push(Item::FunctionCall(FunctionCall {
+                kind: FunctionCallTag::FunctionCall,
+                call_id: format!("step_{n}"),
+                name: "bash".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+                native_step: None,
+                id: None,
+            }));
+            items.push(Item::function_call_output(
+                format!("step_{n}"),
+                "x".repeat(output_chars),
+            ));
+            items.push(assistant(&format!("progress {n}")));
+        }
+        items
+    }
+
+    #[test]
+    fn bound_drops_the_oldest_work_of_a_turn_too_long_on_its_own() {
+        let history = long_turn(40, 400);
+        let bounded = bound(history.clone(), estimate_total(&history) / 4);
+        assert!(estimate_total(&bounded) <= estimate_total(&history) / 4);
+        assert!(matches!(&bounded[0], Item::Message(m) if m.role == Role::User));
+        assert_eq!(bounded[1], Item::developer_text(DROP_NOTICE));
+        assert_eq!(bounded.last(), history.last(), "the newest work stays");
+        let text = serde_json::to_string(&bounded).unwrap();
+        assert!(!text.contains("progress 0") && text.contains("progress 39"));
+        let mut repaired = bounded.clone();
+        assert_eq!(repair(&mut repaired, &HashSet::new()), 0, "{text}");
+        let again = bound(bounded.clone(), estimate_total(&bounded) / 2);
+        let notices = again
+            .iter()
+            .filter(|item| **item == Item::developer_text(DROP_NOTICE))
+            .count();
+        assert_eq!(notices, 1, "a second pass keeps one note");
+    }
+
+    #[test]
+    fn a_turn_whose_opening_alone_is_over_keeps_all_its_work() {
+        let mut history = long_turn(20, 400);
+        history[0] = Item::user_text("q".repeat(4 * MAX_HEAD_TOKENS as usize));
+        assert_eq!(bound(history.clone(), MAX_HEAD_TOKENS), history);
+        let capped = cap(history.clone());
+        let text = serde_json::to_string(&capped).unwrap();
+        assert!(text.contains("progress 0") && text.contains("progress 19"));
+    }
+
+    #[test]
+    fn a_turn_too_long_on_its_own_compacts_under_the_trigger() {
+        let budget = Budget {
+            window: 1_000_000,
+            threshold: 0.78,
+            reserved_output_tokens: 0,
+            keep_tokens: 20_000,
+            keep_messages: 4,
+            max_trigger_tokens: None,
+        };
+        let history = long_turn(5_000, 400);
+        assert!(estimate_total(&history) > budget.trigger());
+        let plan = plan(&history, history.len(), &budget, None).expect("a plan");
+        let compacted = match plan.summary {
+            Summary::Local(items) => items,
+            Summary::Model { input, fallback } => {
+                assert!(estimate_total(&input) <= MAX_HEAD_TOKENS);
+                fallback
+            }
+        };
+        assert!(estimate_total(&compacted) <= budget.target());
+        assert!(matches!(&compacted[0], Item::Message(m) if m.role == Role::User));
     }
 
     #[tokio::test]

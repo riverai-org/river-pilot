@@ -12,6 +12,7 @@ interface Props {
   branch: ThreadBranch;
   selected: string;
   depth?: number;
+  foldedBefore?: string[];
   className?: string;
   style?: CSSProperties;
   collapsedSubthreads?: ReadonlySet<string>;
@@ -28,6 +29,7 @@ export function ThreadFamily({
   branch,
   selected,
   depth = 0,
+  foldedBefore,
   className = '',
   style,
   collapsedSubthreads,
@@ -45,6 +47,7 @@ export function ThreadFamily({
     <div
       className={`thread-family ${className}`}
       data-depth={depth}
+      data-folded-before={foldedBefore && JSON.stringify(foldedBefore)}
       data-subthreads-collapsed={folded ? 'true' : undefined}
       style={style}
     >

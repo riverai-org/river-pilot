@@ -793,8 +793,16 @@ export type Message =
       questions: Question[];
       via: 'needs_you' | 'question';
       from?: string;
+      form?: Form;
     }
   | { type: 'notice'; notice: Notice };
+
+/** Questions asked as one form: one card, answered together (`model::Form` in core). */
+export interface Form {
+  title: string;
+  /** The user's note for the whole form, once answered. */
+  note?: string;
+}
 
 export type Notice =
   | { kind: 'tick'; minutes: number }
@@ -855,6 +863,8 @@ export interface Item {
      * from an older daemon; a newer one may name a rule this window does not know.
      */
     reason?: string;
+    /** Set when the questions were asked as one form; absent from an older daemon. */
+    form?: Form;
   };
   tool?: {
     name: string;
@@ -973,7 +983,8 @@ export interface NeedsHuman {
   resolution?: string;
   /** Persisted declaration snapshot on `human_decisions` rows. */
   declaration?: {
-    kind?: 'decision' | 'pr_approval' | 'action';
+    /** `form` for a form's card, which a host reads as a decision (`FORM_KIND` in core). */
+    kind?: 'decision' | 'pr_approval' | 'action' | 'form';
     url?: string;
     title?: string;
     question?: string;
@@ -983,6 +994,8 @@ export interface NeedsHuman {
     multiple?: boolean;
     recommendation?: string;
     recommendations?: string[];
+    /** A form's questions. */
+    questions?: { question: string; options?: string[]; multiple?: boolean }[];
   };
   /** Recorded user answer when a decision card has been resolved (`selected`, `text`, `skipped`). */
   answer?: Answer;
@@ -2011,6 +2024,7 @@ export type Action =
   | { action: 'set_title'; id: string; title: string }
   | { action: 'finish_delegation'; id: string }
   | { action: 'make_independent'; id: string }
+  | { action: 'set_parent'; id: string; parent: string }
   | { action: 'set_delegate'; id: string; delegate: boolean }
   | { action: 'set_flag'; id: string; flag: string; enabled: boolean }
   | { action: 'set_unread'; id: string; unread: boolean }
@@ -2382,6 +2396,10 @@ export interface ShareProviderInfo {
   supportedAudiences?: ShareAudienceOption[];
   capabilities: ShareProviderCapabilities;
   status: ShareProviderStatus;
+  /** What the user should know about a link's earlier versions. */
+  historyNote?: string;
+  /** What revoking does, where it differs from ending access at once. */
+  revokeNote?: string;
 }
 
 /** An image a link describes instead of showing (`share_preview`). */
@@ -2391,8 +2409,35 @@ export interface ShareImageLeftOut {
   reason: string;
 }
 
-/** What a new link would hold, read before publishing it (`share_preview`). */
+/** An image a link can hold, as it would be uploaded (`share_preview`). */
+export interface ShareImage {
+  /** Names the exact content the user is shown. */
+  sha256: string;
+  name: string;
+  alt: string;
+  path: string;
+  /** It is outside the document's project, so it is uploaded only if picked. */
+  elsewhere: boolean;
+  sizeBytes: number;
+  thumbnail: string;
+  /** The user has not decided on it for this link, or it changed since. */
+  isNew: boolean;
+  /** Whether it is uploaded unless the user says otherwise. */
+  picked: boolean;
+}
+
+/** The user's picks for a link, by `sha256`. */
+export interface ShareImageChoices {
+  include: string[];
+  leaveOut: string[];
+}
+
+/** What a link would hold, read before publishing it (`share_preview`). */
 export interface SharePreview {
+  /** The link does not hold the document as it is now, also when only an image changed. */
+  isBehind?: boolean;
+  /** Absent on a daemon that cannot upload images. */
+  images?: ShareImage[];
   leftOut: ShareImageLeftOut[];
   /** What the text says about the user's computers and they have not confirmed. */
   paths: string[];
@@ -2419,5 +2464,7 @@ export interface ArtifactShare {
   localChanged: boolean;
   state: 'active' | 'pending_publish' | 'pending_revoke' | 'revoked' | 'abandoned';
   providerMissing?: boolean;
+  /** What revoking does at its provider, if that differs from most. */
+  revokeNote?: string;
   updatedAt: string;
 }

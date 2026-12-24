@@ -943,6 +943,26 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
     }
   }, false);
 
+  // The page's own scroll, as `keptScroll.ts` keeps it for a document outside a frame:
+  // the window sends back the position kept, and hears of each one the user scrolls to.
+  let scrollTarget = null;
+  let scrollPlaced = 0;
+  let scrollTimer = 0;
+  let scrollRetry = 0;
+  const placeScroll = () => {
+    window.scrollTo({ top: scrollTarget, behavior: 'instant' });
+    scrollPlaced = window.scrollY;
+    if (Math.abs(scrollPlaced - scrollTarget) <= 1) scrollTarget = null;
+  };
+  addListener.call(window, 'scroll', () => {
+    if (scrollTarget !== null && Math.abs(window.scrollY - scrollPlaced) <= 1) return;
+    scrollTarget = null;
+    scrollTimer ||= setTimeout(() => {
+      scrollTimer = 0;
+      send({ kind: 'scroll', session, top: Math.max(0, Math.round(window.scrollY)) });
+    }, 100);
+  }, { passive: true });
+
   addListener.call(window, 'message', (event) => {
     if (!event.isTrusted || event.source !== window.parent) return;
     const data = event.data;
@@ -952,6 +972,19 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
       if (sel) sel.removeAllRanges();
       lastSelection = '';
       send({ kind: 'selection', session, text: '' });
+    } else if (data.type === 'river-pilot.scroll') {
+      if (typeof data.top !== 'number') return;
+      scrollTarget = data.top;
+      placeScroll();
+      // A page can grow with no element resized (a root of fixed height), so this looks again
+      // for 10 seconds, and leaves alone a scroll whose event is still to come.
+      let tries = 100;
+      clearInterval(scrollRetry);
+      scrollRetry = setInterval(() => {
+        if (tries-- === 0) scrollTarget = null;
+        if (scrollTarget === null) clearInterval(scrollRetry);
+        else if (Math.abs(window.scrollY - scrollPlaced) <= 1) placeScroll();
+      }, 100);
     } else if (data.type === 'river-pilot.find') {
       if (typeof data.id === 'number') runLiteralFind(data.id, data.query, Boolean(data.matchCase), data.cover);
     } else if (data.type === 'river-pilot.findRead') {
@@ -990,6 +1023,11 @@ pub enum PreviewBridgeEvent {
     Selection {
         session: String,
         text: String,
+    },
+    /// The page's scroll position after the user scrolled it, in CSS pixels.
+    Scroll {
+        session: String,
+        top: u32,
     },
     History {
         session: String,
@@ -2078,6 +2116,9 @@ fn parse_bridge_message(raw: &str, previews: &PagePreviews) -> Option<PreviewBri
             };
             Some(PreviewBridgeEvent::Selection { session, text })
         }
+        PreviewBridgeEvent::Scroll { session, top } => previews
+            .contains(&session)
+            .then_some(PreviewBridgeEvent::Scroll { session, top }),
         PreviewBridgeEvent::History {
             session,
             delta,
@@ -3150,6 +3191,24 @@ mod tests {
         assert!(
             parse_bridge_message(
                 &serde_json::json!({"kind":"escape","session":"unknown"}).to_string(),
+                &previews
+            )
+            .is_none()
+        );
+        assert_eq!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"scroll","session":opened.session,"top":2400})
+                    .to_string(),
+                &previews
+            ),
+            Some(PreviewBridgeEvent::Scroll {
+                session: opened.session.clone(),
+                top: 2400,
+            })
+        );
+        assert!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"scroll","session":"unknown","top":1}).to_string(),
                 &previews
             )
             .is_none()

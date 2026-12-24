@@ -190,6 +190,29 @@ export interface Intent {
   threadId: string;
   action: Action;
   at: number;
+  /** Projected placement order shared by overlapping moves, including after restart. */
+  moveOrder?: string[];
+  moveHistory?: {
+    base: string[];
+    moves: {
+      id: string;
+      family: string[];
+      position: number;
+      before?: string | null;
+      membership?: string[];
+      rows?: Pick<Thread, 'id' | 'parent' | 'warp'>[];
+      targetWarp?: string | null;
+      retired?: boolean;
+      draggedWarp?: string;
+      refused?: boolean;
+    }[];
+  };
+  /** Device-local sidebar order to apply only if this move succeeds, including on replay. */
+  slotChange?: SidebarMove & {
+    base: SidebarBlock[];
+    /** Accepted gestures after this move and before the next pending move. */
+    later?: SidebarMove[];
+  };
   /** A split partner takes the pair's place only once this move succeeds. */
   follow?: {
     id: string;
@@ -282,10 +305,7 @@ export function showingHost(
     ...state,
     threads: state.threads.map((entry) => (entry.id === id ? host : entry)),
   };
-  const mine = [...pending.values()]
-    .filter((intent) => intent.threadId === id)
-    .sort((a, b) => a.at - b.at);
-  return mine.length ? reapplyPending(next, mine) : next;
+  return replayAffected(next, pending, new Set([id]));
 }
 
 /** The command `intent` goes as: its own id and time, the same on every repeat. */
@@ -428,6 +448,17 @@ export function unansweredThreads(
   return threads;
 }
 
+export interface SidebarMove {
+  thread: string | null;
+  warp: string | null;
+  following: string[];
+}
+
+export interface SidebarBlock {
+  warp: string | null;
+  roots: string[];
+}
+
 export function unconfirmedThreads(pending: Iterable<Intent>, due: number): Set<string> {
   const threads = new Set<string>();
   for (const intent of pending)
@@ -461,6 +492,21 @@ export function pendingThreadFlags(pending: Iterable<Intent>): Map<string, Set<s
   return byThread;
 }
 
+function familyIds(state: Snapshot, id: string) {
+  const children = new Map<string, string[]>();
+  for (const thread of state.threads) {
+    if (!thread.parent) continue;
+    const siblings = children.get(thread.parent);
+    if (siblings) siblings.push(thread.id);
+    else children.set(thread.parent, [thread.id]);
+  }
+  const family = new Set([id]);
+  for (const parent of family) {
+    for (const child of children.get(parent) ?? []) family.add(child);
+  }
+  return family;
+}
+
 /** `state` once the host refused `intent`: the host's row with the edits still pending over it. */
 export function refuse(
   state: Snapshot,
@@ -473,10 +519,49 @@ export function refuse(
   const base = host
     ? { ...state, threads: state.threads.map((t) => (t.id === intent.threadId ? host : t)) }
     : revertIntent(state, intent, intent.before);
+  const moving = intent.action.action === 'move_thread' || intent.action.action === 'assign_warp';
+  const affected = moving ? familyIds(base, intent.threadId) : new Set([intent.threadId]);
+  let restored = base;
+  if (affected.size > 1) {
+    const root = base.threads.find((t) => t.id === intent.threadId);
+    const threads = base.threads.map((t) => {
+      if (t === root || !affected.has(t.id)) return t;
+      const source = held.get(t.id) ?? root;
+      return source && t.warp !== source.warp ? { ...t, warp: source.warp } : t;
+    });
+    restored = { ...base, threads };
+  }
+  if (intent.action.action === 'move_thread') {
+    const placement = restored.threads.find((t) => t.id === intent.threadId)?.placement;
+    const threads = restored.threads.map((t) => {
+      if (t.placement !== placement) return t;
+      affected.add(t.id);
+      const position = held.get(t.id)?.position ?? t.position;
+      return position === t.position ? t : { ...t, position };
+    });
+    restored = orderedThreads({ ...restored, threads });
+  }
+  if (intent.moveHistory) refuseMoveOrder(pending, intent.id);
+  restored = replayAffected(restored, pending, affected);
+  return intent.action.action === 'move_thread' ? orderedThreads(restored) : restored;
+}
+
+function replayAffected(state: Snapshot, pending: Map<string, Intent>, affected: Set<string>) {
   const rest = [...pending.values()]
-    .filter((entry) => entry.threadId === intent.threadId)
+    .filter(({ threadId, action }) => {
+      if (affected.has(threadId)) return true;
+      if (action.action !== 'move_thread' && action.action !== 'assign_warp') return false;
+      for (const id of familyIds(state, threadId)) if (affected.has(id)) return true;
+      return false;
+    })
     .sort((a, b) => a.at - b.at);
-  return reapplyPending(base, rest);
+  return reapplyPending(state, rest);
+}
+
+// The sidebar groups a warp at its first row. Keep that row in position
+// order between the optimistic edit and the host's authoritative reorder.
+function orderedThreads(state: Snapshot): Snapshot {
+  return { ...state, threads: [...state.threads].sort((a, b) => a.position - b.position) };
 }
 
 /** Whether `newer` writes every field `older` does. */
@@ -581,15 +666,38 @@ export function applyIntent(state: Snapshot, action: LocalAction): Snapshot {
         thread.unread === action.unread ? thread : { ...thread, unread: action.unread },
       );
     case 'assign_warp':
-      return patch((thread) =>
-        thread.warp === action.warp ? thread : { ...thread, warp: action.warp },
-      );
-    case 'move_thread':
-      return patch((thread) =>
-        thread.position === action.position && thread.warp === action.warp
-          ? thread
-          : { ...thread, position: action.position, warp: action.warp },
-      );
+    case 'move_thread': {
+      // Match the host's family move so children never appear as loose sidebar roots.
+      const family = familyIds(state, id);
+      const positions = new Map<string, number>();
+      if (action.action === 'move_thread') {
+        const root = state.threads.find((t) => t.id === id);
+        if (!root) return state;
+        const rows = state.threads.filter((t) => t.placement === root.placement);
+        const rest = rows.filter((t) => !family.has(t.id));
+        rest.splice(action.position, 0, ...rows.filter((t) => family.has(t.id)));
+        // Row-only projections have no siblings against which to resolve the index.
+        if (state.threads.length === 1) positions.set(id, action.position);
+        else
+          hostOrder(
+            rest.map((t) => t.id),
+            new Map(rows.map((t) => [t.id, family.has(t.id) ? action.warp : t.warp])),
+            new Map(rows.map((t) => [t.id, t.parent ?? null])),
+            root.placement === 'retired',
+          ).forEach((key, index) => positions.set(key, index));
+      }
+      let changed = false;
+      const threads = state.threads.map((thread) => {
+        const position = positions.get(thread.id) ?? thread.position;
+        const warp = family.has(thread.id) ? action.warp : thread.warp;
+        if (thread.position === position && thread.warp === warp) return thread;
+        changed = true;
+        return { ...thread, position, warp };
+      });
+      if (!changed) return state;
+      const moved = { ...state, threads };
+      return action.action === 'move_thread' ? orderedThreads(moved) : moved;
+    }
     case 'set_persistent':
       return patch((thread) => ({
         ...thread,
@@ -650,9 +758,236 @@ export function applyIntent(state: Snapshot, action: LocalAction): Snapshot {
  */
 export function reapplyPending(state: Snapshot, pending: Iterable<Intent>): Snapshot {
   let next = state;
-  for (const intent of pending)
-    if (isLocalAction(intent.action)) next = applyIntent(next, intent.action);
-  return next;
+  const orders = new Map<Thread['placement'], string[]>();
+  for (const { action, moveOrder } of pending) {
+    if (!isLocalAction(action)) continue;
+    if (action.action === 'move_thread' && moveOrder && state.threads.length > 1) {
+      const root = next.threads.find((t) => t.id === action.id);
+      if (!root) continue;
+      orders.set(root.placement, moveOrder);
+      next = applyIntent(next, { ...action, action: 'assign_warp' });
+    } else next = applyIntent(next, action);
+  }
+  if (!orders.size) return next;
+  const positions = new Map<string, number>();
+  for (const [placement, order] of orders) {
+    const rows = next.threads.filter((t) => t.placement === placement);
+    reconcileOrder(
+      order,
+      rows.map((t) => t.id),
+    ).forEach((id, position) => positions.set(id, position));
+  }
+  const threads = next.threads.map((t) => {
+    const position = positions.get(t.id);
+    return position === undefined || t.position === position ? t : { ...t, position };
+  });
+  return orderedThreads({ ...next, threads });
+}
+
+// Both the host index and the pending order count rows awaiting close replication.
+export function applyQueuedMove(
+  full: Snapshot,
+  pending: Map<string, Intent>,
+  intent: Intent,
+  closing: ReadonlySet<string>,
+) {
+  shareMoveOrder(full, pending, intent);
+  if (intent.action.action !== 'move_thread') return hideClosing(full, closing);
+  return hideClosing(applyIntent(full, intent.action), closing);
+}
+
+// A streamed row can already contain several unacknowledged splices. Project the
+// order seen after the last gesture until every move in that placement settles.
+export function shareMoveOrder(state: Snapshot, pending: Map<string, Intent>, intent: Intent) {
+  if (intent.action.action !== 'move_thread') return;
+  const root = state.threads.find((t) => t.id === intent.threadId);
+  if (!root) return;
+  appendMove(state.threads, pending, root.placement, {
+    id: intent.id,
+    family: [...familyIds(state, root.id)],
+    targetWarp: intent.action.warp,
+    position: intent.action.position,
+  });
+}
+
+export function shareWarpOrder(
+  threads: Thread[],
+  pending: Map<string, Intent>,
+  move: Extract<Action, { action: 'move_warp' }>,
+  id: string,
+) {
+  const family = threads
+    .filter((t) => t.placement === move.placement && t.warp === move.warp)
+    .map((t) => t.id);
+  appendMove(threads, pending, move.placement, {
+    id,
+    family,
+    before: move.before,
+    draggedWarp: move.warp,
+    position: threads.length,
+  });
+}
+
+export function refuseMoveOrder(pending: Map<string, Intent>, id: string) {
+  // Keep the membership change preceding a refused gesture.
+  for (const edit of pending.values()) {
+    if (!edit.moveHistory?.moves.some((move) => move.id === id)) continue;
+    const { base, moves } = edit.moveHistory;
+    edit.moveHistory = {
+      base,
+      moves: moves.map((move) => (move.id === id ? { ...move, refused: true } : move)),
+    };
+    edit.moveOrder = projectMoves(edit.moveHistory);
+  }
+}
+
+function appendMove(
+  threads: Thread[],
+  pending: Map<string, Intent>,
+  placement: Thread['placement'],
+  gesture: NonNullable<Intent['moveHistory']>['moves'][number],
+) {
+  const ids = threads.filter((t) => t.placement === placement).map((t) => t.id);
+  const present = new Set(ids);
+  const group = [...pending.values()].filter(
+    (edit) => edit.action.action === 'move_thread' && present.has(edit.threadId),
+  );
+  const earlier = group.find((edit) => edit.moveHistory);
+  const previous = earlier?.moveHistory;
+  const base = previous?.base ?? ids;
+  // An index belongs to the list at the time of the gesture. Record membership
+  // changes between splices rather than editing the first gesture's baseline.
+  const last = earlier?.moveOrder;
+  const membership =
+    last && (last.length !== ids.length || last.some((id) => !present.has(id))) ? ids : undefined;
+  const prior = new Set(last);
+  const rows = threads
+    .filter((t) => t.placement === placement && !prior.has(t.id))
+    .map(({ id, parent, warp }) => ({ id, parent, warp }));
+  const moves = [
+    ...(previous?.moves ?? []),
+    { ...gesture, membership, rows, retired: placement === 'retired' },
+  ];
+  const order = projectMoves({ base, moves });
+  for (const edit of group) {
+    edit.moveHistory = { base, moves };
+    edit.moveOrder = order;
+  }
+}
+
+function reconcileOrder(order: string[], ids: string[]) {
+  const present = new Set(ids);
+  const known = order.filter((id) => present.has(id));
+  const projected = new Set(known);
+  let index = 0;
+  return ids.map((id) => (projected.has(id) ? known[index++] : id));
+}
+
+function projectMoves({ base, moves }: NonNullable<Intent['moveHistory']>) {
+  let order = base;
+  const warps = new Map<string, string | null>();
+  const parents = new Map<string, string | null>();
+  for (const move of moves) {
+    if (move.membership) order = reconcileOrder(order, move.membership);
+    for (const row of move.rows ?? []) {
+      warps.set(row.id, row.warp);
+      parents.set(row.id, row.parent ?? null);
+    }
+    if (move.refused) continue;
+    const family = new Set(
+      move.draggedWarp !== undefined && warps.size
+        ? order.filter((id) => warps.get(id) === move.draggedWarp)
+        : move.family,
+    );
+    if (move.targetWarp !== undefined) for (const id of family) warps.set(id, move.targetWarp);
+    const rest = order.filter((id) => !family.has(id));
+    let at = move.position;
+    if (move.before != null) {
+      const parent = parents.get(move.before);
+      if (!rest.includes(move.before) || (parent && rest.includes(parent))) continue;
+      const target = warps.get(move.before);
+      at = target ? rest.findIndex((id) => warps.get(id) === target) : rest.indexOf(move.before);
+    }
+    rest.splice(at, 0, ...order.filter((id) => family.has(id)));
+    order = hostOrder(rest, warps, parents, move.retired);
+  }
+  return order;
+}
+
+// Match write_order_at: collect each warp at its first row, then emit each
+// family parent-first at the first occurrence of any of its members.
+function hostOrder(
+  ids: string[],
+  warps: Map<string, string | null>,
+  parents: Map<string, string | null>,
+  retired = false,
+) {
+  const blocks: string[][] = [];
+  const groups = new Map<string, string[]>();
+  for (const id of ids) {
+    const warp = retired ? null : warps.get(id);
+    const group = warp && groups.get(warp);
+    if (group) group.push(id);
+    else {
+      const block = [id];
+      blocks.push(block);
+      if (warp) groups.set(warp, block);
+    }
+  }
+  const ordered = blocks.flat();
+  const present = new Set(ids);
+  const children = new Map<string, string[]>();
+  for (const id of ordered) {
+    const parent = parents.get(id);
+    if (!parent || !present.has(parent)) continue;
+    const siblings = children.get(parent);
+    if (siblings) siblings.push(id);
+    else children.set(parent, [id]);
+  }
+  if (!children.size) return ordered;
+  const emitted = new Set<string>();
+  for (const id of ordered) {
+    if (emitted.has(id)) continue;
+    let root = id;
+    const seen = new Set<string>();
+    for (
+      let parent = parents.get(root);
+      parent && present.has(parent) && !seen.has(parent);
+      parent = parents.get(root)
+    ) {
+      seen.add(root);
+      root = parent;
+    }
+    const stack = [root];
+    while (stack.length) {
+      const next = stack.pop()!;
+      if (emitted.has(next)) continue;
+      emitted.add(next);
+      const kids = children.get(next);
+      if (kids) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
+  return [...emitted];
+}
+
+export function settledMoveOrder(
+  state: Snapshot,
+  held: Map<string, Thread>,
+  pending: Map<string, Intent>,
+  intent: Intent,
+) {
+  if (!intent.moveOrder || intent.rev === undefined || pending.has(intent.id)) return state;
+  const placement = held.get(intent.threadId)?.placement;
+  if (!placement) return state;
+  for (const edit of pending.values()) {
+    if (edit.moveOrder && edit.moveOrder.includes(intent.threadId)) return state;
+  }
+  const threads = state.threads.map((t) => {
+    const row = held.get(t.id);
+    if (t.placement !== placement || row?.placement !== placement) return t;
+    return row.position === t.position ? t : { ...t, position: row.position };
+  });
+  return orderedThreads({ ...state, threads });
 }
 
 /**

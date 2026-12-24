@@ -763,20 +763,49 @@ fn attachment_preview_from_open_file(
     })
 }
 
-fn decode_bounded_preview_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+const PREVIEWED_PICTURE: (u32, u64) = (8192, 64 * 1024 * 1024);
+
+/// `None` for a file that is no picture, or one beyond `(side, memory)`: its pixels
+/// along one side, and the bytes to hold them.
+pub(crate) fn decode_image(
+    bytes: &[u8],
+    (side, memory): (u32, u64),
+) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(side);
+    limits.max_image_height = Some(side);
+    limits.max_alloc = Some(memory);
     reader.limits(limits);
     reader.decode().ok()
 }
 
-fn render_raster_image_preview_data_url(bytes: &[u8]) -> Option<String> {
-    let img = decode_bounded_preview_image(bytes)?;
+/// Whether a picture has more than the one frame a preview shows.
+pub(crate) fn is_moving(bytes: &[u8], content_type: &str) -> bool {
+    use image::{AnimationDecoder, ImageDecoder, codecs};
+    let file = std::io::Cursor::new(bytes);
+    match content_type {
+        // The first frame says nothing of the size of the next, and one that is too
+        // large counts as a frame.
+        "image/gif" => codecs::gif::GifDecoder::new(file).is_ok_and(|mut gif| {
+            gif.set_limits(image::Limits::default()).is_err()
+                || gif.into_frames().take(2).count() > 1
+        }),
+        "image/webp" => codecs::webp::WebPDecoder::new(file).is_ok_and(|webp| webp.has_animation()),
+        "image/png" => {
+            codecs::png::PngDecoder::new(file).is_ok_and(|png| png.is_apng().unwrap_or(true))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn render_raster_image_preview_data_url(bytes: &[u8]) -> Option<String> {
+    image_preview_data_url(decode_image(bytes, PREVIEWED_PICTURE)?)
+}
+
+pub(crate) fn image_preview_data_url(img: image::DynamicImage) -> Option<String> {
     let (w, h) = (img.width(), img.height());
     let thumb = if w > 360 || h > 360 {
         img.resize(360, 360, image::imageops::FilterType::Triangle)
@@ -892,7 +921,7 @@ fn render_video_poster_jpeg_from_bytes(bytes: &[u8], mime: &str) -> Option<Vec<u
         {
             for entry in entries.flatten() {
                 if let Ok(raw) = fs_err::read(entry.path())
-                    && let Some(decoded) = decode_bounded_preview_image(&raw)
+                    && let Some(decoded) = decode_image(&raw, PREVIEWED_PICTURE)
                 {
                     let mut jpeg = Vec::new();
                     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78);

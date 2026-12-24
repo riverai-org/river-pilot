@@ -6048,14 +6048,14 @@ pub(crate) fn tmpdir_record(core: &Core) -> std::path::PathBuf {
     core.state.root.join("tmpdir-root")
 }
 
-/// Where this data root's `TMPDIR` root is made: `/tmp`, or, in this
-/// crate's tests, the test's own data root, so a test leaves nothing in
-/// `/tmp`.
+/// Where this data root's `TMPDIR` root is made
+/// (`river_pilot_harness::tmpdir::default_parent`), or, in this crate's tests,
+/// the test's own data root, so a test leaves nothing behind.
 pub(crate) fn tmpdir_parent(core: &Core) -> std::path::PathBuf {
     if cfg!(test) {
         core.state.root.clone()
     } else {
-        std::path::PathBuf::from(river_pilot_harness::tmpdir::PARENT)
+        river_pilot_harness::tmpdir::default_parent()
     }
 }
 
@@ -7033,6 +7033,7 @@ fn approval_item(
         skip_reason: None,
         dismissed: false,
         reason,
+        form: None,
     });
     Item {
         id,

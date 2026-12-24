@@ -309,6 +309,15 @@ function isLinkableDecisionCard(need: NeedsHuman): boolean {
   // which would silently skip the remaining questions in the item.
   const qCount = need.question?.request?.questions?.length;
   if (qCount !== undefined && qCount !== 1) return false;
+  // Nor a form, even of one question: its card carries a note for the whole form,
+  // which a brief's answer would leave behind. A resolved card comes without its
+  // question item, so its declaration says it too.
+  if (
+    need.question?.request?.form ||
+    need.declaration?.kind === 'form' ||
+    need.declaration?.questions?.length
+  )
+    return false;
   return true;
 }
 
@@ -607,13 +616,7 @@ export function buildDecisionSyncEntries(
     //   2 = historical answered/skipped/dismissed decision (ordered newest resolvedAt first)
     //   3 = explicit agent withdrawal (invalidates stale optimistic tokens without superseding real answers)
     const activeTier =
-      state === 'open'
-        ? 0
-        : state === 'withdrawn'
-          ? 3
-          : !need.resolved || Boolean(held)
-            ? 1
-            : 2;
+      state === 'open' ? 0 : state === 'withdrawn' ? 3 : !need.resolved || Boolean(held) ? 1 : 2;
 
     const replacedMatch = /^(.*):replaced:[^:]+$/.exec(need.id);
     entries.push({
@@ -801,9 +804,9 @@ function hasExplicitTarget(
 ): boolean {
   return Boolean(
     q.needId ||
-      q.decisionId ||
-      q.questionId ||
-      (isSingleQuestionCard && (cardIds.needId || cardIds.decisionId || cardIds.questionId)),
+    q.decisionId ||
+    q.questionId ||
+    (isSingleQuestionCard && (cardIds.needId || cardIds.decisionId || cardIds.questionId)),
   );
 }
 
@@ -893,7 +896,10 @@ export function matchBriefSubmissionToOpenNeeds(
     // note so retry delivers it; if the note was already delivered on an earlier
     // attempt, `noteDelivered` or `HtmlPreview` deduplicates it cleanly.
     const unattachedNote =
-      action === 'send' && activeQuestions.length === 0 && skippedCompletedCount > 0 && effectiveNote
+      action === 'send' &&
+      activeQuestions.length === 0 &&
+      skippedCompletedCount > 0 &&
+      effectiveNote
         ? effectiveNote
         : '';
     return {
@@ -1283,18 +1289,30 @@ function utf8ByteLength(text: string): number {
 
 function trimToPageBounds(raw: string, maxChars: number, maxBytes: number): string {
   const chars = [...raw];
-  let out = chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join('').trimEnd()}…` : raw;
+  let out =
+    chars.length > maxChars
+      ? `${chars
+          .slice(0, maxChars - 1)
+          .join('')
+          .trimEnd()}…`
+      : raw;
   if (utf8ByteLength(out) <= maxBytes) return out;
   let lo = 0;
   let hi = [...out].length;
   const arr = [...out];
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const candidate = `${arr.slice(0, Math.max(0, mid - 1)).join('').trimEnd()}…`;
+    const candidate = `${arr
+      .slice(0, Math.max(0, mid - 1))
+      .join('')
+      .trimEnd()}…`;
     if (utf8ByteLength(candidate) <= maxBytes) lo = mid;
     else hi = mid - 1;
   }
-  out = `${arr.slice(0, Math.max(0, lo - 1)).join('').trimEnd()}…`;
+  out = `${arr
+    .slice(0, Math.max(0, lo - 1))
+    .join('')
+    .trimEnd()}…`;
   return out;
 }
 
@@ -1321,7 +1339,10 @@ export function formatUnmatchedBriefReply(
     const boundedQs: string[] = [];
     for (const q of qs) {
       const candidate = [...boundedQs, q];
-      if (utf8ByteLength(JSON.stringify({ ...base, questions: candidate })) > MAX_PAGE_REPLY_DATA_BYTES) {
+      if (
+        utf8ByteLength(JSON.stringify({ ...base, questions: candidate })) >
+        MAX_PAGE_REPLY_DATA_BYTES
+      ) {
         break;
       }
       boundedQs.push(q);
@@ -1343,7 +1364,10 @@ export function formatUnmatchedBriefReply(
       const qChars = [...q.question];
       const shortQ =
         qChars.length > labelLimit
-          ? `${qChars.slice(0, labelLimit - 1).join('').trimEnd()}…`
+          ? `${qChars
+              .slice(0, labelLimit - 1)
+              .join('')
+              .trimEnd()}…`
           : q.question;
       lines.push(`${shortQ}: ${val || '—'}`);
     } else if (val) {
@@ -1365,7 +1389,9 @@ export function formatUnmatchedBriefReply(
     ...(match.cardFp ? { cardFp: match.cardFp } : {}),
     answers: match.unmatched.map((q) => ({
       id: q.id,
-      ...(includeQuestion && q.question ? { question: trimToPageBounds(q.question, 160, 480) } : {}),
+      ...(includeQuestion && q.question
+        ? { question: trimToPageBounds(q.question, 160, 480) }
+        : {}),
       selected: q.selected,
       ...(q.text ? { text: q.text } : {}),
       ...(q.skipped ? { skipped: true } : {}),

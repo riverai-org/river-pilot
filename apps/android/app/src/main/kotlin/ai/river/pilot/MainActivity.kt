@@ -5,8 +5,10 @@ import ai.river.pilot.ui.RootScreen
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -22,13 +24,28 @@ internal fun KeyEvent.isPlacementUndo(focus: View?, ime: Boolean): Boolean =
         (hasModifiers(KeyEvent.META_CTRL_ON) || hasModifiers(KeyEvent.META_META_ON)) &&
         flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0 && !ime && focus?.onCheckIsTextEditor() != true
 
+/** Keep the system splash during a fast restore, never wait for a slow computer. */
+internal fun View.holdStartupSplash(startMillis: Long, cold: Boolean, intent: Intent, loading: () -> Boolean) {
+    if (!cold || intent.action != Intent.ACTION_MAIN || !loading()) return
+    viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            if (SystemClock.uptimeMillis() - startMillis < 400L && loading()) return false
+            viewTreeObserver.removeOnPreDrawListener(this)
+            return true
+        }
+    })
+}
+
 class MainActivity : ComponentActivity() {
     private val model
         get() = (application as RiverPilotApplication).model
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val start = SystemClock.uptimeMillis()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val cold = savedInstanceState == null && (application as RiverPilotApplication).initializedModelOrNull() == null
+        window.decorView.holdStartupSplash(start, cold, intent) { model.awaitingFirstSidebar }
         // Only a fresh start follows a pairing link; a restored activity has used it, and comes
         // back to the screens it showed.
         if (savedInstanceState == null) {

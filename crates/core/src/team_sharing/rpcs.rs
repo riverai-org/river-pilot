@@ -1,11 +1,18 @@
 //! `Actor::User`-only session RPCs for team sharing.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, LazyLock, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::{Mutex, MutexGuard};
 use river_pilot_net::{Close, CloseCode, EndpointId, SecretKey};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use super::*;
 use crate::action::{Action, Actor};
@@ -194,7 +201,7 @@ pub(crate) fn sync_share_fence(c: &Core) -> Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         let (on, hosted_out) = ro(c, |d| {
             Ok((
-                d.has_any_shares()?,
+                d.requires_active_share_fence()?,
                 d.has_pending_hosted_request_routes(now)?,
             ))
         })?
@@ -213,17 +220,26 @@ pub(crate) async fn upsert_live(c: &Core, w: OptS<'_>, mut up: Up, exp: Exp<'_>)
     let exp = exp.map(|o| o.map(|(id, v)| (id.as_str(), *v)));
     let (s, ver) = mutate(c, |st, on| {
         ensure!(on, "Team sharing is turned off");
+        ensure!(
+            !is_team_clearing(&c.state.root),
+            "Team sharing is clearing local history"
+        );
         let tgt = (up.target_kind, up.target_id.as_str(), up.permission, exact);
         up.target_id = validate_target(st, w, tgt)?.0;
         if up.host_ids.is_empty() {
             up.host_ids.push(c.state.host.clone());
         }
         let mut db = TeamSharingDb::open(&c.state.root, &c.state.host)?;
+        if up.audience_kind != AudienceKind::Peers
+            && let Some(reason) = db.pending_host_clear_error()?
+        {
+            bail!("{reason}");
+        }
         set_fence_durable(st, true)?;
         #[cfg(test)]
         test_hook("before_sidecar_upsert", &up.target_id);
         let s = db.upsert_if(up, exp).inspect_err(|_| {
-            let _ = set_fence_durable(st, db.has_any_shares().unwrap_or(true));
+            let _ = set_fence_durable(st, db.requires_active_share_fence().unwrap_or(true));
         })?;
         let (ver, rev) = (db.share_set_version()?, cancel_reqs(st, &s.id, Some(&s))?);
         Ok((s, ver, rev, true))
@@ -237,6 +253,69 @@ type DirTargetKey = (std::path::PathBuf, ShareTargetKind, String);
 static DIRECTORY_TARGET_LOCKS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<DirTargetKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 > = std::sync::LazyLock::new(Default::default);
+static DIRECTORY_HOST_CLEAR_LOCKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+static TEAM_CLEARING_FENCES: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct TeamClearingFence(PathBuf);
+
+impl Drop for TeamClearingFence {
+    fn drop(&mut self) {
+        let mut map = TEAM_CLEARING_FENCES.lock();
+        if let Some(n) = map.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn enter_team_clearing_fence(root: &Path) -> TeamClearingFence {
+    *TEAM_CLEARING_FENCES
+        .lock()
+        .entry(root.to_path_buf())
+        .or_insert(0) += 1;
+    TeamClearingFence(root.to_path_buf())
+}
+
+pub(super) fn is_team_clearing(root: &Path) -> bool {
+    TEAM_CLEARING_FENCES.lock().get(root).copied().unwrap_or(0) > 0
+}
+
+pub(super) async fn drain_directory_target_locks(root: &Path) {
+    let locks: Vec<std::sync::Arc<tokio::sync::Mutex<()>>> = DIRECTORY_TARGET_LOCKS
+        .lock()
+        .iter()
+        .filter(|((r, _, _), _)| r == root)
+        .map(|(_, l)| l.clone())
+        .collect();
+    for lock in locks {
+        let _guard = lock.lock().await;
+    }
+}
+
+pub(super) fn directory_host_clear_lock(root: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut map = DIRECTORY_HOST_CLEAR_LOCKS.lock();
+    map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    map.entry(root.to_path_buf()).or_default().clone()
+}
+#[cfg(test)]
+pub(super) fn test_directory_target_lock(
+    c: &Core,
+    tk: ShareTargetKind,
+    tid: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    directory_target_lock(c, tk, tid)
+}
+
+#[cfg(test)]
+pub(super) fn test_request_directory_reconcile(c: &Core) {
+    request_directory_reconcile(c);
+}
+
 fn directory_target_lock(
     c: &Core,
     tk: ShareTargetKind,
@@ -247,20 +326,557 @@ fn directory_target_lock(
     map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
     map.entry(key).or_default().clone()
 }
+/// Background directory reconciliation interval (5 minutes: 3 refresh opportunities
+/// inside the 15-minute `HOSTED_POLICY_FRESHNESS_MS` fail-closed window).
+pub const DIRECTORY_RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DIRECTORY_RECONCILE_BACKOFF_MIN: Duration = Duration::from_secs(10);
+const DIRECTORY_RECONCILE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+const DIRECTORY_BG_FLUSH_MAX_TARGETS: usize = 8;
+const DIRECTORY_BG_FLUSH_MAX_WALL: Duration = Duration::from_secs(20);
+
+struct ReconcileHandle {
+    id: u64,
+    state: Weak<crate::app::State>,
+    wake: watch::Sender<u64>,
+    recheck: watch::Sender<u64>,
+    stop: watch::Sender<bool>,
+}
+
+static NEXT_RECONCILE_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+static DIRECTORY_RECONCILE_WORKERS: LazyLock<Mutex<HashMap<(PathBuf, String), ReconcileHandle>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DIRECTORY_RECONCILE_DONE: LazyLock<Mutex<HashMap<PathBuf, watch::Sender<u64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Subscribes to per-root notifications emitted each time a background directory reconcile
+/// tick completes (for deterministic, sleep-free synchronization in integration tests).
+pub fn subscribe_directory_reconcile_done(root: &Path) -> watch::Receiver<u64> {
+    let mut map = DIRECTORY_RECONCILE_DONE.lock();
+    map.retain(|_, tx| tx.receiver_count() > 0);
+    map.entry(root.to_path_buf())
+        .or_insert_with(|| watch::channel(0_u64).0)
+        .subscribe()
+}
+
+fn notify_directory_reconcile_done(root: &Path) {
+    let mut map = DIRECTORY_RECONCILE_DONE.lock();
+    if let Some(tx) = map.get(root) {
+        if tx.receiver_count() > 0 {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        } else {
+            map.remove(root);
+        }
+    }
+}
+
+/// Stops any running background directory reconcile worker for `root`.
+pub fn stop_directory_reconcile_workers_for_root(root: &Path) {
+    let mut map = DIRECTORY_RECONCILE_WORKERS.lock();
+    map.retain(|(r, _), h| {
+        if r == root {
+            let _ = h.stop.send(true);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn initial_reconcile_wait(root: &Path) -> Duration {
+    let Some(db) = TeamSharingDb::open_if_exists_read_only(root).ok().flatten() else {
+        return Duration::ZERO;
+    };
+    if db.pending_host_clear().ok().flatten().is_some() {
+        return Duration::ZERO;
+    }
+    let last_sync = db.directory_last_sync_ms().unwrap_or(0);
+    if last_sync <= 0 {
+        return Duration::ZERO;
+    }
+    let elapsed_ms = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_sub(last_sync);
+    let interval_ms = DIRECTORY_RECONCILE_INTERVAL.as_millis() as i64;
+    if elapsed_ms < 0 || elapsed_ms >= interval_ms {
+        Duration::ZERO
+    } else {
+        Duration::from_millis((interval_ms - elapsed_ms) as u64)
+    }
+}
+
+/// Pure in-memory check (no SQLite / disk I/O): safe under `DIRECTORY_RECONCILE_WORKERS`
+/// and inside synchronous `sign_ins` / `config` callbacks.
+fn directory_worker_wanted_in_memory(c: &Core) -> bool {
+    super::sharing_enabled(c)
+        && c.state.config.lock().team_sharing.hosted_directory_enabled
+        && !directories().is_empty()
+}
+
+async fn flush_pending_host_clear(
+    c: &Core,
+    avail: &[std::sync::Arc<dyn TeamDirectory>],
+    stop: Option<&watch::Receiver<bool>>,
+) -> Result<bool> {
+    let root = c.state.root.clone();
+    let has_pending = tokio::task::spawn_blocking(move || {
+        TeamSharingDb::open_if_exists_read_only(&root)?
+            .and_then(|db| db.pending_host_clear().transpose())
+            .transpose()
+    })
+    .await
+    .context("joining pending host clear check")??;
+    if has_pending.is_none() {
+        return Ok(false);
+    }
+    let lock = directory_host_clear_lock(&c.state.root);
+    let _guard = lock.lock().await;
+    if stop.is_some_and(stop_signaled) {
+        return Ok(false);
+    }
+    let root = c.state.root.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        TeamSharingDb::open_if_exists_read_only(&root)?
+            .and_then(|db| db.pending_host_clear().transpose())
+            .transpose()
+    })
+    .await
+    .context("joining pending host clear reload")??;
+    let Some((host_id, clear_seq)) = pending else {
+        return Ok(false);
+    };
+    let mut handled: Option<super::HostClearOutcome> = None;
+    for dir in avail {
+        if stop.is_some_and(stop_signaled) {
+            return Ok(false);
+        }
+        if let Some(outcome) = dir.clear_host(c, &host_id, clear_seq).await? {
+            handled = Some(match handled {
+                Some(prev) => super::HostClearOutcome {
+                    applied_seq: prev.applied_seq.max(outcome.applied_seq),
+                    server_clear_seq: prev.server_clear_seq.max(outcome.server_clear_seq),
+                    already_applied: prev.already_applied && outcome.already_applied,
+                },
+                None => outcome,
+            });
+        }
+    }
+    let Some(outcome) = handled else {
+        anyhow::bail!("No hosted team directory handled pending host clear");
+    };
+    let root = c.state.root.clone();
+    let (acked, still_pending) = tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
+        let _g = lock_share_mutations();
+        match TeamSharingDb::open_if_exists(&root)? {
+            Some(mut db) => {
+                let ok = db.ack_host_clear(outcome.applied_seq, outcome.server_clear_seq)?;
+                let rem = !ok && db.pending_host_clear()?.is_some();
+                Ok((ok, rem))
+            }
+            None => Ok((true, false)),
+        }
+    })
+    .await
+    .context("joining host clear ack")??;
+    if still_pending {
+        anyhow::bail!("A newer local host clear is still pending");
+    }
+    if acked {
+        let _ = sync_share_fence(c);
+    }
+    Ok(acked)
+}
+
+async fn available_directories_async(c: &Core) -> Vec<std::sync::Arc<dyn TeamDirectory>> {
+    let core = c.clone();
+    tokio::task::spawn_blocking(move || {
+        directories()
+            .into_iter()
+            .filter(|d| d.is_available(&core))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn sync_directory_reconcile_worker_inner(c: &Core, immediate: bool) {
+    let key = (c.state.root.clone(), c.state.host.clone());
+    let mut map = DIRECTORY_RECONCILE_WORKERS.lock();
+    map.retain(|_, h| {
+        if h.state.strong_count() > 0 {
+            true
+        } else {
+            let _ = h.stop.send(true);
+            false
+        }
+    });
+    if !directory_worker_wanted_in_memory(c) {
+        if let Some(existing) = map.remove(&key) {
+            let _ = existing.stop.send(true);
+        }
+        return;
+    }
+    if let Some(existing) = map.get(&key) {
+        if existing
+            .state
+            .upgrade()
+            .is_some_and(|s| Arc::ptr_eq(&s, &c.state))
+        {
+            existing.recheck.send_modify(|g| *g = g.wrapping_add(1));
+            if immediate {
+                existing.wake.send_modify(|g| *g = g.wrapping_add(1));
+            }
+            return;
+        }
+        let _ = existing.stop.send(true);
+        map.remove(&key);
+    }
+    let id = NEXT_RECONCILE_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+    let (wake_tx, wake_rx) = watch::channel(0_u64);
+    let (recheck_tx, recheck_rx) = watch::channel(0_u64);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let weak = c.downgrade();
+    map.insert(
+        key.clone(),
+        ReconcileHandle {
+            id,
+            state: Arc::downgrade(&c.state),
+            wake: wake_tx,
+            recheck: recheck_tx,
+            stop: stop_tx,
+        },
+    );
+    drop(map);
+    c.runtime().spawn(run_directory_reconcile_loop(
+        id, weak, key, immediate, wake_rx, recheck_rx, stop_rx,
+    ));
+}
+
+/// Starts or stops the per-daemon background directory reconciliation worker to match
+/// current `hosted_directory_enabled` and registered directories. Strictly in-memory
+/// (uses `c.runtime().spawn`, zero SQLite I/O under locks or sync callbacks).
+pub fn sync_directory_reconcile_worker(c: &Core) {
+    sync_directory_reconcile_worker_inner(c, false);
+}
+
+pub(crate) fn request_directory_reconcile(c: &Core) {
+    sync_directory_reconcile_worker_inner(c, true);
+}
+
+fn stop_signaled(stop: &watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
+fn try_exit_worker(
+    id: u64,
+    key: &(PathBuf, String),
+    weak: &crate::app::WeakCore,
+    stop: &watch::Receiver<bool>,
+) -> bool {
+    let mut map = DIRECTORY_RECONCILE_WORKERS.lock();
+    let keep = !stop_signaled(stop)
+        && map.get(key).is_some_and(|cur| cur.id == id)
+        && weak
+            .upgrade()
+            .is_some_and(|c| directory_worker_wanted_in_memory(&c));
+    if keep {
+        return false;
+    }
+    if map.get(key).is_some_and(|cur| cur.id == id) {
+        map.remove(key);
+    }
+    true
+}
+
+async fn run_directory_reconcile_loop(
+    id: u64,
+    weak: crate::app::WeakCore,
+    key: (PathBuf, String),
+    immediate: bool,
+    mut wake_rx: watch::Receiver<u64>,
+    mut recheck_rx: watch::Receiver<u64>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let initial_wait = if immediate {
+        Duration::ZERO
+    } else {
+        let root = key.0.clone();
+        tokio::task::spawn_blocking(move || initial_reconcile_wait(&root))
+            .await
+            .unwrap_or(Duration::ZERO)
+    };
+    if stop_signaled(&stop) {
+        let mut map = DIRECTORY_RECONCILE_WORKERS.lock();
+        if map.get(&key).is_some_and(|cur| cur.id == id) {
+            map.remove(&key);
+        }
+        return;
+    }
+    let mut next_wait: Option<Duration> = Some(initial_wait);
+    let mut backoff: Option<Duration> = None;
+    let mut flush_cursor: usize = 0;
+    loop {
+        if stop_signaled(&stop) {
+            break;
+        }
+        let mut recheck_only = false;
+        if let Some(wait) = backoff {
+            // Drain any pending wake/recheck before sleeping so outage backoff cannot be bypassed.
+            let _ = wake_rx.borrow_and_update();
+            let _ = recheck_rx.borrow_and_update();
+            tokio::select! {
+                biased;
+                res = stop.changed() => {
+                    if res.is_err() || *stop.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                () = tokio::time::sleep(wait) => {}
+            }
+        } else {
+            let sleep_dur = next_wait.take().unwrap_or(DIRECTORY_RECONCILE_INTERVAL);
+            if !sleep_dur.is_zero() && !wake_rx.has_changed().unwrap_or(false) {
+                tokio::select! {
+                    biased;
+                    res = stop.changed() => {
+                        if res.is_err() || *stop.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = wake_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    res = recheck_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        recheck_only = true;
+                    }
+                    () = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
+        }
+        if stop_signaled(&stop) {
+            break;
+        }
+        if !recheck_only {
+            let _ = wake_rx.borrow_and_update();
+        }
+        let Some(core) = weak.upgrade() else {
+            if try_exit_worker(id, &key, &weak, &stop) {
+                break;
+            }
+            next_wait = Some(Duration::ZERO);
+            continue;
+        };
+        if !directory_worker_wanted_in_memory(&core) {
+            if try_exit_worker(id, &key, &weak, &stop) {
+                break;
+            }
+            next_wait = Some(Duration::ZERO);
+            continue;
+        }
+        // Snapshot `recheck_rx` before `is_available` so a sign-in or availability change
+        // racing `spawn_blocking` is never lost if we park below.
+        let _ = recheck_rx.borrow_and_update();
+        let avail = available_directories_async(&core).await;
+        if stop_signaled(&stop) {
+            break;
+        }
+        if avail.is_empty() {
+            // Release strong `Core` before parking so dropping a signed-out / reauth-blocked
+            // daemon frees its state/DB handles and allows stale-worker pruning.
+            drop(core);
+            backoff = None;
+            let mut woke_immediate = false;
+            let parked_stop = loop {
+                if stop_signaled(&stop) {
+                    break true;
+                }
+                if wake_rx.has_changed().unwrap_or(false) {
+                    let _ = wake_rx.borrow_and_update();
+                    woke_immediate = true;
+                } else if !recheck_rx.has_changed().unwrap_or(false) {
+                    tokio::select! {
+                        biased;
+                        res = stop.changed() => {
+                            if res.is_err() || *stop.borrow() {
+                                break true;
+                            }
+                            continue;
+                        }
+                        res = wake_rx.changed() => {
+                            if res.is_err() {
+                                break true;
+                            }
+                            woke_immediate = true;
+                        }
+                        res = recheck_rx.changed() => {
+                            if res.is_err() {
+                                break true;
+                            }
+                        }
+                    }
+                }
+                if stop_signaled(&stop) {
+                    break true;
+                }
+                let Some(core) = weak.upgrade() else {
+                    if try_exit_worker(id, &key, &weak, &stop) {
+                        break true;
+                    }
+                    continue;
+                };
+                if !directory_worker_wanted_in_memory(&core) {
+                    if try_exit_worker(id, &key, &weak, &stop) {
+                        break true;
+                    }
+                    continue;
+                }
+                let _ = recheck_rx.borrow_and_update();
+                let avail_now = available_directories_async(&core).await;
+                drop(core);
+                if stop_signaled(&stop) {
+                    break true;
+                }
+                if !avail_now.is_empty() {
+                    break false;
+                }
+            };
+            if parked_stop {
+                break;
+            }
+            if woke_immediate {
+                next_wait = Some(Duration::ZERO);
+            } else {
+                let root = key.0.clone();
+                let w = tokio::task::spawn_blocking(move || initial_reconcile_wait(&root))
+                    .await
+                    .unwrap_or(Duration::ZERO);
+                if stop_signaled(&stop) {
+                    break;
+                }
+                next_wait = Some(w);
+            }
+            continue;
+        }
+        if recheck_only {
+            let root = key.0.clone();
+            let w = tokio::task::spawn_blocking(move || initial_reconcile_wait(&root))
+                .await
+                .unwrap_or(Duration::ZERO);
+            if stop_signaled(&stop) {
+                break;
+            }
+            if !w.is_zero() {
+                next_wait = Some(w);
+                continue;
+            }
+        }
+        // Phase 0: drain any pending offline host clear BEFORE syncing snapshots or flushing
+        // local mutations so stale shares never resurrect and hosted access stays fail-closed
+        // until the coordinator confirms the clear.
+        let mut sync_ok = true;
+        if let Err(err) = flush_pending_host_clear(&core, &avail, Some(&stop)).await {
+            tracing::warn!(error = %format!("{err:#}"), "background team directory host clear deferred");
+            sync_ok = false;
+        }
+        if stop_signaled(&stop) {
+            break;
+        }
+        // Snapshot sync runs FIRST after host-clear check so stalled queued local mutations can
+        // never starve policy freshness or delay remote revocations/pauses.
+        if sync_ok {
+            for dir in &avail {
+                if stop_signaled(&stop) {
+                    break;
+                }
+                if let Err(err) = dir.sync_now(&core).await {
+                    tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "background team directory reconcile deferred");
+                    sync_ok = false;
+                }
+            }
+        }
+        if stop_signaled(&stop) {
+            break;
+        }
+        if sync_ok {
+            match flush_pending_directory_mutations_bounded(
+                &core,
+                Some((
+                    DIRECTORY_BG_FLUSH_MAX_TARGETS,
+                    DIRECTORY_BG_FLUSH_MAX_WALL,
+                    &mut flush_cursor,
+                )),
+                Some(&stop),
+            )
+            .await
+            {
+                Ok((any_acked, flush_err)) => {
+                    if let Some(err) = flush_err {
+                        tracing::warn!(error = %format!("{err:#}"), "background team directory mutation flush deferred");
+                    }
+                    if any_acked && !stop_signaled(&stop) {
+                        for dir in &avail {
+                            if stop_signaled(&stop) {
+                                break;
+                            }
+                            if let Err(err) = dir.sync_now(&core).await {
+                                tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "trailing background team directory reconcile deferred");
+                                sync_ok = false;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %format!("{err:#}"), "background team directory mutation flush deferred");
+                }
+            }
+        }
+        if stop_signaled(&stop) {
+            break;
+        }
+        if sync_ok {
+            backoff = None;
+        } else {
+            if !directory_worker_wanted_in_memory(&core) && try_exit_worker(id, &key, &weak, &stop)
+            {
+                break;
+            }
+            let still_avail = available_directories_async(&core).await;
+            if stop_signaled(&stop) {
+                break;
+            }
+            if still_avail.is_empty() {
+                backoff = None;
+                next_wait = Some(Duration::ZERO);
+                notify_directory_reconcile_done(&key.0);
+                continue;
+            }
+            let next = backoff
+                .map_or(DIRECTORY_RECONCILE_BACKOFF_MIN, |b| b.saturating_mul(2))
+                .min(DIRECTORY_RECONCILE_BACKOFF_MAX);
+            backoff = Some(next);
+        }
+        notify_directory_reconcile_done(&key.0);
+    }
+    let mut map = DIRECTORY_RECONCILE_WORKERS.lock();
+    if map.get(&key).is_some_and(|cur| cur.id == id) {
+        map.remove(&key);
+    }
+}
+
 fn spawn_target_sync(c: &Core, tk: ShareTargetKind, tid: String) {
     if !c.state.config.lock().team_sharing.hosted_directory_enabled {
         return;
     }
     let core = c.clone();
-    tokio::spawn(async move {
+    c.runtime().spawn(async move {
         match sync_target_pending(&core, tk, &tid).await {
-            Ok(true) => {
-                for dir in directories().into_iter().filter(|d| d.is_available(&core)) {
-                    if let Err(err) = dir.sync_now(&core).await {
-                        tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "post-publish team directory reconcile deferred");
-                    }
-                }
-            }
+            Ok(true) => request_directory_reconcile(&core),
             Ok(false) => {}
             Err(err) => {
                 tracing::warn!(error = %format!("{err:#}"), "background team directory sync deferred");
@@ -274,11 +890,16 @@ fn spawn_target_sync(c: &Core, tk: ShareTargetKind, tid: String) {
 /// Returns `Ok(true)` when a mutation was acknowledged, `Ok(false)` when nothing was sent,
 /// and `Err` on persistence, publication, or timeout failures so explicit sync never masks them.
 async fn sync_target_pending(c: &Core, tk: ShareTargetKind, tid: &str) -> Result<bool> {
-    if !c.state.config.lock().team_sharing.hosted_directory_enabled {
+    if !c.state.config.lock().team_sharing.hosted_directory_enabled
+        || is_team_clearing(&c.state.root)
+    {
         return Ok(false);
     }
     let target_lock = directory_target_lock(c, tk, tid);
     let _target_guard = target_lock.lock().await;
+    if is_team_clearing(&c.state.root) {
+        return Ok(false);
+    }
     let dirs: Vec<_> = directories()
         .into_iter()
         .filter(|d| d.is_available(c))
@@ -391,7 +1012,19 @@ async fn sync_target_pending(c: &Core, tk: ShareTargetKind, tid: &str) -> Result
     Ok(false)
 }
 async fn flush_pending_directory_mutations(c: &Core) -> Result<bool> {
-    let targets: Vec<(ShareTargetKind, String)> = {
+    let (any_acked, first_err) = flush_pending_directory_mutations_bounded(c, None, None).await?;
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(any_acked),
+    }
+}
+
+async fn flush_pending_directory_mutations_bounded(
+    c: &Core,
+    limit: Option<(usize, Duration, &mut usize)>,
+    stop: Option<&watch::Receiver<bool>>,
+) -> Result<(bool, Option<anyhow::Error>)> {
+    let mut targets: Vec<(ShareTargetKind, String)> = {
         let _g = lock_share_mutations();
         match TeamSharingDb::open_if_exists(&c.state.root)? {
             Some(mut db) => {
@@ -404,29 +1037,75 @@ async fn flush_pending_directory_mutations(c: &Core) -> Result<bool> {
             None => Vec::new(),
         }
     };
-    let (mut any_acked, mut first_err) = (false, None);
+    let (max_n, max_wall, cursor) = match limit {
+        Some((n, w, cur)) => (Some(n), Some(w), Some(cur)),
+        None => (None, None, None),
+    };
+    if let Some(cur) = cursor.as_deref()
+        && !targets.is_empty()
+    {
+        let rot = *cur % targets.len();
+        targets.rotate_left(rot);
+    }
+    let started = tokio::time::Instant::now();
+    let (mut any_acked, mut first_err, mut attempted) = (false, None, 0usize);
     for (tk, tid) in targets {
-        match sync_target_pending(c, tk, &tid).await {
+        if stop.is_some_and(stop_signaled) {
+            break;
+        }
+        if max_n.is_some_and(|n| attempted >= n) {
+            break;
+        }
+        let step_res = if let Some(budget) = max_wall {
+            let Some(rem) = budget.checked_sub(started.elapsed()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, sync_target_pending(c, tk, &tid)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!(
+                            "Background team directory mutation flush budget exceeded"
+                        ));
+                    }
+                    attempted += 1;
+                    break;
+                }
+            }
+        } else {
+            sync_target_pending(c, tk, &tid).await
+        };
+        attempted += 1;
+        match step_res {
             Ok(acked) => any_acked |= acked,
             Err(err) if first_err.is_none() => first_err = Some(err),
             Err(_) => {}
         }
     }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(any_acked),
+    if let Some(cur) = cursor
+        && attempted > 0
+    {
+        *cur = cur.wrapping_add(attempted);
     }
+    Ok((any_acked, first_err))
 }
 pub(crate) async fn revoke_live(c: &Core, sid: &str) -> Result<(Option<ShareRevocation>, i64)> {
     let sid = non_empty(sid, "id")?;
     let (r, ver) = mutate(c, |st, _| {
+        ensure!(
+            !is_team_clearing(&c.state.root),
+            "Team sharing is clearing local history"
+        );
         let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? else {
             return Ok((None, 0, Default::default(), false));
         };
         let (r, ver) = (db.revoke_share(sid)?, db.share_set_version()?);
         #[cfg(test)]
         test_hook("before_fence_lower", sid);
-        set_fence_durable(st, db.has_any_shares()?)?;
+        set_fence_durable(st, db.requires_active_share_fence()?)?;
         let emit = r.is_some();
         let rev = if emit {
             cancel_reqs(st, sid, None)?
@@ -445,6 +1124,10 @@ pub(crate) async fn pause_live(c: &Core, sid: &str, paused: bool, exp: Option<i6
     let sid = non_empty(sid, "id")?;
     let (s, ver) = mutate(c, |st, on| {
         ensure!(paused || on, "Team sharing is turned off");
+        ensure!(
+            !is_team_clearing(&c.state.root),
+            "Team sharing is clearing local history"
+        );
         let mut db = TeamSharingDb::open_if_exists(&c.state.root)?.context("Share not found")?;
         let s = db.pause_if(sid, paused, exp)?.context("Share not found")?;
         let ver = db.share_set_version()?;
@@ -515,22 +1198,24 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
             }))
         }
         "team.directory.sync" => {
-            let t_cfg = c.state.config.lock().team_sharing;
             ensure!(
-                !t_cfg.hosted_directory_gated,
-                "{}",
-                super::HOSTED_DIRECTORY_UNAVAILABLE_MSG
-            );
-            ensure!(
-                t_cfg.hosted_directory_enabled,
+                c.state.config.lock().team_sharing.hosted_directory_enabled,
                 "Hosted team directory is turned off"
             );
-            let pass1_err = flush_pending_directory_mutations(c).await.err();
+            ensure!(
+                !is_team_clearing(&c.state.root),
+                "Team sharing is clearing local history"
+            );
             let metrics = shared_metrics(&c.state.root);
             let dirs: Vec<_> = directories()
                 .into_iter()
                 .filter(|d| d.is_available(c))
                 .collect();
+            if let Err(err) = flush_pending_host_clear(c, &dirs, None).await {
+                metrics.record_directory_sync(false);
+                return Err(err);
+            }
+            let pass1_err = flush_pending_directory_mutations(c).await.err();
             let (mut results, mut synced_ok, mut sync_err) = (Vec::new(), 0_u64, None);
             for dir in &dirs {
                 match dir.sync_now(c).await {
@@ -587,6 +1272,9 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
             }
             for _ in 0..synced_ok {
                 metrics.record_directory_sync(true);
+            }
+            if synced_ok > 0 {
+                sync_directory_reconcile_worker(c);
             }
             Ok(json!({ "directories": results }))
         }

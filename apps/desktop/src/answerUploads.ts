@@ -3,6 +3,7 @@ import { attachmentMediaType, keepPreview, readPreview } from './attachmentPrevi
 import { saveAttachment } from './attachments';
 import type { Upload } from './ComposerAttachments';
 import { launchCommitted } from './compose';
+import { forgetFormNote } from './formNotes';
 import { errorText, report } from './report';
 import type { Attachment, Item } from './types';
 
@@ -198,6 +199,8 @@ export function takeBackUploads(key: string) {
  */
 export function forgetResolvedAnswer(item: Item) {
   if (item.kind !== 'question' || item.state === 'pending') return;
+  // A form's unsent note goes with it.
+  forgetFormNote(item);
   for (const question of item.request?.questions ?? []) {
     const key = `river-pilot:question:${item.threadId}:${question.id}`;
     takeBackUploads(key);

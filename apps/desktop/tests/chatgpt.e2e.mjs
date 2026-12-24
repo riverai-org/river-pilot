@@ -254,7 +254,7 @@ describe('ChatGPT account controls', () => {
       await $('p*=No limit resets available').waitForDisplayed();
       assert.equal(await browser.execute(() => window.__oauthTest.used), 'fixture');
       await $('dialog.provider-sheet [aria-label="Close"]').click();
-      await editor.$('summary*=Advanced').click();
+      await editor.$('summary=Provider settings').click();
       assert.equal(
         await editor.$('[aria-label="chatgpt base URL"]').getValue(),
         process.env.RIVER_PILOT_TEST_MODEL_URL,

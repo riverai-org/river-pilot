@@ -57,6 +57,13 @@ impl Transport for HubTransport {
             .capability(river_pilot_core::link::ANSWER_RETRIES)
     }
 
+    fn takes_answer_notes(&self) -> Option<bool> {
+        self.0
+            .try_state::<Hub>()?
+            .0
+            .capability(river_pilot_core::link::ANSWER_NOTE)
+    }
+
     async fn workflow(
         &self,
         thread_id: String,
@@ -281,6 +288,9 @@ pub struct AnswerMessage {
     thread_id: String,
     question: String,
     answers: BTreeMap<String, Answer>,
+    /// The note for the whole form, when the question was asked as one.
+    #[serde(default)]
+    note: Option<String>,
 }
 
 /// Puts an answer in the outbox. Returns once it is on disk; the
@@ -295,6 +305,10 @@ pub async fn compose_answer(app: AppHandle, answer: AnswerMessage) -> Result<(),
         thread_id: answer.thread_id,
         question: answer.question,
         answers: answer.answers,
+        note: answer
+            .note
+            .map(|note| note.trim().to_owned())
+            .filter(|note| !note.is_empty()),
         created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         failed: None,
     };

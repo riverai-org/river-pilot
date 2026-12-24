@@ -51,7 +51,7 @@ pub(crate) fn wake_failure_backoff_secs(failures: u32) -> u64 {
 /// Persistent threads whose reminder is due at `?1`, on host `?2`. Each
 /// `DUE_` query searches a deadline index: `check_due` runs them after
 /// every status change.
-pub(crate) const DUE_REMINDERS: &str = "SELECT body FROM threads INDEXED BY threads_reminder_until WHERE json_extract(body,'$.reminder.until') IS NOT NULL AND json_extract(body,'$.reminder.until')<=?1 AND json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.placement')!='retired' AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND json_extract(body,'$.status') IN ('idle','delegating','failed','killed')";
+pub(crate) const DUE_REMINDERS: &str = "SELECT body FROM threads INDEXED BY threads_reminder_until WHERE json_extract(body,'$.reminder.until') IS NOT NULL AND json_extract(body,'$.reminder.until')<=?1 AND json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.placement')!='retired' AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND (json_extract(body,'$.status') IN ('idle','delegating','failed','killed') OR (json_extract(body,'$.status')='running' AND json_extract(body,'$.waitingOnTools')=1 AND json_extract(body,'$.memoryAgent') IS NOT 1 AND json_extract(body,'$.retireOnIdle') IS NOT 1 AND coalesce(json_extract(body,'$.hold'),'')=''))";
 
 /// Threads whose sleep or tick is due at `?1`, on host `?2`.
 pub(crate) const DUE_SLEEPS: &str = "SELECT body FROM threads INDEXED BY threads_sleep_until WHERE json_extract(body,'$.sleep.until') IS NOT NULL AND json_extract(body,'$.sleep.until')<=?1 AND json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND (json_extract(body,'$.status')='idle' OR (json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.status') IN ('failed','disconnected','killed') AND json_extract(body,'$.sleep.tick')=1))";
@@ -910,7 +910,8 @@ impl Store {
     /// tick, and a non-persistent thread's reminder when the thread has an
     /// open task (`sleep_resumes`). Each gets a queued human-origin request
     /// instead of a system alert. A persistent thread's reminder fires
-    /// whenever the thread is not mid-turn, including while it delegates;
+    /// whenever the thread is not mid-turn, including while it delegates or
+    /// its turn waits on running tools, which it joins (`action::joins_quietly`);
     /// queuing it clears the armed tick, so the tick never fires alongside.
     /// A disconnected persistent thread's tick carries the restart recovery
     /// prompt and goes first; its reminder waits for the next idle.

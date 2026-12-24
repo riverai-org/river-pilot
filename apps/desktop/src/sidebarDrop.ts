@@ -22,6 +22,15 @@ export function sidebarDrop(
     return { to, warp: pinnedWarp };
   }
   const target = warps.find((warp) => y >= warp.top && y <= warp.bottom);
+  // Leave a strip above the first header where a thread can land outside
+  // the warp, even when the list is flush against the search field.
+  if (
+    target &&
+    target === warps[0] &&
+    target.top <= (rows[0]?.top ?? Infinity) &&
+    y < target.top + 10
+  )
+    return { to: 0, warp: null };
   let to = rows.filter((row) => y > (row.top + row.bottom) / 2).length;
   if (target && target.warp !== sourceWarp) {
     const first = rows.findIndex((row) => row.warp === target.warp);

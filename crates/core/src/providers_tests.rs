@@ -2946,6 +2946,44 @@ async fn a_chatgpt_sign_in_is_also_offered_what_its_backend_lists() -> Result<()
     Ok(())
 }
 
+/// A default nobody is known to serve is only taken for an account's while
+/// what the others list is known: a sign-in whose own listing failed, or is
+/// too old, still offers its fixed models, which say nothing of the rest.
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn a_default_is_one_account_s_only_once_every_other_answered() -> Result<()> {
+    let listing = r#"{"models":[{"slug":"gpt-7-astra","visibility":"list"}]}"#;
+    for (status, default, only) in [
+        ("200 OK", "theirs", true),
+        ("200 OK", "gpt-7-astra", false),
+        ("404 Not Found", "theirs", false),
+    ] {
+        let server = ModelServer::start(status, "", listing).await;
+        let mut seat = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+        seat.base_url = server.base_url.clone();
+        let mut theirs = seat.clone();
+        theirs.id = "hosted".into();
+        theirs.credential = Credential::Session("hosted".into());
+        let mut config = config_with(vec![theirs, seat.clone()]);
+        config.default_model = default.into();
+        let (_root, core) = core_with(config.clone(), Some(true));
+        let catalog = &core.state.catalog;
+        assert!(!catalog.only_on(&config, "hosted"), "nothing listed yet");
+        crate::app::models(&config, catalog, false).await?;
+        assert_eq!(
+            catalog.only_on(&config, "hosted"),
+            only,
+            "{status} {default}"
+        );
+        let slot = catalog.listings.lock().get(&listing_key(&seat)).cloned();
+        if let Some(old) = slot.unwrap().cached.write().as_mut() {
+            old.loaded -= LISTING_TTL;
+        }
+        assert!(!catalog.only_on(&config, "hosted"), "an old listing");
+    }
+    Ok(())
+}
+
 /// A model only the ChatGPT backend names stays known across a restart,
 /// from the listing kept in the data directory: the next start says it is
 /// available before it has listed anything.
@@ -9190,4 +9228,32 @@ async fn explicit_epoch_rejected_or_failed_patch_preserves_or_invalidates_secret
         epoch_before_save_err + 1,
         "failing Secrets::save that already committed a key must still invalidate epoch"
     );
+}
+
+/// A provider that cannot be asked, as after a restart in an outage, still
+/// serves a model in use that it named when it last answered. No other is
+/// picked from what it named then, which says nothing of the model.
+#[tokio::test]
+async fn a_saved_listing_proves_a_model_in_use_and_picks_none() {
+    let down = ModelServer::start("404 Not Found", "", "").await;
+    let mut config = config_with(vec![down.provider("own", Api::Responses)]);
+    let root = tempfile::tempdir().unwrap();
+    let started = || {
+        let file = root.path().join(crate::saved_listing::FILE);
+        Catalog::new(Accounts::default()).keeping_listing(file)
+    };
+    let listed = ["a", "b"].map(|id| json!({"id": format!("own/{id}")}));
+    started().relist(&config, &listed, &[]).await;
+
+    assert!(!config.default_model_explicit);
+    assert_eq!(started().in_use(&config).await, None);
+    config.default_model = "a".into();
+    config.default_model_explicit = true;
+    let own = Some("own/a".to_owned());
+    assert_eq!(started().in_use(&config).await, own);
+    // A choice stands, whatever filter was set since.
+    config.providers[0].models.prefixes = vec!["b".into()];
+    assert_eq!(started().in_use(&config).await, own);
+    // One that never answered proves nothing.
+    assert_eq!(Catalog::default().in_use(&config).await, None);
 }

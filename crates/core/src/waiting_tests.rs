@@ -166,12 +166,13 @@ fn a_subthreads_pr_is_the_parents_to_merge_too() -> Result<()> {
     assert_eq!(waiting(&store, &parent)?, json!({"prs": [41]}));
     never_wakes(&mut store, &parent)?;
 
-    // Brought back, the subthread waits too, and it is still the parent's.
+    // Brought back as its own thread, the subthread takes its PR with it and
+    // waits on it; the parent no longer holds it.
     store.make_independent(&child)?;
     store.patch(json!({"id": child, "placement": "active"}))?;
-    for id in [&parent, &child] {
-        assert_eq!(waiting(&store, id)?, json!({"prs": [41]}));
-    }
+    store.refresh_waiting(&parent)?;
+    assert_eq!(waiting(&store, &child)?, json!({"prs": [41]}));
+    assert_eq!(waiting(&store, &parent)?, Value::Null);
     Ok(())
 }
 
@@ -402,5 +403,79 @@ fn an_imported_thread_waits_for_no_thread_of_the_store_it_left() -> Result<()> {
     let (_, imported) = destination.import_thread(&store.manifest(&id)?, "h1", "Laptop")?;
     assert_eq!(imported.waiting_for, None);
     assert_eq!(waiting(&destination, &id)?, Value::Null);
+    Ok(())
+}
+
+/// A PR goes with a thread put under another and back again, and what each
+/// holder waits on follows it at once.
+#[tokio::test]
+async fn a_moved_threads_pr_wait_follows_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let captain = thread(&mut store, "Captain")?;
+    let worker = thread(&mut store, "Worker")?;
+    let warp = store.create_warp("Project")?;
+    for id in [&captain, &worker] {
+        store.assign_warp(id, Some(&warp.id))?;
+        request(&mut store, id, Caller::User, "Ship it.")?;
+    }
+    pr(&mut store, &worker, "passed")?;
+    for id in [&captain, &worker] {
+        reply(&mut store, id, "Not merged yet.")?;
+    }
+    assert_eq!(waiting(&store, &worker)?, json!({"prs": [41]}));
+    assert_eq!(waiting(&store, &captain)?, Value::Null);
+    let (core, _) = crate::nudge_tests::core(root.path(), store)?;
+    let act = |action| crate::action::dispatch(&core, crate::action::Actor::User, action);
+
+    act(crate::action::Action::SetParent {
+        id: worker.clone(),
+        parent: captain.clone(),
+    })
+    .await?;
+    let waits = |id: &str| waiting(&core.state.store.lock(), id);
+    assert_eq!(waits(&captain)?, json!({"prs": [41]}));
+    act(crate::action::Action::MakeIndependent { id: worker.clone() }).await?;
+    assert_eq!(waits(&captain)?, Value::Null);
+    assert_eq!(waits(&worker)?, json!({"prs": [41]}));
+    Ok(())
+}
+
+/// A store from before PRs followed their thread can hold a grandchild's PR
+/// on a thread that is no longer its ancestor. Making the grandchild
+/// independent takes the PR from there, and that thread's wait follows.
+#[tokio::test]
+async fn a_pr_left_on_a_former_ancestor_comes_back_and_its_wait_follows() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let top = thread(&mut store, "Chief")?;
+    let middle = thread(&mut store, "Captain")?;
+    let bottom = thread(&mut store, "Worker")?;
+    let warp = store.create_warp("Project")?;
+    for id in [&top, &middle, &bottom] {
+        store.assign_warp(id, Some(&warp.id))?;
+    }
+    store.delegate(&middle, &top)?;
+    store.delegate(&bottom, &middle)?;
+    pr(&mut store, &bottom, "passed")?;
+    // What an earlier make_independent left: the middle thread detached,
+    // the PR still on the top one.
+    let mut detached = store.thread(&middle)?;
+    detached.parent = None;
+    detached.delegation = None;
+    store.save_thread(&detached)?;
+    request(&mut store, &top, Caller::User, "Ship it.")?;
+    reply(&mut store, &top, "Not merged yet.")?;
+    assert_eq!(waiting(&store, &top)?, json!({"prs": [41]}));
+    let (core, _) = crate::nudge_tests::core(root.path(), store)?;
+    crate::action::dispatch(
+        &core,
+        crate::action::Actor::User,
+        crate::action::Action::MakeIndependent { id: bottom.clone() },
+    )
+    .await?;
+    let store = core.state.store.lock();
+    assert_eq!(store.pr_threads(PR)?, std::slice::from_ref(&bottom));
+    assert_eq!(waiting(&store, &top)?, Value::Null);
     Ok(())
 }

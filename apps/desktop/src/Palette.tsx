@@ -1,5 +1,6 @@
 import { Fragment, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useWaitOwner } from './afterConfirmed';
+import { useChatgpt, useSignIn } from './ChatgptControls';
 import { DaemonCapabilities } from './hooks';
 import { EffortSlider } from './EffortSlider';
 import { imeKey } from './keys';
@@ -231,6 +232,50 @@ export function signInOf(config: Config, id: string, provider?: string): string 
   return credential?.startsWith('session:') ? credential.slice('session:'.length) : undefined;
 }
 
+function PaletteSignIn({
+  account,
+  reason,
+  busy,
+  label,
+}: {
+  account: string;
+  reason: string;
+  busy: boolean;
+  label: string;
+}) {
+  const chatgpt = useChatgpt(account === 'chatgpt');
+  const oauth = useSignIn(account, account !== 'chatgpt');
+  const { status, phase, error, act } = account === 'chatgpt' ? chatgpt : oauth;
+  useEffect(() => {
+    if (error) void report(error);
+  }, [error]);
+  if (!status) return error ? reason : 'Checking sign-in…';
+  if (
+    status.appealUrl ||
+    status.unavailable ||
+    status.awaitingCode ||
+    (status.signedIn && !status.requiresReauth && !status.pending)
+  )
+    return reason;
+  if (phase === 'begin') return 'Opening your browser…';
+  if (status.pending) return 'Finish signing in in your browser.';
+  const action = status.requiresReauth ? 'Sign in again' : 'Sign in';
+  return (
+    <>
+      {status.requiresReauth && 'Session expired. '}
+      <button
+        type="button"
+        aria-label={`${action} to ${label}`}
+        disabled={busy || phase !== null}
+        onClick={() => void act('begin')}
+      >
+        {action}
+      </button>
+      {error && <span role="alert"> Couldn’t start sign-in. Try again.</span>}
+    </>
+  );
+}
+
 /** `ModelSharingAsk` with the preset its provider came from, read only while it shows. */
 function SharingAsk({
   config,
@@ -338,6 +383,7 @@ export function Palette({
   choose,
   close,
   openProviders,
+  addProvider,
 }: {
   config: Config;
   /**
@@ -362,6 +408,8 @@ export function Palette({
   close(): void;
   /** Opens Settings on its providers, where the user adds one of their own. */
   openProviders?(): void;
+  /** Opens the Add provider sheet directly from the model picker. */
+  addProvider?(): void;
 }) {
   const [favorites, setFavorites] = useState(favoriteModels);
   const [query, setQuery] = useState('');
@@ -384,6 +432,8 @@ export function Palette({
   const [consent, setConsent] = useState<SharingConsent | null>(null);
   const [sharingChanged, setSharingChanged] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  // Closing to open Settings hands focus to Settings rather than the composer behind it.
+  const restoreComposer = useRef(true);
   useEffect(() => {
     const prompt = focusedComposer();
     const value = prompt?.value;
@@ -391,6 +441,7 @@ export function Palette({
       prompt && ([prompt.selectionStart, prompt.selectionEnd, prompt.selectionDirection] as const);
     input.current?.focus();
     return () => {
+      if (!restoreComposer.current) return;
       const current = focusedComposer();
       current?.focus({ preventScroll: true });
       if (current && current === prompt && current.value === value && selection)
@@ -400,9 +451,10 @@ export function Palette({
   /** Owns the wait of a choice for a thread being created: closing the palette ends it. */
   const waits = useWaitOwner();
   const { list, refreshing, loading, error: loadError, refetch } = useModelCatalog(config, host);
+  const onAddProvider = addProvider ?? openProviders;
   // No model to choose, as far as the list can say: offer the user's own provider.
   const offerOwn =
-    !host && !!openProviders && offersNoModels(list) && !refreshing && !loading?.length && !query;
+    !host && !!onAddProvider && offersNoModels(list) && !refreshing && !loading?.length && !query;
   // The host's own word on the thread's model: a provider may run one it does not list.
   const canAsk = useContext(DaemonCapabilities).includes('model_availability');
   const ownAvailability = useModelAvailability(config, current, canAsk && offerOwn, host);
@@ -808,9 +860,12 @@ export function Palette({
                   <p>Connect a provider you already use, with its API key or sign-in.</p>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => {
+                      if (sending.current) return;
+                      restoreComposer.current = false;
                       close();
-                      openProviders?.();
+                      onAddProvider();
                     }}
                   >
                     Connect your own provider
@@ -941,6 +996,21 @@ export function Palette({
           </div>
         </div>
         <div className="palette-actions">
+          {!host && !offerOwn && onAddProvider && (
+            <button
+              type="button"
+              className="palette-add-provider"
+              disabled={saving}
+              onClick={() => {
+                if (sending.current) return;
+                restoreComposer.current = false;
+                close();
+                onAddProvider();
+              }}
+            >
+              Add provider
+            </button>
+          )}
           <small className="palette-hint" role="status">
             {refreshing
               ? list
@@ -1005,12 +1075,28 @@ export function Palette({
               </li>
             ))}
             {/* A group whose sign-in has just completed says its models are on their way. */}
-            {onePerGroup(list?.unavailable ?? [], (entry) => entry.provider).map((entry) => (
-              <li key={entry.provider} className="muted" role="status">
-                {groupName(entry, entry.provider)}:{' '}
-                {loading?.includes(entry.provider) ? 'Loading models…' : entry.reason}
-              </li>
-            ))}
+            {onePerGroup(list?.unavailable ?? [], (entry) => entry.provider).map((entry) => {
+              const label = groupName(entry, entry.provider);
+              const account = !host && signInOf(config, '', entry.provider);
+              return (
+                <li key={entry.provider} className="muted" role="status">
+                  {label}:{' '}
+                  {loading?.includes(entry.provider) ? (
+                    'Loading models…'
+                  ) : account ? (
+                    <PaletteSignIn
+                      key={account}
+                      account={account}
+                      label={label}
+                      reason={entry.reason}
+                      busy={busy}
+                    />
+                  ) : (
+                    entry.reason
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

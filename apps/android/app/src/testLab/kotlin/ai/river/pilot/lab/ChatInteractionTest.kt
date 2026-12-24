@@ -57,6 +57,16 @@ class ChatInteractionTest {
     private fun tag(name: String) = compose.onNodeWithTag(name)
 
     @Test
+    fun cancelFromTheOpenWorkGroupDoesNotStopTheThread() {
+        show("running")
+        tag("work-sweep-3").performClick()
+        tag("cancel-tool-sweep-3").assertIsDisplayed().performClick()
+        tag("cancel-tool-sweep-3").assertDoesNotExist()
+        tag("stop").assertIsDisplayed()
+        tag("work-details").assertDoesNotExist()
+    }
+
+    @Test
     fun offlineSubtitleOpensConnectionDetailsWithoutASeparateButton() {
         show("offline-chat")
         tag("settings").assertDoesNotExist()

@@ -366,6 +366,20 @@ struct TurnCacheTests {
         #expect(TranscriptEntry.blocks(items) == [.work(id: "call-2-63", itemIDs: ["call-2-63"], running: false), .item(items[1])])
     }
 
+    @Test func cachedWorkJoinsAcrossInvisibleRepliesButNotClippedPreviews() throws {
+        let row: JSONValue = ["body": ["entries": [
+            ["id": "one", "kind": "work", "seq": 1],
+            ["id": "gap", "kind": "assistant", "seq": 2, "state": "complete", "text": "\u{2063}"],
+            ["id": "two", "kind": "work", "seq": 3, "unfinished": 1],
+            ["id": "clipped", "kind": "assistant", "seq": 4, "state": "complete", "text": "\u{2063}", "textBytes": 2048],
+        ]]]
+        let items = try TurnCache.items(rows: [String(decoding: try JSONCoding.encoder.encode(row), as: UTF8.self)], thread: Fixtures.ship)
+        var transcript = TranscriptState()
+        transcript.items = Array(items.suffix(2))
+        transcript.items = TranscriptReducer.merge(transcript.items, Array(items.prefix(2)))
+        #expect(transcript.shown == [.work(id: "one", itemIDs: ["one", "two"], running: true), .item(items[3])])
+    }
+
     @Test func aCachedRowKeepsThatItCutAnApprovalShort() throws {
         let row: JSONValue = ["body": ["entries": [
             ["id": "ap", "seq": 1, "kind": "approval", "state": "pending", "text": "bash\n{\"comm", "textBytes": 2048,

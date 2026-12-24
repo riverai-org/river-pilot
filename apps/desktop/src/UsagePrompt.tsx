@@ -40,13 +40,12 @@ export function UsagePrompt({
         <span className="note">Change any time in Settings → Privacy.</span>
         <button
           type="button"
-          className="primary"
           onClick={() => {
             setSaving(true);
             answer(shares).catch(() => setSaving(false));
           }}
         >
-          Continue
+          OK
         </button>
       </div>
     </section>

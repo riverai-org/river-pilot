@@ -64,6 +64,11 @@ export const API_LABELS: Record<ProviderApi, string> = {
 /** The presets the host offered last, shown at once while it is asked again. */
 let presetCache: ProviderPreset[] | undefined;
 
+/** Clears the cached preset list between tests. */
+export function resetPresetCacheForTest() {
+  presetCache = undefined;
+}
+
 /** The presets this host offers. */
 export async function loadPresets(
   ask = () => backend<ProviderPreset[]>('provider_presets', {}),
@@ -425,6 +430,8 @@ export interface ProviderCatalog {
 export function ProviderSettings({
   toolbar,
   initialProvider,
+  adding: controlledAdding,
+  setAdding: setControlledAdding,
   providers,
   saved,
   stage,
@@ -442,6 +449,8 @@ export function ProviderSettings({
 }: {
   toolbar?: HTMLElement | null;
   initialProvider?: string;
+  adding?: boolean;
+  setAdding?(open: boolean): void;
   providers: ProviderConfig[];
   saved: ProviderConfig[];
   stage(providers: ProviderConfig[]): void;
@@ -471,7 +480,9 @@ export function ProviderSettings({
     void refreshProviderLimits();
     void refreshProviderWallets();
   }, []);
-  const [adding, setAdding] = useState(false);
+  const [localAdding, setLocalAdding] = useState(false);
+  const adding = controlledAdding ?? localAdding;
+  const setAdding = setControlledAdding ?? setLocalAdding;
   const [open, setOpen] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
   // The list as it stands now, for work the sheet finishes after the render
@@ -1013,50 +1024,13 @@ function ProviderRow({
       </div>
       {shown && (
         <SettingsGroup title={name} untitled className="provider-details" id={detailsId}>
-          <div className="provider-edit-row">
-            {nameField}
-            <div className="provider-actions" data-search="Move up Move down Remove">
-              <button
-                type="button"
-                disabled={saving || first}
-                title="Move up"
-                aria-label={`Move ${provider.id} up`}
-                onClick={() => move(-1)}
-              >
-                <ProviderGlyph name="up" />
-              </button>
-              <button
-                type="button"
-                disabled={saving || last}
-                title="Move down"
-                aria-label={`Move ${provider.id} down`}
-                onClick={() => move(1)}
-              >
-                <ProviderGlyph name="down" />
-              </button>
-              <button
-                type="button"
-                className="danger"
-                title="Remove"
-                disabled={saving || confirming}
-                aria-label={`Remove ${provider.id}`}
-                onClick={() => (using > 0 ? setConfirming(true) : remove())}
-              >
-                <ProviderGlyph name="remove" />
-              </button>
-            </div>
-          </div>
           {notice}
           {preset && <PresetNotice preset={preset} fail={fail} />}
           {account}
           {credential}
           {status.error && (
             <ErrorDetails
-              message={problemText(status.error, {
-                name,
-                baseUrl: provider.baseUrl,
-                local,
-              })}
+              message={problemText(status.error, { name, baseUrl: provider.baseUrl, local })}
               detail={status.error}
             />
           )}
@@ -1068,45 +1042,72 @@ function ProviderRow({
               stale={!!(status.error || catalog.error)}
             />
           )}
-          {advanced || group.length > 1 ? (
-            <details className="settings-more" open={searching || undefined}>
-              <summary>
-                Advanced
-                <span className="muted">
-                  {group.length > 1 ? `${group.length} APIs` : 'Base URL'}
-                </span>
-              </summary>
-              <div className="provider-advanced">
-                {advanced}
-                <p className="muted">
-                  Its models read as <code>{provider.id}/model</code>, through the {apiList(group)}{' '}
-                  API{group.length > 1 && 's'}.
-                </p>
+          <details className="settings-more provider-options" open={searching || undefined}>
+            <summary>Provider settings</summary>
+            <div className="provider-advanced">
+              <div className="provider-edit-row">
+                {nameField}
+                <div className="provider-actions" data-search="Move up Move down Remove">
+                  <button
+                    type="button"
+                    disabled={saving || first}
+                    title="Move up"
+                    aria-label={`Move ${provider.id} up`}
+                    onClick={() => move(-1)}
+                  >
+                    <ProviderGlyph name="up" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving || last}
+                    title="Move down"
+                    aria-label={`Move ${provider.id} down`}
+                    onClick={() => move(1)}
+                  >
+                    <ProviderGlyph name="down" />
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    title="Remove"
+                    disabled={saving || confirming}
+                    aria-label={`Remove ${provider.id}`}
+                    onClick={() => (using > 0 ? setConfirming(true) : remove())}
+                  >
+                    <ProviderGlyph name="remove" />
+                  </button>
+                </div>
               </div>
-            </details>
-          ) : null}
-          {confirming && (
-            <div className="provider-confirm" role="group" aria-label={`Remove ${name}`}>
-              <p>
-                {using === 1 ? '1 thread uses' : `${using} threads use`} {name}. It will need
-                another model to keep working.
+
+              {advanced}
+              <p className="muted">
+                Its models read as <code>{provider.id}/model</code>, through the {apiList(group)}{' '}
+                API{group.length > 1 && 's'}.
               </p>
-              <div className="row">
-                <button type="button" onClick={() => setConfirming(false)}>
-                  Cancel
-                </button>
-                <button
-                  ref={confirm}
-                  type="button"
-                  className="danger"
-                  disabled={saving}
-                  onClick={remove}
-                >
-                  Remove {name}
-                </button>
-              </div>
+              {confirming && (
+                <div className="provider-confirm" role="group" aria-label={`Remove ${name}`}>
+                  <p>
+                    {using === 1 ? '1 thread uses' : `${using} threads use`} {name}. It will need
+                    another model to keep working.
+                  </p>
+                  <div className="row">
+                    <button type="button" onClick={() => setConfirming(false)}>
+                      Cancel
+                    </button>
+                    <button
+                      ref={confirm}
+                      type="button"
+                      className="danger"
+                      disabled={saving}
+                      onClick={remove}
+                    >
+                      Remove {name}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-          )}
+          </details>
           {footer}
         </SettingsGroup>
       )}
@@ -1130,7 +1131,7 @@ function ProviderModels({
   return (
     <div className="provider-models">
       <button type="button" ref={trigger} aria-haspopup="dialog" onClick={() => setOpen(true)}>
-        Models <span className="muted">{models.length}</span>
+        View models
         <ProviderGlyph name="next" />
       </button>
       {open && (

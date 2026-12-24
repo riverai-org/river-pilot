@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DecisionBrief } from '../src/DecisionBrief';
 import { DecisionDock } from '../src/DecisionDock';
 import { openDecisions, type DockDecision } from '../src/dockDecisions';
-import { recommendedOptions } from '../src/hooks';
+import { Actions, localActions, recommendedOptions, type ThreadActions } from '../src/hooks';
 import type { Item, NeedsHuman, Warp } from '../src/types';
 
 vi.mock('../src/Markdown', () => ({ Markdown: ({ text }: { text: string }) => <p>{text}</p> }));
@@ -475,4 +475,199 @@ it('keeps the scroll cue scoped to the open decision form, scrolls to it without
   });
   expect(body.hasAttribute('data-more-below')).toBe(false);
   expect(container.querySelector('.dock-scroll-hint')).toBeNull();
+});
+
+it('names a form by its title and still shows the question of a one-question form', async () => {
+  const form = decision('one-form');
+  form.item.request!.form = { title: 'Plan the team offsite' };
+  form.item.text = 'Plan the team offsite';
+  await show([form]);
+  expect(row('one-form').querySelector('.dock-question-text')?.textContent).toContain(
+    'Plan the team offsite',
+  );
+  // The row names the form, so the form's own question stays in view.
+  expect(row('one-form').querySelector('.dock-form')?.hasAttribute('data-single')).toBe(false);
+  expect(row('one-form').querySelector('.question-prompt')?.textContent).toBe('one-form?');
+});
+
+it('Ignore on a folded form row sends the note typed in its card', async () => {
+  const answer = vi.fn<ThreadActions['answer']>(async () => null);
+  const form = decision('form-note');
+  form.item.request!.form = { title: 'Plan the team offsite' };
+  form.item.text = 'Plan the team offsite';
+  await act(async () =>
+    root.render(
+      <Actions value={{ ...localActions, answer }}>
+        <DecisionDock
+          threadId="chief"
+          decisions={[form, decision('other')]}
+          fail={(error) => {
+            throw error;
+          }}
+        />
+      </Actions>,
+    ),
+  );
+  // Open the dock and the form, type a note, and fold the form again.
+  await press(container.querySelector('.dock-heading'));
+  await press(row('form-note').querySelector('.dock-question'));
+  await type(row('form-note').querySelector('.question-note textarea')!, 'Book early');
+  await press(row('form-note').querySelector('.dock-question'));
+  await press(row('form-note').querySelector('.dock-ignore'));
+  expect(answer).toHaveBeenCalledWith(
+    'chief',
+    'form-note',
+    { 'form-note': { selected: [], text: '', skipped: true } },
+    'Book early',
+  );
+});
+
+it('Ignore on a folded form row sends the note of an answer the host refused', async () => {
+  const { setComposeHosts } = await import('../src/composerDrafts');
+  const { loadOutbox } = await import('../src/outbox');
+  setComposeHosts(['local']);
+  loadOutbox(
+    [],
+    [
+      {
+        id: 'refused-form',
+        host: 'local',
+        threadId: 'chief',
+        question: 'form-refused',
+        answers: { 'form-refused': { selected: ['Yes'], text: '' } },
+        note: 'Book early',
+        createdAt: '2026-11-03T04:00:00Z',
+        failed: 'Restore this thread before answering its question',
+      },
+    ],
+  );
+  const answer = vi.fn<ThreadActions['answer']>(async () => null);
+  const form = decision('form-refused');
+  form.item.request!.form = { title: 'Plan the team offsite' };
+  await act(async () =>
+    root.render(
+      <Actions value={{ ...localActions, answer }}>
+        <DecisionDock
+          threadId="chief"
+          decisions={[form, decision('other')]}
+          fail={(error) => {
+            throw error;
+          }}
+        />
+      </Actions>,
+    ),
+  );
+  await press(container.querySelector('.dock-heading'));
+  await press(row('form-refused').querySelector('.dock-ignore'));
+  expect(answer).toHaveBeenCalledWith(
+    'chief',
+    'form-refused',
+    { 'form-refused': { selected: [], text: '', skipped: true } },
+    'Book early',
+  );
+  loadOutbox([], []);
+});
+
+it("keeps a form note when the host refuses the dock's Ignore before its save returns", async () => {
+  const { formNoteKey } = await import('../src/formNotes');
+  const { setComposeHosts } = await import('../src/composerDrafts');
+  const { loadOutbox } = await import('../src/outbox');
+  setComposeHosts(['local']);
+  const form = decision('form-early');
+  form.item.request!.form = { title: 'Plan the team offsite' };
+  localStorage.setItem(formNoteKey(form.item), 'Book early');
+  // The refusal lands while the save is on its way.
+  const answer = vi.fn<ThreadActions['answer']>(async () => {
+    loadOutbox(
+      [],
+      [
+        {
+          id: 'early-refusal',
+          host: 'local',
+          threadId: 'chief',
+          question: 'form-early',
+          answers: { 'form-early': { selected: [], text: '', skipped: true } },
+          note: 'Book early',
+          createdAt: '2026-11-03T04:00:00Z',
+          failed: 'Restore this thread before answering its question',
+        },
+      ],
+    );
+    return 'early-refusal';
+  });
+  await act(async () =>
+    root.render(
+      <Actions value={{ ...localActions, answer }}>
+        <DecisionDock
+          threadId="chief"
+          decisions={[form, decision('other')]}
+          fail={(error) => {
+            throw error;
+          }}
+        />
+      </Actions>,
+    ),
+  );
+  await press(container.querySelector('.dock-heading'));
+  await press(row('form-early').querySelector('.dock-ignore'));
+  expect(answer).toHaveBeenCalledTimes(1);
+  expect(localStorage.getItem(formNoteKey(form.item))).toBe('Book early');
+  loadOutbox([], []);
+});
+
+it('never brings back a refused note the user cleared, also after a restart', async () => {
+  const { forgetAnswerUploads } = await import('../src/answerUploads');
+  const { setComposeHosts } = await import('../src/composerDrafts');
+  const { loadOutbox } = await import('../src/outbox');
+  setComposeHosts(['local']);
+  loadOutbox(
+    [],
+    [
+      {
+        id: 'refused-cleared',
+        host: 'local',
+        threadId: 'chief',
+        question: 'form-cleared',
+        answers: { 'form-cleared': { selected: ['Yes'], text: '' } },
+        note: 'Book early',
+        createdAt: '2026-11-03T04:00:00Z',
+        failed: 'Restore this thread before answering its question',
+      },
+    ],
+  );
+  const answer = vi.fn<ThreadActions['answer']>(async () => null);
+  const form = decision('form-cleared');
+  form.item.request!.form = { title: 'Plan the team offsite' };
+  const dock = () =>
+    act(async () =>
+      root.render(
+        <Actions value={{ ...localActions, answer }}>
+          <DecisionDock
+            threadId="chief"
+            decisions={[form, decision('other')]}
+            fail={(error) => {
+              throw error;
+            }}
+          />
+        </Actions>,
+      ),
+    );
+  await dock();
+  await press(container.querySelector('.dock-heading'));
+  await press(row('form-cleared').querySelector('.dock-question'));
+  const box = () =>
+    row('form-cleared').querySelector<HTMLTextAreaElement>('.question-note textarea')!;
+  expect(box().value).toBe('Book early');
+  await type(box(), '');
+  await press(row('form-cleared').querySelector('.dock-question'));
+  // A restart forgets which refusals were brought back; the outbox still holds this one.
+  forgetAnswerUploads();
+  await remount();
+  await dock();
+  await press(container.querySelector('.dock-heading'));
+  await press(row('form-cleared').querySelector('.dock-ignore'));
+  expect(answer.mock.calls).toEqual([
+    ['chief', 'form-cleared', { 'form-cleared': { selected: [], text: '', skipped: true } }],
+  ]);
+  loadOutbox([], []);
 });

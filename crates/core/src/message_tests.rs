@@ -57,6 +57,7 @@ fn each_message_round_trips_through_its_tagged_wire_shape() -> Result<()> {
                 questions: vec![question("q", Some(picked("Yes", "now")))],
                 via: AnswerVia::NeedsYou,
                 from: None,
+                form: None,
             },
             json!({"type":"answer","question":"q","via":"needs_you","questions":[{"id":"q","question":"Arm auto-merge?","options":["Yes","No"],"multiple":false,"answer":{"selected":["Yes"],"text":"now"}}]}),
         ),
@@ -172,6 +173,7 @@ fn prompt_frames_each_message_as_earlier_builds_did() -> Result<()> {
         ],
         via: AnswerVia::NeedsYou,
         from: None,
+        form: None,
     };
     let answered = prompt(&store, &owner, "answer-q", None, &answer)?;
     assert!(answered.starts_with("User, via Needs you\n\nAnswers to your questions (ID q):\n\n["));
@@ -187,6 +189,7 @@ fn prompt_frames_each_message_as_earlier_builds_did() -> Result<()> {
         questions,
         via: AnswerVia::Question,
         from: Some(caller.clone()),
+        form: None,
     };
     let answered = prompt(&store, &owner, "answer-q", None, &by_thread)?;
     assert!(answered.starts_with(&format!(
@@ -461,6 +464,7 @@ fn an_answer_without_its_answerer_or_type_is_still_delivered() -> Result<()> {
         questions: vec![question("q", Some(picked("Yes", "")))],
         via: AnswerVia::Question,
         from: Some("thread-on-another-host".into()),
+        form: None,
     };
     let model = prompt(&store, &owner, "answer-q", None, &moved)?;
     assert!(
@@ -480,6 +484,7 @@ fn an_answer_without_its_answerer_or_type_is_still_delivered() -> Result<()> {
         interrupted_at: None,
         scheduled: false,
         steer: false,
+        joins: false,
     };
     assert_eq!(
         crate::message::queued_prompt(&store, &saved)?,
@@ -605,6 +610,7 @@ fn the_backfill_types_an_answer_whose_question_lost_its_request() -> Result<()> 
             questions: Vec::new(),
             via: AnswerVia::Question,
             from: None,
+            form: None,
         })
     );
     Ok(())

@@ -176,6 +176,7 @@ function startup(providerReady = false) {
   let reread: TranscriptPage | undefined;
   native.invoke.mockImplementation((command, args) => {
     if (command === 'snapshot') return snapshot.promise;
+    if (command === 'prepare_default_workspace') return Promise.resolve('/tmp/River Pilot');
     if (command === 'rows')
       return rows.promise.then((payload) => {
         const read = payload as { entries: unknown[]; through: number };
@@ -404,7 +405,7 @@ it('shows the thread list during unfinished setup once real threads exist', asyn
   expect(container.querySelector('.app')!.getAttribute('data-left')).toBe('hidden');
 });
 
-it('hides empty sidebar sections only on the folder step and restores them when a thread arrives', async ({
+it('hides empty sidebar sections on the appearance step and restores them when a thread arrives', async ({
   onTestFinished,
 }) => {
   const style = document.createElement('style');
@@ -427,19 +428,17 @@ it('hides empty sidebar sections only on the folder step and restores them when 
       },
     ),
   );
-  const back = () =>
-    container.querySelector<HTMLButtonElement>('.title-bar [aria-label="Back"]')!.click();
   const visibility = (selector: string) =>
     getComputedStyle(container.querySelector(selector)!).visibility;
   const shown = (state: string) => {
     expect(visibility('nav[aria-label="Threads"]')).toBe(state);
     expect(visibility('.sidebar-focus')).toBe(state);
   };
-  shown('visible');
-  await act(back);
-  shown('visible');
-  await act(back);
-  expect(container.querySelector('[aria-label="Workspace setup"]')).not.toBeNull();
+  shown('hidden');
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.welcome-setup .row .link')!.click(),
+  );
+  expect(container.querySelector('[aria-label="Appearance setup"]')).not.toBeNull();
   expect(visibility('.sidebar-top')).toBe('visible');
   shown('hidden');
   const arrived = thread('real-thread');
@@ -459,32 +458,74 @@ it('goes back through setup’s steps from the window’s own Back', async () =>
   expect(step()).toBe('Connect');
   // The steps have no button of their own, and there is nothing to go forward to.
   expect(container.querySelector('.setup-nav button')).toBeNull();
-  expect(titleButton('Back').disabled).toBe(false);
+  expect(titleButton('Back').disabled).toBe(true);
   expect(titleButton('Forward').disabled).toBe(true);
-  await act(async () => titleButton('Back').click());
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.welcome-setup .row .link')!.click(),
+  );
   expect(step()).toBe('Appearance');
+  expect(titleButton('Back').disabled).toBe(false);
   await act(async () => titleButton('Back').click());
-  expect(step()).toBe('Folder');
+  expect(step()).toBe('Connect');
+  expect(native.invoke.mock.calls.some(([name]) => name === 'prepare_default_workspace')).toBe(
+    false,
+  );
   // The first step has no way back.
   expect(titleButton('Back').disabled).toBe(true);
 });
 
-it('asks only for the folder on setup’s first step', async () => {
+it('starts at Connect and waits for the automatic workspace before leaving Appearance', async () => {
   localStorage.removeItem('river-pilot-selected');
   const pending = startup();
   await act(async () => root.render(<App />));
-  await act(async () => pending.complete({ threadId: null, dismissed: false }, ''));
-  const setup = container.querySelector('[aria-label="Workspace setup"]')!;
-  expect(setup.querySelector('[aria-current="step"]')!.textContent).toBe('Folder');
-  // No folder yet: nothing to show, and no way on.
-  expect(setup.querySelector('.chosen-folder')).toBeNull();
-  expect([...setup.querySelectorAll('button')].map((each) => each.textContent)).not.toContain(
-    'Continue',
+  await act(async () => pending.complete({ threadId: null, dismissed: false }, '', []));
+  expect(container.querySelector('[aria-current="step"]')?.textContent).toBe('Connect');
+  expect(container.querySelector('.status-dock')).toBeNull();
+  expect(vi.mocked(RecordPane).mock.lastCall?.[0].actionsTarget).toBeNull();
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.welcome-setup .row .link')!.click(),
   );
-  expect(setup.querySelector('.working-folder button')!.textContent).toBe('Open a project folder…');
-  // No path to type, and the look has a step of its own.
-  expect(setup.querySelector('input')).toBeNull();
-  expect(setup.querySelectorAll('[role="radio"]')).toHaveLength(0);
+  expect(container.querySelector('.working-folder')).toBeNull();
+  expect(workflow).not.toHaveBeenCalledWith('', 'import_candidates', {});
+  const folder = '/tmp/River Pilot';
+  expect(appAction).toHaveBeenCalledWith({
+    action: 'set_config',
+    patch: { defaultWorkspace: folder },
+  });
+  const next = container.querySelector<HTMLButtonElement>('.setup-appearance button.primary')!;
+  expect(next.disabled).toBe(true);
+  await act(async () =>
+    native.listeners.get('river-pilot-config')!({
+      payload: { ...defaultConfig, defaultWorkspace: folder },
+    }),
+  );
+  expect(next.disabled).toBe(false);
+  expect(container.querySelector('.status-dock')).toBeNull();
+  expect(vi.mocked(RecordPane).mock.lastCall?.[0].actionsTarget).toBeNull();
+  await act(async () => next.click());
+  expect(container.querySelector('.first-run')).toBeNull();
+  expect(container.querySelector('.status-dock')).not.toBeNull();
+  expect(vi.mocked(RecordPane).mock.lastCall?.[0].actionsTarget).toBe(
+    container.querySelector('.title-thread-actions'),
+  );
+});
+
+it('offers the folder picker only if automatic creation fails', async () => {
+  localStorage.removeItem('river-pilot-selected');
+  const pending = startup();
+  const invoke = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((name, args) =>
+    name === 'prepare_default_workspace'
+      ? Promise.reject(new Error('permission denied'))
+      : invoke(name, args),
+  );
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete({ threadId: null, dismissed: false }, '', []));
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.welcome-setup .row .link')!.click(),
+  );
+  expect(container.querySelector('.setup-appearance .working-folder button')).not.toBeNull();
+  expect(container.querySelector('.setup-appearance button.primary')).toBeNull();
 });
 
 it.each([false, true])(
@@ -494,9 +535,15 @@ it.each([false, true])(
     const pending = startup(providerReady);
     await act(async () => root.render(<App />));
     await act(async () => pending.complete({ threadId: 'selected', dismissed: false }));
+    if (providerReady) {
+      expect(container.querySelector('[aria-current="step"]')?.textContent).toBe('Appearance');
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('.setup-appearance button.primary')!.click(),
+      );
+    }
     expect(container.querySelector('.welcome-setup')).not.toBeNull();
     expect(container.textContent).toContain(
-      providerReady ? 'You’re ready.' : 'Use your own providers',
+      providerReady ? 'You’re ready' : 'Use your own providers',
     );
     expect(
       native.invoke.mock.calls.some(([, args]) => args?.method === 'welcome_connectivity'),

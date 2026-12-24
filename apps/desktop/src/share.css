@@ -594,3 +594,78 @@ button.share-live-pill:hover {
   color: var(--muted);
   font-size: 11px;
 }
+.share-images {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text);
+}
+.share-images p {
+  margin: 0;
+}
+.share-image-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(320px, 40vh);
+  overflow-y: auto;
+}
+.share-image-groups ul {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.share-image-folder {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--warning);
+}
+.share-image-folder code {
+  overflow-wrap: anywhere;
+}
+.share-image-folder button {
+  flex: none;
+}
+.share-images label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+}
+.share-images label > span:last-child {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.share-images label input {
+  flex: none;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+}
+.share-images img {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 92px;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+}
+.share-link-images {
+  font-size: 11px;
+}
+.share-link-images summary {
+  cursor: pointer;
+}
+.share-link-images[open] summary {
+  margin-bottom: 6px;
+}

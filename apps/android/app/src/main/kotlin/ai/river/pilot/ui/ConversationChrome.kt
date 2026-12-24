@@ -121,7 +121,7 @@ internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list
             verticalArrangement = Arrangement.spacedBy(12.dp), content = entries)
         scrubber()
         overlay()
-        if (showJump) JumpToLatest(Modifier.align(Alignment.BottomEnd).padding(12.dp), jump)
+        if (showJump) JumpToLatest(Modifier.align(Alignment.BottomEnd).padding(horizontal = 10.dp, vertical = 8.dp), jump)
     }
 }
 
@@ -129,7 +129,7 @@ internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list
 private fun JumpToLatest(modifier: Modifier, onClick: () -> Unit) {
     Surface(modifier = modifier, shape = CircleShape, color = ConversationColors.card, shadowElevation = 2.dp,
         border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)) {
-        IconButton(onClick = onClick, modifier = Modifier.testTag("jump-to-latest")) {
+        IconButton(onClick = onClick, modifier = Modifier.size(36.dp).testTag("jump-to-latest")) {
             Icon(painterResource(R.drawable.ic_thread_arrow_up), "Jump to latest", Modifier.size(18.dp).rotate(180f), tint = MaterialTheme.colorScheme.onSurface)
         }
     }

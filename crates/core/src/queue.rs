@@ -79,6 +79,11 @@ pub struct QueuedMessage {
     /// A user message without it waits for the thread to go idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steer: bool,
+    /// Delivered into a turn under way, which it joins quietly
+    /// (`action::mark_joining`): the store settles it as the session takes
+    /// it, by this decision rather than the thread's state by then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joins: bool,
 }
 
 /// Which waiting message a delivery hands to the session first.
@@ -728,6 +733,20 @@ pub fn answer_question(
     from: Option<&str>,
     epochs: crate::agent::Epochs,
 ) -> Result<()> {
+    answer_noted(core, id, request, answers, None, from, epochs)
+}
+
+/// `answer_question`, with the user's `note` for the whole form when the
+/// question was asked as one (`Store::answer_noted`).
+pub fn answer_noted(
+    core: &Core,
+    id: &str,
+    request: &str,
+    answers: std::collections::BTreeMap<String, crate::questions::Answer>,
+    note: Option<String>,
+    from: Option<&str>,
+    epochs: crate::agent::Epochs,
+) -> Result<()> {
     let state = &core.state;
     let answers = answer_attachments(core, answers, from)?;
     let item = {
@@ -739,7 +758,7 @@ pub fn answer_question(
             !retired || from.is_none(),
             "Restore this thread before answering its question"
         );
-        let (item, recorded) = store.answer_question_from(id, request, answers, from)?;
+        let (item, recorded) = store.answer_noted(id, request, answers, note, from)?;
         if recorded.is_some() {
             if retired {
                 store.reopen_retired(id)?;
@@ -1969,6 +1988,7 @@ impl Store {
             interrupted_at: fields.interrupted_at,
             scheduled: fields.scheduled,
             steer: fields.steer,
+            joins: false,
             from: match &caller {
                 crate::delegation::Caller::User | crate::delegation::Caller::Team { .. } => None,
                 crate::delegation::Caller::Thread { thread } => Some(thread.clone()),
@@ -2165,6 +2185,7 @@ impl Store {
             interrupted_at: None,
             scheduled: false,
             steer: false,
+            joins: false,
             from: None,
         }))
     }

@@ -8,6 +8,7 @@ import {
   resetArtifactSharesForTest,
   SHARE_PREVIEW_CAPABILITY,
   type ArtifactShare,
+  type ShareImage,
   type ShareImageLeftOut,
 } from '../src/artifactShares';
 import { Actions, DaemonCapabilities } from '../src/hooks';
@@ -54,6 +55,26 @@ const left = (name: string, alt: string, label = 'Gist'): ShareImageLeftOut => (
   reason: `${label} links can’t include images yet.`,
 });
 
+const image = (sha256: string, path: string, overrides: Partial<ShareImage> = {}): ShareImage => ({
+  sha256,
+  name: path.split('/').at(-1)!,
+  alt: `Shot ${sha256}`,
+  path,
+  elsewhere: false,
+  sizeBytes: 100,
+  thumbnail: `data:image/png;base64,${sha256}`,
+  isNew: true,
+  picked: true,
+  ...overrides,
+});
+
+const elsewhere = { elsewhere: true, picked: false };
+
+const tick = (box: HTMLElement, name: string) =>
+  [...box.querySelectorAll('label')]
+    .find((label) => label.textContent === name)!
+    .querySelector('input')!;
+
 const shared = (overrides: Partial<ArtifactShare>): ArtifactShare => ({
   id: 'share-1',
   host: '',
@@ -85,6 +106,10 @@ let root: Root;
 let previews: Record<string, () => Promise<unknown>>;
 let linksLoad: boolean;
 let shares: ArtifactShare[];
+/** Refuses the next link, as when an image changed. */
+let refuse: string;
+/** What an upload waits for. */
+let upload: Promise<void>;
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -93,6 +118,8 @@ beforeEach(() => {
   previews = {};
   linksLoad = true;
   shares = [];
+  refuse = '';
+  upload = Promise.resolve();
   mocks.workflow.mockImplementation(async (_thread, operation, input) => {
     if (operation === 'share_providers')
       return { providers: [provider('gist', 'Gist'), provider('cloud', 'Cloud')] };
@@ -100,7 +127,11 @@ beforeEach(() => {
       if (!linksLoad) return new Promise(() => {});
       return { shares };
     }
-    if (operation === 'share_create' || operation === 'share_update') return { share: shared({}) };
+    if (operation === 'share_create' || operation === 'share_update') {
+      await upload;
+      if (refuse) throw new Error(refuse);
+      return { share: shared({}) };
+    }
     if (operation === 'share_preview') return previews[String(input?.provider)]();
     throw new Error(`unexpected ${operation}`);
   });
@@ -180,9 +211,287 @@ describe('images in the Share box', () => {
       [
         'thread-1',
         'share_preview',
-        { provider: 'gist', targetKind: 'brief', targetRef: 'brief-1', title: 'Report' },
+        {
+          provider: 'gist',
+          targetKind: 'brief',
+          targetRef: 'brief-1',
+          title: 'Report',
+          images: true,
+        },
       ],
     ]);
+  });
+
+  it('uploads what the user is shown and leaves ticked', async () => {
+    previews.gist = async () => ({
+      images: [
+        image('a', '~/project/a.png'),
+        image('b', '~/project/b.png'),
+        image('c', '~/holiday/c.png', elsewhere),
+        image('d', '~/holiday/d.png', elsewhere),
+      ],
+      leftOut: [],
+      paths: [],
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    const pictures = [...box.querySelectorAll('.share-images img')];
+    expect(pictures.map((picture) => picture.getAttribute('src'))).toEqual(
+      ['a', 'b', 'c', 'd'].map((hash) => `data:image/png;base64,${hash}`),
+    );
+    expect(box.textContent).toContain('2 of 4 images will be uploaded with this document.');
+    expect(box.textContent).toContain('Outside this project, in ~/holiday');
+
+    await act(async () => tick(box, 'Shot b').click());
+    await act(async () => button(box, 'Include all')!.click());
+    expect(button(box, 'Leave all out')).toBeDefined();
+    await act(async () => tick(box, 'Shot d').click());
+    await act(async () => primary(box).click());
+    expect(called('share_create')[0][2]).toMatchObject({
+      images: { include: ['a', 'c'], leaveOut: ['b', 'd'] },
+    });
+  });
+
+  it('shows the images again when one changed since', async () => {
+    let hash = 'old';
+    const read = async () => ({ images: [image(hash, 'a.png')], leftOut: [], paths: [] });
+    previews.gist = read;
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    hash = 'new';
+    refuse = 'The images in this document changed since you checked them.';
+    await act(async () => primary(box).click());
+    expect(box.textContent).toContain(refuse);
+    expect(box.querySelector('.share-images img')!.getAttribute('src')).toContain('new');
+    refuse = '';
+    await act(async () => primary(box).click());
+    expect(called('share_create')[1][2]).toMatchObject({ images: { include: ['new'] } });
+  });
+
+  it.each([false, true])('locks the ticks while an upload runs (a link exists: %s)', async (is) => {
+    shares = is ? [shared({ localChanged: true })] : [];
+    const images = [image('a', 'a.png'), image('b', '~/Pictures/b.png', elsewhere)];
+    previews.gist = async () => ({ images, leftOut: [], paths: [] });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    const controls = () => [
+      ...box.querySelectorAll<HTMLInputElement | HTMLButtonElement>(
+        '.share-images input, .share-images button',
+      ),
+    ];
+    expect(controls().map((control) => control.disabled)).toEqual([false, false, false]);
+    let finish = () => {};
+    upload = new Promise((done) => {
+      finish = done;
+    });
+    refuse = 'GitHub is not reachable';
+    await act(async () => (is ? button(box, 'Update link')! : primary(box)).click());
+    expect(controls().map((control) => control.disabled)).toEqual([true, true, true]);
+    await act(async () => finish());
+    expect(controls().map((control) => control.disabled)).toEqual([false, false, false]);
+  });
+
+  it('keeps an image out while a failed upload is cleaned up', async () => {
+    const images = [image('a', 'a.png'), image('b', 'b.png')];
+    previews.gist = async () => ({ images, leftOut: [], paths: [] });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    await act(async () => tick(box, 'Shot b').click());
+    // The daemon keeps a link it could not make until its remains are gone.
+    const remains = (state: ArtifactShare['state']) => [shared({ state, revision: 0, url: '' })];
+    for (const next of [remains('pending_publish'), remains('pending_revoke'), []]) {
+      shares = next;
+      await act(async () => mocks.listeners.get('river-pilot-resync')!({ payload: undefined }));
+    }
+    expect(primary(box)).toBeDefined();
+    expect(tick(box, 'Shot a').checked).toBe(true);
+    expect(tick(box, 'Shot b').checked).toBe(false);
+  });
+
+  it('keeps an image out that the user took out, also after a failed upload', async () => {
+    previews.gist = async () => ({
+      images: [image('a', 'a.png'), image('b', 'b.png')],
+      leftOut: [],
+      paths: [],
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    await act(async () => tick(box, 'Shot b').click());
+    refuse = 'GitHub is not reachable';
+    await act(async () => primary(box).click());
+    expect(box.textContent).toContain(refuse);
+    expect(tick(box, 'Shot b').checked).toBe(false);
+    refuse = '';
+    await act(async () => primary(box).click());
+    expect(called('share_create')[1][2]).toMatchObject({
+      images: { include: ['a'], leaveOut: ['b'] },
+    });
+  });
+
+  it('starts afresh for a new link after one was revoked', async () => {
+    previews.gist = async () => ({
+      images: [image('a', '~/Pictures/a.jpg', elsewhere)],
+      leftOut: [],
+      paths: [],
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    const resync = () =>
+      act(async () => mocks.listeners.get('river-pilot-resync')!({ payload: undefined }));
+    await act(async () => tick(box, 'Shot a').click());
+    expect(tick(box, 'Shot a').checked).toBe(true);
+    shares = [shared({})];
+    await resync();
+    expect(box.querySelector('.share-link-images')).not.toBeNull();
+    shares = [];
+    await resync();
+    expect(tick(box, 'Shot a').checked).toBe(false);
+  });
+
+  it('does not announce an upload for a link that is up to date', async () => {
+    shares = [shared({})];
+    const images = [image('a', 'a.png', { isNew: false })];
+    previews.gist = async () => ({ images, leftOut: [], paths: [] });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    const list = box.querySelector('.share-link-images')!;
+    expect(list.textContent).toContain('Tick the images this link should show.');
+    expect(list.textContent).not.toContain('uploaded');
+  });
+
+  it('shows what another window picked since', async () => {
+    shares = [shared({})];
+    previews.gist = async () => ({
+      images: [image('a', 'a.png', { isNew: false })],
+      leftOut: [],
+      paths: [],
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    await act(async () => tick(box, 'Shot a').click());
+    expect(tick(box, 'Shot a').checked).toBe(false);
+    shares = [shared({ revision: 2 })];
+    await act(async () => mocks.listeners.get('river-pilot-resync')!({ payload: undefined }));
+    expect(tick(box, 'Shot a').checked).toBe(true);
+    expect(button(box, 'Update link')).toBeUndefined();
+  });
+
+  it('offers an update when only the images of a document changed', async () => {
+    shares = [shared({})];
+    previews.gist = async () => ({
+      images: [image('a', 'a.png', { isNew: false })],
+      leftOut: [],
+      paths: [],
+      isBehind: true,
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    expect(box.textContent).toContain('The latest images aren’t in this link yet.');
+    expect(button(box, 'Update link')).toBeDefined();
+  });
+
+  it('shows a new image before it goes into a link', async () => {
+    shares = [shared({ liveSync: true, liveSyncError: 'An edit shows an image' })];
+    previews.gist = async () => ({
+      images: [image('a', 'a.png', { isNew: false }), image('b', 'b.png')],
+      leftOut: [],
+      paths: [],
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    expect(box.querySelector<HTMLDetailsElement>('.share-link-images')!.open).toBe(true);
+    expect(box.textContent).toContain('1 image is new to this link.');
+    expect(button(box, 'Retry sync')).toBeUndefined();
+    await act(async () => button(box, 'Update link')!.click());
+    expect(called('share_update')[0][2]).toEqual({
+      id: 'share-1',
+      images: { include: ['a', 'b'], leaveOut: [] },
+    });
+  });
+
+  it('takes an image out of a link that is up to date', async () => {
+    shares = [shared({})];
+    const known = { isNew: false };
+    previews.gist = async () => ({
+      images: [image('a', 'a.png', known), image('b', 'b.png', known)],
+      leftOut: [],
+      paths: [],
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    const list = box.querySelector<HTMLDetailsElement>('.share-link-images')!;
+    expect(list.open).toBe(false);
+    await act(async () => list.querySelector('summary')!.click());
+    expect(list.open).toBe(true);
+    expect(button(box, 'Update link')).toBeUndefined();
+    await act(async () => tick(box, 'Shot b').click());
+    await act(async () => button(box, 'Update link')!.click());
+    expect(called('share_update')[0][2]).toEqual({
+      id: 'share-1',
+      images: { include: ['a'], leaveOut: ['b'] },
+    });
+  });
+
+  it('shows the project’s own images above those from other folders', async () => {
+    previews.gist = async () => ({
+      images: [image('a', '~/Pictures/a.jpg', elsewhere), image('b', 'chart.png')],
+      leftOut: [],
+      paths: [],
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    const groups = [...box.querySelectorAll('.share-image-groups [role="group"]')];
+    const names = groups.map((group) => group.getAttribute('aria-label'));
+    expect(names).toEqual(['This project', '~/Pictures']);
+  });
+
+  it('says what an up-to-date link leaves out, or that it cannot be checked', async () => {
+    shares = [shared({})];
+    previews.gist = async () => Promise.reject(new Error('The file is gone'));
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    expect(box.textContent).toContain('The file is gone');
+    previews.gist = async () => ({ images: [], leftOut: [left('a.svg', 'Chart')], paths: [] });
+    await act(async () => button(box, 'Try again')!.click());
+    expect(box.textContent).toContain('1 image can’t be included.');
+    expect(button(box, 'Update link')).toBeUndefined();
+  });
+
+  it('looks at the document again when it is edited while the box is open', async () => {
+    shares = [shared({})];
+    const known = image('a', 'a.png', { isNew: false });
+    previews.gist = async () => ({ images: [known], leftOut: [], paths: [] });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    expect(button(box, 'Update link')).toBeUndefined();
+    previews.gist = async () => ({ images: [known, image('b', 'b.png')], leftOut: [], paths: [] });
+    shares = [shared({ localChanged: true })];
+    await act(async () => mocks.listeners.get('river-pilot-resync')!({ payload: undefined }));
+    expect(box.textContent).toContain('1 image is new to this link.');
+  });
+
+  it('says before the upload that a gist keeps earlier versions', async () => {
+    const note = 'Earlier versions stay.';
+    mocks.workflow.mockImplementation(async (_thread, operation) => {
+      if (operation === 'share_list') return { shares };
+      const images = [image('a', '~/Pictures/a.png', elsewhere)];
+      if (operation === 'share_preview') return { images, leftOut: [], paths: [] };
+      return { providers: [{ ...provider('gist', 'Gist'), historyNote: note }] };
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    expect(box.textContent).not.toContain(note);
+    await act(async () => button(box, 'Include it')!.click());
+    expect(box.textContent).toContain(note);
+    expect(button(box, 'Leave it out')).toBeDefined();
+  });
+
+  it('offers an update of a link without images after a lost answer', async () => {
+    shares = [shared({})];
+    previews.gist = async () => ({ images: [], leftOut: [], paths: [], isBehind: true });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    expect(box.textContent).toContain('This link may be out of date.');
+    expect(box.textContent).not.toContain('images aren’t in this link');
+    expect(button(box, 'Update link')).toBeDefined();
+  });
+
+  it('says what stays of earlier versions and what revoking does', async () => {
+    shares = [shared({})];
+    const notes = { historyNote: 'Earlier versions stay.', revokeNote: 'Deletes the gist.' };
+    mocks.workflow.mockImplementation(async (_thread, operation) => {
+      if (operation === 'share_list') return { shares };
+      if (operation === 'share_preview') return { images: [], leftOut: [], paths: [] };
+      return { providers: [{ ...provider('gist', 'Gist'), ...notes }] };
+    });
+    const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
+    expect(box.textContent).toContain('Earlier versions stay.');
+    expect(box.textContent).toContain('Deletes the gist.');
+    expect(box.textContent).not.toContain('Stops future access immediately');
   });
 
   it('asks again for another provider and never shows the last one’s answer', async () => {
@@ -263,7 +572,7 @@ describe('images in the Share box', () => {
     previews.gist = async () => ({ leftOut: [], paths: ['/Users/someone/work'] });
     const box = await openBox([SHARE_PREVIEW_CAPABILITY]);
     expect(box.textContent).toContain('/Users/someone/work');
-    expect(box.textContent).toContain('The latest edit isn’t in this link yet.');
+    expect(box.textContent).toContain('The latest changes aren’t in this link yet.');
     expect(button(box, 'Retry sync')).toBeUndefined();
     await act(async () => button(box, 'Update link anyway')!.click());
     expect(called('share_update')[0][2]).toEqual({
@@ -288,7 +597,7 @@ describe('images in the Share box', () => {
       reason: 'Gist links can’t include images yet.',
     };
     await act(async () => answer({ leftOut: [chart], paths: [] }));
-    expect(box.textContent).toContain('1 image can’t be included.');
+    expect(box.textContent!.split('1 image can’t be included.')).toHaveLength(2);
     expect(button(box, 'Update link')!.disabled).toBe(false);
   });
 

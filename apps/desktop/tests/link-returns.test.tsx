@@ -1164,12 +1164,12 @@ it.each([
   ['rows pending', 2],
   ['reconnect', 1],
   ['reconnect to older hub', null],
-  ['older hub, rows pending', 2],
+  ['older hub, rows pending', 1],
   ['older hub, rows received', 1],
   ['older hub, another split', 2],
   ['rollback and upgrade', null],
   ['peer event pending', 1],
-  ['older hub, peer event pending', 2],
+  ['older hub, peer event pending', 1],
   ['activation pending', 1],
   ['created before rows', 1],
   ['close answered', 0],
@@ -1275,7 +1275,9 @@ it.each([
       return;
     }
     const shifted = thread(between, { position: 1, ...(peer && { host: 'peer' }) });
-    const dragged = thread('selected', { position: prior ? 3 : 2, hubRev, rev: 2 });
+    // Dropped after `between` and ahead of the partner, whose earlier move
+    // already shows below `between`, so the pill lands between the two.
+    const dragged = thread('selected', { position: 2, hubRev, rev: 2 });
     if (olderHub) {
       // Before hub_rev the window used the visible order at 100 ms, without
       // waiting for an answer or asking the hub for another snapshot.
@@ -1309,7 +1311,7 @@ it.each([
     const reassigned = { ...original, warp: 'elsewhere', rev: 2 };
     if (scenario === 'peer reassigned before snapshot') await publishPeer(reassigned);
     if (peerPartner && scenario !== 'peer reassigned during snapshot') latest[3] = reassigned;
-    if (prior) latest = [thread('other'), shifted, { ...earlier, position: 2 }, dragged];
+    if (prior) latest = [thread('other'), shifted, dragged, earlier];
     if (reordered) {
       // A different window dragged the partner to the top, without changing its warp.
       const order = [

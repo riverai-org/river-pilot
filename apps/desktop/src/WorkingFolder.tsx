@@ -1,19 +1,12 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useRef, useState } from 'react';
 import { openFileDialog } from './fileDialog';
 import { act } from './api';
 
 export function WorkingFolder({
   current,
-  chosen = current,
   firstRun = false,
-  after,
 }: {
-  /** In setup: what follows the picker on its row, the way on. */
-  after?: ReactNode;
-  /** The saved folder, or in setup where its picker starts. */
   current: string;
-  /** In setup: the folder saved so far, shown once there is one. */
-  chosen?: string;
   firstRun?: boolean;
 }) {
   const attachedHost = '';
@@ -66,7 +59,11 @@ export function WorkingFolder({
       onPointerDown={(event) => event.preventDefault()}
       onClick={() => {
         setError('');
-        void openFileDialog({ directory: true, multiple: false, defaultPath: path || undefined })
+        void openFileDialog({
+          directory: true,
+          multiple: false,
+          defaultPath: (firstRun ? current : path) || undefined,
+        })
           .then((selected) => {
             if (typeof selected === 'string') setPath(selected);
             // A folder picked in the dialog is the choice. Settings also saves the path as typed.
@@ -76,7 +73,7 @@ export function WorkingFolder({
           .catch((error: unknown) => setError(String(error)));
       }}
     >
-      {!firstRun ? 'Choose folder…' : chosen ? 'Choose another folder…' : 'Open a project folder…'}
+      {firstRun ? 'Choose another folder…' : 'Choose folder…'}
     </button>
   );
   return (
@@ -88,20 +85,7 @@ export function WorkingFolder({
       }}
     >
       {firstRun ? (
-        <>
-          {chosen && (
-            <p className="chosen-folder" role="status">
-              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-                <path d="M2 4.5h4l1.5 1.5H14v6.5H2z" />
-              </svg>
-              <span>{chosen}</span>
-            </p>
-          )}
-          <div className="row">
-            {picker}
-            {after}
-          </div>
-        </>
+        <div className="row">{picker}</div>
       ) : (
         <>
           <p>

@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     delegation::{Caller, PeerKind, RequestState},
-    model::{Placement, Role, Status, Workspace},
+    model::{Delegation, Placement, Role, Status, Workspace},
     store::Store,
 };
 
@@ -221,6 +221,133 @@ fn a_reviewer_waiting_on_a_decision_stays_until_it_reports() -> Result<()> {
     let waiting = store.thread(&reviewer)?;
     assert_eq!(waiting.placement, Placement::Active);
     assert_eq!(store.requests(&reviewer, RequestState::Active)?.len(), 1);
+    assert!(!store.has_pending_peers(&author)?);
+    Ok(())
+}
+
+/// A reviewer spawned as its author's child: its report is the accepted
+/// result, so it finishes and retires the way a top-level reviewer does,
+/// and its author is left with nothing to accept.
+#[test]
+fn a_child_reviewer_finishes_and_retires_when_its_report_reaches_its_parent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let (author, reviewer) = pair(&mut store)?;
+    store.delegate(&reviewer, &author)?;
+    let caller = Caller::Thread {
+        thread: author.clone(),
+    };
+    request(&mut store, &reviewer, caller.clone())?;
+    assert!(store.unresolved_children(&author)?);
+    report(&mut store, &reviewer, "One finding.")?;
+
+    let finished = store.thread(&reviewer)?;
+    assert_eq!(finished.placement, Placement::Retired);
+    assert_eq!(finished.parent.as_deref(), Some(author.as_str()));
+    assert_eq!(finished.delegation, Some(Delegation::Finished));
+    assert!(!store.unresolved_children(&author)?);
+    let (events, _) = store.take_peers(&author, None)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].text, "One finding.");
+    // Accepting it again, as an author that does not know it is done would.
+    store.finish_delegation(&reviewer, Some(&author))?;
+
+    let again = request(&mut store, &reviewer, caller)?;
+    assert_eq!(store.thread(&reviewer)?.placement, Placement::Active);
+    assert_eq!(
+        store.thread(&reviewer)?.delegation,
+        Some(Delegation::Working)
+    );
+    assert!(store.unresolved_children(&author)?);
+    report(&mut store, &reviewer, "Clean now.")?;
+    assert_eq!(store.thread(&reviewer)?.placement, Placement::Retired);
+    assert!(!store.unresolved_children(&author)?);
+    let (events, _) = store.take_peers(&author, None)?;
+    assert_eq!(events[0].request_id.as_deref(), Some(again.as_str()));
+    Ok(())
+}
+
+/// A child reviewer that reports to another thread than its parent leaves
+/// its result for the parent to accept.
+#[test]
+fn a_child_reviewer_reporting_elsewhere_still_awaits_its_parent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let (author, reviewer) = pair(&mut store)?;
+    let other = thread(&mut store, "Captain")?;
+    let warp = store.thread(&author)?.warp;
+    store.assign_warp(&other, warp.as_deref())?;
+    store.delegate(&reviewer, &author)?;
+    request(&mut store, &reviewer, Caller::Thread { thread: other })?;
+    report(&mut store, &reviewer, "One finding.")?;
+    let waiting = store.thread(&reviewer)?;
+    assert_eq!(waiting.placement, Placement::Active);
+    assert!(waiting.awaiting_review());
+    assert!(store.unresolved_children(&author)?);
+    Ok(())
+}
+
+/// A user's message steered into the review does not keep the parent from
+/// receiving the report, so the child reviewer still finishes.
+#[test]
+fn a_child_reviewer_steered_by_the_user_still_finishes_with_its_parent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let (author, reviewer) = pair(&mut store)?;
+    store.delegate(&reviewer, &author)?;
+    request(
+        &mut store,
+        &reviewer,
+        Caller::Thread {
+            thread: author.clone(),
+        },
+    )?;
+    let (steer, _) = store.enqueue_request(
+        &reviewer,
+        "Check the migration too".into(),
+        Vec::new(),
+        Vec::new(),
+        Caller::User,
+        None,
+    )?;
+    store.claim_queued(&reviewer, Some(&steer.id))?;
+    store.event(&json!({"kind":"modelItem","threadId":reviewer,"item":{"type":"message","id":steer.id,"role":"user","content":[{"type":"input_text","text":"Check the migration too"}]}}))?;
+    report(&mut store, &reviewer, "Two findings.")?;
+    let finished = store.thread(&reviewer)?;
+    assert_eq!(finished.placement, Placement::Retired);
+    assert_eq!(finished.delegation, Some(Delegation::Finished));
+    assert!(!store.unresolved_children(&author)?);
+    assert_eq!(store.take_peers(&author, None)?.0.len(), 1);
+    Ok(())
+}
+
+/// An open task holds the parent's request open: no report reached it, so
+/// the child reviewer neither finishes nor retires.
+#[test]
+fn a_child_reviewer_with_an_open_task_stays_until_it_reports() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let (author, reviewer) = pair(&mut store)?;
+    store.delegate(&reviewer, &author)?;
+    request(
+        &mut store,
+        &reviewer,
+        Caller::Thread {
+            thread: author.clone(),
+        },
+    )?;
+    store.create_plan(
+        &reviewer,
+        json!({"name":"Review","overview":"Review it","plan":"# Steps","todos":[
+            {"id":"a","content":"Read the diff","status":"in_progress"}
+        ]}),
+    )?;
+    report(&mut store, &reviewer, "Halfway.")?;
+    let open = store.thread(&reviewer)?;
+    assert_eq!(open.placement, Placement::Active);
+    assert_ne!(open.delegation, Some(Delegation::Finished));
+    assert_eq!(store.requests(&reviewer, RequestState::Active)?.len(), 1);
+    assert!(store.unresolved_children(&author)?);
     assert!(!store.has_pending_peers(&author)?);
     Ok(())
 }

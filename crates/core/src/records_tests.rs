@@ -106,6 +106,7 @@ fn archive_needs_fixture(store: &mut Store, id: &str, first_pr: u64) -> Result<V
             body: None,
             due: None,
             memory: None,
+            questions: Vec::new(),
         }],
     )?;
     store.event(&json!({"kind":"item","threadId":id,"item":{

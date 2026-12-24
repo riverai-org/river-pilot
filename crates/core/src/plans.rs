@@ -263,6 +263,7 @@ impl Store {
             interrupted_at: None,
             scheduled: false,
             steer: false,
+            joins: false,
         };
         let request = WorkRequest {
             id: message.id.clone(),

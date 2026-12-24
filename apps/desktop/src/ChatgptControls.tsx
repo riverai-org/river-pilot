@@ -390,7 +390,8 @@ export function AccountControls({
                           ? [
                               status.signedInBy
                                 ? `Signed in by ${status.signedInBy}`
-                                : status.email || 'Signed in',
+                                : status.email ||
+                                  (!heading && status.ready ? 'Account' : 'Signed in'),
                               (heading || !status.ready) && planName(status.plan),
                               status.ready
                                 ? heading && 'Account ready'

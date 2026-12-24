@@ -8,8 +8,10 @@ use uuid::Uuid;
 
 use crate::{
     message::Message,
-    model::{Attachment, Item, ItemKind, ItemState, Question, Request, Status},
-    needs_human::{DeclaredKind, DeclaredNeed, RecommendationInput},
+    model::{Attachment, Form, Item, ItemKind, ItemState, Question, Request, Status},
+    needs_human::{
+        DecisionPriority, DeclaredKind, DeclaredNeed, FormQuestion, RecommendationInput,
+    },
     queue::{QueueState, QueuedMessage},
     store::{Store, rows},
 };
@@ -19,6 +21,107 @@ use crate::{
 pub struct AskQuestion {
     #[schemars(length(min = 1))]
     pub questions: Vec<QuestionInput>,
+    /// Post all the questions as one form: one Needs-you card the user answers together, delivered as one answer with an optional note for the whole form. Give blocked_on, context, priority and about here, not on each question. Omit to post each question as its own decision.
+    #[serde(default)]
+    pub form: Option<FormInput>,
+}
+
+/// The card a form's questions share (`AskQuestion::form`).
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FormInput {
+    /// The form's headline, shown as the title of its card.
+    pub title: String,
+    /// What the user must do or provide, shown on Needs you.
+    #[serde(default)]
+    pub blocked_on: Option<String>,
+    /// Always: two or three plain sentences on what the form is for, so the user can answer without opening the thread.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// Its priority, p0 (work is stopped) to p3 (can wait indefinitely).
+    #[serde(default)]
+    pub priority: Option<DecisionPriority>,
+    /// The ID of the thread the form is about, when it is not this one.
+    #[serde(default)]
+    pub about: Option<String>,
+}
+
+/// How a form's note is labelled where the agent reads it: in its answer,
+/// and in an answer's text when the note was folded into it (`fold_note`).
+pub const FORM_NOTE_LABEL: &str = "Note for the whole form: ";
+
+/// Whether an `answer_question` call's input carries a form's note.
+pub fn has_note(input: &Value) -> bool {
+    input["note"]
+        .as_str()
+        .is_some_and(|note| !note.trim().is_empty())
+}
+
+/// What a skipped question folded a note into says in place of its skip,
+/// which a host takes with no text (`fold_note`).
+pub const FOLDED_SKIP: &str = "Skipped.";
+
+/// Folds a form's note into one answer's text, labelled, for a host that
+/// takes no separate note (`link::ANSWER_NOTE`), so the note still reaches
+/// the agent. It joins the first answer, by question ID, that is not
+/// skipped; when every question is skipped, the first one carries the note
+/// instead of its skip, and says it was skipped.
+pub fn fold_note(answers: &mut BTreeMap<String, Answer>, note: &str) {
+    let note = note.trim();
+    if note.is_empty() {
+        return;
+    }
+    let target = answers
+        .iter()
+        .find(|(_, answer)| !answer.skipped)
+        .or_else(|| answers.iter().next())
+        .map(|(id, _)| id.clone());
+    let Some(answer) = target.and_then(|id| answers.get_mut(&id)) else {
+        return;
+    };
+    let labelled = format!("{FORM_NOTE_LABEL}{note}");
+    answer.text = if answer.skipped {
+        format!("{FOLDED_SKIP} {labelled}")
+    } else if answer.text.trim().is_empty() {
+        labelled
+    } else {
+        format!("{}\n\n{labelled}", answer.text)
+    };
+    answer.skipped = false;
+}
+
+/// An `answer_question` call's input made ready for an owner that takes a
+/// form's note apart as `takes_notes` says (`link::ANSWER_NOTE`): the note
+/// kept, folded into the answers, or, while that is not known, the call not
+/// sent yet, with a link error the window's outbox hands it over again on.
+pub fn note_for_owner(input: &mut Value, takes_notes: Option<bool>, owner: &str) -> Result<()> {
+    if !has_note(input) {
+        return Ok(());
+    }
+    match takes_notes {
+        Some(true) => Ok(()),
+        Some(false) => fold_note_into_input(input),
+        None => bail!("{}Not connected to {owner}", crate::link::LINK_ERROR),
+    }
+}
+
+/// `fold_note` on an `answer_question` call's input: its `note` taken out
+/// and folded into its `answers`.
+pub fn fold_note_into_input(input: &mut Value) -> Result<()> {
+    let Some(note) = input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("note"))
+    else {
+        return Ok(());
+    };
+    let Some(note) = note.as_str().filter(|note| !note.trim().is_empty()) else {
+        return Ok(());
+    };
+    let mut answers: BTreeMap<String, Answer> =
+        serde_json::from_value(input["answers"].clone()).context("Invalid question answers")?;
+    fold_note(&mut answers, note);
+    input["answers"] = serde_json::to_value(answers)?;
+    Ok(())
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -140,9 +243,18 @@ impl Store {
         if input.questions.is_empty() {
             bail!("Ask at least one question");
         }
-        for about in input.questions.iter().filter_map(|q| q.about.as_deref()) {
+        for about in input
+            .questions
+            .iter()
+            .filter_map(|q| q.about.as_deref())
+            .chain(input.form.as_ref().and_then(|form| form.about.as_deref()))
+        {
             self.thread(about)
                 .with_context(|| format!("about names no thread: {about}"))?;
+        }
+        if let Some(form) = input.form {
+            let need = form_need(owner, form, input.questions)?;
+            return self.declare(owner, None, &[need], blocking);
         }
         let needs = input
             .questions
@@ -172,6 +284,7 @@ impl Store {
                     body: None,
                     due: None,
                     memory: None,
+                    questions: Vec::new(),
                 }
             })
             .collect::<Vec<_>>();
@@ -228,12 +341,19 @@ impl Store {
         }
         let id = Uuid::new_v4().to_string();
         let single = input.questions.len() == 1;
-        let text = input
-            .questions
-            .iter()
-            .map(|q| q.question.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let form = input.form.map(|form| Form {
+            title: form.title,
+            note: None,
+        });
+        let text = match &form {
+            Some(form) => form.title.clone(),
+            None => input
+                .questions
+                .iter()
+                .map(|q| q.question.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        };
         let questions = input
             .questions
             .into_iter()
@@ -278,6 +398,7 @@ impl Store {
                 skip_reason: None,
                 dismissed: false,
                 reason: None,
+                form,
             }),
             tool: None,
             at: Some(self.now()?),
@@ -382,7 +503,24 @@ impl Store {
         answers: BTreeMap<String, Answer>,
         from: Option<&str>,
     ) -> Result<(Item, Option<QueuedMessage>)> {
+        self.answer_noted(owner, id, answers, None, from)
+    }
+
+    /// `answer_question_from`, with the user's `note` for the whole form
+    /// when the question item was asked as one. A note on any other
+    /// question is refused.
+    pub fn answer_noted(
+        &mut self,
+        owner: &str,
+        id: &str,
+        answers: BTreeMap<String, Answer>,
+        note: Option<String>,
+        from: Option<&str>,
+    ) -> Result<(Item, Option<QueuedMessage>)> {
         self.reconcile_needs()?;
+        let note = note
+            .map(|note| note.trim().to_owned())
+            .filter(|note| !note.is_empty());
         if let Some(source) = from {
             if source == owner {
                 bail!("A thread cannot answer its own questions");
@@ -402,12 +540,16 @@ impl Store {
         {
             bail!("Answers must match every question ID exactly");
         }
+        if note.is_some() && request.form.is_none() {
+            bail!("Only a form takes a note; question {id} was not asked as one");
+        }
         if item.state == ItemState::Resolved {
             if request.dismissed {
                 bail!("These questions were dismissed without an answer");
             }
             if request.skip_reason.is_none()
                 && item.from.as_deref() == from
+                && request.form.as_ref().and_then(|form| form.note.as_ref()) == note.as_ref()
                 && request
                     .questions
                     .iter()
@@ -459,6 +601,9 @@ impl Store {
         for question in &mut request.questions {
             question.answer = answers.get(&question.id).cloned();
         }
+        if let Some(form) = &mut request.form {
+            form.note = note.clone();
+        }
         // In the questions' order, the order the agent reads the answers in.
         let attachments: Vec<Attachment> = request
             .questions
@@ -479,8 +624,9 @@ impl Store {
         // a typed answer without the pictures it does not know, and deliver an
         // answer that says nothing of them; from the text, its agent still
         // learns where each one is. Typed again once no build a daemon can be
-        // rolled back to predates `link::ANSWER_ATTACHMENTS`.
-        let typed = attachments.is_empty().then_some(answer);
+        // rolled back to predates `link::ANSWER_ATTACHMENTS`. A form's note
+        // is kept the same way, until none predates `link::ANSWER_NOTE`.
+        let typed = (attachments.is_empty() && note.is_none()).then_some(answer);
         item.from = from.map(str::to_owned);
         item.state = ItemState::Resolved;
         item.done_at = Some(self.now()?);
@@ -497,6 +643,7 @@ impl Store {
             interrupted_at: None,
             scheduled: false,
             steer: false,
+            joins: false,
         };
         self.event(&json!({"threadId":owner,"kind":"item","item":item,"answer":message}))?;
         self.reconcile_needs()?;
@@ -631,4 +778,52 @@ impl Store {
         tx.commit()?;
         Ok((transcript, model))
     }
+}
+
+/// The one decision a form posts: its card, with every question on it.
+fn form_need(owner: &str, form: FormInput, questions: Vec<QuestionInput>) -> Result<DeclaredNeed> {
+    if let Some(question) = questions.iter().find(|question| {
+        question.blocked_on.is_some()
+            || question.context.is_some()
+            || question.priority.is_some()
+            || question.about.is_some()
+    }) {
+        bail!(
+            "A form takes blocked_on, context, priority and about once, on form, not on its questions: {:?}",
+            question.question
+        );
+    }
+    Ok(DeclaredNeed {
+        kind: DeclaredKind::Decision,
+        url: format!("thread:{}", form.about.as_deref().unwrap_or(owner)),
+        title: form.title,
+        blocked_on: Some(
+            form.blocked_on
+                .unwrap_or_else(|| "Answer these questions.".to_owned()),
+        ),
+        // A form asks its questions, never a single one. The card's identity
+        // is its link and title, so the same form asked again replaces it.
+        question: None,
+        options: Vec::new(),
+        multiple: false,
+        context: form.context,
+        recommendation: None,
+        recommendations: Vec::new(),
+        priority: form.priority,
+        body: None,
+        due: None,
+        memory: None,
+        questions: questions
+            .into_iter()
+            .map(|question| FormQuestion {
+                recommendations: crate::needs_human::merge_recommendations(
+                    question.recommendation,
+                    question.recommendations,
+                ),
+                question: question.question,
+                options: question.options,
+                multiple: question.multiple,
+            })
+            .collect(),
+    })
 }

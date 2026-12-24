@@ -17,13 +17,19 @@ import { showTranscriptItem } from './transcriptAnchor';
 /** Where a transcript's cards send their actions; tests stand in their own. */
 export interface ThreadActions {
   act(action: Action): Promise<unknown>;
-  answer(threadId: string, id: string, answers: Record<string, Answer>): Promise<unknown>;
+  /** `note` is the user's note for the whole form, for a question asked as one. */
+  answer(
+    threadId: string,
+    id: string,
+    answers: Record<string, Answer>,
+    note?: string,
+  ): Promise<unknown>;
   /** Sends the thread a message that asks about one of its questions. */
   explain(threadId: string, prompt: string): Promise<unknown>;
 }
 export const localActions: ThreadActions = {
   act: (action) => api.act(action),
-  answer: (threadId, id, answers) => submitAnswer(threadId, id, answers),
+  answer: (threadId, id, answers, note) => submitAnswer(threadId, id, answers, note),
   explain: async (threadId, prompt) => {
     await launchCommitted();
     await submit(

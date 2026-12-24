@@ -6569,6 +6569,63 @@ async fn a_slow_compaction_after_a_context_limit_recovers_with_its_summary() {
     );
 }
 
+/// A compaction that left the history over the trigger holds off the next
+/// automatic pass until the head grows. The provider refusing the request as
+/// too large overrides that wait: the turn compacts again and retries rather
+/// than failing, as would every later turn on the same history.
+#[tokio::test]
+async fn a_context_limit_compacts_again_after_a_pass_left_the_history_over_the_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("one")], vec![assistant("two")]]);
+    *client.compaction_fails.lock() = true;
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let old = vec![
+        Item::user_text("x".repeat(80_000)),
+        assistant("earlier answer"),
+    ];
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        cfg,
+        History {
+            active: old.clone(),
+            originals: old,
+            input_id: None,
+        },
+        client.clone(),
+        host(),
+        tx,
+    );
+    say(&handle, "continue").await;
+    let first = drain_until(&mut events, idle).await;
+    assert!(
+        first
+            .iter()
+            .any(|event| matches!(event, Event::Compacted(_)))
+    );
+    assert!(first.iter().any(|event| assistant_said(event, "one")));
+    *client.context_limit_at.lock() = vec![2];
+    say(&handle, "again").await;
+    let second = drain_until(&mut events, |event| {
+        matches!(event, Event::Status(Status::Idle | Status::Failed))
+    })
+    .await;
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, Event::Compacted(_))),
+        "{second:?}"
+    );
+    assert!(second.iter().any(|event| assistant_said(event, "two")));
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, Event::Status(Status::Idle)))
+    );
+    assert_eq!(client.requests.lock().len(), 3);
+}
+
 #[tokio::test]
 async fn compaction_failure_during_fallback_retry_preserves_first_call_accounting() {
     let dir = tempfile::tempdir().unwrap();

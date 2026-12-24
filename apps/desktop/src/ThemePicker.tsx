@@ -1,6 +1,7 @@
 import {
   useEffect,
   useReducer,
+  useState,
   useSyncExternalStore,
   type CSSProperties,
   type ReactNode,
@@ -18,6 +19,9 @@ import type { ThemeValues } from './themeContrast';
 import { useUserThemes } from './userThemes';
 
 const fill = (token: string) => ({ fill: `var(--${token})` });
+const themeStyle = (colors?: ThemeValues) =>
+  colors &&
+  (Object.fromEntries(Object.entries(colors).map(([k, v]) => [`--${k}`, v])) as CSSProperties);
 
 /** A line of text: one stroke. */
 function Type({ ink, x, y, width }: { ink: string; x: number; y: number; width: number }) {
@@ -83,10 +87,9 @@ function ThemeSwatch({
   colors?: ThemeValues;
   children?: ReactNode;
 }) {
-  const own = colors && Object.fromEntries(Object.entries(colors).map(([k, v]) => [`--${k}`, v]));
   return (
     <svg viewBox="0 0 120 76" aria-hidden="true">
-      <g className="theme-swatch" data-palette={palette} style={own as CSSProperties}>
+      <g className="theme-swatch" data-palette={palette} style={themeStyle(colors)}>
         <rect width="120" height="76" style={fill('canvas')} />
         {/* Title bar, thread list and status bar share a ground. */}
         <path d="M0 0h120v9H0zM0 9h34v61H0zM0 70h120v6H0z" style={fill('sidebar')} />
@@ -130,6 +133,175 @@ function ThemeSwatch({
   );
 }
 
+function TextPlaceholder() {
+  return (
+    <div className="toy-placeholder">
+      <span />
+      <span />
+      <span />
+      <span />
+      <span />
+      <span />
+      <span />
+    </div>
+  );
+}
+
+const crew = [
+  ['Ship', '#3', '16m'],
+  ['Course', '#4', '13m'],
+  ['Artwork', '#6', '9m'],
+  ['Playtest', '', '7m'],
+  ['Music', '#8', '2m'],
+  ['Review', '', 'now'],
+];
+
+const icons = {
+  panel: 'M2 3h12v10H2z M6 3v10',
+  back: 'M10 4 6 8l4 4',
+  next: 'M6 4l4 4-4 4',
+  chief: 'M10 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M3 14v-1q0-3 4-3m5-1v5m-2.5-2.5h5',
+  grid: 'M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z',
+  branch: 'M4 3v10m0-3q8 0 8-6M2 3h4M2 13h4M10 4h4',
+  clock: 'M14 8A6 6 0 1 1 2 8a6 6 0 1 1 12 0M8 5v3l2 1',
+  plus: 'M2 8h12M8 2v12',
+  globe: 'M14 8A6 6 0 1 1 2 8a6 6 0 1 1 12 0M2 8h12M8 2Q2 8 8 14Q14 8 8 2',
+  search: 'M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4',
+  expand: 'M10 3h3v3m0-3L9 7M6 13H3v-3m0 3 4-4',
+  clip: 'M13 7l-5 5a3 3 0 0 1-4-4l5-5a2 2 0 0 1 3 3l-5 5',
+};
+function Icon({ name }: { name: keyof typeof icons }) {
+  return (
+    <svg viewBox="0 0 16 16" className="toy-icon">
+      <path d={icons[name]} />
+    </svg>
+  );
+}
+
+/** The website’s Rapids toy, paused at the ship decision and painted with desktop tokens. */
+function ThemePreview({
+  id,
+  name,
+  colors,
+}: {
+  id: ThemeChoice;
+  name: string;
+  colors?: ThemeValues;
+}) {
+  return (
+    <div
+      className="theme-preview theme-swatch"
+      data-palette={id}
+      style={themeStyle(colors)}
+      role="img"
+      aria-label={`${name} theme preview`}
+    >
+      <div className="toy-window" aria-hidden="true">
+        <div className="toy-bar">
+          <span>
+            <Icon name="panel" />
+            <Icon name="back" />
+            <Icon name="next" />
+          </span>
+          <strong>
+            Staff : <Icon name="chief" /> Chief of Staff
+          </strong>
+          <span>
+            ☀ ☾ ··· <Icon name="panel" />
+          </span>
+        </div>
+        <div className="toy-side">
+          <div className="toy-tools">
+            <Icon name="chief" />
+            <Icon name="grid" />
+            <Icon name="branch" />
+            <Icon name="clock" />
+            <Icon name="plus" />
+          </div>
+          <div className="toy-search">Search threads…</div>
+          <div className="toy-warp">
+            <strong>
+              ⌄ Staff <Icon name="plus" />
+            </strong>
+            <div className="toy-current">
+              Chief of Staff <b className="toy-count">1</b>
+            </div>
+            <div>Janitor</div>
+          </div>
+          <div className="toy-warp">
+            <strong>
+              ⌄ Rapids <Icon name="plus" />
+            </strong>
+            <div>Captain: Rapids</div>
+            {crew.map(([thread, pr, age]) => (
+              <div className="toy-sub" key={thread}>
+                {thread}
+                <small>{pr}</small>
+                <small>{age}</small>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="toy-thread">
+          <div className="toy-report">
+            Reported back: <strong>6 of 6</strong>
+          </div>
+          <div className="toy-done">✓ Review: all four pull requests</div>
+          <TextPlaceholder />
+          <div className="toy-card">
+            <div className="toy-decision">
+              <b className="toy-count">1</b> decision
+            </div>
+            <strong>Is Rapids ready to ship?</strong>
+            <TextPlaceholder />
+            <div className="toy-option">
+              Ship it <small>Recommended</small>
+            </div>
+            <div className="toy-option">One more playtest</div>
+            <div className="toy-actions">
+              <b>Send</b> <span>Ignore</span>
+              <span>Explain</span>
+            </div>
+          </div>
+          <div className="toy-input">
+            <div>
+              <strong>kimi-3.1-pro</strong> high ⌄ <small>● MacBook Pro</small>
+            </div>
+            <div>
+              Tell your agent what to do…
+              <Icon name="clip" />
+              <b>↑</b>
+            </div>
+          </div>
+        </div>
+        <div className="toy-browser">
+          <div className="toy-tabs">
+            ⓘ ☷{' '}
+            <span>
+              <Icon name="globe" /> Rapids
+            </span>
+            <Icon name="plus" />
+            <Icon name="search" />
+            <Icon name="expand" />
+          </div>
+          <div className="toy-address">
+            <Icon name="back" />
+            <Icon name="next" />
+            <span>localhost:3000</span>
+          </div>
+          <div className="toy-shot" />
+        </div>
+        <div className="toy-foot">
+          <span>
+            <Icon name="branch" /> main ~/Code/rapids 8a4f21c9
+          </span>
+          <span>Running: 0 threads ● MacBook Pro</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function watchMode(changed: () => void) {
   const observer = new MutationObserver(changed);
   observer.observe(document.documentElement, { attributeFilter: ['data-theme'] });
@@ -139,10 +311,11 @@ const windowMode = () => (document.documentElement.dataset.theme === 'dark' ? 'd
 
 /**
  * One tile per theme, its swatch over its name, in Settings and in setup: the
- * built-in themes, then the user's own. Pointing at a tile or focusing it
- * shows that theme on the whole window; leaving puts the chosen one back.
+ * built-in themes, then the user's own. Setup previews in a sample window;
+ * Settings previews on the window itself.
  */
-export function ThemePicker() {
+export function ThemePicker({ sample = false }: { sample?: boolean }) {
+  const [preview, setPreview] = useState<ThemeChoice>();
   const [, redraw] = useReducer((count: number) => count + 1, 0);
   const { themes } = useUserThemes();
   const mode = useSyncExternalStore(watchMode, windowMode);
@@ -157,7 +330,13 @@ export function ThemePicker() {
     return () => window.removeEventListener('storage', sync);
   }, []);
   // A preview left showing when Settings closes would look like a saved choice.
-  useEffect(() => () => applyPalette(currentPalette()), []);
+  useEffect(() => {
+    if (!sample) return () => applyPalette(currentPalette());
+  }, [sample]);
+  const show = (id?: ThemeChoice) =>
+    sample ? setPreview(id) : applyPalette(id ?? currentPalette());
+  const displayed = preview ?? chosen;
+  const custom = themes.find((theme) => userPalette(theme.file) === displayed);
   const tile = (id: ThemeChoice, name: string, about: string, swatch: ReactNode) => (
     <button
       key={id}
@@ -170,23 +349,37 @@ export function ThemePicker() {
         choosePalette(id);
         redraw();
       }}
-      onPointerEnter={() => applyPalette(id)}
-      onPointerLeave={() => applyPalette(chosen)}
-      onFocus={() => applyPalette(id)}
-      onBlur={() => applyPalette(chosen)}
+      onPointerEnter={() => show(id)}
+      onPointerLeave={() => show()}
+      onFocus={() => show(id)}
+      onBlur={() => show()}
     >
       {swatch}
       <span>{name}</span>
     </button>
   );
   return (
-    <div className="theme-picker" role="radiogroup" aria-label="Theme">
-      {palettes.map(({ id, name, about, swatch }) =>
-        tile(id, name, about, <ThemeSwatch palette={id}>{swatch}</ThemeSwatch>),
+    <>
+      {sample && (
+        <ThemePreview
+          id={displayed}
+          name={custom?.name ?? palettes.find(({ id }) => id === displayed)?.name ?? 'River Pilot'}
+          colors={custom?.[mode]}
+        />
       )}
-      {themes.map((theme) =>
-        tile(userPalette(theme.file), theme.name, theme.file, <ThemeSwatch colors={theme[mode]} />),
-      )}
-    </div>
+      <div className="theme-picker" role="radiogroup" aria-label="Theme">
+        {palettes.map(({ id, name, about, swatch }) =>
+          tile(id, name, about, <ThemeSwatch palette={id}>{swatch}</ThemeSwatch>),
+        )}
+        {themes.map((theme) =>
+          tile(
+            userPalette(theme.file),
+            theme.name,
+            theme.file,
+            <ThemeSwatch colors={theme[mode]} />,
+          ),
+        )}
+      </div>
+    </>
   );
 }

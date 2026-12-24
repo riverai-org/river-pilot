@@ -324,6 +324,7 @@ pub(crate) fn configure_locked(core: &Core) {
         }
     });
     crate::phone_endpoint::want(core, needs);
+    crate::team_sharing::sync_directory_reconcile_worker(core);
     CONTROL.listen.send_if_modified(|current| {
         let changed = *current != listen;
         *current = listen;

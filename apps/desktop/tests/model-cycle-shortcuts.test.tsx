@@ -42,7 +42,8 @@ vi.mock('../src/Activity', () => ({ Activity: () => null }));
 vi.mock('../src/StatusBar', () => ({ StatusBar: () => null }));
 vi.mock('../src/Toast', () => ({ Toast: () => null }));
 vi.mock('../src/AppliedThemeMode', () => ({ AppliedThemeMode: () => null }));
-vi.mock('../src/ChatgptControls', () => ({
+vi.mock('../src/ChatgptControls', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/ChatgptControls')>()),
   useChatgptOffered: () => false,
   useChatgpt: () => ({
     status: { signedIn: false, ready: false },
@@ -162,6 +163,7 @@ async function mountApp(
   initial: Thread | Thread[],
   modelsAnswer: () => Promise<ModelList>,
   configPatch?: Partial<Config>,
+  attachPatch?: { clientOnly?: boolean },
 ) {
   const initialThreads = Array.isArray(initial) ? initial : [initial];
   let currentThreads = initialThreads;
@@ -207,6 +209,7 @@ async function mountApp(
         state: 'connected',
         host: 'devbox',
         daemon: { capabilities: ['model_availability', 'host_models'] },
+        ...attachPatch,
       };
     if (method === 'hosts')
       return { self: { id: 'self', name: 'devbox' }, hosts: linked, config: { hosts: [] } };
@@ -600,4 +603,49 @@ it('cycles a linked-host thread by the providers that host’s loaded list names
     press("'", 'Quote');
   });
   expect(actions.at(-1)).toMatchObject({ id: 't-listed', contextWindow: 1_000_000 });
+});
+
+it('opens Settings on Providers with Add provider open from the model picker', async () => {
+  await mountApp(makeThread('t-add-provider', 'hosted/model-a', 'high'), async () => ({
+    models: [{ id: 'hosted/model-a', model: 'model-a', provider: 'hosted', api: 'responses' }],
+    errors: [],
+  }));
+  await act(async () => {
+    press('/', 'Slash');
+  });
+  expect(container.querySelector('.palette')).not.toBeNull();
+  const addButton = [
+    ...container.querySelectorAll<HTMLButtonElement>('.palette-actions button'),
+  ].find((button) => button.textContent === 'Add provider');
+  expect(addButton).toBeDefined();
+  await act(async () => {
+    addButton!.click();
+  });
+  expect(container.querySelector('.palette')).toBeNull();
+  expect(container.querySelector('.settings-window')).not.toBeNull();
+  expect(container.querySelector('dialog.add-provider')).not.toBeNull();
+  // Palette unmount must not steal focus back to the hidden composer behind Settings.
+  expect(document.activeElement).not.toBe(
+    container.querySelector('textarea[aria-label="Message"]'),
+  );
+});
+
+it('hides Add provider in the model picker for a shared-daemon client window', async () => {
+  await mountApp(
+    makeThread('t-shared-client', 'hosted/model-a', 'high'),
+    async () => ({
+      models: [{ id: 'hosted/model-a', model: 'model-a', provider: 'hosted', api: 'responses' }],
+      errors: [],
+    }),
+    undefined,
+    { clientOnly: true },
+  );
+  await act(async () => {
+    press('/', 'Slash');
+  });
+  expect(container.querySelector('.palette')).not.toBeNull();
+  const addButton = [
+    ...container.querySelectorAll<HTMLButtonElement>('.palette-actions button'),
+  ].find((button) => button.textContent === 'Add provider');
+  expect(addButton).toBeUndefined();
 });

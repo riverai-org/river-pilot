@@ -73,6 +73,8 @@ export interface StoredAnswer {
   threadId: string;
   question: string;
   answers: Record<string, Answer>;
+  /** The note for the whole form, when the question was asked as one. */
+  note?: string;
   createdAt: string;
   /** Why the host refused it; it waits for a resubmission or a dismissal. */
   failed?: string;
@@ -85,8 +87,14 @@ export interface StoredAnswer {
  * in the outbox until the question is submitted again or it is dismissed.
  */
 export type AnswerState =
-  | { state: 'saving' | 'waiting'; answers: Record<string, Answer> }
-  | { state: 'refused'; id: string; error: string; answers: Record<string, Answer> };
+  | { state: 'saving' | 'waiting'; answers: Record<string, Answer>; note?: string }
+  | {
+      state: 'refused';
+      id: string;
+      error: string;
+      answers: Record<string, Answer>;
+      note?: string;
+    };
 
 type ComposeEvent =
   | { kind: 'outbox'; pending: StoredSend[]; answers?: StoredAnswer[] }
@@ -219,7 +227,10 @@ function inSendOrder(sends: PendingSend[]): PendingSend[] {
   return sends.length < 2 ? sends : [...sends].sort((a, b) => time(a) - time(b));
 }
 let storedAnswers: StoredAnswer[] = [];
-const savingAnswers = new Map<string, { id: string; answers: Record<string, Answer> }>();
+const savingAnswers = new Map<
+  string,
+  { id: string; answers: Record<string, Answer>; note?: string }
+>();
 const refusedAnswers = new Set<string>();
 const answerStates = new Map<string, AnswerState | undefined>();
 let answerStateHosts: ReadonlySet<string> | undefined;
@@ -503,21 +514,28 @@ export function answerSnapshot(threadId: string, question: string): AnswerState 
   }
   const key = answerKey(threadId, question);
   if (answerStates.has(key)) return answerStates.get(key);
-  const saving = savingAnswers.get(key)?.answers;
+  const saving = savingAnswers.get(key);
   const shown = (answer: StoredAnswer | undefined) =>
     answer !== undefined && hosts !== undefined && showsComposeHost(answer.host, hosts);
   const held = storedAnswers.find(
     (answer) => shown(answer) && answer.threadId === threadId && answer.question === question,
   );
   const delivered = deliveredAnswers.get(key);
+  const noted = (note: string | undefined) => (note ? { note } : {});
   const state: AnswerState | undefined = saving
-    ? { state: 'saving', answers: saving }
+    ? { state: 'saving', answers: saving.answers, ...noted(saving.note) }
     : held?.failed !== undefined
-      ? { state: 'refused', id: held.id, error: held.failed, answers: held.answers }
+      ? {
+          state: 'refused',
+          id: held.id,
+          error: held.failed,
+          answers: held.answers,
+          ...noted(held.note),
+        }
       : held
-        ? { state: 'waiting', answers: held.answers }
+        ? { state: 'waiting', answers: held.answers, ...noted(held.note) }
         : delivered && shown(delivered)
-          ? { state: 'waiting', answers: delivered.answers }
+          ? { state: 'waiting', answers: delivered.answers, ...noted(delivered.note) }
           : undefined;
   answerStates.set(key, state);
   return state;
@@ -531,13 +549,17 @@ export function answerSnapshot(threadId: string, question: string): AnswerState 
 export function heldAnswer(
   threadId: string,
   question: string,
-): { answers: Record<string, Answer>; sentAt?: string } | undefined {
+): { answers: Record<string, Answer>; note?: string; sentAt?: string } | undefined {
   const state = answerSnapshot(threadId, question);
   if (!state || state.state === 'refused') return undefined;
   const stored =
     storedAnswers.find((answer) => answer.threadId === threadId && answer.question === question) ??
     deliveredAnswers.get(answerKey(threadId, question));
-  return { answers: state.answers, sentAt: stored?.createdAt };
+  return {
+    answers: state.answers,
+    ...(state.note ? { note: state.note } : {}),
+    sentAt: stored?.createdAt,
+  };
 }
 
 export function useAnswerState(threadId: string, question: string) {
@@ -689,14 +711,16 @@ export async function submitAnswer(
   threadId: string,
   question: string,
   answers: Record<string, Answer>,
+  note?: string,
 ) {
   const key = answerKey(threadId, question);
   const id = crypto.randomUUID();
-  savingAnswers.set(key, { id, answers });
+  const noted = note?.trim() ? { note: note.trim() } : {};
+  savingAnswers.set(key, { id, answers, ...noted });
   changed();
   try {
     await launchCommitted();
-    await hostInvoke('compose_answer', { answer: { id, threadId, question, answers } });
+    await hostInvoke('compose_answer', { answer: { id, threadId, question, answers, ...noted } });
     return id;
   } finally {
     if (savingAnswers.get(key)?.id === id) {

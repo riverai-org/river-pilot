@@ -6309,6 +6309,7 @@ dependencies = [
  "fs-err",
  "futures-util",
  "indicatif",
+ "nix 0.31.3",
  "parking_lot",
  "ratatui",
  "river-pilot-core",

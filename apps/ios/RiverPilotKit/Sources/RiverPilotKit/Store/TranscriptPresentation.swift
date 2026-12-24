@@ -22,16 +22,38 @@ public struct TranscriptAnchor: Hashable, Sendable {
     }
 
     public func restored(items: [Item], entries: [TranscriptEntry]) -> TranscriptAnchor? {
-        let item = items.first { $0.id == itemID && $0.seq != nil } ?? items.filter { $0.seq != nil }.min {
-            abs(Double($0.seq!) - Double(seq)) < abs(Double($1.seq!) - Double(seq))
+        if let seq = items.first(where: { $0.id == itemID })?.seq,
+           let entry = entries.first(where: { entry in
+               switch entry {
+               case .item(let value): return value.id == itemID
+               case .work(_, let ids, _): return ids.contains(itemID)
+               }
+           }) {
+            return TranscriptAnchor(entryID: entry.id, itemID: itemID, seq: seq)
         }
-        guard let item, let seq = item.seq, let entry = entries.first(where: { entry in
+
+        // Only a lost anchor needs this index. Hidden replies and answers folded
+        // into a question have no row to scroll to, even if their seq is closest.
+        var entryIDs: [String: String] = [:]
+        for entry in entries {
             switch entry {
-            case .item(let value): return value.id == item.id
-            case .work(_, let ids, _): return ids.contains(item.id)
+            case .item(let item): entryIDs[item.id] = item.id
+            case .work(_, let ids, _):
+                let id = entry.id
+                for itemID in ids { entryIDs[itemID] = id }
             }
-        }) else { return nil }
-        return TranscriptAnchor(entryID: entry.id, itemID: item.id, seq: seq)
+        }
+        var closest: TranscriptAnchor?
+        var distance = Double.infinity
+        for item in items {
+            guard let candidate = item.seq, let entryID = entryIDs[item.id] else { continue }
+            let delta = abs(Double(candidate) - Double(seq))
+            if delta < distance {
+                closest = TranscriptAnchor(entryID: entryID, itemID: item.id, seq: candidate)
+                distance = delta
+            }
+        }
+        return closest
     }
 }
 
@@ -65,16 +87,24 @@ public enum TranscriptEntry: Identifiable, Hashable, Sendable {
             work = []
             running = false
         }
-        let questions = Set(items.filter(\.showsAnswers).flatMap { [$0.id, "answer-\($0.id)"] })
+        // Index just the answer IDs without copying whole items on each regroup.
+        var questions = Set<String>()
+        for index in items.indices where items[index].showsAnswers {
+            let id = items[index].id
+            questions.insert(id)
+            questions.insert("answer-\(id)")
+        }
         for item in items {
             if item.kind == .user || item.kind == .peer, questions.contains(item.answerTo ?? item.id) {
                 continue
             }
-            if item.isUpdate {
+            switch item.transcriptRole {
+            case .hidden: continue
+            case .update:
                 closeWork()
                 entries.append(.item(item))
                 seqs.append(item.seq ?? .max)
-            } else {
+            case .work:
                 workSeq = item.seq ?? .max
                 work.append(item.id)
                 running = running || item.state == .running || item.state == .pending

@@ -19,6 +19,11 @@ use uuid::Uuid;
 
 pub const DB_FILE: &str = "team-sharing.sqlite";
 pub const SCHEMA_VERSION: i64 = 2;
+/// Rollback fence version raised ONLY while a local-history clear has a pending
+/// server-side host clear (`META_PENDING_HOST_CLEAR_SEQ > 0`), preventing pre-3b-2c-3b
+/// binaries (`SCHEMA_VERSION = 2`) from opening the DB and bypassing the clear.
+/// Lowered atomically back to [`SCHEMA_VERSION`] once the coordinator confirms the clear.
+pub const HOST_CLEAR_FENCE_SCHEMA_VERSION: i64 = 3;
 pub const DB_SIDECARS: [&str; 3] = [
     DB_FILE,
     "team-sharing.sqlite-wal",
@@ -30,6 +35,10 @@ const META_APPLIED_VERSION: &str = "applied_version";
 const META_HOST_ID: &str = "host_id";
 const META_DIRECTORY_OWNER: &str = "directory_owner";
 const META_DIRECTORY_LAST_SYNC_MS: &str = "directory_last_sync_ms";
+const META_HOST_CLEAR_SEQ: &str = "host_clear_seq";
+const META_PENDING_HOST_CLEAR_SEQ: &str = "pending_host_clear_seq";
+const PENDING_HOST_CLEAR_MSG: &str =
+    "Hosted team sharing paused: clearing this computer's shares with the team directory.";
 
 /// Maximum age of a reconciled hosted policy snapshot before cached hosted permissions
 /// fail closed (15 minutes — matches the coordinator's 15-minute peer attestation JWT TTL
@@ -202,11 +211,15 @@ fn now_ms() -> i64 {
 }
 
 fn open_conn(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    open_conn_with_max(path, flags, HOST_CLEAR_FENCE_SCHEMA_VERSION)
+}
+
+fn open_conn_with_max(path: &Path, flags: OpenFlags, max_ver: i64) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags)
         .with_context(|| format!("opening {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(5))?;
     let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(ver <= SCHEMA_VERSION, "Unsupported team-sharing DB v{ver}");
+    ensure!(ver <= max_ver, "Unsupported team-sharing DB v{ver}");
     if !flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
@@ -259,7 +272,11 @@ fn owner_block_reason_conn(conn: &Connection, current_sub: Option<&str>) -> Resu
         .filter(|s| !s.is_empty())
     {
         return Ok((current_sub != Some(prev)).then(|| {
-            "Hosted team sharing stopped: signed in with a different account. Sign back in with the original account or clear local team history.".into()
+            if read_meta_i64(conn, META_PENDING_HOST_CLEAR_SEQ).unwrap_or(0) > 0 {
+                "Hosted team sharing stopped: signed in with a different account while a previous account's host clear is pending. Sign back in with the original account or run a full reset.".into()
+            } else {
+                "Hosted team sharing stopped: signed in with a different account. Sign back in with the original account or clear local team history.".into()
+            }
         }));
     }
     let has_tbl: bool = conn.query_row(
@@ -267,7 +284,9 @@ fn owner_block_reason_conn(conn: &Connection, current_sub: Option<&str>) -> Resu
         [],
         |r| r.get(0),
     )?;
-    let confirmed = read_meta_i64(conn, META_APPLIED_VERSION)? > 0
+    let pending_clear = read_meta_i64(conn, META_PENDING_HOST_CLEAR_SEQ)? > 0;
+    let confirmed = pending_clear
+        || read_meta_i64(conn, META_APPLIED_VERSION)? > 0
         || (has_tbl
             && conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM directory_share_versions WHERE remote_version>0 OR revoked_remote_version>0 OR remote_share_id!='')",
@@ -275,7 +294,11 @@ fn owner_block_reason_conn(conn: &Connection, current_sub: Option<&str>) -> Resu
                 |r| r.get(0),
             )?);
     Ok(confirmed.then(|| {
-        "Hosted team sharing stopped: missing account binding for synced directory state.".into()
+        if pending_clear {
+            "Hosted team sharing stopped: original account binding is missing while a host clear is pending. Run a full reset.".into()
+        } else {
+            "Hosted team sharing stopped: missing account binding for synced directory state.".into()
+        }
     }))
 }
 
@@ -692,9 +715,17 @@ impl TeamSharingDb {
         owner_block_reason_conn(&self.conn, current_sub)
     }
 
+    pub fn directory_last_sync_ms(&self) -> Result<i64> {
+        read_meta_i64(&self.conn, META_DIRECTORY_LAST_SYNC_MS)
+    }
+
     /// Returns a plain user-facing reason if owner-bound cached hosted permissions are older
-    /// than [`HOSTED_POLICY_FRESHNESS_MS`] and must fail closed until refreshed via `sync_now`.
+    /// than [`HOSTED_POLICY_FRESHNESS_MS`] or a server-side host clear is still pending, so
+    /// cached permissions fail closed until the clear finishes and policy refreshes.
     pub fn directory_policy_freshness_error(&self) -> Result<Option<String>> {
+        if let Some(reason) = self.pending_host_clear_error()? {
+            return Ok(Some(reason));
+        }
         let bound = read_meta(&self.conn, META_DIRECTORY_OWNER)?
             .as_deref()
             .map(str::trim)
@@ -708,6 +739,168 @@ impl TeamSharingDb {
         Ok(stale.then(|| {
             "Hosted team sharing paused: cached permissions expired. Sync with the team directory to refresh.".into()
         }))
+    }
+
+    pub fn pending_host_clear(&self) -> Result<Option<(String, i64)>> {
+        let seq = read_meta_i64(&self.conn, META_PENDING_HOST_CLEAR_SEQ)?;
+        if seq <= 0 {
+            return Ok(None);
+        }
+        let host = read_meta(&self.conn, META_HOST_ID)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .context("Pending host clear is missing host_id")?;
+        Ok(Some((host, seq)))
+    }
+
+    pub fn pending_host_clear_error(&self) -> Result<Option<String>> {
+        Ok(
+            (read_meta_i64(&self.conn, META_PENDING_HOST_CLEAR_SEQ)? > 0)
+                .then(|| PENDING_HOST_CLEAR_MSG.to_owned()),
+        )
+    }
+
+    /// True whenever `threads.sqlite`'s active-share rollback fence (`user_version = 8`) must
+    /// stay armed — either active shares exist OR a server-side host clear is still pending, so
+    /// older pre-team-sharing binaries (which check only `threads.sqlite` `user_version`) cannot
+    /// open the store and wipe `team_meta` before the clear finishes.
+    pub fn requires_active_share_fence(&self) -> Result<bool> {
+        Ok(self.has_any_shares()? || read_meta_i64(&self.conn, META_PENDING_HOST_CLEAR_SEQ)? > 0)
+    }
+
+    /// True if `clear_history_preserving_identity` will arm a pending server-side host clear,
+    /// so callers can durably raise `threads.sqlite`'s `user_version = 8` rollback fence BEFORE
+    /// committing the pending clear to `team-sharing.sqlite`.
+    pub fn needs_server_clear(&self) -> Result<bool> {
+        let prev_owner = read_meta(&self.conn, META_DIRECTORY_OWNER)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let has_tbl: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='directory_share_versions')",
+            [],
+            |r| r.get(0),
+        )?;
+        let had_server_state: bool = has_tbl
+            && self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM directory_share_versions \
+                 WHERE remote_version > 0 OR revoked_remote_version > 0 OR remote_share_id != '' OR ever_published != 0)",
+                [],
+                |r| r.get(0),
+            )?;
+        let prev_applied = read_meta_i64(&self.conn, META_APPLIED_VERSION)?;
+        let prev_pending = read_meta_i64(&self.conn, META_PENDING_HOST_CLEAR_SEQ)?;
+        Ok(prev_owner.is_some() || prev_applied > 0 || had_server_state || prev_pending > 0)
+    }
+
+    /// Returns `(host_id, clear_seq)` if this DB has ever used hosted directory sharing and needs
+    /// a best-effort server-side clear before `Scope::Everything` revokes OAuth sessions.
+    pub fn reset_host_clear_target(&self) -> Result<Option<(String, i64)>> {
+        if !self.needs_server_clear()? {
+            return Ok(None);
+        }
+        let Some(host) = read_meta(&self.conn, META_HOST_ID)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let prev_pending = read_meta_i64(&self.conn, META_PENDING_HOST_CLEAR_SEQ)?;
+        let prev_clear = read_meta_i64(&self.conn, META_HOST_CLEAR_SEQ)?;
+        let seq = if prev_pending > 0 {
+            prev_pending
+        } else {
+            prev_clear.saturating_add(1).max(1)
+        };
+        Ok(Some((host, seq)))
+    }
+
+    /// Advances an in-flight pending host clear watermark when the coordinator reports a higher
+    /// `last_clear_seq` (e.g. after restoring an older local DB backup).
+    pub fn advance_pending_host_clear_seq(
+        &mut self,
+        expected_seq: i64,
+        next_seq: i64,
+    ) -> Result<bool> {
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let cur = read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)?;
+            if cur != expected_seq || next_seq <= expected_seq {
+                return Ok(false);
+            }
+            let hi = read_meta_i64(&tx, META_HOST_CLEAR_SEQ)?.max(next_seq);
+            write_meta(&tx, META_HOST_CLEAR_SEQ, &hi.to_string())?;
+            write_meta(&tx, META_PENDING_HOST_CLEAR_SEQ, &next_seq.to_string())?;
+            tx.execute_batch(&format!(
+                "PRAGMA user_version={HOST_CLEAR_FENCE_SCHEMA_VERSION};"
+            ))?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// Atomically clears the pending host-clear marker and lowers the `user_version = 3` rollback
+    /// fence back to [`SCHEMA_VERSION`] ONLY when `expected_seq` still matches the active pending
+    /// clear (preserving any newer clear requested while the HTTP call was in flight).
+    pub fn ack_host_clear(&mut self, expected_seq: i64, server_clear_seq: i64) -> Result<bool> {
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let cur = read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)?;
+            if cur != expected_seq {
+                return Ok(false);
+            }
+            let hi = read_meta_i64(&tx, META_HOST_CLEAR_SEQ)?
+                .max(expected_seq)
+                .max(server_clear_seq);
+            write_meta(&tx, META_HOST_CLEAR_SEQ, &hi.to_string())?;
+            tx.execute(
+                "DELETE FROM team_meta WHERE key IN (?1,?2,?3)",
+                params![
+                    META_PENDING_HOST_CLEAR_SEQ,
+                    META_APPLIED_VERSION,
+                    META_DIRECTORY_LAST_SYNC_MS
+                ],
+            )?;
+            let has_hosted: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_shares WHERE audience_kind!='peers') OR EXISTS(SELECT 1 FROM directory_share_versions)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_hosted {
+                tx.execute(
+                    "DELETE FROM team_meta WHERE key=?1",
+                    [META_DIRECTORY_OWNER],
+                )?;
+            }
+            tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    /// Opens an existing DB enforcing an explicit maximum schema version (used by rollback tests
+    /// to simulate a pre-3b-2c-3b binary whose `SCHEMA_VERSION` is 2).
+    pub fn open_if_exists_with_max_schema(
+        root: &Path,
+        read_only: bool,
+        max_ver: i64,
+    ) -> Result<Option<Self>> {
+        let path = db_path(root);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags = if read_only {
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        };
+        let conn = open_conn_with_max(&path, flags, max_ver)?;
+        Ok(Some(Self { conn }))
     }
 
     /// Verifies (and optionally binds) `team_meta['directory_owner']` inside `team-sharing.sqlite`.
@@ -765,6 +958,11 @@ impl TeamSharingDb {
         let host_ids_json = serde_json::to_string(&host_ids)?;
         let acl = normalize_acl(i.audience_kind, i.acl)?;
         let (now, tx) = (now_ms(), self.write_tx()?);
+        if i.audience_kind != AudienceKind::Peers
+            && read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)? > 0
+        {
+            bail!("{PENDING_HOST_CLEAR_MSG}");
+        }
         let q = "SELECT id,version,created_at_ms,audience_kind FROM team_shares WHERE target_kind=?1 AND target_id=?2";
         let cur: Option<(String, i64, i64, String)> = tx
             .query_row(q, params![i.target_kind.as_str(), &target_id], |r| {
@@ -1340,7 +1538,11 @@ impl TeamSharingDb {
     }
 
     pub fn list_pending_directory_sync(&self) -> Result<Vec<PendingDirectorySync>> {
-        query_json(&self.conn, PENDING_JSON_SQL, &[])
+        query_json(
+            &self.conn,
+            &format!("{PENDING_JSON_SQL} ORDER BY target_kind, target_id"),
+            &[],
+        )
     }
 
     fn drop_local(
@@ -1524,6 +1726,9 @@ impl TeamSharingDb {
     ) -> Result<AppliedDirectorySnapshot> {
         self.durable(|db| {
             let (tx, now) = (db.write_tx()?, now_ms());
+            if read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)? > 0 {
+                bail!("{PENDING_HOST_CLEAR_MSG}");
+            }
             if let Some(owner) = owner {
                 let has_hosted: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM team_shares WHERE audience_kind!='peers') OR EXISTS(SELECT 1 FROM directory_share_versions)",
@@ -1532,12 +1737,19 @@ impl TeamSharingDb {
                 )?;
                 let bind = remote_version > 0 || !shares.is_empty() || !revocations.is_empty() || has_hosted;
                 check_bind_owner_tx(&tx, owner, bind)?;
-                write_meta(&tx, META_DIRECTORY_LAST_SYNC_MS, &now.to_string())?;
             }
             let (mut revoked_ids, mut updated_ids, mut revoked_pending) =
                 (Vec::new(), Vec::new(), Vec::new());
             let (mut changed, mut all_applied) = (false, true);
             let local_applied = read_meta_i64(&tx, META_APPLIED_VERSION)?;
+            let max_dir_remote: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(MAX(remote_version, revoked_remote_version)), 0) FROM directory_share_versions",
+                [],
+                |r| r.get(0),
+            )?;
+            if owner.is_some() && remote_version >= local_applied.max(max_dir_remote) {
+                write_meta(&tx, META_DIRECTORY_LAST_SYNC_MS, &now.to_string())?;
+            }
             let mut local_ver = read_meta_i64(&tx, META_SHARE_SET_VERSION)?;
 
             for rev in revocations {
@@ -1984,6 +2196,9 @@ impl TeamSharingDb {
         now_ms: i64,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
+        if read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)? > 0 {
+            return Ok(());
+        }
         if let Some(sub) = owner_check
             && owner_block_reason_conn(&tx, sub)?.is_some()
         {
@@ -2201,14 +2416,50 @@ impl TeamSharingDb {
     /// Erases all user/share identifiers (including revocation target IDs) for
     /// local history deletion while advancing the monotonic `share_set_version`
     /// so peers synchronizing with this host observe the newer empty share set.
+    /// When this daemon has ever participated in hosted directory sharing, also
+    /// arms a durable monotonic `pending_host_clear_seq` and raises the
+    /// `user_version = 3` rollback fence atomically so offline local erasure
+    /// succeeds immediately while hosted sharing fails closed until the server
+    /// confirms the clear.
     pub fn clear_history_preserving_identity(&mut self) -> Result<()> {
         self.durable(|db| {
             let tx = db.write_tx()?;
             let (next_ver, host_id) = (bump_version(&tx)?, read_meta(&tx, META_HOST_ID)?);
+            let prev_owner = read_meta(&tx, META_DIRECTORY_OWNER)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let had_server_state: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM directory_share_versions \
+                 WHERE remote_version > 0 OR revoked_remote_version > 0 OR remote_share_id != '' OR ever_published != 0)",
+                [],
+                |r| r.get(0),
+            )?;
+            let prev_applied = read_meta_i64(&tx, META_APPLIED_VERSION)?;
+            let prev_clear_seq = read_meta_i64(&tx, META_HOST_CLEAR_SEQ)?;
+            let prev_pending_seq = read_meta_i64(&tx, META_PENDING_HOST_CLEAR_SEQ)?;
+            let needs_server_clear =
+                prev_owner.is_some() || prev_applied > 0 || had_server_state || prev_pending_seq > 0;
             tx.execute_batch("DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM directory_share_versions; DELETE FROM hosted_peer_relays; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;")?;
             write_meta(&tx, META_SHARE_SET_VERSION, &next_ver.to_string())?;
             if let Some(host) = host_id {
                 write_meta(&tx, META_HOST_ID, &host)?;
+            }
+            if needs_server_clear {
+                let next_clear_seq = prev_clear_seq.max(prev_pending_seq).saturating_add(1).max(1);
+                write_meta(&tx, META_HOST_CLEAR_SEQ, &next_clear_seq.to_string())?;
+                write_meta(
+                    &tx,
+                    META_PENDING_HOST_CLEAR_SEQ,
+                    &next_clear_seq.to_string(),
+                )?;
+                if let Some(owner) = prev_owner {
+                    write_meta(&tx, META_DIRECTORY_OWNER, &owner)?;
+                }
+                tx.execute_batch(&format!(
+                    "PRAGMA user_version={HOST_CLEAR_FENCE_SCHEMA_VERSION};"
+                ))?;
+            } else if prev_clear_seq > 0 {
+                write_meta(&tx, META_HOST_CLEAR_SEQ, &prev_clear_seq.to_string())?;
             }
             tx.commit()?;
             if let Err(err) = db.conn.execute_batch("VACUUM;") {
@@ -2258,6 +2509,9 @@ impl TeamSharingDb {
         )?;
         if n > 0 {
             out.push(format!("{n} pending hosted team request route(s)"));
+        }
+        if read_meta_i64(&self.conn, META_PENDING_HOST_CLEAR_SEQ)? > 0 {
+            out.push("1 pending hosted team host clear".into());
         }
         Ok(out)
     }

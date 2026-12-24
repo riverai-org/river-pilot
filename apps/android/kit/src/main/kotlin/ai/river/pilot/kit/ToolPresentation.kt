@@ -76,6 +76,23 @@ internal fun Map<String, JsonElement>.paths(): Set<String> = buildSet {
     }
 }
 
+/**
+ * Both the provider and the computer can run web_search. Only host function calls appear in the
+ * thread's runningTools list, keyed by call ID rather than name.
+ */
+fun Item.canCancelTool(runningTools: List<String>?): Boolean =
+    isToolInFlight &&
+        when (tool?.name) {
+            null,
+            "code_execution",
+            "open_page" -> false
+            "web_search" -> id in runningTools.orEmpty()
+            else -> true
+        }
+
+/** Path identity for grouped read calls. Do not deduplicate by the shortened display title. */
+fun ToolCall.readPath(): String? = namedArguments().string("path").takeIf { it.isNotBlank() }
+
 /** A readable row title. Rendering it never formats nested arguments or tool output. */
 fun ToolCall.title(active: Boolean, preferCommand: Boolean = false): String {
     val args = namedArguments()

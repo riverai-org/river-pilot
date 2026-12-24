@@ -570,24 +570,6 @@
   color: var(--muted);
   font-size: 12px;
 }
-/* Four across, or two by two where there is no room; never three and one. */
-/* Setup offers the themes under the folder it asks for. */
-.setup-theme {
-  display: grid;
-  gap: 10px;
-  margin-top: 28px;
-  padding-top: 20px;
-  border-top: 1px solid var(--border);
-}
-.setup-theme h3 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-.setup-theme p {
-  margin: 0;
-  font-size: 12px;
-}
 .theme-tile:hover {
   background: none;
 }

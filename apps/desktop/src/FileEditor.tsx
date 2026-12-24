@@ -66,6 +66,7 @@ import { copyShownRichText } from './contentActions';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { KeyConfig, pressed } from './keys';
+import { useKeptScroll } from './keptScroll';
 import { ranVia, trackCommand } from './usage';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 
@@ -212,6 +213,8 @@ export default function FileEditor({
   const generation = useRef(0);
   const editor = useRef<EditorView | null>(null);
   const rendered = useRef<HTMLDivElement>(null);
+  const scrollKey = `river-pilot-file-scroll-${draftKey}`;
+  const renderedRef = useKeptScroll(rendered, scrollKey);
   const contentMenu = useRef<ContentContextMenuHandle>(null);
   const dirty = !!buffer && (!!buffer.retainText || buffer.text !== buffer.base.content);
   const conflict =
@@ -616,6 +619,7 @@ export default function FileEditor({
             <div className="document-body file-preview html-file-preview">
               <HtmlPreview
                 html={buffer.text}
+                scrollKey={scrollKey}
                 name={documentBasename(path, cwd)}
                 path={path}
                 resolvedPath={buffer.base.path}
@@ -638,7 +642,7 @@ export default function FileEditor({
                 <div
                   className="document-body file-preview"
                   tabIndex={0}
-                  ref={rendered}
+                  ref={renderedRef}
                   onCopy={copyRichSelection}
                   onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
                 >

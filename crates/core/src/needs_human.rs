@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     app::Core,
     model::{Item, Placement, Thread},
-    questions::{AskQuestion, QuestionInput},
+    questions::{AskQuestion, FormInput, QuestionInput},
     store::{Store, rows, writable},
 };
 
@@ -127,6 +127,28 @@ pub(crate) fn merge_recommendations(
     dedup_recommendations(first.into_iter().chain(recommendations))
 }
 
+/// Deduplicated `recommendations`, each matching one of `options` once
+/// citation markers are stripped canonicalized to that option's exact
+/// string, so older builds validating `options.contains(recommendation)`
+/// accept persisted declarations after rollback.
+fn canonical_recommendations(
+    options: &[String],
+    recommendations: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let shown = crate::hosted_search::stripped;
+    dedup_recommendations(recommendations.into_iter().map(|recommendation| {
+        if options.is_empty() || options.contains(&recommendation) {
+            return recommendation;
+        }
+        let key = shown(&recommendation);
+        options
+            .iter()
+            .find(|option| shown(option) == key)
+            .cloned()
+            .unwrap_or(recommendation)
+    }))
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct DeclaredNeedInput {
     kind: DeclaredKind,
@@ -175,6 +197,23 @@ struct DeclaredNeedInput {
     options: Vec<String>,
     #[serde(default)]
     multiple: bool,
+    /// A form's questions (`ask_question` with `form`).
+    #[serde(default)]
+    #[schemars(skip)]
+    questions: Vec<FormQuestion>,
+}
+
+/// One question of a form, as its declaration keeps it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+pub struct FormQuestion {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiple: bool,
+    /// The choices the asking thread would make.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
 }
 
 impl From<DeclaredNeedInput> for DeclaredNeed {
@@ -208,6 +247,7 @@ impl From<DeclaredNeedInput> for DeclaredNeed {
             priority: input.priority,
             options: input.options,
             multiple: input.multiple,
+            questions: input.questions,
         }
     }
 }
@@ -261,6 +301,11 @@ pub struct DeclaredNeed {
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiple: bool,
+    /// A form's questions, every one on this card and answered together;
+    /// empty for a decision that asks only `question`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(skip)]
+    pub questions: Vec<FormQuestion>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -287,6 +332,9 @@ pub enum DecisionPriority {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeclaredKind {
+    // Read from `form` too: how a form's stored declaration names its kind
+    // (`FORM_KIND`).
+    #[serde(alias = "form")]
     Decision,
     PrApproval,
     /// A card with steps and a Done button. No tool posts one; a memory
@@ -312,6 +360,13 @@ fn declaration_version(need: &DeclaredNeed) -> String {
     let digest = Sha256::digest(serde_json::to_string(need).unwrap_or_default().as_bytes());
     hex::encode(digest)[..16].to_owned()
 }
+
+/// The kind a form's stored declaration names: a build from before forms
+/// knows no such kind, so it cannot read the declaration to declare it again
+/// (a `board` update), whatever the update gives, and the form stays whole.
+/// This build reads it as a decision (`DeclaredKind::Decision`). The row's
+/// `declaredKind` stays `decision`, which every build lists and answers.
+const FORM_KIND: &str = "form";
 
 /// The resolution recorded when the user marks an action done.
 pub const USER_COMPLETED: &str = "done by the user";
@@ -348,23 +403,12 @@ impl DeclaredNeed {
     /// string so older builds validating `options.contains(recommendation)`
     /// accept persisted declarations after rollback.
     pub fn resolved_recommendations(&self) -> Vec<String> {
-        let shown = crate::hosted_search::stripped;
-        dedup_recommendations(
+        canonical_recommendations(
+            &self.options,
             self.recommendation
                 .iter()
-                .cloned()
-                .chain(self.recommendations.iter().cloned())
-                .map(|recommendation| {
-                    if self.options.is_empty() || self.options.contains(&recommendation) {
-                        return recommendation;
-                    }
-                    let key = shown(&recommendation);
-                    self.options
-                        .iter()
-                        .find(|option| shown(option) == key)
-                        .cloned()
-                        .unwrap_or(recommendation)
-                }),
+                .chain(&self.recommendations)
+                .cloned(),
         )
     }
 
@@ -374,6 +418,10 @@ impl DeclaredNeed {
         ensure!(
             !shown(&self.title).trim().is_empty(),
             "Needs-you title must not be empty"
+        );
+        ensure!(
+            self.questions.is_empty() || self.kind == DeclaredKind::Decision,
+            "Only a decision asks a form's questions"
         );
         if self.kind == DeclaredKind::Action {
             ensure!(
@@ -401,22 +449,83 @@ impl DeclaredNeed {
                     .is_some_and(|value| !shown(value).trim().is_empty()),
                 "A decision requires blocked_on: what must the user do or provide?"
             );
-            let recommendations = self.resolved_recommendations();
-            ensure!(
-                self.multiple || recommendations.len() <= 1,
-                "A decision's multiple recommendations require multiple=true"
-            );
-            if !self.options.is_empty() {
-                for recommendation in &recommendations {
-                    ensure!(
-                        self.options.contains(recommendation),
-                        "A decision's recommendation must be one of its options"
-                    );
-                }
+            if !self.questions.is_empty() {
+                ensure!(
+                    self.options.is_empty()
+                        && !self.multiple
+                        && self.resolved_recommendations().is_empty(),
+                    "A form's choices and recommendations go on its questions, not on the form"
+                );
+                ensure!(
+                    self.question.is_none(),
+                    "A form asks its questions; give it no single question"
+                );
             }
-            self.question_input()?.validate()?;
+            for question in self.question_inputs()? {
+                let recommendations = question.recommendations.clone();
+                ensure!(
+                    question.multiple || recommendations.len() <= 1,
+                    "A decision's multiple recommendations require multiple=true"
+                );
+                if !question.options.is_empty() {
+                    for recommendation in &recommendations {
+                        ensure!(
+                            question.options.contains(recommendation),
+                            "A decision's recommendation must be one of its options"
+                        );
+                    }
+                }
+                question.validate()?;
+            }
         }
         Ok(())
+    }
+
+    /// The questions the decision's card asks: its form's, else its one
+    /// `question`.
+    fn question_inputs(&self) -> Result<Vec<QuestionInput>> {
+        if self.questions.is_empty() {
+            return Ok(vec![self.question_input()?]);
+        }
+        Ok(self
+            .questions
+            .iter()
+            .map(|question| {
+                let recommendations = canonical_recommendations(
+                    &question.options,
+                    question.recommendations.iter().cloned(),
+                );
+                QuestionInput {
+                    question: question.question.clone(),
+                    options: question.options.clone(),
+                    multiple: question.multiple,
+                    blocked_on: None,
+                    about: None,
+                    context: None,
+                    recommendation: recommendations
+                        .first()
+                        .cloned()
+                        .map(RecommendationInput::One),
+                    recommendations,
+                    priority: None,
+                }
+            })
+            .collect())
+    }
+
+    /// The item a decision's card answers: its questions, as a form when
+    /// it has one.
+    fn ask_input(&self) -> Result<AskQuestion> {
+        Ok(AskQuestion {
+            questions: self.question_inputs()?,
+            form: (!self.questions.is_empty()).then(|| FormInput {
+                title: self.title.clone(),
+                blocked_on: None,
+                context: None,
+                priority: None,
+                about: None,
+            }),
+        })
     }
 
     fn question_input(&self) -> Result<QuestionInput> {
@@ -1067,13 +1176,7 @@ impl Store {
                 None
             };
             let question = if need.kind == DeclaredKind::Decision {
-                Some(self.question_item(
-                    thread,
-                    AskQuestion {
-                        questions: vec![need.question_input()?],
-                    },
-                    blocking,
-                )?)
+                Some(self.question_item(thread, need.ask_input()?, blocking)?)
             } else {
                 None
             };
@@ -1119,6 +1222,9 @@ impl Store {
                 entry["declaredAction"] = json!(true);
             }
             entry["declaration"] = json!(persisted_declaration);
+            if need.kind == DeclaredKind::Decision && !need.questions.is_empty() {
+                entry["declaration"]["kind"] = json!(FORM_KIND);
+            }
             if let Some(question) = &question {
                 entry["questionId"] = json!(question.id);
                 entry["version"] = json!(question.id);

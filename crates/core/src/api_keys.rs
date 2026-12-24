@@ -40,6 +40,7 @@ use crate::{
 
 const PREFIX: &str = "key";
 const SHARE_PREFIX: &str = "share";
+const SESSION_PREFIX: &str = "session";
 #[cfg(target_os = "macos")]
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 #[cfg(not(target_os = "macos"))]
@@ -77,6 +78,26 @@ pub fn account_for(config_path: &Path, provider_id: &str) -> String {
 /// (`share-{hash}-{id}`), strictly disjoint from model provider `key-{hash}-*` slots.
 pub(crate) fn share_account_for(config_path: &Path, provider_id: &str) -> String {
     prefixed_account_for(SHARE_PREFIX, config_path, provider_id)
+}
+
+/// The secret that holds the key a profile's sign-ins are saved with
+/// (`crate::saved_session`), apart from the `key-` and `share-` ones.
+pub(crate) fn session_account_for(config_path: &Path) -> String {
+    prefixed_account_for(SESSION_PREFIX, config_path, "key")
+}
+
+/// Whether `account` is one `session_account_for` gives, in any profile:
+/// a settings folder may be reached by another path than when it was saved.
+pub(crate) fn is_session_account(account: &str) -> bool {
+    account
+        .strip_prefix(SESSION_PREFIX)
+        .and_then(|rest| rest.strip_prefix('-')?.strip_suffix("-key"))
+        .is_some_and(|profile| {
+            profile.len() == 8
+                && profile
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// Where a profile keeps its API keys: [`SystemSecrets`], the operating
@@ -745,7 +766,8 @@ pub(crate) fn clear_for_config(
 
 fn accounts_to_clear(config_path: &Path, alias_config_path: Option<&Path>) -> BTreeSet<String> {
     let mut provider_ids = BTreeSet::new();
-    let mut accounts = BTreeSet::new();
+    let mut accounts = BTreeSet::from([session_account_for(config_path)]);
+    accounts.extend(alias_config_path.map(session_account_for));
 
     for preset in crate::provider::presets() {
         for provider in &preset.providers {

@@ -223,9 +223,18 @@ export const config = {
       !process.env.RIVER_PILOT_STARTUP_FAILURE &&
       !process.env.RIVER_PILOT_TEST_STARTUP_GATE &&
       !process.env.RIVER_PILOT_STARTUP_SCENARIO &&
-      !process.env.RIVER_PILOT_TEST_LEGACY_STORE
+      !process.env.RIVER_PILOT_TEST_LEGACY_STORE &&
+      // Reloading after automatic workspace creation skips the initial Appearance screen.
+      !process.env.RIVER_PILOT_TEST_SPEC?.endsWith('/workspace-setup.e2e.mjs')
     ) {
-      await browser.execute(() => window.localStorage.setItem('river-pilot-pane-start', 'beside'));
+      // These specs start in the workspace, where the status bar is available.
+      // The first-launch scenario above keeps the actual welcome state.
+      await browser.execute(async () => {
+        window.localStorage.setItem('river-pilot-pane-start', 'beside');
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        if (!(await invoke('snapshot')).welcome.dismissed)
+          await invoke('backend', { method: 'dismiss_welcome', params: {} });
+      });
       await browser.refresh();
     }
     browser.overwriteCommand(

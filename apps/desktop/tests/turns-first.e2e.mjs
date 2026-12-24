@@ -62,6 +62,17 @@ describe('a thread opens from its turns while its items load', () => {
     });
     await $(`.thread-row[data-thread="${id}"]`).waitForDisplayed();
 
+    // The turn can go idle before the background fold includes its final reply.
+    // Establish the cached preview before blocking delivery of subsequent rows.
+    await browser.waitUntil(
+      async () => {
+        const page = await invoke('pull', { call: 'turns', args: { threadId: id } });
+        return page.entries.some(({ row }) =>
+          row.body.entries.some((item) => item.kind === 'assistant' && item.state === 'complete'),
+        );
+      },
+      { timeout: 30_000, timeoutMsg: 'the reply never reached the cached turns' },
+    );
     await writeFile(join(control, 'stall-data'), '');
     try {
       await $(`.thread-row[data-thread="${id}"] .thread-select`).click();

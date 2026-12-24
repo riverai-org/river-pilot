@@ -3658,6 +3658,180 @@ async fn a_thread_created_in_a_warp_is_never_written_outside_it_nor_moves_a_warp
     Ok(())
 }
 
+#[tokio::test]
+async fn a_missing_workspace_refusal_reaches_the_window_through_eval_call() -> Result<()> {
+    struct Quiet;
+    impl Events for Quiet {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        Store::open(root.path())?,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, Arc::new(Quiet), Arc::new(NoopPlatform));
+    let project_cwd = project.path().to_string_lossy().into_owned();
+    let existing = Uuid::new_v4().to_string();
+    let created = crate::workflow::execute(
+        &core,
+        &existing,
+        "create",
+        json!({"title":"Existing","cwd":project_cwd,"model":"test-model"}),
+        false,
+    )
+    .await?;
+    let canonical_project_cwd = created["cwd"]
+        .as_str()
+        .context("created thread carries canonical cwd")?
+        .to_owned();
+    let warp_id = {
+        let mut store = core.state.store.lock();
+        let warp = store.create_warp("Deleted workspace warp")?.id;
+        store.assign_warp(&existing, Some(&warp))?;
+        warp
+    };
+    // Delete the workspace directory so explicit cwd, projectOf, and (fromThread, warp)
+    // all hit Machine::directory.
+    drop(project);
+    let missing_path = root.path().join("no-such-folder");
+    let missing_cwd = missing_path.to_string_lossy().into_owned();
+    for (label, input, expected_path) in [
+        (
+            "explicit missing cwd",
+            json!({"title":"New thread","cwd":missing_cwd,"model":"test-model"}),
+            missing_cwd.as_str(),
+        ),
+        (
+            "deleted projectOf",
+            json!({"title":"New thread","projectOf":existing,"model":"test-model"}),
+            canonical_project_cwd.as_str(),
+        ),
+        (
+            "deleted warp fromThread",
+            json!({"title":"New thread","fromThread":existing,"warp":warp_id,"model":"test-model"}),
+            canonical_project_cwd.as_str(),
+        ),
+    ] {
+        let call = serde_json::to_string(&crate::session::Call {
+            id: 1,
+            request: crate::session::Request::Workflow {
+                thread_id: Uuid::new_v4().to_string(),
+                operation: "create".to_owned(),
+                input: Some(input),
+            },
+        })?;
+        let reply: Value = serde_json::from_str(
+            &crate::session::eval_call(&core, &call, crate::action::Actor::User, None).await?,
+        )?;
+        let error = reply["error"]
+            .as_str()
+            .with_context(|| format!("{label} should return an RPC error"))?;
+        assert_ne!(
+            error,
+            crate::errors::INTERNAL_FAILURE,
+            "{label} must not collapse into INTERNAL_FAILURE: {error}"
+        );
+        assert!(
+            error.contains("opening workspace") && error.contains(expected_path),
+            "{label} should name the missing workspace: {error}"
+        );
+        assert!(
+            error.contains("no such folder"),
+            "{label} should explain why opening the workspace failed: {error}"
+        );
+    }
+    // A regular file as the workspace itself hits `!metadata.is_dir()` on every platform.
+    let regular_file = root.path().join("not-a-dir");
+    fs_err::write(&regular_file, "x")?;
+    let regular_file_cwd = regular_file.to_string_lossy().into_owned();
+    let call = serde_json::to_string(&crate::session::Call {
+        id: 2,
+        request: crate::session::Request::Workflow {
+            thread_id: Uuid::new_v4().to_string(),
+            operation: "create".to_owned(),
+            input: Some(json!({"title":"New thread","cwd":regular_file_cwd,"model":"test-model"})),
+        },
+    })?;
+    let reply: Value = serde_json::from_str(
+        &crate::session::eval_call(&core, &call, crate::action::Actor::User, None).await?,
+    )?;
+    let error = reply["error"]
+        .as_str()
+        .context("regular file workspace must fail")?;
+    assert_ne!(error, crate::errors::INTERNAL_FAILURE, "{error}");
+    assert!(error.contains("not a directory"), "{error}");
+    // A regular file as a parent component (NotADirectory on Unix, NotFound on Windows) also surfaces cleanly.
+    let beneath_file = regular_file.join("child").to_string_lossy().into_owned();
+    let call = serde_json::to_string(&crate::session::Call {
+        id: 3,
+        request: crate::session::Request::Workflow {
+            thread_id: Uuid::new_v4().to_string(),
+            operation: "create".to_owned(),
+            input: Some(json!({"title":"New thread","cwd":beneath_file,"model":"test-model"})),
+        },
+    })?;
+    let reply: Value = serde_json::from_str(
+        &crate::session::eval_call(&core, &call, crate::action::Actor::User, None).await?,
+    )?;
+    let error = reply["error"]
+        .as_str()
+        .context("child under a regular file must fail")?;
+    assert_ne!(error, crate::errors::INTERNAL_FAILURE, "{error}");
+    #[cfg(unix)]
+    assert!(error.contains("not a directory"), "{error}");
+    #[cfg(not(unix))]
+    assert!(
+        error.contains("not a directory") || error.contains("no such folder"),
+        "{error}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = root.path().join("locked");
+        let inner = locked.join("project");
+        fs_err::create_dir_all(&inner)?;
+        fs_err::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        let blocked = std::fs::canonicalize(&inner).is_err();
+        if blocked {
+            let locked_cwd = inner.to_string_lossy().into_owned();
+            let call = serde_json::to_string(&crate::session::Call {
+                id: 3,
+                request: crate::session::Request::Workflow {
+                    thread_id: Uuid::new_v4().to_string(),
+                    operation: "create".to_owned(),
+                    input: Some(
+                        json!({"title":"New thread","cwd":locked_cwd,"model":"test-model"}),
+                    ),
+                },
+            })?;
+            let reply: Value = serde_json::from_str(
+                &crate::session::eval_call(&core, &call, crate::action::Actor::User, None).await?,
+            )?;
+            let error = reply["error"]
+                .as_str()
+                .context("unreadable workspace parent must fail")?;
+            assert_ne!(error, crate::errors::INTERNAL_FAILURE, "{error}");
+            assert!(
+                error.contains("opening workspace") && error.contains("permission denied"),
+                "{error}"
+            );
+        }
+        let _ = fs_err::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
 /// Alive and not a zombie waiting to be reaped.
 #[cfg(unix)]
 fn process_alive(pid: i32) -> bool {
@@ -4023,4 +4197,17 @@ async fn a_workflow_call_naming_a_thread_this_host_lacks_fails_and_creates_nothi
     }
     core.state.agent.shutdown();
     Ok(())
+}
+
+/// The daemon's own command sets the folder where there is no window to.
+#[test]
+fn a_missing_working_folder_names_the_command_that_sets_it() {
+    assert_eq!(
+        crate::workflow::no_folder(None),
+        "Choose a default working folder in Settings before starting a thread"
+    );
+    assert_eq!(
+        crate::workflow::no_folder(Some("river-pilot-daemon")),
+        "Choose a default working folder in Settings, or with `river-pilot-daemon onboard workspace <folder>`, before starting a thread"
+    );
 }

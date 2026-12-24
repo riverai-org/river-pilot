@@ -17,8 +17,8 @@ vi.mock('@tauri-apps/api/window', () => ({
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
-const back = vi.fn();
 const next = vi.fn();
+const back = vi.fn();
 /** The way back the step offers the window, as its Back button would take it. */
 let wayBack: (() => void) | undefined;
 
@@ -38,7 +38,7 @@ beforeEach(async () => {
   await act(async () =>
     root.render(
       <SetupBack value={(way) => (wayBack = way)}>
-        <SetupAppearance back={back} next={next} />
+        <SetupAppearance next={next} back={back} />
       </SetupBack>,
     ),
   );
@@ -58,10 +58,31 @@ const tiles = (label: string) => [
 const button = (text: string) =>
   [...container.querySelectorAll('button')].find((each) => each.textContent === text)!;
 
-it('offers the theme alone, as the wizard’s second step', async () => {
+it('offers the theme alone after Connect', async () => {
   expect(container.querySelector('[aria-current="step"]')!.textContent).toBe('Appearance');
   expect(tiles('Theme').map((tile) => tile.textContent)).toEqual(palettes.map(({ name }) => name));
   expect(container.querySelectorAll('[role="radiogroup"]')).toHaveLength(1);
+});
+
+it('previews hover and keyboard focus only inside the sample, then restores the selection', async () => {
+  const preview = () => container.querySelector<HTMLElement>('.theme-preview')!.dataset.palette;
+  const windowTheme = document.documentElement.dataset.palette;
+  const [chosen, , other] = tiles('Theme');
+  expect(preview()).toBe(palettes[0].id);
+  await act(async () => other.dispatchEvent(new MouseEvent('pointerover', { bubbles: true })));
+  expect(preview()).toBe(palettes[2].id);
+  expect(document.documentElement.dataset.palette).toBe(windowTheme);
+  expect(chosen.getAttribute('aria-checked')).toBe('true');
+  await act(async () => other.dispatchEvent(new MouseEvent('pointerout', { bubbles: true })));
+  expect(preview()).toBe(palettes[0].id);
+  await act(async () => other.focus());
+  expect(preview()).toBe(palettes[2].id);
+  expect(document.documentElement.dataset.palette).toBe(windowTheme);
+  expect(localStorage.getItem('river-pilot-palette')).toBeNull();
+  await act(async () => other.click());
+  await act(async () => other.blur());
+  expect(preview()).toBe(palettes[2].id);
+  expect(document.documentElement.dataset.palette).toBe(palettes[2].id);
 });
 
 it('applies a theme as it is chosen', async () => {
@@ -71,10 +92,10 @@ it('applies a theme as it is chosen', async () => {
   expect(tiles('Theme').at(-1)!.getAttribute('aria-checked')).toBe('true');
 });
 
-it('goes back to the folder from the window’s Back, and on to the provider', async () => {
+it('offers Back to Connect and continues to the next step', async () => {
   // The trail has no way back of its own.
   expect(container.querySelector('.setup-nav button')).toBeNull();
-  await act(async () => wayBack!());
+  wayBack!();
   expect(back).toHaveBeenCalledOnce();
   await act(async () => button('Continue').click());
   expect(next).toHaveBeenCalledOnce();

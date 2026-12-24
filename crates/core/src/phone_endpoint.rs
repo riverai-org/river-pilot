@@ -2001,6 +2001,7 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     if needs.team {
         options = options.protocol(crate::team_sharing::TeamProtocol::for_core(core));
         crate::team_sharing::ensure_reply_outbox_worker(core);
+        crate::team_sharing::sync_directory_reconcile_worker(core);
     }
     #[cfg(test)]
     let options = match TEST_RELAY_ROOT.lock().clone() {
@@ -2042,6 +2043,7 @@ fn sync_team_protocol_live(
             return false;
         }
         crate::team_sharing::ensure_reply_outbox_worker(core);
+        crate::team_sharing::sync_directory_reconcile_worker(core);
     } else if was_team && !want_team {
         let close = Close::new(
             CloseCode::TEAM_OFF,
@@ -2050,6 +2052,9 @@ fn sync_team_protocol_live(
         endpoint.remove_protocol(crate::team_sharing::TEAM_ALPN, close.clone());
         crate::team_sharing::shared_lines(&core.state.root).revoke_all(&close);
         crate::team_sharing::clear_outbound_pool(&core.state.root);
+        crate::team_sharing::stop_directory_reconcile_workers_for_root(&core.state.root);
+    } else if want_team {
+        crate::team_sharing::sync_directory_reconcile_worker(core);
     }
     true
 }
@@ -2080,6 +2085,7 @@ async fn handle_wanted_change(
             );
             crate::team_sharing::shared_lines(&core.state.root).revoke_all(&close);
             crate::team_sharing::clear_outbound_pool(&core.state.root);
+            crate::team_sharing::stop_directory_reconcile_workers_for_root(&core.state.root);
         }
         return Some(if needs.phones {
             Close::new(
@@ -2243,6 +2249,7 @@ async fn serve(
     // Said once as the endpoint first becomes ready, and again if phones are
     // added live onto a running host-link endpoint.
     let (mut announced, mut announced_phones) = (false, false);
+    let mut last_team_relays: Vec<String> = Vec::new();
     loop {
         while wanted.borrow().revision != *revision {
             let now = wanted.borrow_and_update().clone();
@@ -2279,6 +2286,7 @@ async fn serve(
             *revision,
             needs.phones,
             needs.uses_ssh(),
+            needs.team,
             &id,
             direct,
             EndpointState::Ready {
@@ -2291,6 +2299,7 @@ async fn serve(
                 network,
             },
             &mut pending_active,
+            &mut last_team_relays,
         );
         if published {
             if needs.phones && !announced_phones {
@@ -2435,6 +2444,58 @@ fn begin_shutdown(core: &Core) -> Option<Arc<ActiveEndpoint>> {
     active
 }
 
+fn maybe_wake_directory_reconcile_on_relays(
+    core: &Core,
+    relays: &[String],
+    last_team_relays: &mut Vec<String>,
+) -> bool {
+    if relays.is_empty() || relays == last_team_relays.as_slice() {
+        return false;
+    }
+    *last_team_relays = relays.to_vec();
+    crate::team_sharing::request_directory_reconcile(core);
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn test_publish_team_ready_relays(
+    core: &Core,
+    needs_team: bool,
+    relays: &[&str],
+    last_team_relays: &mut Vec<String>,
+) -> bool {
+    let revision = CONTROL.wanted.borrow().revision;
+    let id = river_pilot_net::SecretKey::generate().public().to_string();
+    let mut pending_active = None;
+    publish_ready(
+        core,
+        revision,
+        false,
+        false,
+        needs_team,
+        &id,
+        Vec::new(),
+        EndpointState::Ready {
+            id: id.clone(),
+            port: 0,
+            home_relay: relays.first().map(|u| (*u).to_owned()),
+            addrs: Vec::new(),
+            missing: Vec::new(),
+            relays: relays
+                .iter()
+                .map(|u| RelayState {
+                    url: (*u).to_owned(),
+                    state: RelayConnection::Connected,
+                    error: None,
+                })
+                .collect(),
+            network: None,
+        },
+        &mut pending_active,
+        last_team_relays,
+    )
+}
+
 /// Atomically publishes `reach` direct addresses, the `wss://` `offer` (only
 /// when `phones_serving`), `EndpointState::Ready`, and (on first ready
 /// publication) `CONTROL.active` under `CONTROL.state` only if `revision` is
@@ -2448,10 +2509,12 @@ fn publish_ready(
     revision: u64,
     phones_serving: bool,
     uses_ssh: bool,
+    needs_team: bool,
     id: &str,
     direct: Vec<String>,
     state: EndpointState,
     pending_active: &mut Option<Arc<ActiveEndpoint>>,
+    last_team_relays: &mut Vec<String>,
 ) -> bool {
     let (published, phones_changed, hosts_changed) = {
         let mut current = CONTROL.state.lock();
@@ -2509,6 +2572,12 @@ fn publish_ready(
     }
     if hosts_changed {
         crate::peers::emit_hosts(core);
+    }
+    if needs_team {
+        let team_relays = crate::team_sharing::current_team_relays();
+        maybe_wake_directory_reconcile_on_relays(core, &team_relays, last_team_relays);
+    } else {
+        last_team_relays.clear();
     }
     published
 }

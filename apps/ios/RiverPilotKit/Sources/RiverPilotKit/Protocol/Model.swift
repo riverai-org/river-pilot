@@ -276,6 +276,16 @@ public struct Item: Codable, Hashable, Sendable, Identifiable {
     /// is whole.
     public var textBytes: Int?
     public var attachments: [Attachment]?
+    // Assistant replies can carry actions or address a message or thread even without text.
+    private var needs: [JSONValue]?
+    private var answeredMessageID: String?
+    var to: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, seq, threadId, kind, text, state, from, answerTo, message, request, tool, at, doneAt
+        case notification, scheduled, display, textBytes, attachments, needs, to
+        case answeredMessageID = "answers"
+    }
 
     public init(
         id: String, seq: Int? = nil, threadId: String, kind: ItemKind, text: String, state: ItemState,
@@ -311,20 +321,27 @@ public struct Item: Codable, Hashable, Sendable, Identifiable {
     public var isMetadata: Bool { isControl || (kind == .tool && (state == .pending || state == .running)) }
     public var isPendingRequest: Bool { (kind == .question || kind == .approval) && state == .pending }
 
-    /// The item shows in the conversation rather than inside Working: the
-    /// desktop's `isUpdate` and the daemon's `turns::class`. An assistant
-    /// item that finished without text or attachments stays in work.
-    public var isUpdate: Bool {
+    enum TranscriptRole { case update, work, hidden }
+
+    /// Only a finished, whole, text-only reply can disappear. A clipped preview
+    /// may omit the visible text, and a streaming reply may still gain it.
+    var transcriptRole: TranscriptRole {
         switch kind {
-        case .user: isOwnPrompt
+        case .user: return isOwnPrompt ? .update : .work
         case .assistant:
-            notification == true
-                || (display != "background" && (state == .running || attachments?.isEmpty == false
-                    || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-        case .question, .approval, .error, .system: true
-        case .peer, .reasoning, .tool, .compaction: false
+            if state == .complete, textBytes == nil,
+               text.unicodeScalars.allSatisfy({ $0.properties.isWhitespace || $0.properties.isDefaultIgnorableCodePoint }),
+               attachments?.isEmpty ?? true, needs?.isEmpty ?? true,
+               answeredMessageID == nil, to == nil, from == nil, answerTo == nil, message == nil, request == nil, tool == nil {
+                return .hidden
+            }
+            return notification == true || display != "background" ? .update : .work
+        case .question, .approval, .error, .system: return .update
+        case .peer, .reasoning, .tool, .compaction: return .work
         }
     }
+
+    public var isUpdate: Bool { transcriptRole == .update }
 }
 
 public struct QueuedMessage: Codable, Hashable, Sendable, Identifiable {
@@ -789,6 +806,8 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
     public var itemId: String?
     /// On `reply`: the reply answers a human, so the item shows as one.
     public var human: Bool?
+    /// On `reply`: the thread this reply answers.
+    var to: String?
     /// On `notification`: how loudly the agent asked to tell the user, `fyi`, `normal` or `urgent`.
     public var priority: String?
 

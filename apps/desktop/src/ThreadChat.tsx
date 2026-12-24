@@ -250,8 +250,10 @@ import { MessageAttachments } from './MessageAttachments';
 import { PlanTasks } from './PlanTasks';
 import {
   answeredQuestions,
+  answerNote,
   interruptedSince,
   messageOf,
+  noteLine,
   planBuildMessage,
   questionCopyText,
   questionReplies,
@@ -352,6 +354,8 @@ type ThreadChatProps = ThreadProps & {
   autoFocus?: boolean;
   /** Drops a thread whose host refused to create it; its unsent text stays on the Status board. */
   discard?(threadId: string): void;
+  /** Discards a failed provisional thread and opens New Thread to pick a folder on its host. */
+  chooseFolder?(thread: Thread): void;
   /** True only in dev builds; gates optional inline Tab debug pill. */
   devDebug?: boolean;
   openNextMessageDebug?(): void;
@@ -388,6 +392,7 @@ function ThreadChatInner({
   focused = true,
   autoFocus = true,
   discard,
+  chooseFolder,
   devDebug = false,
   openNextMessageDebug,
 }: ThreadChatProps) {
@@ -2142,6 +2147,16 @@ function ThreadChatInner({
           {createFailed !== undefined && (
             <div className="composer-error" role="alert">
               <span>River Pilot couldn’t create this thread: {createFailed}</span>
+              {chooseFolder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    chooseFolder(thread);
+                  }}
+                >
+                  Choose folder…
+                </button>
+              )}
               {discard && (
                 <button
                   type="button"
@@ -2800,6 +2815,10 @@ export const Transcript = memo(function Transcript({
     const id = `answer-${item.id}`;
     if (held) unsent.add(id);
     const from = held ? undefined : item.from;
+    // A form's note shows with its answers, as sent until the host records it.
+    const asked = item.request?.form;
+    const note = held ? held.note : asked?.note;
+    const form = asked && { title: asked.title, ...(note ? { note } : {}) };
     unread.push({
       question: item.id,
       // The host reads answers in the order it accepted them; one it has not accepted comes after.
@@ -2814,7 +2833,14 @@ export const Transcript = memo(function Transcript({
         attachments: answered.flatMap((question) => question.answer?.attachments ?? []),
         answerTo: item.id,
         from,
-        message: { type: 'answer', question: item.id, questions: answered, via: 'question', from },
+        message: {
+          type: 'answer',
+          question: item.id,
+          questions: answered,
+          via: 'question',
+          from,
+          ...(form ? { form } : {}),
+        },
       },
     });
   }
@@ -3808,6 +3834,7 @@ export const UserMessage = memo(function UserMessage({
   const answers = isAnswer
     ? answeredQuestions(item, question).filter((entry) => entry.answer)
     : undefined;
+  const formNote = isAnswer ? answerNote(item, question) : undefined;
   const [expanded, setExpanded] = useState(false);
   const [hiddenLines, setHiddenLines] = useState(0);
   const text = useRef<HTMLDivElement>(null);
@@ -3932,6 +3959,13 @@ export const UserMessage = memo(function UserMessage({
                   </span>
                 </div>
               ))}
+              {formNote && (
+                <div className="answer-row answer-note">
+                  <span className="answer-value" dir={dir}>
+                    {noteLine(formNote)}
+                  </span>
+                </div>
+              )}
             </div>
           ) : (
             <div className="user-text markdown" dir={dir} ref={text} data-find-reveal="">

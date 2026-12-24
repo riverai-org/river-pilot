@@ -133,6 +133,7 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
         mutableStateOf(if (id == "inline-work" || id == "work-expanded") "work-spike-2" else null)
     var details by
         mutableStateOf(if (id == "work" || id == "work-expanded") "work-spike-2" else null)
+    var inspectedStep by mutableStateOf<String?>(null)
     var pending by mutableStateOf(emptyList<QueuedMessage>())
     val history = ThreadHistory()
     private var next = 0
@@ -506,32 +507,35 @@ private fun ColumnScope.ChatTranscript(
                         val expanded = chat.expanded == entry.id
                         val details = { chat.details = entry.id }
                         val toggle = { chat.expanded = if (expanded) null else entry.id }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WorkLine(
-                                entry.id,
-                                activity,
-                                entry.running && chat.thread.isRunning,
-                                expanded,
-                                toggle,
+                        WorkGroup(
+                            entry.id,
+                            activity,
+                            entry.running && chat.thread.isRunning,
+                            expanded,
+                            toggle,
+                            { step ->
+                                chat.inspectedStep = step
+                                details()
+                            },
+                        ) { expansion ->
+                            InlineWorkContent(
+                                expansion,
+                                members.map { WorkRow.Step(it) },
+                                members.size,
+                                details,
+                                retry = {},
+                                tool = { step, initial ->
+                                    ToolDetailContent(
+                                        sample.key,
+                                        step,
+                                        expansion,
+                                        initiallyExpanded = initial,
+                                        cancel = { SampleCancelCall(chat, step) },
+                                        readMore = { _, _, _ -> },
+                                    )
+                                },
+                                readFullText = { it.text },
                             )
-                            if (expanded)
-                                InlineWorkContent(
-                                    entry.id,
-                                    members.map { WorkRow.Step(it) },
-                                    members.size,
-                                    details,
-                                    toggle,
-                                    retry = {},
-                                    tool = {
-                                        ToolDetailContent(
-                                            sample.key,
-                                            it,
-                                            inline = true,
-                                            readMore = { _, _, _ -> },
-                                        )
-                                    },
-                                    readFullText = { it.text },
-                                )
                         }
                     }
                 }
@@ -585,36 +589,45 @@ private fun ColumnScope.ChatTranscript(
         entries.filterIsInstance<TranscriptEntry.Work>().firstOrNull { it.id == chat.details }
     if (work != null) {
         val members = chat.items.filter { work.contains(it.id) }
+        val expandedCall = chat.inspectedStep ?: if (id == "work-expanded") "spike-3" else null
         WorkSheetContent(
             members,
             members.map { WorkRow.Step(it) },
             work,
             work.running,
-            onDismiss = { chat.details = null },
+            onDismiss = {
+                chat.details = null
+                chat.inspectedStep = null
+            },
             retry = {},
-            savedAnchor = null,
+            savedAnchor = expandedCall,
             onAnchor = {},
         ) { item ->
             if (item.tool != null) {
                 ToolDetailContent(
                     sample.key,
                     item,
-                    inline = false,
-                    initiallyExpanded = id == "work-expanded" && item.id == "spike-3",
+                    initiallyExpanded = item.id == expandedCall,
+                    cancel = { SampleCancelCall(chat, item) },
                     readMore = { _, _, _ -> },
                 )
-                if (item.isToolInFlight)
-                    HostActionButton(
-                        stringResource(R.string.conversation_cancel_tool),
-                        stringResource(R.string.conversation_cancelling),
-                        "cancel-tool-${item.id}",
-                        enabled = true,
-                    ) {
-                        chat.stop(false)
-                        true
-                    }
             } else Note(item.shownText)
         }
+    }
+}
+
+@Composable
+private fun SampleCancelCall(chat: SampleChat, item: Item) {
+    if (!item.canCancelTool(chat.thread.runningTools)) return
+    HostActionButton(
+        stringResource(R.string.conversation_cancel_tool),
+        stringResource(R.string.conversation_cancelling),
+        "cancel-tool-${item.id}",
+        enabled = true,
+    ) {
+        chat.items =
+            chat.items.map { if (it.id == item.id) it.copy(state = ItemState.Complete) else it }
+        true
     }
 }
 

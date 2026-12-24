@@ -13,6 +13,7 @@ export const WORKSPACE_FRAME_INTERACT = 'river-pilot-workspace-frame-interact';
 export type PagePreviewEvent =
   | { kind: 'link'; session: string; href: string; external?: boolean }
   | { kind: 'selection'; session: string; text: string }
+  | { kind: 'scroll'; session: string; top: number }
   | { kind: 'history'; session: string; delta: -1 | 1; pos: number }
   | { kind: 'interact'; session: string; at: number }
   | { kind: 'escape'; session: string }

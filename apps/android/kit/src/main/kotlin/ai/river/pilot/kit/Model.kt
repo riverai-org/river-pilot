@@ -338,6 +338,8 @@ data class ToolCall(
     val outputBytes: Long? = null,
     /** Shell exit status, absent on older hosts or when the process did not exit normally. */
     val exitCode: Int? = null,
+    /** The items endpoint clips arguments even before a call produces output. */
+    @kotlinx.serialization.Transient val fromHeader: Boolean = false,
 )
 
 /**
@@ -386,6 +388,9 @@ data class Item(
     /** A turns header may end in the middle of a question or an answer. */
     val recordedPreview: Boolean = false,
     val attachments: List<Attachment>? = null,
+    /** Outgoing peer and action payloads can make a reply meaningful without text. */
+    val to: String? = null,
+    val needs: JsonArray? = null,
 ) {
     /** A typed answer takes precedence over the markers and request carried by older hosts. */
     val isQuestionReply: Boolean
@@ -411,7 +416,13 @@ data class Item(
      * Assistant prose the host does not mark as background: a progress note, a `notify_user`
      * message or a final answer. The rule of the desktop's `isUpdate` (`src/transcriptView.ts`).
      */
-    val isUpdate: Boolean get() = kind == ItemKind.Assistant && display != "background"
+    val isUpdate: Boolean get() = kind == ItemKind.Assistant && display != "background" && !isSilentReply
+
+    /** A complete text-only reply with no visible content. Never discard a stream or cut preview. */
+    internal val isSilentReply: Boolean
+        get() = kind == ItemKind.Assistant && (state == ItemState.Complete || state == ItemState.Resolved) &&
+            textBytes == null && attachments.isNullOrEmpty() && needs.isNullOrEmpty() &&
+            answers == null && to == null && request == null && message == null && text.isInvisibleText()
 
     /** A `notify_user` message or the final answer of a turn: what the user was told to look at. */
     val isDelivery: Boolean get() = kind == ItemKind.Assistant && (notification == true || reply == true)
@@ -431,8 +442,30 @@ data class Item(
     /** An alert the host raised on its thread that nobody has dismissed. */
     val isOpenAlert: Boolean get() = kind == ItemKind.System && state != ItemState.Resolved
 
-    /** The conversation shows this item as a row of its own; every other item folds into a "Working" row. */
+    /** These occupy neither a message row nor a step. Open alerts have their own cards. */
+    internal val skippedInTranscript: Boolean get() = isOpenAlert || isSilentReply
+
+    /** The conversation shows this item as a row of its own rather than as work. */
     val showsInConversation: Boolean get() = isOwnPrompt || isUpdate || isPendingRequest || showsRecordedAnswers || isQuestionReply || kind == ItemKind.Error
+}
+
+// Match desktop transcriptView.isBlankReply: White_Space plus Default_Ignorable_Code_Point.
+// The shared JVM kit cannot use android.icu. Stop at the first visible code point; do not
+// strip joiners or variation selectors from otherwise visible text.
+private fun String.isInvisibleText(): Boolean {
+    var offset = 0
+    while (offset < length) {
+        val cp = codePointAt(offset)
+        when (cp) {
+            in 0x09..0x0D, 0x20, 0x85, 0xA0, 0xAD, 0x034F, 0x061C,
+            in 0x115F..0x1160, 0x1680, 0x17B4, 0x17B5, in 0x180B..0x180F,
+            in 0x2000..0x200F, in 0x2028..0x202F, in 0x205F..0x206F, 0x3000, 0x3164,
+            in 0xFE00..0xFE0F, 0xFEFF, 0xFFA0, in 0xFFF0..0xFFF8,
+            in 0x1BCA0..0x1BCA3, in 0x1D173..0x1D17A, in 0xE0000..0xE0FFF -> offset += Character.charCount(cp)
+            else -> return false
+        }
+    }
+    return true
 }
 
 @Serializable

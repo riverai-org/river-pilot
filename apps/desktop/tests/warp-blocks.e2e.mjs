@@ -171,16 +171,18 @@ describe('Warp blocks in the sidebar', () => {
     ]);
   });
 
-  async function drag(from, selector) {
+  async function drag(from, selector, edge = false) {
     await $('.sidebar-preview').waitForExist({ reverse: true });
     await browser.execute(
-      (from, selector) => {
-        const source = document.querySelector(`[data-thread="${from}"]`);
+      (from, selector, edge) => {
+        const source =
+          document.querySelector(`[data-thread="${from}"]`) ??
+          document.querySelector(`[data-warp="${from}"] .warp-header`);
         const target = document.querySelector(selector);
         const start = source.getBoundingClientRect();
         const end = target.getBoundingClientRect();
         const startY = start.top + start.height / 2;
-        const endY = end.top + 4;
+        const endY = end.top + (target.matches('.warp-header') && !edge ? end.height / 2 : 4);
         const pointer = (type, y, node) =>
           node.dispatchEvent(
             new PointerEvent(type, {
@@ -191,13 +193,14 @@ describe('Warp blocks in the sidebar', () => {
               pointerId: 1,
             }),
           );
-        pointer('pointerdown', startY, source.querySelector('.thread-select'));
+        pointer('pointerdown', startY, source.querySelector('.thread-select') ?? source);
         for (let step = 1; step <= 6; step++)
           pointer('pointermove', startY + ((endY - startY) * step) / 6, window);
         pointer('pointerup', endY, window);
       },
       from,
       selector,
+      edge,
     );
     await $('.sidebar-preview').waitForExist({ reverse: true });
   }
@@ -226,5 +229,41 @@ describe('Warp blocks in the sidebar', () => {
       { warp: inception.id, rows: [chief, worker] },
       { warp: staff.id, rows: [janitor, reviewer] },
     ]);
+  });
+
+  it('drops a thread above the first warp without joining it', async () => {
+    await drag(reviewer, `.warp[data-warp="${inception.id}"] .warp-header`, true);
+    await browser.waitUntil(async () => {
+      const first = await $('.thread-list[data-placement="active"] > :first-child [data-thread]');
+      return (await first.getAttribute('data-thread')) === reviewer;
+    });
+    assert.equal((await threadById(reviewer)).warp, null);
+  });
+
+  it('moves empty warps past one another and populated warps and keeps the order on reload', async () => {
+    const first = await act({ action: 'create_warp', name: 'First empty', threads: [] });
+    const second = await act({ action: 'create_warp', name: 'Second empty', threads: [] });
+    await browser.waitUntil(async () => (await sidebar()).length === 4);
+    const blocks = await sidebar();
+    const [a, b] = blocks.slice(-2);
+    assert.deepEqual(new Set([a.warp, b.warp]), new Set([first.id, second.id]));
+    await drag(b.warp, `[data-warp="${a.warp}"] .warp-header`, true);
+    await blocksBecome([blocks[0], blocks[1], b, a]);
+    await drag(a.warp, `[data-warp="${blocks[0].warp}"] .warp-header`, true);
+    const expected = [a, blocks[0], blocks[1], b];
+    await blocksBecome(expected);
+    await browser.refresh();
+    await blocksBecome(expected);
+    await drag(a.warp, `[data-thread="${reviewer}"]`, true);
+    const firstBlock = $('.thread-list[data-placement="active"] > :first-child');
+    await browser.waitUntil(async () => (await firstBlock.getAttribute('data-warp')) === a.warp);
+    await drag(worker, `[data-warp="${a.warp}"] .warp-header`, true);
+    await browser.waitUntil(
+      async () =>
+        (await $('.thread-list[data-placement="active"] > :first-child [data-thread]').getAttribute(
+          'data-thread',
+        )) === worker,
+    );
+    assert.equal((await threadById(worker)).warp, null);
   });
 });

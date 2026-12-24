@@ -38,16 +38,18 @@ use parking_lot::Mutex;
 use reqwest::{Client, Url};
 use river_pilot_harness::{CredentialError, SessionAuth, SessionCredentials};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::{
+    app::Core,
     loopback::Callback,
     providers::{Account, Accounts},
 };
 
 mod staged;
-pub(crate) use staged::begin_code;
+pub(crate) use staged::{begin_code, default_beside, sign_out};
 
 /// `[signIns.<account>]`: an authorization server River Pilot signs in to.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -625,6 +627,9 @@ struct Inner {
     /// in flight, in any order.
     epoch: u64,
     pending: Option<Pending>,
+    /// Why the saved session, which is there, could not be read. The account
+    /// asks for a new sign-in rather than showing as signed out.
+    unreadable: Option<String>,
     error: Option<String>,
     /// When the ended session was last asked about (`asks_again`).
     asked_again: Option<Instant>,
@@ -635,6 +640,10 @@ struct Inner {
 struct Pending {
     cancel: oneshot::Sender<()>,
     relay: Option<Relayed>,
+    /// The sign-in went through and its session is being saved over a file
+    /// that could not be read, which nothing here could put back: too late
+    /// to cancel (`save`).
+    replacing: bool,
 }
 
 impl Pending {
@@ -662,7 +671,10 @@ impl Pending {
         let relay = relay
             .take_if(|relay| relay.state == state)
             .with_context(|| {
-                if pasted {
+                let own = relay.as_ref().map_or("", |relay| &relay.state);
+                if pasted && own.starts_with(state) {
+                    INCOMPLETE.to_owned()
+                } else if pasted {
                     "That code is from another sign-in. Copy the code from the page this sign-in opened.".to_owned()
                 } else {
                     gone()
@@ -673,6 +685,11 @@ impl Pending {
         })
     }
 }
+
+/// What a pasted code that lost its end gets. Nothing of it was sent, and it
+/// says nothing of the code itself.
+const INCOMPLETE: &str =
+    "That code looks incomplete. Copy the whole code from the sign-in page, up to its very end.";
 
 /// What the server's page showed, as the person `pasted` it: `<code>#<state>`,
 /// and the issuer after another `#` from a server that names itself there
@@ -936,13 +953,13 @@ fn oauth_blocked_message(
 
 impl Session {
     /// Opens `account`'s session from `root`. A session saved for another
-    /// issuer or client, or one that cannot be read, is not used: the
-    /// account shows as signed out, with why.
+    /// issuer or client is not used: the account shows as signed out. One
+    /// that cannot be read asks for a new sign-in, with why.
     pub fn open(root: &Path, account: &str, config: SignInConfig) -> Result<Self> {
         let directory = root.join("sign-ins");
         fs_err::create_dir_all(&directory).context("Create the sign-in directory")?;
         let path = directory.join(format!("{account}.json"));
-        let (credentials, error, declined) = load_current(&path, account, &config);
+        let (credentials, unreadable, declined) = load_current(&path, account, &config);
         // Every epoch given out before (`Standing::version`), so one given
         // out before a restart never matches again after a sign-out since.
         let reported = epoch_mark(&path.with_extension("epoch"), config.label(account));
@@ -956,7 +973,7 @@ impl Session {
             path,
             inner: Mutex::new(Inner {
                 credentials,
-                error,
+                unreadable,
                 declined,
                 epoch,
                 reported,
@@ -998,9 +1015,10 @@ impl Session {
             } else {
                 inner.generation += 1;
                 inner.epoch += 1;
-                if let Some((credentials, error, declined)) = loaded {
+                if let Some((credentials, unreadable, declined)) = loaded {
                     inner.credentials = credentials;
-                    inner.error = error;
+                    inner.unreadable = unreadable;
+                    inner.error = None;
                     inner.declined = declined.is_some();
                     inner.epoch = inner.epoch.max(declined.unwrap_or(0));
                 }
@@ -1021,6 +1039,9 @@ impl Session {
 
     fn retire_quiet(&self) {
         let pending = {
+            // After a save under way, which would undo itself: what it
+            // replaced may be a file nothing could put back.
+            let _saving = self.0.saving.lock();
             let mut inner = self.0.inner.lock();
             inner.retired = true;
             inner.generation += 1;
@@ -1152,9 +1173,9 @@ impl Session {
         let reauth = ended.is_some();
         let appeal = ended.and_then(|ended| self.appeal(ended));
         Status {
-            signed_in: inner.credentials.is_some(),
+            signed_in: inner.credentials.is_some() || inner.unreadable.is_some(),
             ready: inner.credentials.is_some() && !reauth && inner.pending.is_none(),
-            requires_reauth: reauth,
+            requires_reauth: reauth || inner.unreadable.is_some(),
             appeal_url: appeal.map(str::to_owned),
             email: None,
             plan: None,
@@ -1163,6 +1184,7 @@ impl Session {
                 .error
                 .clone()
                 .or_else(|| ended.map(|ended| self.over(ended)))
+                .or_else(|| inner.unreadable.clone())
                 .or_else(|| {
                     (!inner.unended.is_empty()).then(|| {
                         format!(
@@ -1348,7 +1370,11 @@ impl Remote {
         let Attempt {
             config, metadata, ..
         } = attempt;
-        metadata.check_callback(callback.iss.as_deref())?;
+        let iss = callback.iss.as_deref();
+        metadata.check_callback(iss).map_err(|error| {
+            let cut = attempt.pasted && iss.is_none_or(|iss| metadata.issuer.starts_with(iss));
+            if cut { anyhow!(INCOMPLETE) } else { error }
+        })?;
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", callback.code.as_str()),
@@ -1428,6 +1454,12 @@ impl Session {
     }
 
     async fn start(&self, mode: Mode) -> Result<String> {
+        self.start_keeping(mode, None).await
+    }
+
+    /// Starts a sign-in that, given the host to `keep` it for, keeps new
+    /// threads on the model they start on (`staged::keep_default`).
+    async fn start_keeping(&self, mode: Mode, keep: Option<Core>) -> Result<String> {
         let state = crate::loopback::random_secret();
         let what = self.what();
         let label = self.label();
@@ -1497,7 +1529,11 @@ impl Session {
             };
             let (cancel, cancelled) = oneshot::channel();
             inner.generation += 1;
-            inner.pending = Some(Pending { cancel, relay });
+            inner.pending = Some(Pending {
+                cancel,
+                relay,
+                replacing: false,
+            });
             inner.error = None;
             (
                 (inner.generation, inner.epoch),
@@ -1555,18 +1591,26 @@ impl Session {
             let result = match result {
                 Ok(stored) => {
                     session.checkpoint("login:issued").await;
-                    let saved = session
-                        .save(
-                            epoch,
-                            Some(generation),
-                            stored.clone(),
-                            Write::SignIn { accept: true },
-                        )
-                        .await
-                        .map(drop);
-                    if saved.is_err() && session.superseded(epoch, generation) {
+                    let saved = async {
+                        if let Some(core) = &keep {
+                            staged::keep_default(core, &session.0.account, |_| {
+                                let over = session.superseded(epoch, generation);
+                                Ok((!over).then(|| json!({})))
+                            })
+                            .await?;
+                        }
+                        let write = Write::SignIn { accept: true };
+                        let stored = stored.clone();
+                        session.save(epoch, Some(generation), stored, write).await?;
+                        if let Some(core) = &keep {
+                            core.state.sign_ins.finish_kept(&session.0.account);
+                        }
+                        Ok(())
+                    };
+                    let saved = saved.await;
+                    if saved.is_err() {
                         session.end(&attempt.config, stored).await;
-                    } else if saved.is_ok() {
+                    } else {
                         session.retry_ends().await;
                     }
                     saved
@@ -1648,14 +1692,16 @@ impl Session {
         self.cancel_attempt(None);
     }
 
-    /// Cancels the sign-in in progress: only the attempt `state`, if one is
-    /// named, while it waits for its answer.
+    /// Cancels the sign-in in progress, unless it is `Pending::replacing`:
+    /// only the attempt `state`, if one is named, while it waits for its
+    /// answer.
     fn cancel_attempt(&self, state: Option<&str>) {
         let pending = {
             let mut inner = self.0.inner.lock();
             let pending = inner.pending.take_if(|pending| {
                 let relay = pending.relay.as_ref();
-                state.is_none_or(|state| relay.is_some_and(|relay| relay.state == state))
+                !pending.replacing
+                    && state.is_none_or(|state| relay.is_some_and(|relay| relay.state == state))
             });
             if pending.is_some() {
                 inner.generation += 1;
@@ -1735,6 +1781,7 @@ impl Session {
             inner.declined = true;
             inner.generation += 1;
             inner.error = None;
+            inner.unreadable = None;
             (
                 inner.generation,
                 inner.credentials.take(),
@@ -2369,10 +2416,13 @@ impl Session {
         .await
         .ok();
         let (ended, pending, config) = {
+            // After a save under way, so what it saves is revoked too.
+            let _saving = self.0.saving.lock();
             let mut inner = self.0.inner.lock();
             inner.generation += 1;
             inner.epoch += 1;
             inner.error = None;
+            inner.unreadable = None;
             let ended = inner.credentials.take();
             let config = self.0.config.lock().clone();
             (ended, inner.pending.take(), config)
@@ -2564,17 +2614,24 @@ impl Session {
                 inner.epoch == epoch
                     && generation.is_none_or(|generation| inner.generation == generation)
             };
-            ensure!(
-                current(&session.0.inner.lock()),
-                "The {} changed meanwhile",
-                session.what()
-            );
+            // The attempt itself, not a renewal or a hand-off beside it.
+            let attempt = generation.is_some() && matches!(write, Write::SignIn { .. });
             let (saved, accept) = match write {
                 Write::Renewal => (epoch, false),
                 Write::SignIn { accept } => (epoch + 1, accept),
             };
+            {
+                let mut inner = session.0.inner.lock();
+                ensure!(current(&inner), "The {} changed meanwhile", session.what());
+                let replacing = inner.unreadable.is_some();
+                if attempt && let Some(pending) = &mut inner.pending {
+                    pending.replacing = replacing;
+                }
+            }
             credentials.epoch = saved;
             session.write(Some(&credentials))?;
+            #[cfg(test)]
+            tokio::runtime::Handle::current().block_on(session.checkpoint("save:written"));
             let needs_undecline = {
                 let inner = session.0.inner.lock();
                 if !current(&inner) {
@@ -2617,6 +2674,7 @@ impl Session {
             }
             inner.epoch = saved;
             inner.credentials = Some(credentials);
+            inner.unreadable = None;
             inner.error = None;
             if needs_undecline {
                 inner.declined = false;
@@ -2681,10 +2739,10 @@ impl Session {
                 "No sign-in named {:?} is configured",
                 self.0.account
             );
-            let current = inner
-                .credentials
-                .clone()
-                .ok_or_else(|| anyhow!(self.signed_out(crate::instance::own_command())))?;
+            let current = inner.credentials.clone().ok_or_else(|| {
+                let signed_out = || self.signed_out(crate::instance::own_command());
+                anyhow!(inner.unreadable.clone().unwrap_or_else(signed_out))
+            })?;
             let again = self.asks_again(&inner);
             ensure!(!current.requires_reauth || again, self.over(&current));
             if again {
@@ -3036,6 +3094,7 @@ impl Account for Session {
             return Readiness::Pending;
         }
         match &inner.credentials {
+            None if inner.unreadable.is_some() => Readiness::RequiresReauth,
             None => Readiness::SignedOut,
             Some(current) if !current.requires_reauth => Readiness::Ready,
             Some(ended) => self
@@ -3091,12 +3150,14 @@ impl Account for Session {
 impl Session {
     pub(crate) fn source_revision(&self) -> crate::providers::SourceRevision {
         let inner = self.0.inner.lock();
-        let signed_in = !inner.retired && inner.credentials.is_some();
-        let requires_reauth = !inner.retired
-            && inner
-                .credentials
-                .as_ref()
-                .is_some_and(|credentials| credentials.requires_reauth);
+        let unreadable = !inner.retired && inner.unreadable.is_some();
+        let signed_in = unreadable || (!inner.retired && inner.credentials.is_some());
+        let requires_reauth = unreadable
+            || !inner.retired
+                && inner
+                    .credentials
+                    .as_ref()
+                    .is_some_and(|credentials| credentials.requires_reauth);
         let blocked = requires_reauth
             && inner
                 .credentials
@@ -3123,6 +3184,10 @@ pub struct SignIns {
     /// Sign-ins with a code to accounts not set up here, by account. Locked
     /// after `sessions` when both are held.
     staged: Mutex<BTreeMap<String, staged::Staged>>,
+    /// The model each account's newest sign-in with a code recorded as the
+    /// default, where nobody had chosen one (`staged::keep_default`), and
+    /// whether that sign-in finished: until one does, the next asks too.
+    kept: Mutex<BTreeMap<String, (String, bool)>>,
     notify: Mutex<Option<Notify>>,
 }
 
@@ -3134,6 +3199,7 @@ impl SignIns {
             sessions: Mutex::new(BTreeMap::new()),
             left_out: Mutex::new(BTreeMap::new()),
             staged: Mutex::new(BTreeMap::new()),
+            kept: Mutex::default(),
             notify: Mutex::new(None),
         }
     }
@@ -3282,7 +3348,7 @@ impl SignIns {
                 }) else {
                     continue;
                 };
-                let grant = crate::private_file::read(&path, "saved sign-in")
+                let grant = crate::saved_session::read(&path, "saved sign-in")
                     .ok()
                     .flatten()
                     .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok());
@@ -3348,7 +3414,7 @@ impl SignIns {
                 }) else {
                     continue;
                 };
-                let Some(saved_grant) = crate::private_file::read(&path, "saved sign-in")
+                let Some(saved_grant) = crate::saved_session::read(&path, "saved sign-in")
                     .ok()
                     .flatten()
                     .and_then(|bytes| serde_json::from_slice::<Stored>(&bytes).ok())
@@ -3513,22 +3579,24 @@ impl Relays {
 /// issuer and client, and why it was not used when it could not be read.
 /// The epoch the person signed out at, from the `declined` file at
 /// `path`, or none when they have not signed out (or have signed in since).
-/// The saved session, its error, and the epoch of the person's sign-out
-/// here, if any. A sign-out that stopped between recording itself and
+/// The saved session, why it cannot be read, and the epoch of the person's
+/// sign-out here, if any. A sign-out that stopped between recording itself and
 /// removing the session still wins: a session saved before it is not used.
 fn load_current(
     path: &Path,
     account: &str,
     config: &SignInConfig,
 ) -> (Option<Stored>, Option<String>, Option<u64>) {
-    let (mut credentials, error) = load(path, account, config);
+    let (mut credentials, unreadable) = load(path, account, config);
     let declined = declined_epoch(&path.with_extension("declined"), config.label(account));
+    // Signed out since: what a sign-out left behind asks for nothing.
+    let unreadable = unreadable.filter(|_| declined.is_none());
     if let (Some(declined), Some(saved)) = (declined, credentials.as_ref())
         && saved.epoch <= declined
     {
         credentials = None;
     }
-    (credentials, error, declined)
+    (credentials, unreadable, declined)
 }
 
 /// The highest epoch given out before (`Inner::reported`); an unreadable
@@ -3560,7 +3628,12 @@ fn declined_epoch(path: &Path, label: &str) -> Option<u64> {
 
 fn load(path: &Path, account: &str, config: &SignInConfig) -> (Option<Stored>, Option<String>) {
     let label = format!("{} session", config.label(account));
-    match crate::private_file::read(path, &label) {
+    let unreadable = |reason: &str| {
+        warn!(%account, reason, "reading a saved sign-in failed");
+        let said = format!("The saved {label} could not be read. Sign in again.");
+        (None, Some(said))
+    };
+    match crate::saved_session::read(path, &label) {
         Ok(Some(bytes)) => match serde_json::from_slice::<Stored>(&bytes) {
             Ok(mut stored)
                 if stored.issuer == config.issuer
@@ -3580,15 +3653,10 @@ fn load(path: &Path, account: &str, config: &SignInConfig) -> (Option<Stored>, O
                 (Some(stored), None)
             }
             Ok(_) => (None, None),
-            Err(_) => (
-                None,
-                Some(format!(
-                    "The saved {label} could not be read. Sign in again."
-                )),
-            ),
+            Err(_) => unreadable("it holds no session"),
         },
         Ok(None) => (None, None),
-        Err(error) => (None, Some(format!("{error:#}. Sign in again."))),
+        Err(error) => unreadable(&format!("{error:#}")),
     }
 }
 

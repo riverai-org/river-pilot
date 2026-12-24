@@ -32,22 +32,37 @@ use std::{
     sync::Mutex,
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 
-/// Where a build that ships makes its root on Unix.
-pub const PARENT: &str = "/tmp";
-
-/// Default parent directory for per-thread `TMPDIR` roots on this platform.
+/// Where a build that ships makes its root: `/tmp`, or on Windows, which has
+/// none, the user's own temporary directory. That one goes by its full name:
+/// `TEMP` may give a short one (`RUNNER~1`) or other letter case, and not the
+/// same at every start, which would lose the recorded root.
 pub fn default_parent() -> PathBuf {
-    #[cfg(unix)]
-    {
-        PathBuf::from(PARENT)
-    }
-    #[cfg(windows)]
-    {
-        std::env::temp_dir()
+    if cfg!(windows) {
+        full_name(std::env::temp_dir())
+    } else {
+        PathBuf::from("/tmp")
     }
 }
+
+fn full_name(given: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&given)
+        .map(crate::policy::strip_windows_verbatim)
+        .ok()
+        // Else the given name, which may be a short one that fits.
+        .filter(|full| fits(full))
+        .unwrap_or(given)
+}
+
+/// Whether a thread's directory in `parent` has a path that programs on
+/// Windows can use. Most stop at 260 characters there, and a directory must
+/// leave 12 of them for the name of a file in it.
+fn fits(parent: &Path) -> bool {
+    const ADDED: usize = 1 + PREFIX.len() + RANDOM + 1 + KEY_LEN;
+    !cfg!(windows) || parent.to_string_lossy().encode_utf16().count() + ADDED < 248
+}
+
 /// A root's name: this, then `RANDOM` lowercase hex digits.
 const PREFIX: &str = "river-pilot-";
 const RANDOM: usize = 8;
@@ -75,7 +90,7 @@ pub fn is_key(name: &str) -> bool {
 
 /// Makes `thread_id`'s `TMPDIR`, and the root it is in when that vanished or
 /// cannot be this user's, and returns it. `parent` is where a new root is
-/// made (`PARENT` in a build that ships) and `record` the file that names
+/// made (`default_parent` in a build that ships) and `record` the file that names
 /// the root.
 pub fn thread_dir(parent: &Path, record: &Path, thread_id: &str) -> Result<PathBuf> {
     let dir = root(parent, record)?.join(key(thread_id));
@@ -85,8 +100,14 @@ pub fn thread_dir(parent: &Path, record: &Path, thread_id: &str) -> Result<PathB
 
 /// The root `record` names, made again under that name when it vanished and
 /// the name is free; otherwise a new root under `parent`, which `record`
-/// then names.
+/// then names. None is made where its path would be too long: commands then
+/// run with the directory they inherit.
 pub fn root(parent: &Path, record: &Path) -> Result<PathBuf> {
+    ensure!(
+        fits(parent),
+        "the path of {} is too long for a private directory in it",
+        parent.display()
+    );
     // One root per record even when several tools start at once.
     static MAKING: Mutex<()> = Mutex::new(());
     let _making = MAKING
@@ -159,7 +180,10 @@ fn new_root(parent: &Path) -> Result<PathBuf> {
         let root = parent.join(format!("{PREFIX}{}", &random[..RANDOM]));
         match create_private_dir_once(&root) {
             Ok(()) => {
-                ensure_private(&root)?;
+                // On a disk that keeps no permissions, leaves nothing behind.
+                ensure_private(&root).inspect_err(|_| {
+                    let _ = std::fs::remove_dir(&root);
+                })?;
                 return Ok(root);
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -332,7 +356,10 @@ mod windows_acl {
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
-    const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+    /// Who may enter beside the user, as in the user's own temporary directory
+    /// and as root may on Unix: an installer that asks for an administrator's
+    /// password then runs as one of these.
+    const SYSTEM_SIDS: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
     fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -418,12 +445,15 @@ mod windows_acl {
         sid_to_string(sid)
     }
 
-    /// Creates `path` with a protected owner-only DACL (current user + LOCAL SYSTEM,
+    /// Creates `path` with a protected DACL (current user + `SYSTEM_SIDS`,
     /// inherited by child files/subdirectories), failing with `AlreadyExists` when
     /// the directory already exists so `new_root` skips collisions.
     pub(super) fn create_private_dir_once(path: &Path) -> io::Result<()> {
         let sid = query_current_token_sid(TokenUser)?;
-        let sddl = format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;{LOCAL_SYSTEM_SID})");
+        let [system, administrators] = SYSTEM_SIDS;
+        let sddl = format!(
+            "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;{system})(A;OICI;FA;;;{administrators})"
+        );
         let wide_sddl = to_wide_null(std::ffi::OsStr::new(&sddl));
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: valid NUL-terminated SDDL; `sd` is freed via `LocalFree`.
@@ -502,8 +532,8 @@ mod windows_acl {
 
     /// Opens `path` without following reparse points, verifies it is a real
     /// directory owned by the current user (or token default owner) with a
-    /// non-null DACL granting access exclusively to the current user and LOCAL
-    /// SYSTEM (and, when `expected_final` is supplied, verifies the opened
+    /// non-null DACL granting access exclusively to the current user and
+    /// `SYSTEM_SIDS` (and, when `expected_final` is supplied, verifies the opened
     /// handle's kernel-normalized final path matches `expected_final`), and
     /// returns the verified handle.
     pub(super) fn open_verified_private_dir(
@@ -655,7 +685,9 @@ mod windows_acl {
                 .cast::<std::ffi::c_void>();
             let trustee = sid_to_string(trustee_sid)?;
             let allowed = trustee.eq_ignore_ascii_case(&expected_sid)
-                || trustee.eq_ignore_ascii_case(LOCAL_SYSTEM_SID);
+                || SYSTEM_SIDS
+                    .iter()
+                    .any(|sid| trustee.eq_ignore_ascii_case(sid));
             if !allowed {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -670,14 +702,31 @@ mod windows_acl {
     }
 }
 
-/// `path` with a leading `$TMPDIR` or `${TMPDIR}` replaced by `tmpdir`, as a
-/// shell would expand it, for the file tools, which take paths but run no
-/// shell. `None` when `path` names no `TMPDIR` first, or `tmpdir` is not
-/// UTF-8.
+/// What agents are told to write for their thread's directory, in a command
+/// and in a file tool's path alike (`expand`): the shell's own name for the
+/// environment variable.
+pub const NAME: &str = if cfg!(windows) {
+    "$env:TMPDIR"
+} else {
+    "$TMPDIR"
+};
+
+/// `path` with a leading `$TMPDIR` or `${TMPDIR}`, or on Windows PowerShell's
+/// `$env:TMPDIR` or `${env:TMPDIR}`, replaced by `tmpdir`, as a shell would
+/// expand it, for the file tools, which take paths but run no shell. `None`
+/// when `path` names no `TMPDIR` first, or `tmpdir` is not UTF-8.
 pub fn expand(path: &str, tmpdir: &Path) -> Option<String> {
-    let rest = ["${TMPDIR}", "$TMPDIR"]
-        .iter()
-        .find_map(|var| path.strip_prefix(var))?;
+    let names: &[&str] = if cfg!(windows) {
+        &["${TMPDIR}", "$TMPDIR", "${env:TMPDIR}", "$env:TMPDIR"]
+    } else {
+        &["${TMPDIR}", "$TMPDIR"]
+    };
+    let rest = names.iter().find_map(|name| {
+        let (first, rest) = path.split_at_checked(name.len())?;
+        // PowerShell takes a name in any letter case.
+        let same = first == *name || cfg!(windows) && first.eq_ignore_ascii_case(name);
+        same.then_some(rest)
+    })?;
     // `$TMPDIR_OLD` or `$TMPDIRS` is another variable.
     let separated =
         rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
@@ -685,6 +734,153 @@ pub fn expand(path: &str, tmpdir: &Path) -> Option<String> {
         return None;
     }
     Some(format!("{}{rest}", tmpdir.to_str()?))
+}
+
+/// On every platform, and where a build that ships makes its root.
+#[cfg(test)]
+mod shipped_tests {
+    use super::*;
+
+    /// Removes the root a test made in the real temporary directory.
+    struct Made(PathBuf);
+
+    impl Drop for Made {
+        fn drop(&mut self) {
+            let _ = fs_err::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_thread_gets_a_private_directory_where_this_system_keeps_temporary_files() {
+        let records = tempfile::tempdir().unwrap();
+        let record = records.path().join("tmpdir-root");
+        let parent = default_parent();
+        let dir = thread_dir(&parent, &record, "f3be0cd3-5707-4454").unwrap();
+        let made = Made(dir.parent().unwrap().to_owned());
+        assert_eq!(made.0.parent(), Some(parent.as_path()));
+        ensure_private(&made.0).unwrap();
+        ensure_private(&dir).unwrap();
+        fs_err::write(dir.join("a.txt"), "a tool's file").unwrap();
+        assert_eq!(
+            thread_dir(&parent, &record, "f3be0cd3-5707-4454").unwrap(),
+            dir
+        );
+        assert_eq!(existing_root(&parent, &record), Some(made.0.clone()));
+        assert!(open_existing_root(&parent, &record).is_some());
+    }
+
+    /// The file tools take the name agents are told to use, and on Windows
+    /// each way PowerShell lets them write it.
+    #[test]
+    fn the_name_agents_are_told_expands_and_no_other_variable_does() {
+        let dir = std::env::temp_dir().join("river-pilot-0123abcd");
+        let expanded = |path: &str| expand(path, &dir).map(PathBuf::from);
+        let file = Some(dir.join("notes").join("a.txt"));
+        assert_eq!(expanded(&format!("{NAME}/notes/a.txt")), file);
+        assert_eq!(expanded("$TMPDIR/notes/a.txt"), file);
+        let powershell = [
+            r"$env:TMPDIR\notes\a.txt",
+            "${env:TMPDIR}/notes/a.txt",
+            r"$Env:tmpdir\notes\a.txt",
+        ];
+        for path in powershell {
+            assert_eq!(expanded(path), file.clone().filter(|_| cfg!(windows)));
+        }
+        for other in [
+            "$env:TMPDIRS/a",
+            "$env:TMP/a",
+            "x/$env:TMPDIR/a",
+            "$env:",
+            "ü",
+        ] {
+            assert_eq!(expanded(other), None, "{other}");
+        }
+    }
+
+    /// The root is found again when `TEMP` is spelled another way at the next
+    /// start.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_is_kept_however_temp_is_spelled() {
+        let parent = tempfile::tempdir().unwrap();
+        let record = parent.path().join("tmpdir-root");
+        let spelled = parent.path().to_str().unwrap();
+        let first = root(&full_name(spelled.into()), &record).unwrap();
+        for other in [
+            spelled.to_uppercase(),
+            spelled.to_lowercase(),
+            format!("{spelled}\\"),
+        ] {
+            let parent = full_name(other.into());
+            assert_eq!(root(&parent, &record).unwrap(), first);
+            assert_eq!(existing_root(&parent, &record), Some(first.clone()));
+        }
+    }
+
+    /// A command gets a path of at most 247 characters: through the short name
+    /// that was given when the full one is too long, and else none is made.
+    #[cfg(windows)]
+    #[test]
+    fn no_command_gets_a_temporary_directory_with_too_long_a_name() {
+        const THREAD: &str = "f3be0cd3-5707-4454-9231-b683dd3cfe6f";
+        let parent = tempfile::tempdir().unwrap();
+        let base = full_name(parent.path().into());
+        let make = |given: PathBuf| {
+            let record = base.join(uuid::Uuid::new_v4().to_string());
+            thread_dir(&full_name(given), &record, THREAD)
+        };
+        for length in [212, 213, 240, 250] {
+            let long = base.join("d".repeat(length - base.as_os_str().len() - 1));
+            std::fs::create_dir(&long).unwrap();
+            let short = base.join(format!("short-{length}"));
+            let linked = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&short, &long])
+                .output()
+                .unwrap();
+            assert!(linked.status.success(), "{linked:?}");
+
+            let through_short = make(short.clone()).unwrap();
+            ensure_private(&through_short).unwrap();
+            if length == 212 {
+                assert!(through_short.starts_with(&long), "{length}");
+                assert_eq!(through_short.as_os_str().len(), 247);
+                assert!(make(long).is_ok());
+            } else {
+                assert!(through_short.starts_with(&short), "{length}");
+                let error = make(long).unwrap_err().to_string();
+                assert!(error.contains("too long"), "{length}: {error}");
+            }
+        }
+    }
+
+    /// The user, the system and administrators may enter, and no one else.
+    #[cfg(windows)]
+    #[test]
+    fn administrators_may_enter_and_other_users_may_not() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = root(parent.path(), &parent.path().join("tmpdir-root")).unwrap();
+        // Not `Get-Acl`, which printed nothing here when cargo ran in PowerShell 7.
+        let script = format!(
+            "[IO.DirectoryInfo]::new('{}').GetAccessControl('Access').GetSecurityDescriptorSddlForm('Access')",
+            root.display()
+        );
+        let shown = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .unwrap();
+        let sddl = String::from_utf8_lossy(&shown.stdout);
+        let rules: Vec<&str> = sddl.split('(').skip(1).collect();
+        let errors = String::from_utf8_lossy(&shown.stderr);
+        assert_eq!(rules.len(), 3, "{sddl}{errors}");
+        for who in ["SY", "BA"] {
+            let end = format!(";;;{who})");
+            let allowed = rules
+                .iter()
+                .any(|rule| rule.starts_with("A;") && rule.contains(&end));
+            assert!(allowed, "{who}: {sddl}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -828,7 +1024,8 @@ mod tests {
     /// 104-byte `sun_path` (with its NUL).
     #[test]
     fn a_thread_tmpdir_leaves_room_for_a_unix_socket() {
-        let tmpdir = format!("{PARENT}/{PREFIX}{}/{}", "f".repeat(RANDOM), key(THREAD));
+        let root = default_parent().join(format!("{PREFIX}{}", "f".repeat(RANDOM)));
+        let tmpdir = root.join(key(THREAD)).display().to_string();
         assert_eq!(tmpdir.len(), 39);
         let socket = format!("{tmpdir}/ssh-XXXXXXXXXXXX/agent.{}", u32::MAX);
         assert!(socket.len() < 104, "{} bytes: {socket}", socket.len());

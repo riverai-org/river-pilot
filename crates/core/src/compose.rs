@@ -53,6 +53,12 @@ use crate::{
 /// waits, whole, for a build that sends it. Written as `.json` again once no
 /// build the app can be rolled back to predates `link::ANSWER_ATTACHMENTS`.
 const PICTURED: &str = ".pictures";
+/// The suffix an outbox answer that carries a form's note is kept under,
+/// for the same reason: a build from before notes reads `.json` and
+/// `.pictures` files and would hand the answer over without its note.
+/// Written as `.json` again once no build the app can be rolled back to
+/// predates `link::ANSWER_NOTE`.
+const NOTED: &str = ".noted";
 const JSON: &str = ".json";
 
 /// How long an answer the host did not confirm waits before it is handed over again.
@@ -130,6 +136,9 @@ pub struct OutgoingAnswer {
     /// The question item's id.
     pub question: String,
     pub answers: BTreeMap<String, Answer>,
+    /// The user's note for the whole form, when the question was asked as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub created_at: String,
     /// Why the host refused it; it waits for a resubmission or a dismissal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +215,14 @@ pub trait Transport: Send + Sync + 'static {
     /// (`link::ANSWER_RETRIES`), so one that may have arrived can be handed
     /// over again; `None` while that is not known yet, as during a connect.
     fn retries_answers(&self) -> Option<bool>;
+    /// Whether the host takes a form's note apart from its answers
+    /// (`link::ANSWER_NOTE`); `None` while that is not known yet, as during
+    /// a connect, when an answer with a note waits. One that does not take
+    /// notes gets the note folded into the answers' text
+    /// (`questions::fold_note`), so it is never lost.
+    fn takes_answer_notes(&self) -> Option<bool> {
+        Some(false)
+    }
 }
 
 type Listener = Box<dyn Fn(Event) + Send + Sync>;
@@ -241,7 +258,8 @@ pub fn require_movable(data_dir: &Path, doing: &str) -> Result<()> {
     let root = data_dir.join("compose");
     let unsent = files(&root.join("outbox"), JSON)?.len()
         + files(&root.join("answers"), JSON)?.len()
-        + files(&root.join("answers"), PICTURED)?.len();
+        + files(&root.join("answers"), PICTURED)?.len()
+        + files(&root.join("answers"), NOTED)?.len();
     if unsent > 0 {
         bail!(
             "{unsent} message(s) typed in this River Pilot have not reached their host yet; open River Pilot, Retry or Dismiss them, then try {doing} again"
@@ -312,7 +330,7 @@ impl Compose {
                 },
             );
         }
-        for suffix in [JSON, PICTURED] {
+        for suffix in [JSON, PICTURED, NOTED] {
             for answer in read_dir::<OutgoingAnswer>(&root.join("answers"), suffix)? {
                 inner.unconfirmed.insert(answer.id.clone());
                 inner.answers.insert(answer.id.clone(), answer);
@@ -696,12 +714,25 @@ impl Compose {
                     }
                 }
             }
+            let mut answers = answer.answers.clone();
+            let mut note = None;
+            if let Some(written) = &answer.note {
+                match transport.takes_answer_notes() {
+                    Some(true) => note = Some(written),
+                    Some(false) => crate::questions::fold_note(&mut answers, written),
+                    // Folded only once the host is known not to take notes.
+                    None => {
+                        unconfirmed = true;
+                        continue;
+                    }
+                }
+            }
+            let mut input = json!({"id": answer.question, "answers": answers});
+            if let Some(note) = note {
+                input["note"] = json!(note);
+            }
             let result = transport
-                .workflow(
-                    answer.thread_id.clone(),
-                    "answer_question",
-                    json!({"id": answer.question, "answers": answer.answers}),
-                )
+                .workflow(answer.thread_id.clone(), "answer_question", input)
                 .await;
             {
                 let mut state = self.state.lock();
@@ -919,17 +950,23 @@ impl Compose {
             .join(format!("{}.json", file_stem(thread_id)))
     }
 
-    /// Where `answer` waits: under `PICTURED` when it carries pictures.
+    /// Where `answer` waits: under `NOTED` when it carries a form's note,
+    /// else under `PICTURED` when it carries pictures.
     fn answer_path(&self, answer: &OutgoingAnswer) -> PathBuf {
         let pictured = answer
             .answers
             .values()
             .any(|answer| !answer.attachments.is_empty());
-        self.root.join("answers").join(format!(
-            "{}{}",
-            file_stem(&answer.id),
-            if pictured { PICTURED } else { JSON }
-        ))
+        let suffix = if answer.note.is_some() {
+            NOTED
+        } else if pictured {
+            PICTURED
+        } else {
+            JSON
+        };
+        self.root
+            .join("answers")
+            .join(format!("{}{suffix}", file_stem(&answer.id)))
     }
 
     fn outbox_path(&self, id: &str) -> PathBuf {

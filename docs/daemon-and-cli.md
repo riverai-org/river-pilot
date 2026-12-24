@@ -212,9 +212,11 @@ from it too.
 `river-pilot-daemon sign-in code <account>`, run on the host while its daemon
 runs, signs that daemon in to a hosted account: it prints a page to open on any
 device, reads the code the page shows, and then asks what the service asks to
-share, if anything. `river-pilot-daemon onboard doctor` prints the command with
-the account this build has, while nothing is set up. `sign-in status`, `sign-in
-sharing` and `sign-in sign-out` take the same account name
+share, if anything. New threads stay on the model the host already had, unless
+you say to use the account's. `river-pilot-daemon onboard doctor` prints the
+command with the account this build has, while nothing is set up. `sign-in
+status`, `sign-in sharing`, `sign-in default` and `sign-in sign-out` take the
+same account name
 ([Signing in with a code](providers.md#signing-in-with-a-code)). The command
 only calls the running daemon, which finishes the sign-in by itself once it
 has the code.

@@ -822,6 +822,29 @@ describe('SharePopover and ShareTrigger', () => {
     expect(dialog.textContent).not.toMatch(/\bPrivate\b/);
   });
 
+  it('says what revoking does for the links in the list, and for which', async () => {
+    const note = 'Deletes the gist. GitHub can keep showing an image for about 5 minutes.';
+    const gist = { providerLabel: 'Gist', revokeNote: note };
+    const gists = [makeShare({ id: 'share-1', ...gist }), makeShare({ id: 'share-2', ...gist })];
+    const notesOf = async (shares: ArtifactShare[]) => {
+      mocks.workflow.mockImplementation(async (_threadId, op) => {
+        if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+        if (op === 'share_list') return { shares };
+        return {};
+      });
+      resetArtifactSharesForTest();
+      await renderWithCaps(<ActiveSharesSettings key={shares.length} fail={vi.fn()} />);
+      const notes = [...container.querySelectorAll('.share-revoke-note')];
+      return notes.map((shown) => shown.textContent);
+    };
+    expect(await notesOf(gists)).toEqual([note]);
+    const docs = makeShare({ id: 'share-3', providerLabel: 'Team Docs' });
+    expect(await notesOf([...gists, docs])).toEqual([
+      `Gist: ${note}`,
+      "Team Docs: Stops future access immediately; already-downloaded copies aren't affected.",
+    ]);
+  });
+
   it('shows honest revoke copy note, updates optimistically on Revoke, and transitions cleanly when revoked', async () => {
     const share = makeShare({ liveSync: true });
     const revokeGate = deferred<{ share: ArtifactShare }>();

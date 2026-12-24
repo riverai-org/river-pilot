@@ -206,6 +206,21 @@ class ThreadMarkTest {
                 thread("running", parent = idle.id, status = ThreadStatus.Running),
             ),
         )
+        // A child reviewer counts as any child: still working, or awaiting acceptance.
+        assertEquals(
+            ThreadMark.Delegating,
+            parentMark(reviewer.copy(parent = idle.id, delegation = "working")),
+        )
+        assertEquals(
+            ThreadMark.Ready,
+            parentMark(
+                reviewer.copy(
+                    parent = idle.id,
+                    delegation = "result_ready",
+                    indicator = ThreadIndicator(acknowledged = false),
+                )
+            ),
+        )
         assertEquals(ThreadMark.Quiet, parentMark(child.copy(delegation = "finished"), reviewer))
         assertEquals(
             ThreadMark.Blocked,

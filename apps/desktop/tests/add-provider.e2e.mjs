@@ -96,6 +96,7 @@ describe('Add provider', () => {
       { timeoutMsg: `the row does not say the ${checked} models the sheet said` },
     );
     // No thread uses it: Remove takes it away without asking.
+    await row.$('.provider-options summary').click();
     await row.$(`[aria-label="Remove ${added.id}"]`).click();
     await browser.waitUntil(async () =>
       (await providers()).every((provider) => provider.id !== added.id),
@@ -140,6 +141,7 @@ describe('Add provider', () => {
     assert.ok(!JSON.stringify(added).includes('fixture-key'));
     await sheet().$('button=Done').click();
     await sheet().waitForExist({ reverse: true });
+    await $(`[data-provider="${added.id}"] .provider-options summary`).click();
     await $(`[aria-label="Remove ${added.id}"]`).click();
     await browser.waitUntil(async () => (await providers()).every((p) => p.id !== added.id));
   });

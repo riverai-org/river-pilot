@@ -1648,7 +1648,7 @@ impl Loop {
                                 && self.host.tool_unavailable("compact").is_none()
                             {
                                 self.retried_after_compaction = true;
-                                if self.compact().await? {
+                                if self.compact(true).await? {
                                     warn!(%error, "model call failed near the context limit; compacting and retrying");
                                     if matches!(self.phase, Phase::Turn) {
                                         self.call_model().await?;
@@ -2495,7 +2495,7 @@ impl Loop {
             return Ok(());
         }
         debug!(used, trigger, "compacting");
-        let _ = self.compact().await?;
+        let _ = self.compact(false).await?;
         Ok(())
     }
 
@@ -2539,9 +2539,13 @@ impl Loop {
         has_images(&self.history[start..])
     }
 
-    async fn compact(&mut self) -> Result<bool> {
-        let stuck = self
-            .compaction_left_us_over_trigger
+    /// `rejected` says the last request failed at the context limit (see
+    /// `should_compact_and_retry`). The provider's verdict outranks the
+    /// estimate behind the stuck-head backoff: a pass that
+    /// left the history over the trigger has to run again now, not once the
+    /// head grows, or every later call is refused the same way.
+    async fn compact(&mut self, rejected: bool) -> Result<bool> {
+        let stuck = (self.compaction_left_us_over_trigger && !rejected)
             .then_some(self.compacted_head_tokens);
         let Some(plan) = compaction::plan(&self.originals, self.sent, &self.budget(), stuck) else {
             debug!("compaction: nothing to compact yet");
@@ -2965,7 +2969,7 @@ impl Loop {
                                 // named `$TMPDIR` in the workspace.
                                 let Some((operation, class)) = classified else {
                                     return Outcome {
-                                        output: "Error: this thread has no private TMPDIR here, so a path starting with $TMPDIR names nothing. Use an absolute path.".to_owned(),
+                                        output: format!("Error: this thread has no private TMPDIR here, so a path starting with {} names nothing. Use an absolute path.", crate::tmpdir::NAME),
                                         is_error: true,
                                         ..Outcome::default()
                                     };

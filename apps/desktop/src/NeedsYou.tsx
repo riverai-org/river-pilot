@@ -537,7 +537,10 @@ export function NeedCard({
           </>
         )}
         <DeclaredBy {...origin} openDeclarer={() => openThread(need.threadId, item.id, need.id)} />
-        {!need.pr && need.context && <p className="need-headline">{item.text}</p>}
+        {/* A form's card names its form itself. */}
+        {!need.pr && need.context && !item.request?.form && (
+          <p className="need-headline">{item.text}</p>
+        )}
         {need.blockedOn && (need.pr || !need.context) && (
           <p className="need-why">
             <strong>{need.pr ? 'needs you:' : 'Why:'}</strong> {need.blockedOn}

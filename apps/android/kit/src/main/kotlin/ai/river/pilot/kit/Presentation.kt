@@ -414,9 +414,8 @@ sealed interface TranscriptEntry {
                     val card = answeredCards[questionId]
                     if (card != null && item.recordedQuestions.all { card.showsAnswer(it, item.recordedPreview) }) continue
                 }
-                // Open alerts are rendered as dedicated AlertCards at the end of the conversation,
-                // so never fold them into a phantom "Worked" row.
-                if (item.isOpenAlert) continue
+                // Skip before flushing so silent replies never split a run of work.
+                if (item.skippedInTranscript) continue
                 if (item.showsInConversation) {
                     flush()
                     entries.add(Message(item))
@@ -655,7 +654,11 @@ data class ConnectionNotice(
             ConnectionNotice(available = false, unavailableSince = since, recoveredAt = null)
         }
 
-    fun isVisible(nowMillis: Long): Boolean = !available && unavailableSince?.let { nowMillis - it >= 8_000 } == true
+    fun isVisible(nowMillis: Long): Boolean = !available && unavailableSince?.let { nowMillis - it >= OUTAGE_DELAY_MILLIS } == true
+
+    companion object {
+        const val OUTAGE_DELAY_MILLIS = 8_000L
+    }
 }
 
 /** What the user is told about an action whose effect only the host can confirm. */

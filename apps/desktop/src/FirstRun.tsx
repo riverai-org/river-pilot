@@ -1,11 +1,18 @@
-import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { HowItWorks } from './HowItWorks';
 import { ThemePicker } from './ThemePicker';
+import { invoke } from '@tauri-apps/api/core';
+import { act } from './api';
+import { report } from './report';
 import { WorkingFolder } from './WorkingFolder';
-import { SETUP_STEPS, track } from './usage';
-import riverPilotIcon from '../icon.png';
+import { track } from './usage';
 
-const steps = ['Folder', 'Appearance', 'Connect', 'First thread'] as const;
+const steps = ['Connect', 'Appearance', 'First thread'] as const;
+const events = {
+  Appearance: 'appearance',
+  Connect: 'connect',
+  'First thread': 'first_thread',
+} as const;
 
 /**
  * How a step hands the window its way back. While setup is on screen the window's own Back, in
@@ -14,11 +21,6 @@ const steps = ['Folder', 'Appearance', 'Connect', 'First thread'] as const;
  */
 export const SetupBack = createContext<(back?: () => void) => void>(() => {});
 
-/**
- * The setup wizard's steps, in order: the working folder, how the window
- * looks, the provider check, then a real first thread with an unmistakable
- * success signal.
- */
 export function SetupTrail({ step }: { step: (typeof steps)[number] }) {
   return (
     <div className="setup-nav">
@@ -55,9 +57,8 @@ export function SetupFrame({
   children: ReactNode;
 }) {
   const offer = useContext(SetupBack);
-  // Each step is reported once as it comes on screen, by its place in the trail.
   useEffect(() => {
-    track({ event: 'setup_step_shown', step: SETUP_STEPS[steps.indexOf(step)] });
+    track({ event: 'setup_step_shown', step: events[step] });
   }, [step]);
   // The window is told when there starts or stops being a way back, and calls the latest one.
   const way = useRef(back);
@@ -86,62 +87,48 @@ export function SetupFrame({
   );
 }
 
-/**
- * The wizard's first step: what River Pilot is, and the folder it needs. A folder
- * once chosen is shown, and only then is there a way on (`next`).
- */
-export function FirstRun({
-  current,
-  suggested = '',
+export function SetupAppearance({
+  prepare,
+  back,
   next,
 }: {
-  /** The folder chosen so far; empty until there is one. */
-  current: string;
-  /** Where the folder dialog starts while none is chosen, such as the folder River Pilot was opened on. */
-  suggested?: string;
+  prepare?: string;
+  back?(): void;
   next(): void;
 }) {
-  return (
-    <SetupFrame step="Folder" label="Workspace setup">
-      <h2>
-        <img src={riverPilotIcon} alt="" />
-        River Pilot
-      </h2>
-      <p className="first-run-what">
-        River Pilot runs coding agents on your projects. Each task is a thread: you write what you
-        want, an agent does the work in your project folder, and it asks when it needs you.
-      </p>
-      <WorkingFolder
-        current={current || suggested}
-        chosen={current}
-        firstRun
-        after={
-          current && (
-            <button type="button" className="primary" onClick={next}>
-              Continue
-            </button>
-          )
-        }
-      />
-    </SetupFrame>
-  );
-}
-
-/**
- * The wizard's second step: the theme. It applies as it is chosen, and
- * Settings has it afterwards, with the rest of the window's look.
- */
-export function SetupAppearance({ back, next }: { back(): void; next(): void }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (prepare === undefined) return;
+    let active = true;
+    async function prepareFolder() {
+      const defaultWorkspace = prepare || (await invoke<string>('prepare_default_workspace'));
+      if (active) await act({ action: 'set_config', patch: { defaultWorkspace } });
+    }
+    void prepareFolder().catch((error: unknown) => {
+      if (!active) return;
+      void report(error);
+      setFailed(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [prepare]);
   return (
     <SetupFrame step="Appearance" label="Appearance setup" className="setup-appearance" back={back}>
       <h2>Choose a theme</h2>
-      <ThemePicker />
-      <p className="muted">Pointing at one tries it on. Settings › Appearance has more.</p>
-      <div className="row">
-        <button type="button" className="primary" onClick={next}>
-          Continue
-        </button>
-      </div>
+      <ThemePicker sample />
+      {prepare !== undefined && failed ? (
+        <>
+          <p>River Pilot couldn’t set up its working folder. Choose another folder to continue.</p>
+          <WorkingFolder current="" firstRun />
+        </>
+      ) : (
+        <div className="row">
+          <button type="button" className="primary" disabled={prepare !== undefined} onClick={next}>
+            {prepare !== undefined ? 'Preparing workspace…' : 'Continue'}
+          </button>
+        </div>
+      )}
     </SetupFrame>
   );
 }

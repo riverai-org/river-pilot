@@ -183,12 +183,20 @@ object TurnReading {
             return (listOfNotNull(lead) + outcomes).joinToString(" · ")
         }
 
-        /** Compact iOS-style work pill label: "Worked 11 min. · ran 2 commands" or "2 min. so far · …". */
+        /** Completed runs use the largest unit; live work shows an advancing clock. */
         fun summaryLabel(running: Boolean, nowMillis: Long): String {
             val lead =
                 if (running) {
-                    start?.let { "${formatWorkLength(maxOf(end ?: nowMillis, nowMillis) - it)} so far" }
-                        ?: "Working"
+                    start?.let {
+                        val seconds = ((nowMillis - it + 500) / 1000).coerceAtLeast(1)
+                        val minutes = seconds / 60
+                        val clock = buildString {
+                            if (minutes >= 60) append("${minutes / 60}h ")
+                            if (minutes > 0) append("${(minutes % 60).toString().padStart(if (minutes >= 60) 2 else 1, '0')}m ")
+                            append("${(seconds % 60).toString().padStart(if (minutes > 0) 2 else 1, '0')}s")
+                        }
+                        "$clock so far"
+                    } ?: "Starting…"
                 } else {
                     if (start != null && end != null) "Worked ${formatWorkLength((end - start).coerceAtLeast(1000))}"
                     else "Worked"
@@ -275,6 +283,21 @@ object TurnReading {
         val hours = minutes / 60
         if (hours < 24) return "${hours}h" + if (minutes % 60 != 0L) "${minutes % 60}m" else ""
         return "${hours / 24}d" + if (hours % 24 != 0L) "${hours % 24}h" else ""
+    }
+
+    /** Elapsed shell time from host timestamps, never from time spent viewing a card. */
+    fun commandDuration(at: String?, doneAt: String?): String? {
+        val start = millis(at) ?: return null
+        val ms = (millis(doneAt) ?: return null) - start
+        return when {
+            ms < 0 -> null
+            ms < 1000 -> "${ms}ms"
+            ms < 60000 -> {
+                val tenths = (ms + 50) / 100
+                "${tenths / 10}.${tenths % 10}s"
+            }
+            else -> "${ms / 60000}m ${ms / 1000 % 60}s"
+        }
     }
 
     private fun millis(at: String?): Long? =

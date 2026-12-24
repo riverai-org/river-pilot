@@ -139,7 +139,7 @@ describe('ProviderBilling', () => {
     render(<ProviderBillingCard billing={FREE_SNAPSHOT} />);
     expect(host.textContent).toContain('Plan & billing');
     expect(host.textContent).toContain('Starter Free');
-    expect(host.textContent).toContain('Free');
+    expect(host.textContent?.match(/Free/g)).toHaveLength(1);
     expect(host.textContent).not.toContain('Upgrade');
     expect(host.textContent).not.toContain('Add credits');
     expect(host.textContent).not.toContain('Manage billing');

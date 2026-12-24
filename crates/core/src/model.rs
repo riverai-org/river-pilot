@@ -872,6 +872,22 @@ pub struct Request {
         skip_serializing_if = "Option::is_none"
     )]
     pub reason: Option<ApprovalRule>,
+    /// Set when `ask_question` posted its questions as one form: one
+    /// Needs-you card, answered together. `None` on every other request,
+    /// and on any from a build before forms, which shows the questions as a
+    /// batch without the form's title or note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
+}
+
+/// A question batch asked as one form (`questions::FormInput`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Form {
+    /// The form's headline, the title of its Needs-you card.
+    pub title: String,
+    /// What the user wrote for the whole form, recorded with the answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// The setting that makes a call wait for the user's approval: the reason

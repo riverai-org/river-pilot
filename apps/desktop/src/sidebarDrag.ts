@@ -1,7 +1,10 @@
+import type { Intent, SidebarBlock, SidebarMove } from './state';
 import { sidebarDrop, splitDrop } from './sidebarDrop';
 import { registerThreadSpinner } from './threadSpinner';
 
 interface Drop {
+  /** Queued thread moves save local positions only when the host accepts. */
+  slots?: Intent['slotChange'];
   to: number;
   warp: string | null;
   before: string | null;
@@ -11,10 +14,159 @@ interface Drop {
   ahead: string | null;
 }
 
+function predecessors(block: Element): string[] {
+  const ids = block.getAttribute('data-folded-before');
+  return ids ? JSON.parse(ids) : [];
+}
+
+// Include folded roots so overlapping moves can recompute source occupancy.
+function warpAnchors(block: Element): string[] {
+  return JSON.parse(block.getAttribute('data-root-anchors') ?? '[]');
+}
+
+/** Host moves and device-local slots must agree on the first root after the gap. */
+export function nextRoot(blocks: Element[], gap: Element) {
+  const moving = gap.querySelector<HTMLElement>('[data-thread]')?.dataset.thread;
+  for (const block of blocks.slice(blocks.indexOf(gap) + 1)) {
+    const id =
+      predecessors(block)[0] ??
+      warpAnchors(block).find((root) => root !== moving) ??
+      block.querySelector<HTMLElement>('[data-thread]')?.dataset.thread;
+    if (id) return id;
+  }
+  return null;
+}
+
+/** The gap moves, but the folded roots ahead of it stay in their original group. */
+export function leaveFoldedRoots(gap: HTMLElement) {
+  const ids = predecessors(gap);
+  const next = gap.nextElementSibling;
+  if (!ids.length || !(next instanceof HTMLElement)) return;
+  next.dataset.foldedBefore = JSON.stringify([...ids, ...predecessors(next)]);
+  delete gap.dataset.foldedBefore;
+}
+
+/** Count hidden roots at their original positions, not all at the trailing fold control. */
+export function sidebarBlocks(rows: Iterable<Element>): SidebarBlock[] {
+  const blocks: SidebarBlock[] = [];
+  for (const row of rows) {
+    for (const id of predecessors(row)) blocks.push({ warp: null, roots: [id] });
+    const warp = row.getAttribute('data-warp');
+    if (warp) blocks.push({ warp, roots: warpAnchors(row) });
+    else if (!row.classList.contains('thread-fold')) {
+      const thread = row.querySelector<HTMLElement>('[data-thread]')?.dataset.thread;
+      if (thread) blocks.push({ warp: null, roots: [thread] });
+    }
+  }
+  return blocks;
+}
+
+function blockKey(block: SidebarBlock) {
+  return block.warp ? `w:${block.warp}` : `t:${block.roots[0]}`;
+}
+
+export function blockSlots(blocks: SidebarBlock[]) {
+  const slots: Record<string, number> = {};
+  blocks.forEach(({ warp, roots }, index) => {
+    if (warp && !roots.length) slots[warp] = index;
+  });
+  return slots;
+}
+
+// Replay against surviving blocks, not the slot numbers in an optimistic preview.
+export function applySlotChange(base: SidebarBlock[], { thread, warp, following }: SidebarMove) {
+  const next = base.slice();
+  const index = next.findIndex((block) =>
+    thread ? block.roots.includes(thread) : block.warp === warp,
+  );
+  if (index < 0) return next;
+  const source = next[index];
+  if (thread && source.warp === warp && warp) return next;
+  if (thread && source.roots.length > 1)
+    next[index] = { ...source, roots: source.roots.filter((id) => id !== thread) };
+  else next.splice(index, 1);
+  const destination = warp ? next.findIndex((block) => block.warp === warp) : -1;
+  if (thread && destination >= 0) {
+    next[destination] = { warp, roots: [...next[destination].roots, thread] };
+  } else {
+    const anchors = new Set(following);
+    const before = next.findIndex((block) => anchors.has(blockKey(block)));
+    next.splice(before < 0 ? next.length : before, 0, thread ? { warp, roots: [thread] } : source);
+  }
+  return next;
+}
+
+// A fresh drag sees host arrivals and removals as well as optimistic moves.
+// Keep moving roots at their original source until replay, but take the other
+// memberships from the live sidebar and insert new blocks beside their neighbours.
+export function rebaseSlots(queue: Intent[], change: NonNullable<Intent['slotChange']>) {
+  const pending = queue.flatMap((edit) => edit.slotChange ?? []);
+  if (!pending.length) return;
+  const moving = new Set(
+    pending.flatMap((edit) => [edit, ...(edit.later ?? [])]).map((move) => move.thread),
+  );
+  const live = new Map(change.base.map((block) => [blockKey(block), block]));
+  const baseline = pending[0].base.flatMap((block) => {
+    const current = live.get(blockKey(block));
+    const retained = block.roots.filter((id) => moving.has(id));
+    if (!current && !retained.length) return [];
+    const roots = [...retained, ...(current?.roots.filter((id) => !moving.has(id)) ?? [])];
+    return [{ warp: block.warp, roots }];
+  });
+  const known = new Set(baseline.map(blockKey));
+  const before = new Map<string, SidebarBlock[]>();
+  let arrivals: SidebarBlock[] = [];
+  for (const [key, block] of live) {
+    if (known.has(key)) {
+      if (arrivals.length) before.set(key, arrivals);
+      arrivals = [];
+      continue;
+    }
+    const roots = block.roots.filter((id) => !moving.has(id));
+    if (block.warp || roots.length) arrivals.push({ warp: block.warp, roots });
+  }
+  change.base = baseline
+    .flatMap((block) => [...(before.get(blockKey(block)) ?? []), block])
+    .concat(arrivals);
+  for (const edit of pending) edit.base = change.base;
+}
+
+// Keep accepted gestures in drag order even if an earlier thread move is still
+// waiting. Only fold a prefix into the baseline once its outcome is known.
+export function settleSlots(
+  queue: Intent[],
+  change: NonNullable<Intent['slotChange']>,
+  accepted: boolean,
+) {
+  const pending = queue.flatMap((edit) => edit.slotChange ?? []);
+  const index = pending.indexOf(change);
+  if (index < 0) rebaseSlots(queue, change);
+  const previous = index < 0 ? pending.at(-1) : pending[index - 1];
+  const { thread, warp, following, later = [] } = change;
+  const moves = accepted ? [{ thread, warp, following }, ...later] : later;
+  let blocks = pending[0]?.base ?? change.base;
+  if (previous) {
+    previous.later = [...(previous.later ?? []), ...moves];
+  } else {
+    blocks = moves.reduce(applySlotChange, blocks);
+    for (const edit of pending) edit.base = blocks;
+  }
+  for (const edit of pending) {
+    if (edit !== change && edit.later) blocks = edit.later.reduce(applySlotChange, blocks);
+  }
+  return blockSlots(blocks);
+}
+
+/** The preview omits idle rows, so only a single-root warp can disappear. */
+export function removeVacatedWarp(source: HTMLElement, gap: HTMLElement) {
+  if (gap.parentElement !== source && warpAnchors(source).length === 1) source.remove();
+}
+
 export function dragSidebar({
   event,
   source,
   kind,
+  rememberEmpty,
   pinnedWarp,
   lifted,
   drop,
@@ -26,6 +178,7 @@ export function dragSidebar({
   event: PointerEvent;
   source: HTMLElement;
   kind: 'thread' | 'warp';
+  rememberEmpty(change: NonNullable<Intent['slotChange']>): void;
   pinnedWarp?: string;
   lifted(active: boolean): void;
   /**
@@ -72,6 +225,7 @@ export function dragSidebar({
   let next: ChildNode | null;
   let homeNext: ChildNode | null;
   let emptySource: HTMLElement | null;
+  let firstEmpty: HTMLElement | null;
   let scrollAtMeasure = scrollStart;
   let bounds: { element: HTMLElement; top: number; bottom: number; warp: string | null }[] = [];
   let groups: typeof bounds = [];
@@ -89,7 +243,7 @@ export function dragSidebar({
       (element): element is HTMLElement =>
         element instanceof HTMLElement &&
         element !== gap &&
-        !!element.querySelector('[data-thread]'),
+        (element.hasAttribute('data-empty') || !!element.querySelector('[data-thread]')),
     );
   const animated = () =>
     [...preview.querySelectorAll<HTMLElement>('.warp, .thread-family[data-depth="0"]')].filter(
@@ -137,6 +291,7 @@ export function dragSidebar({
     ghost.classList.toggle('splitting', !!target);
   };
   const project = (parent: HTMLElement, before: ChildNode | null, restore = false) => {
+    if (kind === 'thread' && parent === preview && !restore) before ??= firstEmpty;
     if (!restore && gap.parentElement === parent && gap.nextSibling === before) return;
     const previous = new Map(
       animated().map((element) => [element, element.getBoundingClientRect()]),
@@ -152,13 +307,7 @@ export function dragSidebar({
     parent.insertBefore(gap, before);
     if (restore && home !== preview)
       preview.insertBefore(home, homeNext?.parentNode === preview ? homeNext : null);
-    if (
-      emptySource &&
-      gap.parentElement !== emptySource &&
-      !rows().some((row) => row.parentElement === emptySource)
-    ) {
-      emptySource.remove();
-    }
+    if (emptySource) removeVacatedWarp(emptySource, gap);
     for (const group of preview.querySelectorAll('.warp')) {
       group.classList.toggle('drop-target', kind === 'thread' && group === gap.parentElement);
     }
@@ -191,6 +340,8 @@ export function dragSidebar({
       };
     }
   };
+  // Filtered lists omit anchors. Keep split drops, but don't reorder a partial list.
+  const splitOnly = list.hasAttribute('data-filtered');
   const projectPointer = () => {
     const localY = y + nav.scrollTop - scrollAtMeasure;
     if (kind === 'thread' && split) {
@@ -198,7 +349,7 @@ export function dragSidebar({
       hover(splitRows.find((row) => row.thread === thread) ?? null);
       if (thread) return;
     }
-    if (localY >= gapBounds.top && localY <= gapBounds.bottom) return;
+    if (splitOnly || (localY >= gapBounds.top && localY <= gapBounds.bottom)) return;
     if (kind === 'warp') {
       const to = bounds.filter((block) => localY > (block.top + block.bottom) / 2).length;
       project(preview, bounds[to]?.element ?? null);
@@ -214,7 +365,16 @@ export function dragSidebar({
       project(group, before);
     } else {
       const before = bounds[target.to]?.element;
-      project(preview, before?.closest<HTMLElement>('.warp') ?? before ?? null);
+      const first = groups[0];
+      const aboveFirst =
+        first &&
+        first.top <= (bounds[0]?.top ?? Infinity) &&
+        localY < first.top + 10 &&
+        target.to === 0;
+      project(
+        preview,
+        aboveFirst ? first.element : (before?.closest<HTMLElement>('.warp') ?? before ?? null),
+      );
     }
   };
   const paint = () => {
@@ -250,6 +410,12 @@ export function dragSidebar({
     lifted(true);
     document.body.classList.add('sorting');
     preview = list.cloneNode(true) as HTMLElement;
+    // Only trailing empty groups follow a thread dropped at the end of the list.
+    firstEmpty = null;
+    for (const block of [...preview.children].reverse()) {
+      if (!(block instanceof HTMLElement) || !block.hasAttribute('data-empty')) break;
+      firstEmpty = block;
+    }
     preview.classList.add('sidebar-preview');
     preview.setAttribute('aria-hidden', 'true');
     preview.inert = true;
@@ -263,6 +429,7 @@ export function dragSidebar({
         : preview
             .querySelector<HTMLElement>(`[data-thread="${CSS.escape(identity)}"]`)!
             .closest<HTMLElement>('.thread-family')!;
+    leaveFoldedRoots(gap);
     home = gap.parentElement!;
     next = gap.nextSibling;
     // A folded warp's deferred rows may not yet match the latest order.
@@ -357,6 +524,7 @@ export function dragSidebar({
       return;
     }
     hover(null);
+    if (splitOnly) commit = false;
     if (!commit) project(home, next?.parentNode === home ? next : null, true);
     const target = {
       left: gapBounds.left,
@@ -389,20 +557,32 @@ export function dragSidebar({
         })
       : Promise.resolve();
     const siblings = [...preview.children];
-    const nextBlock = siblings
-      .slice(siblings.indexOf(gap) + 1)
-      .find((element) => element.querySelector('[data-thread]'));
+    const before = gap.parentElement === preview ? nextRoot(siblings, gap) : null;
     const families = [...preview.querySelectorAll<HTMLElement>('.thread-family[data-depth="0"]')];
     const to = families.indexOf(gap);
     const threadOf = (element: Element | null | undefined) =>
       element?.querySelector<HTMLElement>('[data-thread]')?.dataset.thread ?? null;
     const above = gap.previousElementSibling;
+    const withinWarp = kind === 'thread' && sourceWarp && gap.parentElement === home;
+    const group = gap.closest<HTMLElement>('.warp');
+    const warp = group?.dataset.warp ?? null;
+    const thread = kind === 'thread' ? threadOf(gap) : null;
+    const base = sidebarBlocks(list.children);
+    const following = sidebarBlocks(siblings.slice(siblings.indexOf(group ?? gap) + 1)).map(
+      blockKey,
+    );
     const position: Drop = {
+      slots:
+        !withinWarp &&
+        !list.hasAttribute('data-filtered') &&
+        base.some((block) => !block.roots.length)
+          ? { base, thread, warp, following }
+          : undefined,
       to,
-      warp: gap.closest<HTMLElement>('.warp')?.dataset.warp ?? null,
-      before: threadOf(nextBlock),
+      warp,
+      before,
       after: above?.matches('.thread-family[data-depth="0"]') ? threadOf(above) : null,
-      ahead: threadOf(families[to + 1]),
+      ahead: gap.parentElement === preview ? before : threadOf(families[to + 1]),
     };
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -415,6 +595,8 @@ export function dragSidebar({
           );
         }),
       ]);
+      if (kind === 'warp' && commit && !ended.signal.aborted && position.slots)
+        rememberEmpty(position.slots);
     } catch (error) {
       if (ghost.isConnected) fail(error);
     } finally {

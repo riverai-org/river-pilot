@@ -38,7 +38,8 @@ Use `sleep_thread` for a follow-up at a known time; its deadline takes
 precedence over the tick and its reminder arrives as a request that starts a
 turn. On a persistent thread it is a reminder, not a sleep: it succeeds with
 delegated children, queued work, and peer events outstanding, and the thread
-keeps waking on events until the deadline. On a non-persistent thread the reminder starts a turn only if the thread
+keeps waking on events until the deadline, which arrives on time even while
+tools are running. On a non-persistent thread the reminder starts a turn only if the thread
 has an open task (a thread caller's request, a PR still checking, a plan task
 in progress); a pure reminder posts a card and does not. A transient failed turn re-arms the tick with backoff (1, 2, 4… minutes, capped at
 the interval); quota exhaustion waits until the quota reset window instead of retrying every minute. Stop pauses persistence until the next human message or

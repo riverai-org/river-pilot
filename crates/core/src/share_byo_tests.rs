@@ -1332,6 +1332,9 @@ fn sample_upload(share_id: &str, remote_id: Option<&str>, bytes: &[u8]) -> Share
         revision: 1,
         upload_started_at_ms: 1000,
         workspace_path: None,
+        images: vec![],
+        image_slots: vec![],
+        had_images: false,
     }
 }
 

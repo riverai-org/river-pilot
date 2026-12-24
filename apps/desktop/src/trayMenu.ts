@@ -64,7 +64,7 @@ export function pendingTrayControlsKey(items: readonly Item[]): string {
       id: item.id,
       threadId: item.threadId,
       kind: item.kind,
-      title: item.request?.questions?.[0]?.question || item.text || '',
+      title: item.request?.form?.title || item.request?.questions?.[0]?.question || item.text || '',
       at: item.at ?? '',
     });
   }
@@ -189,7 +189,11 @@ export function buildTrayState({
               id: item.id,
               threadId: item.threadId,
               kind: item.kind,
-              title: item.request?.questions?.[0]?.question || item.text || '',
+              title:
+                item.request?.form?.title ||
+                item.request?.questions?.[0]?.question ||
+                item.text ||
+                '',
               at: item.at ?? '',
             },
           ]

@@ -7,6 +7,7 @@ import {
   needsCount,
   FOLD_AFTER,
   joinLoose,
+  placeEmptyWarps,
 } from '../src/sidebarFocus';
 import type { ThreadBranch } from '../src/threadTree';
 import type { Thread, Warp } from '../src/types';
@@ -24,6 +25,17 @@ const context = (unread: string[] = [], alerts: Record<string, number> = {}) => 
 const ids = (branches: ThreadBranch[]) => branches.map((each) => each.thread.id);
 
 describe('sidebar focus', () => {
+  it('restores empty warp slots among loose rows and leaves new groups at the end', () => {
+    const empty = ['new', 'a', 'b'].map((id) => ({ id, name: id, color: 1 }));
+    const segments = ['x', 'y'].map((id) => ({ branches: [branch(id)] }));
+    const order = (rows: typeof segments) =>
+      placeEmptyWarps(rows, empty, { b: 0, a: 2, deleted: 1 }).map(
+        (item) => item.warp?.id ?? item.branches[0].thread.id,
+      );
+    expect(order(segments)).toEqual(['b', 'x', 'a', 'y', 'new']);
+    expect(order([])).toEqual(['b', 'a', 'new']);
+  });
+
   it('ranks a thread by what it asks of the user', () => {
     expect(attention(thread('a', { status: 'waiting' }), context())).toBe(Attention.NeedsYou);
     expect(attention(thread('a'), context([], { a: 1 }))).toBe(Attention.NeedsYou);

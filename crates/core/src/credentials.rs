@@ -767,7 +767,9 @@ fn reaches_stderr(target: &str) -> bool {
 /// `GIT_TRACE2_EVENT`, `GIT_TRACE2_PERF`) that write to stderr,
 /// `GIT_CURL_VERBOSE`, gh's `GH_DEBUG`, and for gh its older `DEBUG`.
 fn tracing(program: &str, envs: &[(&str, &str)]) -> Vec<Reason> {
-    env_reasons(program, std::env::vars_os(), envs)
+    let inherited =
+        std::env::vars_os().filter(|(name, _)| !crate::workflow::is_kept_from_git(name));
+    env_reasons(program, inherited, envs)
 }
 
 /// `tracing`'s reasons in the variables `inherited` (the process's own) and
@@ -993,10 +995,13 @@ fn ssh_option(option: &str) -> bool {
 /// `wincred`, `manager`, `manager-core`, `oauth` or `netrc` by name or by
 /// the absolute path of their `git-credential-*` program, with only the
 /// options `helper_options` lets it have, or gh's or GitLab's `!gh auth
-/// git-credential` with the program by name or absolute path. Any other
-/// helper, a shell one (`!...`) above all, is a command that can hold a
-/// secret.
+/// git-credential` with the program by name or absolute path, or River Pilot's
+/// own for a gist. Any other helper, a shell one (`!...`) above all, is a
+/// command that can hold a secret.
 pub(crate) fn known_helper(helper: &str) -> bool {
+    if helper == crate::share_github::GIST_LOGIN {
+        return true;
+    }
     // Git hands every helper to the shell: nothing in one may be a shell's
     // own syntax.
     let plain = |text: &str| {
@@ -2279,6 +2284,7 @@ async fn git_output(cwd: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<O
     let mut command = river_pilot_harness::environment::grouped_with_env_path("git", path_override)
         .await
         .ok()?;
+    crate::workflow::drop_outer_git_env(&mut command);
     command
         .args(args)
         .envs(

@@ -123,10 +123,38 @@ GitHub gist. It happens only when you ask, or when you allow an agent's request.
 With **Live sync** on, later edits are sent too. Documents of private and
 restricted threads are never sent.
 
-**Pictures and links.** In a brief, a plan or a Markdown file, a picture stored on
-your computer becomes its description, and a link to one of your files becomes
-its words. The Share box lists these pictures. Other formats, such as HTML, are
-sent as they are.
+**Images.** The Share box shows every image from your computers that a link can
+hold, and uploads only the ones that stay ticked. Images in the document's project
+start ticked, and so do those you attached in its thread. Images from elsewhere in
+your home folder or a temporary folder start unticked, with their folder named.
+River Pilot never uploads:
+
+- a file that is not a PNG, JPEG, GIF or WebP image by its content, whatever its
+  name says, or one the box cannot show you whole, such as a moving image;
+- an image attached in another thread;
+- anything in a hidden or protected folder, such as keys and settings, in
+  River Pilot's own data, or in a private thread's folder. Where a link on the
+  disk really leads is what counts, and for a copy River Pilot kept, where the
+  original was. A copy of an image an agent looked at is never uploaded.
+
+When you share from a linked computer, images from outside the project are offered
+only if the document's thread already showed them there.
+
+Location, camera, author and other hidden data are removed first, and the image gets
+a new name. You approve what an image shows, not its file name: if a later edit adds
+or changes one, or one you took out comes back, a live link waits until you have
+looked at it. What you approved for a few people is asked about again before more
+people can open the link. An agent cannot add images to a link. Only GitHub gists
+hold images today. In every other link, and for an image that is left out, a reader
+sees its description.
+
+A gist keeps its earlier versions, so anyone with the link can still open an image you
+took out, until you revoke the link. Revoking deletes the gist and its images. GitHub
+can keep showing an image by its own address for about five minutes after that.
+
+**Links to files.** In a brief, a plan or a Markdown file, a link to one of your files
+becomes its words. Other formats, such as HTML, are sent as they are, without your
+images.
 
 **Places on your computers.** Before anything is sent, River Pilot reads the exact
 text and title and looks for paths that say something about you or your

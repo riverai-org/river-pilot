@@ -112,6 +112,10 @@
     "set_model": [
       "action.id"
     ],
+    "set_parent": [
+      "action.id",
+      "action.parent"
+    ],
     "set_persistent": [
       "action.id"
     ],

@@ -82,6 +82,7 @@ impl From<Kind> for DeclaredKind {
 impl Board {
     /// `previous` with every field this call names replaced.
     fn applied_to(self, previous: DeclaredNeed) -> DeclaredNeed {
+        let kind = self.kind.map_or(previous.kind, DeclaredKind::from);
         let (recommendation, recommendations) = resolve_recommendations(
             self.recommendation,
             self.recommendations,
@@ -89,7 +90,7 @@ impl Board {
             previous.recommendations,
         );
         DeclaredNeed {
-            kind: self.kind.map_or(previous.kind, DeclaredKind::from),
+            kind,
             url: self.url.unwrap_or(previous.url),
             title: self.title.unwrap_or(previous.title),
             question: self.question.or(previous.question),
@@ -103,6 +104,12 @@ impl Board {
             body: previous.body,
             due: previous.due,
             memory: previous.memory,
+            // A form's questions stay with it while it is a decision.
+            questions: if kind == DeclaredKind::Decision {
+                previous.questions
+            } else {
+                Vec::new()
+            },
         }
     }
 }

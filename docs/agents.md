@@ -17,7 +17,9 @@ and it uses the `warp` tool:
   delegated child of the thread that spawned it, which accepts its result
   with `finish`; `relationship: "top_level"` makes an independent sibling.
   A child shares its parent's worktree unless it is given a folder of its
-  own.
+  own. A thread that exists because of another thread's work is that
+  thread's child; a top-level thread is for work you asked for as its own
+  topic and for standing threads, such as monitors and captains.
 - `send` messages any thread. `kind: "request"` starts work and returns the
   reply that ends the recipient's turn; `message`, `blocker` and `progress`
   are events the recipient reads at its next model call.
@@ -236,7 +238,8 @@ does not: it posts the reminder as a card and marks the thread unread. On a
 persistent thread `sleep_thread` is a reminder rather than a sleep: it
 succeeds with delegated children, queued work, and peer events outstanding,
 the tick keeps running alongside it, and at the deadline the reminder arrives
-as a scheduled request even while the thread delegates. The
+as a scheduled request even while the thread delegates, or joins the turn
+while that turn waits on running tools. The
 `state` tool reports `sleep: { until, reminder, resumes }` per sleeping
 thread and `reminder: { until, text }` per persistent thread holding one, so
 a thread that acts for you can see whether a sleeping worker will
@@ -344,17 +347,21 @@ wait`), until the question is answered or dismissed.
 
 ## Reviewer threads
 
-A `role: "reviewer"` thread is a one-shot: its report is the deliverable. While
-it runs, the sidebar nests it under the thread that spawned it, the way
-delegated children nest, even though it is top-level and no `warp finish` is
-owed. When its request completes and the report has been delivered to the
-caller's inbox, River Pilot retires the reviewer in the same step, so it lands under
-Retired with its history and worktree intact and the sidebar never shows an idle
-reviewer beside the real work. A later `warp send { kind: "request" }` to the
+A `role: "reviewer"` thread is a one-shot: its report is the deliverable. Spawn
+it as a child of the thread whose work it reviews. Its report is the child's
+result, so no `warp finish` is owed: when its request completes and the report
+has been delivered to its parent, River Pilot accepts that result and retires
+the reviewer in the same step. A top-level reviewer nests under the thread that
+spawned it while it runs, and retires the same way once its report reaches the
+caller's inbox. Either way its history and worktree stay intact and the sidebar
+never shows an idle reviewer beside the real work: a child reviewer moves to its
+parent's finished subthreads, and a top-level one to Retired. A later `warp send { kind: "request" }` to the
 same reviewer (a re-review after changes) moves it back to Active for that
 request, and it retires again when it reports. A report addressed to you rather
 than to a thread, or one that could not be delivered because its caller is
-gone, leaves the reviewer in place so the report is not lost. The `state` tool
+gone, leaves the reviewer in place so the report is not lost; a child reviewer
+that reports to another thread than its parent waits for its parent's
+`warp finish`. The `state` tool
 shows `role: "reviewer"` and `author` on such threads.
 
 A `/name` written in a request another thread sends loads that skill in the
@@ -417,6 +424,22 @@ PRs, and last message excerpt; every warp with counts by status; the unwarped
 top-level threads; and the alert counts the bell shows. `filter` narrows by
 warp (id or name), placement, status, unread, or `needsHuman`. Other threads do
 not see the tool.
+
+Such a thread can also put a thread with no parent under another thread in the
+same warp and sidebar section, with `warp act` and `set_parent`. The moved
+thread keeps its conversation, folder, requests, questions, Needs-you cards,
+persistence and reminders, and its pull requests go with it, held by its new
+top-level ancestor as a child's are. Work it finished before the move is not a
+result its new parent must accept, and nobody is told or woken. A thread in the
+middle of a turn for a request reports that request as before; the result after
+it is its parent's to accept. `make_independent` puts it back as it was, pull
+requests included. The moved thread, the threads under it, the new parent and
+the threads above it must all run on the same computer; the moved threads must
+already have the settings the new parent gives the threads under it (keeping
+them on this computer, say); none of the threads above may be shared with
+teammates; and a pull request it holds for a thread no longer under it must be
+detached first. Another computer on an older River Pilot refuses the move and names
+the update to install.
 
 ## Pull requests
 

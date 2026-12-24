@@ -301,6 +301,44 @@ async fn open_router_replays_structured_reasoning_once_with_the_parallel_calls_i
     );
 }
 
+/// Compaction can cut the oldest work out of one long turn. Wherever the
+/// cut lands, it never keeps a batch of calls without the signed reasoning
+/// that came ahead of them, which OpenRouter replays on the same message.
+#[test]
+fn bounding_a_long_turn_keeps_each_signed_batch_with_its_reasoning() {
+    let details = json!([{"type":"reasoning.encrypted", "data":"checkpoint"}]);
+    let mut turn = vec![Item::user_text("go")];
+    for n in 0..12 {
+        let mut thought = reasoning("account", &format!("step {n}"));
+        let Item::Reasoning(item) = &mut thought else {
+            panic!()
+        };
+        item.native_step = Some(json!({"model":"local-a", "reasoning_details":details}));
+        let (a, b) = (format!("a{n}"), format!("b{n}"));
+        turn.extend([
+            thought,
+            call(&a),
+            call(&b),
+            output(&a, &"x".repeat(200)),
+            output(&b, &"y".repeat(200)),
+        ]);
+    }
+    let total = crate::compaction::estimate_total(&turn);
+    for max_tokens in (total / 4..total).step_by(3) {
+        let mut bounded = crate::compaction::bound(turn.clone(), max_tokens);
+        crate::compaction::repair(&mut bounded, &std::collections::HashSet::new());
+        let replay = body(&request(bounded), &router());
+        for message in replay["messages"].as_array().unwrap() {
+            if message.get("tool_calls").is_some() {
+                assert_eq!(
+                    message["reasoning_details"], details,
+                    "cut at {max_tokens}: {message}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn open_router_keeps_reasoning_only_length_stops_before_the_continuation() {
     let mut req = request(vec![Item::user_text("go")]);

@@ -92,6 +92,10 @@ import { PlacementUndoBar } from './PlacementUndoBar';
 import { watchHistory, type HistoryState } from './localHistory';
 import {
   applyIntent,
+  applyQueuedMove,
+  shareWarpOrder,
+  refuseMoveOrder,
+  settledMoveOrder,
   applyMetadataEvent,
   baseBefore,
   hideClosing,
@@ -162,7 +166,7 @@ import {
   useInvalidated,
   warpsOf,
 } from './rows';
-import { dragSidebar } from './sidebarDrag';
+import { applySlotChange, blockSlots, dragSidebar, rebaseSlots, settleSlots } from './sidebarDrag';
 import {
   companionThread,
   createSplitStore,
@@ -182,7 +186,7 @@ import {
 } from './splitView';
 import { ThreadPanes } from './ThreadPanes';
 import { ThreadFamily } from './ThreadFamily';
-import { FirstRun, SetupAppearance, SetupBack } from './FirstRun';
+import { SetupAppearance, SetupBack } from './FirstRun';
 import { SetupPresets } from './HowItWorks';
 import { ImportDialog } from './ImportRecent';
 import { HostGlyph } from './HostGlyph';
@@ -345,6 +349,9 @@ import {
   needsCount,
   FOCUSES,
   joinLoose,
+  EMPTY_SLOTS,
+  savedEmptySlots,
+  placeEmptyWarps,
   savedFocus,
   saveFocus,
   type SidebarFocus,
@@ -679,9 +686,7 @@ export function App() {
     if (instanceName) document.title = instanceName;
   }, [instanceName]);
   const [welcome, setWelcome] = useState<WelcomeState | null>(null);
-  // Where the setup wizard is once a folder is chosen: still on the folder until Continue,
-  // the theme, or the provider. A launch that already has its folder resumes at the provider.
-  const [setupStep, setSetupStep] = useState<'folder' | 'appearance' | 'connect'>('connect');
+  const [workspaceOnly, setWorkspaceOnly] = useState(false);
   const dismissWelcome = useCallback(async () => {
     await invoke('backend', { method: 'dismiss_welcome', params: {} });
     setWelcome((value) => (value ? { ...value, dismissed: true } : value));
@@ -723,6 +728,8 @@ export function App() {
   const [closable, setClosable] = useState<ReadonlySet<string>>(() => new Set());
   /** Groups whose quiet threads the user unfolded, by warp ID, or '' for threads outside any warp. */
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
+  const [emptySlots, setEmptySlots] = useState(savedEmptySlots);
+  const acceptedSlots = useRef(emptySlots);
   const [collapsedWarps, setCollapsedWarps] = useState(
     () =>
       new Set(
@@ -969,8 +976,8 @@ export function App() {
     window.addEventListener('pagehide', navigation.save);
     return () => window.removeEventListener('pagehide', navigation.save);
   }, [navigation]);
-  /** New Thread is open, with the host the user picked for it, if any. */
-  const [creating, setCreating] = useState<false | { host?: string }>(false);
+  /** New Thread is open, with the host and/or warp preselected for it, if any. */
+  const [creating, setCreating] = useState<false | { host?: string; warp?: string }>(false);
   // The Import sessions dialog.
   const [importing, setImporting] = useState(false);
   const [warpDialog, setWarpDialog] = useState<WarpDialogTarget>();
@@ -1170,8 +1177,8 @@ export function App() {
   const hasThreads = useSnapshot(snapshotStore, selectHasThreads);
   const workspaceRequired =
     initialized && !thread && !config.defaultWorkspace && (!hasThreads || !welcome?.dismissed);
-  // Asked for its folder, the wizard stays on that step once it has one, until Continue.
-  if (workspaceRequired && setupStep !== 'folder') setSetupStep('folder');
+  // A host that already completed Connect may still need a local working folder.
+  if (workspaceRequired && welcome?.dismissed && !workspaceOnly) setWorkspaceOnly(true);
   // The setup wizard fills the window until a real thread exists to show in the list.
   const welcomeThreadId = welcome?.threadId;
   const selectHasReachableThreads = useCallback(
@@ -1181,7 +1188,10 @@ export function App() {
   const hasReachableThreads = useSnapshot(snapshotStore, selectHasReachableThreads);
   const settingUp =
     workspaceRequired ||
-    (initialized && !destination && !thread && !!welcome && !welcome.dismissed);
+    (initialized &&
+      !destination &&
+      !thread &&
+      (workspaceOnly || (!!welcome && !welcome.dismissed)));
   const setupHidesList = settingUp && !hasReachableThreads;
   useEffect(() => {
     settingUpNow.current = settingUp;
@@ -1720,9 +1730,21 @@ export function App() {
    */
   const changesOf = (threadId: string) =>
     `${linkEpoch()}/${threadEdits.current.get(threadId) ?? 0}`;
+  // Project the same pending moves as the thread rows. A refusal removes its
+  // projection, exposing the previous pending order or the last accepted one.
+  const projectSlots = useCallback(() => {
+    let blocks;
+    for (const { slotChange } of intentQueue.current) {
+      if (!slotChange) continue;
+      blocks = applySlotChange(blocks ?? slotChange.base, slotChange);
+      if (slotChange.later) blocks = slotChange.later.reduce(applySlotChange, blocks);
+    }
+    setEmptySlots(blocks ? blockSlots(blocks) : acceptedSlots.current);
+  }, []);
   // Don't replay a retirement after a window restart if the draft check
   // hadn't passed yet. Once sent, replay only the original command.
-  const persistQueue = () => {
+  const persistQueue = useCallback(() => {
+    projectSlots();
     saveDeferred(
       localStorage,
       'hub',
@@ -1731,7 +1753,7 @@ export function App() {
     // Only this window may finish a confirmed drop. Older versions replay
     // every local-storage edit, and a later session may have moved the partner.
     saveDeferred(sessionStorage, 'hub', [...pendingFollows.current.values()]);
-  };
+  }, [projectSlots]);
   /** Shows the host's row of `id` with the edits still pending laid over it. */
   const showHost = useCallback(
     (id: string) => {
@@ -1747,10 +1769,25 @@ export function App() {
   const placementAnswers = useRef(new Map<string, (result: PlacementResult) => void>());
   const movePartner =
     useRef<(follow: NonNullable<Intent['follow']>, order: Thread[]) => void>(null);
+  const rememberEmpty = useCallback(
+    (change: NonNullable<Intent['slotChange']>, accepted = true) => {
+      const slots = settleSlots(intentQueue.current, change, accepted);
+      const owner = intentQueue.current.find((edit) => edit.slotChange === change);
+      if (owner) delete owner.slotChange;
+      acceptedSlots.current = slots;
+      localStorage.setItem(EMPTY_SLOTS, JSON.stringify(slots));
+      persistQueue();
+    },
+    [persistQueue],
+  );
   const pumpIntents = useCallback(() => {
     const answer = (intent: Intent, result: PlacementResult) => {
       placementAnswers.current.get(intent.id)?.(result);
       placementAnswers.current.delete(intent.id);
+    };
+    const removeIntent = (intent: Intent) => {
+      if (intent.slotChange?.later?.length) rememberEmpty(intent.slotChange, false);
+      intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
     };
     const rejectPlacement = (intent: Intent) => {
       pendingIntents.current.delete(intent.id);
@@ -1843,7 +1880,7 @@ export function App() {
         // expired, stop replaying and show the host row without guessing
         // whether the gesture committed or sending a replacement mutation.
         if (expiredPlacement(intent, Date.now())) {
-          intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
+          removeIntent(intent);
           persistQueue();
           pendingIntents.current.delete(intent.id);
           showHost(threadId);
@@ -1873,7 +1910,7 @@ export function App() {
               new Error('Thread was not created'),
             );
           }
-          intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
+          removeIntent(intent);
           persistQueue();
           if (pendingFollows.current.has(intent.threadId)) pumpFollows();
           markUnconfirmed.current();
@@ -1888,7 +1925,7 @@ export function App() {
           } catch (error) {
             void report(error);
             rejectPlacement(intent);
-            intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
+            removeIntent(intent);
             persistQueue();
             continue;
           }
@@ -1923,6 +1960,11 @@ export function App() {
             // The answer can beat the owner's row: the edit stays shown until
             // a row that includes it arrives.
             receiveAnswer(hostThreads.current, pendingIntents.current, intent, reply);
+            if (intent.moveOrder)
+              setState((current) =>
+                settledMoveOrder(current, hostThreads.current, pendingIntents.current, intent),
+              );
+            if (intent.slotChange) rememberEmpty(intent.slotChange);
             if (intent.action.action === 'set_model')
               clearFirstRoute(threadId, intent.action.model);
             if (intent.follow) {
@@ -1975,7 +2017,7 @@ export function App() {
         );
         if (stop) return;
         if (resend) continue;
-        intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
+        removeIntent(intent);
         recordPartnerMove(intent);
         persistQueue();
         if (intent.moveConfirmed || pendingFollows.current.has(intent.threadId)) pumpFollows();
@@ -1984,7 +2026,7 @@ export function App() {
         if (placementAnswers.current.has(intent.id)) queueMicrotask(() => answer(intent, 'done'));
       }
     }
-  }, [showHost, windowWaits, setState, stateRef]);
+  }, [showHost, windowWaits, setState, stateRef, rememberEmpty, persistQueue]);
   useEffect(() => {
     const timer = setInterval(() => {
       markUnconfirmed.current();
@@ -2006,10 +2048,32 @@ export function App() {
       parkedFollows.current.delete(id);
     }
   }, []);
+  /** `shown` with the threads hidden while they close, which the host still orders. */
+  const dropShown = useCallback(
+    (shown: Thread[]) => {
+      const hidden = orderedWhileClosing(
+        closing.current,
+        closedThreads.current,
+        hostThreads.current,
+        isLocal,
+      );
+      if (!hidden.length) return shown;
+      const threads = dropThreads(shown, hidden);
+      const moves = [...pendingIntents.current.values()].filter((edit) => edit.moveOrder);
+      return moves.length
+        ? reapplyPending({ ...stateRef.current, threads }, moves).threads
+        : threads;
+    },
+    [stateRef],
+  );
   const commit = useCallback(
     (
       action: Action,
-      options?: { onAnswer?: (result: PlacementResult) => void; follow?: Intent['follow'] },
+      options?: {
+        onAnswer?: (result: PlacementResult) => void;
+        follow?: Intent['follow'];
+        slotChange?: Intent['slotChange'];
+      },
     ) => {
       if (!isLocalAction(action)) {
         // Once the host has every thread it names (`provisional.ts`); the
@@ -2025,6 +2089,7 @@ export function App() {
         threadId: action.id,
         action,
         follow: options?.follow,
+        slotChange: options?.slotChange,
         at: Date.now(),
         before: baseBefore(
           stateRef.current.threads.find((thread) => thread.id === action.id),
@@ -2051,19 +2116,31 @@ export function App() {
         beginFlagChange(intent.threadId, intent.id);
         markUnconfirmed.current();
       }
-      setState((current) => applyIntent(current, action));
+      if (action.action === 'move_thread') {
+        const current = stateRef.current;
+        setState(
+          applyQueuedMove(
+            { ...current, threads: dropShown(current.threads) },
+            pendingIntents.current,
+            intent,
+            closing.current,
+          ),
+        );
+      } else setState((current) => applyIntent(current, action));
+      if (intent.slotChange) rebaseSlots(intentQueue.current, intent.slotChange);
       intentQueue.current.push(intent);
       persistQueue();
       // A new edit of the thread is a change for an edit of it parked ahead.
       threadEdits.current.set(action.id, (threadEdits.current.get(action.id) ?? 0) + 1);
       pumpIntents();
     },
-    [cancelFollow, fail, pumpIntents, windowWaits, setState, stateRef],
+    [cancelFollow, fail, pumpIntents, windowWaits, setState, stateRef, persistQueue, dropShown],
   );
   // Intents that could not reach this host last time this window was open.
   useEffect(() => {
     if (!initialized) return;
     intentQueue.current = [...loadDeferred(localStorage, 'hub'), ...intentQueue.current];
+    projectSlots();
     for (const intent of loadDeferred(sessionStorage, 'hub'))
       if (intent.moveConfirmed && intent.follow && !pendingFollows.current.has(intent.follow.id))
         pendingFollows.current.set(intent.follow.id, intent);
@@ -2072,7 +2149,7 @@ export function App() {
       if (intent.action.action === 'set_flag') beginFlagChange(intent.threadId, intent.id);
     }
     markUnconfirmed.current();
-  }, [initialized]);
+  }, [initialized, projectSlots]);
   const [windowFocused, setWindowFocused] = useState(() => document.hasFocus());
   useEffect(() => {
     const focus = () => setWindowFocused(true);
@@ -2800,6 +2877,18 @@ export function App() {
     },
     [forgetCreated, navigation, navigate, setState, stateRef],
   );
+  const chooseFolderForFailedCreate = useCallback(
+    (failedThread: Thread) => {
+      const host = isLocal(failedThread)
+        ? ''
+        : (hostsSnapshot().hosts.find(
+            (entry) => entry.id === failedThread.host || entry.name === failedThread.host,
+          )?.name ?? '');
+      discardCreated(failedThread.id);
+      setCreating({ host, warp: failedThread.warp ?? undefined });
+    },
+    [discardCreated],
+  );
   const closeThread = useCallback(
     (id: string, mode: 'user' | 'leave' | 'transfer' = 'user') => {
       const quiet = mode === 'leave';
@@ -3242,46 +3331,56 @@ export function App() {
     ): Promise<Thread | undefined> => {
       const host = debug ? '' : (hostChoice ?? defaultHost());
       if (workspaceRequired && !host && !debug) return;
-      // A thread its host has not confirmed lends nothing to a create: its host does not know it.
-      const confirmed = (thread: Thread | undefined) =>
-        thread && !provisionalIds.current.has(thread.id) ? thread : undefined;
       const threads = stateRef.current.threads;
       const selected = snapshotStore.threadById(stateRef.current).get(selectedRef.current);
-      const sibling = warp
-        ? confirmed(selected)?.warp === warp
-          ? selected
-          : threads.find((t) => t.warp === warp && confirmed(t))
-        : undefined;
       // A thread's folder is a path on its host; a thread on another host
-      // cannot lend it. Without a default workspace the new thread joins
-      // the project of the selected thread on the target host, else the
-      // most recently used one there.
+      // cannot lend it. A local default workspace applies only on this
+      // computer, never on a linked host. Without a default workspace for the
+      // target host, the new thread joins its warp sibling (if any) or the
+      // project of the selected/most-recently-used thread on that host.
       const onHost = (thread: Thread | undefined) =>
         thread && runsOn(thread, host) ? thread : undefined;
-      const current = warp
-        ? onHost(sibling)
-        : debug || config.defaultWorkspace || (host && hostWorkspace(host))
-          ? undefined
-          : workspaceSource(
-              threads.filter((thread) => onHost(thread)),
-              onHost(selected),
-              provisionalIds.current,
-            );
+      const hostThreadsOnTarget = threads.filter((thread) => onHost(thread));
+      const warpThreadsOnTarget = warp
+        ? hostThreadsOnTarget.filter((thread) => thread.warp === warp)
+        : [];
+      const sibling = warp
+        ? workspaceSource(
+            warpThreadsOnTarget,
+            onHost(selected)?.warp === warp ? selected : undefined,
+            provisionalIds.current,
+          )
+        : undefined;
+      // When a warp already holds non-retired threads on the target host whose
+      // workspaces are still preparing, failed, or provisional, ask for a
+      // folder instead of silently substituting another project.
+      const unreadyWarp =
+        Boolean(warp) &&
+        !sibling &&
+        warpThreadsOnTarget.some((thread) => thread.placement !== 'retired');
+      const defaultWorkspace = host ? hostWorkspace(host) : config.defaultWorkspace;
+      const current = debug
+        ? undefined
+        : warp
+          ? sibling
+          : defaultWorkspace
+            ? undefined
+            : workspaceSource(hostThreadsOnTarget, onHost(selected), provisionalIds.current);
       const debugCwd = config.defaultWorkspace || '~';
       const title = debug
         ? `Debug ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
         : 'New thread';
-      if (!debug && !current && !host && !config.defaultWorkspace) {
-        if (warp) throw new Error('Choose a project before adding a thread to this warp.');
+      if (!debug && (unreadyWarp || (!current && !host && !config.defaultWorkspace))) {
         // Its dialog shows already: asked again, nothing changes, and
         // nothing counts.
         if (newThreadDialog.current) return;
         newThreadDialog.current = true;
-        setCreating({});
+        setCreating({ host, ...(warp ? { warp } : {}) });
         acted?.();
         return;
       }
       acted?.();
+      if (warp) setWarpCollapsed(warp, false);
       const id = crypto.randomUUID();
       const model = settings
         ? { model: settings.model, effort: settings.effort }
@@ -3298,13 +3397,7 @@ export function App() {
         id,
         title,
         untitled: !debug,
-        cwd: debug
-          ? debugCwd
-          : current
-            ? current.cwd
-            : host
-              ? hostWorkspace(host)
-              : config.defaultWorkspace,
+        cwd: debug ? debugCwd : current ? current.cwd : defaultWorkspace,
         host: hostIdOf(host),
         model: debug || !model ? config.defaultModel : model.model,
         effort: debug || !model ? config.defaultEffort : model.effort,
@@ -3354,13 +3447,7 @@ export function App() {
         untitled: !debug,
         fromThread: warp ? current?.id : undefined,
         projectOf: warp ? undefined : current?.id,
-        cwd: debug
-          ? debugCwd
-          : current
-            ? undefined
-            : host
-              ? hostWorkspace(host) || undefined
-              : config.defaultWorkspace,
+        cwd: debug ? debugCwd : current ? undefined : defaultWorkspace || undefined,
         host,
         warp,
         ...(debug ? {} : model),
@@ -3442,6 +3529,7 @@ export function App() {
       loadViews,
       navigation,
       forgetCreated,
+      setWarpCollapsed,
       select,
       selectCreated,
       transcripts,
@@ -3779,6 +3867,22 @@ export function App() {
   // attempt. Until then the window has placeholder model and folder settings.
   // The held ask, with what reports it where it acts (`createQuick`'s `acted`).
   const heldNewThread = useRef<{ acted?: () => void } | null>(null);
+  const activeWarpForNewThread = useCallback((): string | undefined => {
+    const location = navigation.getState().current.location;
+    if (location.destination) return undefined;
+    const current = snapshotStore.threadById(stateRef.current).get(selectedRef.current);
+    if (!current || current.deleted || current.placement === 'retired' || !current.warp)
+      return undefined;
+    const warp = rowsStore.get().warps.get(current.warp);
+    if (!warp) return undefined;
+    const targetHost = defaultHost();
+    const link = targetHost
+      ? hostsSnapshot().hosts.find((entry) => entry.name === targetHost)
+      : undefined;
+    const targetShared =
+      link?.shared === true || link?.daemon?.shared === true ? (link.id ?? '') : undefined;
+    return (warp.sharedHost ?? undefined) === targetShared ? warp.id : undefined;
+  }, [navigation, snapshotStore, stateRef]);
   /** New Thread; `acted` reports it, where it opens the folder dialog or starts a thread. */
   const newThread = useCallback(
     (acted?: () => void) => {
@@ -3792,9 +3896,11 @@ export function App() {
         );
         return;
       }
-      void createQuick(undefined, undefined, false, undefined, true, acted).catch(fail);
+      void createQuick(activeWarpForNewThread(), undefined, false, undefined, true, acted).catch(
+        fail,
+      );
     },
-    [initialized, loaded, createQuick, fail],
+    [initialized, loaded, activeWarpForNewThread, createQuick, fail],
   );
   // A failed first read need not mean the link dropped. Retry once for a
   // pending create rather than depending on a reconnect that may never come.
@@ -3806,8 +3912,10 @@ export function App() {
     const held = heldNewThread.current;
     if (!loaded || !held) return;
     heldNewThread.current = null;
-    void createQuick(undefined, undefined, false, undefined, true, held.acted).catch(fail);
-  }, [loaded, createQuick, fail]);
+    void createQuick(activeWarpForNewThread(), undefined, false, undefined, true, held.acted).catch(
+      fail,
+    );
+  }, [loaded, activeWarpForNewThread, createQuick, fail]);
   const nativeNewThread = useEffectEvent(newThread);
   // The native menu's items come past the key handler that reports every
   // other command, so each is reported here, where it runs: one that opens
@@ -4479,15 +4587,6 @@ export function App() {
     forgetCreated,
     selectCreated,
   ]);
-  /** `shown` with the threads hidden while they close, which the host still orders. */
-  const dropShown = useCallback(
-    (shown: Thread[]) =>
-      dropThreads(
-        shown,
-        orderedWhileClosing(closing.current, closedThreads.current, hostThreads.current, isLocal),
-      ),
-    [],
-  );
   const readRoots = useCallback(
     () =>
       threadTree(
@@ -4593,6 +4692,7 @@ export function App() {
       after: string | null,
       ahead: string | null,
       warp: string | null,
+      slots?: Intent['slotChange'],
       follow?: Intent['follow'],
     ) => {
       const currentRoots = readRoots();
@@ -4608,7 +4708,13 @@ export function App() {
         siblings,
         dropPosition(others, after, ahead),
       );
-      commit({ action: 'move_thread', id, position, warp }, { follow });
+      commit(
+        { action: 'move_thread', id, position, warp },
+        {
+          follow,
+          slotChange: slots,
+        },
+      );
       return Promise.resolve();
     },
     [readRoots, stateRef, commit, dropShown],
@@ -5375,6 +5481,7 @@ export function App() {
         event.button !== 0 ||
         placement === 'retired' ||
         renamingWarp ||
+        warpFilter ||
         (event.target as HTMLElement).closest('button, input')
       )
         return;
@@ -5382,9 +5489,11 @@ export function App() {
       dragStructureRef.current = threadDragStructure(stateRef.current.threads);
       dragCollapsedRef.current = collapsedWarps;
       dragSubthreadsCollapsedRef.current = collapsedSubthreads;
+      const source = event.currentTarget.closest<HTMLElement>('.warp')!;
       endSidebarDrag.current = dragSidebar({
+        rememberEmpty,
         event: event.nativeEvent,
-        source: event.currentTarget.closest<HTMLElement>('.warp')!,
+        source,
         kind: 'warp',
         lifted: (active) => {
           suppressClick.current = active;
@@ -5392,10 +5501,27 @@ export function App() {
         // Beside a thread still being created, the warp moves once its host
         // has it, unless the drag ended first: timed out, or replaced by another.
         drop: ({ before }, ended) => {
+          if (source.dataset.empty) return Promise.resolve();
           const move: Action = { action: 'move_warp', warp: warp.id, placement, before };
           // The drag owns the wait: it ends with the drag.
           return confirmedAction(move, ended).then(
-            () => (ended.aborted ? undefined : act(move)),
+            async () => {
+              if (ended.aborted) return;
+              const pending = pendingIntents.current;
+              if (![...pending.values()].some((edit) => edit.moveOrder)) return act(move);
+              const id = crypto.randomUUID();
+              shareWarpOrder(dropShown(stateRef.current.threads), pending, move, id);
+              try {
+                return await act(move);
+              } catch (error) {
+                refuseMoveOrder(pending, id);
+                throw error;
+              } finally {
+                const moves = [...pending.values()].filter((edit) => edit.moveOrder);
+                if (moves.length) setState((current) => reapplyPending(current, moves));
+                persistQueue();
+              }
+            },
             (error: unknown) => {
               if (!notCreated(error)) throw error;
               throw new Error(
@@ -5407,7 +5533,18 @@ export function App() {
         fail,
       });
     },
-    [renamingWarp, fail, collapsedWarps, collapsedSubthreads, stateRef],
+    [
+      renamingWarp,
+      warpFilter,
+      fail,
+      collapsedWarps,
+      collapsedSubthreads,
+      stateRef,
+      rememberEmpty,
+      dropShown,
+      setState,
+      persistQueue,
+    ],
   );
   const beginSort = useCallback(
     (event: React.PointerEvent<HTMLDivElement>, thread: Thread) => {
@@ -5428,6 +5565,7 @@ export function App() {
       dragCollapsedRef.current = collapsedWarps;
       dragSubthreadsCollapsedRef.current = collapsedSubthreads;
       endSidebarDrag.current = dragSidebar({
+        rememberEmpty,
         event: event.nativeEvent,
         source: event.currentTarget.closest<HTMLElement>('.thread-family')!,
         kind: 'thread',
@@ -5435,18 +5573,28 @@ export function App() {
         lifted: (active) => {
           suppressClick.current = active;
         },
-        drop: ({ after, ahead, warp }) =>
+        drop: ({ after, ahead, warp, slots }) =>
           moveNear(
             thread.id,
             after,
             ahead,
             thread.placement === 'backlog' ? thread.warp : (pinnedWarp ?? warp),
+            slots,
           ),
         split: (target) => openSideBySide(target, thread.id),
         fail,
       });
     },
-    [renaming, moveNear, fail, openSideBySide, collapsedWarps, collapsedSubthreads, stateRef],
+    [
+      renaming,
+      moveNear,
+      fail,
+      openSideBySide,
+      collapsedWarps,
+      collapsedSubthreads,
+      stateRef,
+      rememberEmpty,
+    ],
   );
   // Dragging a pill out of a split's row ends the split as the drag starts;
   // the thread's own row then moves by the usual rules, so a drop on another
@@ -5507,6 +5655,7 @@ export function App() {
       dragCollapsedRef.current = collapsedWarps;
       dragSubthreadsCollapsedRef.current = collapsedSubthreads;
       endSidebarDrag.current = dragSidebar({
+        rememberEmpty,
         event: event.nativeEvent,
         source: event.currentTarget.closest<HTMLElement>('.thread-family')!,
         kind: 'thread',
@@ -5522,13 +5671,14 @@ export function App() {
           suppressClick.current = active;
           if (!active) setDraggedOut(undefined);
         },
-        drop: async ({ after, ahead, warp }) => {
+        drop: async ({ after, ahead, warp, slots }) => {
           const defer = capabilities.current.includes('hub_rev');
           await moveNear(
             thread.id,
             after,
             ahead,
             thread.placement === 'backlog' ? thread.warp : (pinnedWarp ?? warp),
+            slots,
             defer ? follow : undefined,
           );
           if (follow && !defer)
@@ -5554,6 +5704,7 @@ export function App() {
       readRoots,
       snapshotStore,
       stateRef,
+      rememberEmpty,
       collapsedWarps,
       collapsedSubthreads,
     ],
@@ -5939,7 +6090,7 @@ export function App() {
       </header>
       <aside
         className="sidebar"
-        data-empty-setup={setupHidesList ? setupStep : undefined}
+        data-empty-setup={setupHidesList || undefined}
         onClickCapture={menu ? () => setMenu(undefined) : undefined}
         {...sidebarFileDrop}
       >
@@ -6111,6 +6262,7 @@ export function App() {
             setRetired={setRetired}
             unfolded={unfolded}
             setUnfolded={setUnfolded}
+            emptySlots={emptySlots}
             collapsedWarps={collapsedWarps}
             setWarpCollapsed={setWarpCollapsed}
             collapsedSubthreads={collapsedSubthreads}
@@ -6212,12 +6364,10 @@ export function App() {
           }
         />
         <RenderFailure part="conversation" resetKey={thread?.id}>
-          {workspaceRequired ? (
-            <FirstRun
-              key={launched?.root}
-              current={config.defaultWorkspace}
-              suggested={launched?.root ?? ''}
-              next={() => setSetupStep('appearance')}
+          {settingUp && workspaceOnly ? (
+            <SetupAppearance
+              prepare={workspaceRequired ? (launched?.root ?? '') : undefined}
+              next={() => setWorkspaceOnly(false)}
             />
           ) : !initialized ? null : destination ? (
             <DraftRecovery value={draftRecovery}>
@@ -6290,6 +6440,7 @@ export function App() {
                                         : pickForkHost
                                     }
                                     discard={discardCreated}
+                                    chooseFolder={chooseFolderForFailedCreate}
                                     thread={shown}
                                     config={config}
                                     transcripts={transcripts}
@@ -6312,16 +6463,9 @@ export function App() {
                 </ThreadDirectory.Provider>
               </ThreadTitles.Provider>
             </OpenThread.Provider>
-          ) : welcome && !welcome.dismissed && setupStep === 'folder' ? (
-            <FirstRun current={config.defaultWorkspace} next={() => setSetupStep('appearance')} />
-          ) : welcome && !welcome.dismissed && setupStep === 'appearance' ? (
-            <SetupAppearance
-              back={() => setSetupStep('folder')}
-              next={() => setSetupStep('connect')}
-            />
           ) : welcome && !welcome.dismissed ? (
             <Welcome
-              back={() => setSetupStep('appearance')}
+              prepare={workspaceRequired ? (launched?.root ?? '') : undefined}
               config={config}
               presets={presets}
               addProvider={() => setAddingProvider(true)}
@@ -6364,7 +6508,7 @@ export function App() {
                       <ThreadFiles thread={thread}>
                         <RecordPaneSlot
                           key={thread?.id ?? ''}
-                          actionsTarget={workspaceActions}
+                          actionsTarget={settingUp ? null : workspaceActions}
                           findRef={workspaceFindRef}
                           visible={rightVisible}
                           inSheet={sheet === 'workspace'}
@@ -6444,24 +6588,26 @@ export function App() {
         markedUnread={markedUnread}
         fail={fail}
       />
-      <StatusDock>
-        <StatusBarSlot
-          store={snapshotStore}
-          chatgpt={chatgptOffered ? chatgpt : undefined}
-          attach={attach}
-          refreshAll={refreshAll}
-          thread={thread}
-          config={config}
-          home={home}
-          fail={fail}
-          openEndpoints={openEndpoints}
-          openHosts={openHostsSettings}
-          chooseFolder={chooseFolder}
-          updates={updates}
-        />
-      </StatusDock>
+      {!settingUp && (
+        <StatusDock>
+          <StatusBarSlot
+            store={snapshotStore}
+            chatgpt={chatgptOffered ? chatgpt : undefined}
+            attach={attach}
+            refreshAll={refreshAll}
+            thread={thread}
+            config={config}
+            home={home}
+            fail={fail}
+            openEndpoints={openEndpoints}
+            openHosts={openHostsSettings}
+            chooseFolder={chooseFolder}
+            updates={updates}
+          />
+        </StatusDock>
+      )}
       {importing && <ImportDialog close={() => setImporting(false)} />}
-      {creating && !workspaceRequired && (
+      {creating && (!workspaceRequired || Boolean(creating.host)) && (
         <WithSnapshot store={snapshotStore}>
           {(snap) => (
             <NewThread
@@ -6471,6 +6617,7 @@ export function App() {
                 setImporting(true);
               }}
               initialHost={creating.host}
+              initialWarp={creating.warp}
               defaultWorkspace={config.defaultWorkspace}
               threads={snap.threads}
               warps={warps}
@@ -6674,7 +6821,12 @@ export function App() {
                 ),
               ]}
               select={paletteSelect}
-              openProviders={() => setSettings('endpoints')}
+              openProviders={sharedClient ? undefined : () => setSettings('endpoints')}
+              addProvider={
+                sharedClient
+                  ? undefined
+                  : () => setSettings({ page: 'endpoints', addProvider: true })
+              }
               close={() => {
                 setPalette(false);
                 setPaletteSelect(undefined);
@@ -7838,6 +7990,7 @@ const SidebarThreads = memo(function SidebarThreads({
   setRetired,
   unfolded,
   setUnfolded,
+  emptySlots,
   collapsedWarps,
   setWarpCollapsed,
   collapsedSubthreads,
@@ -7899,6 +8052,7 @@ const SidebarThreads = memo(function SidebarThreads({
   setRetired(value: boolean): void;
   unfolded: ReadonlySet<string>;
   setUnfolded(update: (current: ReadonlySet<string>) => ReadonlySet<string>): void;
+  emptySlots: Record<string, number>;
   collapsedWarps: ReadonlySet<string>;
   setWarpCollapsed(id: string, collapsed: boolean): void;
   collapsedSubthreads: ReadonlySet<string>;
@@ -8098,12 +8252,13 @@ const SidebarThreads = memo(function SidebarThreads({
       <div
         className="thread-list"
         data-placement={placement}
+        data-filtered={!!warpFilter || needsOnly || undefined}
         data-focus={sorting && needsTab ? focus : undefined}
       >
-        {[
-          ...(needsOnly ? [] : empty).map((warp) => ({ warp, branches: [] })),
-          ...(sorting ? joinLoose(segments) : segments),
-        ].map((segment) => {
+        {(sorting
+          ? joinLoose(placeEmptyWarps(segments, needsOnly ? [] : empty, emptySlots))
+          : segments
+        ).map((segment) => {
           const group = segment.warp?.id ?? '';
           // Needs you keeps what is on screen in the list: the open thread, a split's row, and a
           // pill being pulled out of one. A split's other thread draws no row there, so a group it
@@ -8126,12 +8281,24 @@ const SidebarThreads = memo(function SidebarThreads({
                 )
               : arranged?.shown;
           if (arranged && needsOnly && !shown?.length) return null;
+          const foldedBefore = new Map<ThreadBranch, string[]>();
+          let trailing: string[] = [];
+          if (!segment.warp && arranged?.folded) {
+            const visible = new Set(arranged.shown);
+            for (const branch of segment.branches) {
+              if (visible.has(branch)) {
+                if (trailing.length) foldedBefore.set(branch, trailing);
+                trailing = [];
+              } else trailing.push(branch.thread.id);
+            }
+          }
           const fold = arranged &&
             !needsOnly &&
             (arranged.folded || (unfolded.has(group) && arranged.quiet > 0)) && (
               <button
                 key="fold"
                 className="thread-fold"
+                data-folded-before={JSON.stringify(trailing)}
                 aria-expanded={!arranged.folded}
                 onClick={() => {
                   setUnfolded((current) => {
@@ -8157,6 +8324,7 @@ const SidebarThreads = memo(function SidebarThreads({
             <ThreadFamily
               key={branch.thread.id}
               branch={branch}
+              foldedBefore={foldedBefore.get(branch)}
               selected={selected}
               collapsedSubthreads={effectiveCollapsedSubthreads}
               draggedOut={draggedOut}
@@ -8235,6 +8403,8 @@ const SidebarThreads = memo(function SidebarThreads({
               className="warp"
               data-warp={warp.id}
               data-collapsed={collapsed}
+              data-empty={!populated || undefined}
+              data-root-anchors={JSON.stringify(segment.branches.map(({ thread }) => thread.id))}
               data-folded-roots={
                 folded ? JSON.stringify(branches.map(({ thread }) => thread.id)) : undefined
               }
@@ -8248,9 +8418,7 @@ const SidebarThreads = memo(function SidebarThreads({
                 needs={warpNeeds}
                 expanded={!collapsed}
                 toggle={populated ? () => setWarpCollapsed(warp.id, !collapsed) : undefined}
-                onPointerDown={
-                  populated ? (event) => beginWarpSort(event, warp, placement) : undefined
-                }
+                onPointerDown={(event) => beginWarpSort(event, warp, placement)}
                 create={async () => {
                   setWarpCollapsed(warp.id, false);
                   await createQuick(warp.id, undefined, false, undefined, true);

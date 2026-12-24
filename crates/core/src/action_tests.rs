@@ -719,6 +719,7 @@ fn tier(action: &Action) -> Tier {
         | Action::SetTitle { .. }
         | Action::SetInstructions { .. }
         | Action::MakeIndependent { .. }
+        | Action::SetParent { .. }
         | Action::DismissNeed { .. }
         | Action::RestoreNeed { .. }
         | Action::CompleteNeed { .. }
@@ -789,6 +790,7 @@ fn acting_on_another_thread_follows_one_table_of_authority() {
         json!({"action":"set_title","id":"t","title":"New"}),
         json!({"action":"set_instructions","id":"t","instructions":"x"}),
         json!({"action":"make_independent","id":"t"}),
+        json!({"action":"set_parent","id":"t","parent":"p"}),
         json!({"action":"dismiss_need","id":"t","need":"n"}),
         json!({"action":"restore_need","id":"t","need":"n"}),
         json!({"action":"set_delegate","id":"t","delegate":true}),
@@ -2506,5 +2508,45 @@ fn only_structured_notice_tick_enables_silent_folding_never_identical_user_text(
         !crate::action::is_silent_fold_tick(&legacy, &[]),
         "unstructured message=None row must NEVER trigger prompt-text matching"
     );
+    Ok(())
+}
+
+/// A tick, and a persistent thread's reminder, join a turn under way
+/// quietly (running, or waiting on an approval by delivery); anything else,
+/// or a thread with no turn under way, takes a turn of its own.
+#[test]
+fn ticks_and_persistent_reminders_join_a_turn_under_way_quietly() -> anyhow::Result<()> {
+    use crate::{action::joins_quietly, message::Notice, model::Persistence};
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = crate::store_tests::create(&mut store, root.path())?;
+    let tick = store.enqueue_reminder(&id, Notice::Tick { minutes: 60 })?;
+    let reminder = store.enqueue_reminder(
+        &id,
+        Notice::Reminder {
+            text: "Check the rollout".into(),
+        },
+    )?;
+    let typed = store.enqueue(&id, "Check the rollout".into(), Vec::new(), Vec::new())?;
+    let mut thread = store.thread(&id)?;
+    thread.persistent = Some(Persistence::new(600));
+    for (status, joins) in [
+        (Status::Running, true),
+        (Status::Waiting, true),
+        (Status::Idle, false),
+        (Status::Delegating, false),
+    ] {
+        thread.status = status;
+        assert_eq!(joins_quietly(&thread, &tick), joins, "{status:?}");
+        assert_eq!(joins_quietly(&thread, &reminder), joins, "{status:?}");
+        assert!(!joins_quietly(&thread, &typed), "{status:?}");
+    }
+    thread.status = Status::Running;
+    thread.memory_agent = true;
+    assert!(!joins_quietly(&thread, &reminder));
+    thread.memory_agent = false;
+    thread.persistent = None;
+    assert!(!joins_quietly(&thread, &reminder));
+    assert!(joins_quietly(&thread, &tick));
     Ok(())
 }

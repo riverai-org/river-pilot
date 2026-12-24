@@ -22,7 +22,7 @@
 }
 /* Keep this selector local: an app-wide :has() with a negated target makes Chromium
    recalculate styles throughout the chat on each keystroke. */
-.sidebar[data-empty-setup='folder'] > :not(.sidebar-top) {
+.sidebar[data-empty-setup] > :not(.sidebar-top) {
   visibility: hidden;
 }
 
@@ -108,10 +108,311 @@
 .first-run .working-folder p {
   font-size: 12px;
 }
-.first-run .setup-theme {
+.setup-appearance .theme-preview {
+  flex: none;
   width: 100%;
-  max-width: 440px;
-  margin-top: 8px;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 6px 20px #0001;
+  container-type: inline-size;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--sidebar);
+  user-select: none;
+  pointer-events: none;
+  --toy-radius: 0.65em;
+}
+.setup-appearance .theme-preview[data-palette='sortie'] {
+  --toy-radius: 0;
+  border-radius: 0;
+}
+.toy-window {
+  display: grid;
+  grid-template-columns: 22% 48% 30%;
+  aspect-ratio: 1120 / 690;
+  grid-template-rows: auto 1fr auto;
+  font-size: 1.33cqw;
+  line-height: 1.4;
+  text-align: left;
+}
+.toy-icon {
+  width: 1.15em;
+  height: 1.15em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+.toy-window
+  :is(
+    .toy-bar,
+    .toy-bar > *,
+    .toy-foot,
+    .toy-foot span,
+    .toy-tools,
+    .toy-warp > *,
+    .toy-input div,
+    .toy-decision,
+    .toy-option,
+    .toy-actions,
+    .toy-tabs,
+    .toy-address,
+    .toy-tabs span
+  ) {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+}
+.toy-window :is(.toy-bar, .toy-tools, .toy-foot) {
+  justify-content: space-between;
+  color: var(--muted);
+}
+.toy-window :is(.toy-bar, .toy-input) strong {
+  color: var(--text);
+}
+.toy-tools .toy-icon {
+  padding: 0.4em;
+  box-sizing: content-box;
+}
+.toy-tools .toy-icon:is(:first-child, :last-child) {
+  background: var(--selected);
+  border-radius: var(--toy-radius);
+}
+.toy-bar,
+.toy-foot {
+  grid-column: 1 / -1;
+  padding: 0.6em 1em;
+}
+.toy-bar {
+  border-bottom: 1px solid var(--border);
+}
+.toy-foot {
+  color: var(--muted);
+  font-size: 0.84em;
+  border-top: 1px solid var(--border);
+}
+.toy-side,
+.toy-thread,
+.toy-browser,
+.toy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85em;
+  padding: 1em;
+}
+.toy-side {
+  padding: 0.7em;
+  gap: 0.6em;
+}
+.toy-search,
+.toy-input,
+.toy-card {
+  border: 1px solid var(--border);
+  border-radius: var(--toy-radius);
+  background: var(--surface);
+  padding: 0.65em;
+}
+.toy-search,
+.toy-input {
+  color: var(--subtle);
+}
+.toy-warp {
+  --tone: var(--warp-5);
+  background: color-mix(in srgb, var(--tone) 15%, var(--sidebar));
+  border-radius: var(--toy-radius);
+  padding: 0.35em;
+  line-height: 2;
+}
+.toy-warp:last-child {
+  --tone: var(--warp-3);
+}
+.toy-warp strong {
+  color: color-mix(in srgb, var(--tone) 60%, var(--text));
+  padding: 0 0.6em;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  font-size: 0.83em;
+}
+.toy-warp div {
+  padding: 0 0.5em;
+  white-space: nowrap;
+}
+.toy-warp .toy-sub {
+  padding-left: 1.2em;
+}
+.toy-warp div::before,
+.toy-option::before {
+  content: '';
+  width: 0.78em;
+  height: 0.78em;
+  border-radius: 50%;
+  border: 1px solid var(--control);
+}
+.toy-warp .toy-sub::before {
+  background: var(--unread);
+  border: none;
+  width: 0.62em;
+  height: 0.62em;
+}
+.toy-warp small {
+  color: var(--muted);
+  font-size: 0.78em;
+}
+.toy-warp small:first-of-type {
+  color: var(--pr-merged);
+}
+.toy-warp .toy-icon,
+.toy-current b,
+.toy-sub small:first-of-type,
+.toy-option small,
+.toy-input small,
+.toy-input .toy-icon,
+.toy-tabs > svg:nth-last-child(2) {
+  margin-left: auto;
+}
+.toy-count {
+  background: #eeb02e;
+  color: #2a1c02;
+  border-radius: 50%;
+  font-size: 0.85em;
+  width: 1.45em;
+  line-height: 1.45;
+  text-align: center;
+}
+.toy-current,
+.toy-option {
+  background: var(--selected);
+  border-radius: var(--toy-radius);
+}
+.toy-current {
+  font-weight: 600;
+}
+.toy-thread {
+  background: var(--canvas);
+  border-inline: 1px solid var(--border);
+  justify-content: space-between;
+}
+.toy-card {
+  gap: 0.55em;
+  padding: 1em;
+}
+.toy-report,
+.toy-decision,
+.toy-input div:first-child {
+  font-size: 0.84em;
+  color: var(--muted);
+}
+.toy-decision {
+  padding-bottom: 0.55em;
+  border-bottom: 1px solid var(--border);
+}
+.toy-input div:first-child {
+  margin-bottom: 0.6em;
+}
+.toy-actions b {
+  background: var(--accent);
+  color: var(--accent-ink);
+  padding: 0.3em 1em;
+  border-radius: 2em;
+}
+.toy-search,
+.toy-option,
+.toy-actions,
+.toy-input div:last-child,
+.toy-done {
+  font-size: 0.91em;
+}
+.toy-done {
+  color: var(--success);
+}
+.toy-placeholder {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65em 2%;
+  padding: 0.35em 0;
+}
+.toy-placeholder span {
+  height: 0.8em;
+  width: 17%;
+  border-radius: 0.35em;
+  background: var(--muted);
+  opacity: 0.28;
+}
+.toy-placeholder span:nth-child(3n + 1) {
+  width: 11%;
+}
+.toy-placeholder span:nth-child(3n) {
+  width: 28%;
+}
+.toy-card .toy-placeholder span:first-child {
+  width: 23%;
+}
+.toy-option {
+  padding: 0.4em 0.6em;
+}
+.toy-option small {
+  color: var(--muted);
+}
+.toy-input b {
+  background: var(--accent);
+  color: var(--accent-ink);
+  width: 2em;
+  line-height: 2;
+  text-align: center;
+  border-radius: 50%;
+}
+.toy-browser {
+  background: var(--canvas);
+  padding: 0;
+  gap: 0;
+}
+.toy-tabs,
+.toy-address {
+  padding: 0.6em 0.8em;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+}
+.toy-tabs span,
+.toy-address span {
+  background: var(--selected);
+  color: var(--text);
+  padding: 0.3em 0.65em;
+  border-radius: var(--toy-radius);
+}
+.toy-address span {
+  flex: 1;
+  border-radius: 2em;
+  font-size: 0.9em;
+}
+/* Keep the scene's shading and a little of the boat and buoy colors. */
+.toy-shot {
+  --rapids: url('./setup/rapids.webp');
+  flex: 1;
+  background: var(--rapids) center / cover color-mix(in srgb, var(--accent) 36%, #808080);
+  background-blend-mode: luminosity;
+}
+.toy-shot::after {
+  content: '';
+  display: block;
+  height: 100%;
+  background: var(--rapids) center / cover;
+  opacity: 0.22;
+}
+:root[data-theme='dark'] .toy-shot {
+  --rapids: url('./setup/rapids-dark.webp');
+}
+.theme-preview[data-palette='sortie'] .toy-shot {
+  background-image: url('./setup/rapids-genesis.webp');
+  background-blend-mode: normal;
+}
+.theme-preview[data-palette='sortie'] .toy-shot::after {
+  content: none;
+}
+.setup-appearance .theme-tile:is(:hover, :focus-visible) svg {
+  border-color: var(--accent);
 }
 
 /* Recent sessions from other tools, under the folder: two lines each, the tool's own mark, and
@@ -122,7 +423,130 @@
   width: 100%;
   max-width: 440px;
 }
-/* Between the first thread and the sessions to bring over instead: a rule with "or" in it. */
+.welcome-setup .setup-import {
+  max-width: none;
+  gap: 16px;
+}
+.setup-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 238px), 1fr));
+  gap: 12px;
+}
+.setup-session-panel,
+.setup-session-content {
+  display: contents;
+}
+.welcome-setup .setup-import:has(.setup-choices) {
+  gap: 0;
+}
+.welcome-setup .setup-choices {
+  margin-bottom: 16px;
+}
+.welcome-setup .setup-session-panel {
+  display: grid;
+  min-width: 0;
+  grid-template-rows: 1fr;
+  margin-bottom: 16px;
+}
+.welcome-setup .setup-session-panel[inert] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-bottom: 0;
+}
+.welcome-setup .setup-session-content {
+  display: grid;
+  gap: 16px;
+  min-height: 0;
+  min-width: 0;
+  overflow: clip;
+  grid-auto-rows: max-content;
+  align-content: start;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .welcome-setup .setup-session-panel {
+    transition:
+      grid-template-rows 120ms ease-out,
+      margin-bottom 120ms ease-out,
+      opacity 90ms ease-out;
+  }
+}
+.welcome-setup .setup-import ul {
+  max-height: min(288px, 36vh);
+  overflow-y: auto;
+  scrollbar-width: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 4px;
+}
+.welcome-setup .setup-import ul::-webkit-scrollbar {
+  display: none;
+}
+.welcome-setup .setup-import li label {
+  grid-template-columns: 18px minmax(0, 1fr) auto auto;
+  padding: 10px;
+}
+.welcome-setup .setup-import li :is(.tool-mark, .setup-import-where, input) {
+  grid-area: auto;
+}
+.setup-import .setup-choices label {
+  grid-template-columns: 1fr auto;
+  grid-template-rows: 32px auto 1fr;
+  align-items: start;
+  gap: 4px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.setup-import .setup-choices input {
+  grid-area: 1 / 2;
+}
+.setup-choices strong {
+  grid-column: 1 / -1;
+  margin-top: 8px;
+}
+.setup-import-marks {
+  display: grid;
+  width: 48px;
+  height: 32px;
+}
+.setup-import-marks .tool-mark {
+  grid-area: 1 / 1;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px var(--border);
+}
+.setup-import-marks .tool-mark svg {
+  width: 16px;
+  height: 16px;
+}
+.setup-import-marks .tool-mark:last-child {
+  place-self: end;
+  box-shadow: 0 0 0 2px var(--canvas);
+}
+.setup-choices label > svg {
+  align-self: center;
+  width: 26px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.setup-choices small {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.setup-import .setup-choices label:has(:checked) {
+  border-color: color-mix(in srgb, var(--text) 70%, var(--border));
+  background: color-mix(in srgb, var(--text) 6%, var(--canvas));
+}
+/* A divider between sign-in options. */
 .setup-or {
   display: flex;
   align-items: center;
@@ -186,7 +610,7 @@
 .setup-import li:not([data-on]) .setup-import-title {
   color: var(--muted);
 }
-.setup-import .tool-mark {
+.setup-import li .tool-mark {
   grid-row: 1 / span 2;
 }
 .setup-import-title {
@@ -243,7 +667,16 @@
   color: var(--text);
 }
 
-/* A tool's maker's mark on a small dark tile, in one colour: Claude's, or OpenAI's for Codex. */
+/* Match the provider tiles in the onboarding card and the session list. */
+.welcome-setup .tool-mark[data-source='claude'] {
+  background: #c65f39;
+}
+.welcome-setup .tool-mark[data-source='codex'] {
+  background: linear-gradient(145deg, #388cf0, #344ac6);
+}
+.welcome-setup .tool-mark svg {
+  fill: white;
+}
 .tool-mark {
   display: grid;
   place-items: center;
@@ -515,8 +948,7 @@
   stroke-linejoin: round;
 }
 
-/* One size for every button of the wizard. The way on (Continue, Start first thread) is the
-   one white button; choosing a folder is the window's own grey. */
+/* One size for every button of the wizard. */
 .first-run-start .row > button:not(.link),
 .first-run-start button.primary {
   padding: 9px 16px;
@@ -581,54 +1013,7 @@
   font-weight: 600;
   color: var(--text);
 }
-/* The folder chosen, shown before there is a way on. */
-.first-run .chosen-folder {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-/* The folder, once chosen, opens into its place over a moment, and the way on comes up beside
-   the button, so the step, which is centred, eases to where it now sits and does not jump. The
-   gap the form keeps over the folder's line opens with it. */
-@media (prefers-reduced-motion: no-preference) {
-  .first-run .chosen-folder {
-    overflow: hidden;
-    animation: first-run-folder-in 220ms cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
-  }
-  .first-run .working-folder .row > .primary {
-    animation: first-run-way-in 220ms ease-out backwards;
-  }
-}
-@keyframes first-run-folder-in {
-  from {
-    max-height: 0;
-    margin-bottom: -12px;
-    opacity: 0;
-  }
-  to {
-    max-height: 3lh;
-    margin-bottom: 0;
-    opacity: 1;
-  }
-}
-@keyframes first-run-way-in {
-  from {
-    opacity: 0;
-    transform: translateX(-6px);
-  }
-}
-.first-run .chosen-folder svg {
-  flex: none;
-  fill: none;
-  stroke: var(--muted);
-  stroke-width: 1.2;
-  stroke-linejoin: round;
-}
-/* The steps after the folder keep the wizard's frame; what they report wraps. */
+
 .welcome-setup {
   overflow-wrap: anywhere;
 }
@@ -690,38 +1075,6 @@
   color: var(--muted);
   font-size: 14px;
   line-height: 1.45;
-}
-.setup-offer-models {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 8px 0 0;
-  padding: 0;
-  list-style: none;
-}
-.setup-offer-models li {
-  display: inline-flex;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: color-mix(in oklab, var(--offer-glyph, var(--text)) 12%, transparent);
-  color: var(--offer-glyph, var(--text));
-  font-size: 12px;
-  font-weight: 550;
-}
-.setup-offer-models li span {
-  flex: none;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--offer-glyph, var(--text));
-  color: var(--offer-g1, var(--surface));
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
 }
 .setup-offer-action {
   margin-top: 12px;

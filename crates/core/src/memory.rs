@@ -4920,6 +4920,7 @@ fn proposal_need(thread: &str, note: &Note) -> crate::needs_human::DeclaredNeed 
         recommendation: None,
         recommendations: Vec::new(),
         priority: None,
+        questions: Vec::new(),
     }
 }
 

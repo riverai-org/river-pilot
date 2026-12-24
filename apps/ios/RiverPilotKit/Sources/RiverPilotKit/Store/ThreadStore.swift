@@ -243,16 +243,17 @@ public struct TranscriptState: Hashable, Sendable {
         }
         let prev = oldItems[idx]
         let next = newItems[idx]
+        let role = next.transcriptRole
         guard prev.id == next.id,
               prev.seq == next.seq,
-              prev.isUpdate == next.isUpdate,
+              prev.transcriptRole == role,
               prev.showsAnswers == next.showsAnswers,
               !next.showsAnswers,
               prev.answerTo == next.answerTo,
               (prev.kind == .user || prev.kind == .peer) == (next.kind == .user || next.kind == .peer)
         else { return false }
 
-        if next.isUpdate {
+        if role == .update {
             guard let entryIdx = entries.lastIndex(where: {
                 if case .item(let existing) = $0 { return existing.id == next.id }
                 return false

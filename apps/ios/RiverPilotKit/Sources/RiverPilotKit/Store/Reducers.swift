@@ -158,6 +158,7 @@ public enum TranscriptReducer {
         }
         var merged = item
         merged.notification = item.notification ?? previous?.notification
+        merged.to = item.to ?? previous?.to
         merged.display = item.display ?? previous?.display
         merged.seq = previous?.seq ?? item.seq
         merged.at = previous?.at ?? item.at
@@ -182,10 +183,13 @@ public enum TranscriptReducer {
             updated[index] = merged
             return updated
         }
-        if event.kind == "reply", event.human == true, let index = items.firstIndex(where: { $0.id == event.itemId }) {
-            guard items[index].display != "reply" else { return items }
+        if event.kind == "reply", let index = items.firstIndex(where: { $0.id == event.itemId }) {
+            var reply = items[index]
+            if event.human == true { reply.display = "reply" }
+            if let to = event.to { reply.to = to }
+            guard reply != items[index] else { return items }
             var updated = items
-            updated[index].display = "reply"
+            updated[index] = reply
             return updated
         }
         if event.kind == "thread", let fresh = event.items {

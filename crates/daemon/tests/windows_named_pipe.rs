@@ -367,7 +367,7 @@ fn local_stream_clones_share_timeout_updates() -> Result<()> {
         let mut accepted = listener.accept().unwrap();
         // Reply after 300ms — longer than the initial 50ms timeout set before
         // `try_clone()`, proving clearing the timeout on the original handle
-        // updates the cloned reader (matching `hold_drain` semantics).
+        // updates the cloned reader.
         std::thread::sleep(Duration::from_millis(300));
         accepted.write_all(b"held\n").unwrap();
     });

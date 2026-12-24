@@ -78,7 +78,9 @@ it('asks the host before the card answers, and writes nothing over a choice made
   await act(async () => root.render(<Both />));
   // Another window turned usage analytics off while this card waited.
   host = { available: true, on: false, asked: true };
-  await act(async () => container.querySelector<HTMLButtonElement>('button.primary')!.click());
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.usage-prompt button')!.click(),
+  );
   expect(sets()).toEqual([]);
   expect(card()).toBeNull();
   expect(container.querySelector('.switch')!.textContent).toBe('false');
@@ -87,7 +89,9 @@ it('asks the host before the card answers, and writes nothing over a choice made
 it('shows the switch what the card answered', async () => {
   await act(async () => root.render(<Both />));
   await act(async () => container.querySelector<HTMLInputElement>('input')!.click());
-  await act(async () => container.querySelector<HTMLButtonElement>('button.primary')!.click());
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.usage-prompt button')!.click(),
+  );
   expect(sets()).toEqual([['usage_set', { on: false, prompt: true }]]);
   expect(container.querySelector('.switch')!.textContent).toBe('false');
 });

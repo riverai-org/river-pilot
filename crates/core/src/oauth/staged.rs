@@ -8,14 +8,21 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::{
-    Attempt, LOGIN_TIMEOUT, Pending, Relayed, Remote, SignIns, Status, Stored, left_out,
+    Attempt, LOGIN_TIMEOUT, Mode, Pending, Relayed, Remote, SignIns, Status, Stored, left_out,
     left_out_reason, pasted_answer,
 };
-use crate::{app::Core, loopback::Callback, provider::Preset};
+use crate::{
+    app::Core,
+    config::Config,
+    loopback::Callback,
+    provider::{Preset, Provider},
+    providers::{Asking, on_account},
+};
 
 /// The newest attempt for one account.
 pub(super) struct Staged {
@@ -47,15 +54,191 @@ impl Staged {
     }
 }
 
+/// Saves the change `make` makes of the settings as they are when it is
+/// saved, and of what new threads start on without `account` by those very
+/// settings (`Catalog::without`). Finding that out asks the providers, so it
+/// is found out again if the default, a provider or a saved key changed
+/// meanwhile. The settings it was found by, the model, and whether `make`
+/// made a change.
+async fn change_default(
+    core: &Core,
+    account: &str,
+    mut make: impl FnMut(&Config, Option<&String>, bool) -> Result<Option<Value>>,
+) -> Result<(Config, Option<String>, bool)> {
+    let catalog = &core.state.catalog;
+    let mut config = core.state.config.lock().clone();
+    for _ in 0..4 {
+        let (model, unset) = catalog.without(&config, account).await;
+        let mut changed = None;
+        let saved = crate::config::patch_with(core, |current| {
+            let mut current = current.clone();
+            catalog.accounts.settle(&mut current);
+            current.key_generation = core.state.config.lock().key_generation;
+            if config.key_generation == current.key_generation
+                && config.providers == current.providers
+                && config.default_model == current.default_model
+            {
+                return make(&current, model.as_ref(), unset);
+            }
+            changed = Some(current);
+            Ok(None)
+        })
+        .await?;
+        match changed {
+            Some(current) => config = current,
+            None => return Ok((config, model, saved)),
+        }
+    }
+    bail!("The model settings kept changing meanwhile. Try again.")
+}
+
+/// Saves the change `make` makes for a sign-in with a code to `account`,
+/// which has its session but cannot be used yet, and with it, as the
+/// default, the model new threads start on: they stay on it until the person
+/// chooses another, since with no window nothing shows which model a new
+/// thread is about to use. `make` makes none once the attempt is over.
+/// Whether anything was saved.
+pub(super) async fn keep_default(
+    core: &Core,
+    account: &str,
+    make: impl Fn(&Config) -> Result<Option<Value>>,
+) -> Result<bool> {
+    let mut kept = None;
+    let (.., saved) = change_default(core, account, |current, model, unset| {
+        let Some(mut patch) = make(current)? else {
+            return Ok(None);
+        };
+        // A server's only provider is sent any name, listed or not
+        // (`Catalog::route`), so a chosen one stays there, unless it names a
+        // provider the sign-in adds.
+        let only = || {
+            let [only] = current.providers.as_slice() else {
+                return None;
+            };
+            let after: Vec<Provider> =
+                serde_json::from_value(patch.get("providers")?.clone()).ok()?;
+            let default = &current.default_model;
+            let theirs = crate::provider::split(&after, default).is_some();
+            let chosen = current.default_model_explicit && !theirs;
+            chosen.then(|| format!("{}/{default}", only.id))
+        };
+        let own = model.filter(|_| !unset).cloned().or_else(only);
+        let own = own.filter(|model| *model != current.default_model);
+        if let Some(model) = &own {
+            patch["defaultModel"] = json!(model);
+        }
+        let recorded = own.filter(|_| !current.default_model_explicit);
+        kept = Some((recorded, current.default_model.clone()));
+        Ok((patch != json!({})).then_some(patch))
+    })
+    .await?;
+    // An attempt that is over leaves what a newer one kept.
+    if let Some((recorded, default)) = kept {
+        let mut all = core.state.sign_ins.kept.lock();
+        match recorded {
+            Some(model) => drop(all.insert(account.to_owned(), (model, false))),
+            // Recorded by an attempt that never finished: still to be asked.
+            None if all.get(account) == Some(&(default, false)) => {}
+            None => drop(all.remove(account)),
+        }
+    }
+    Ok(saved)
+}
+
+/// Signs out of `account` as a shell asks to, then unsets a default model
+/// only it serves, so new threads start on another provider's: the `model`
+/// they start on, if one is known. A default that names no provider is only
+/// known to be the account's once every other has answered
+/// (`Catalog::only_on`).
+pub(crate) async fn sign_out(core: &Core, account: &str) -> Result<Value> {
+    let session = core.state.sign_ins.get(account)?;
+    let before = core.state.config.lock().clone();
+    // Who serves such a default shows only now.
+    let served = match before.default_model_explicit {
+        true => core.state.catalog.in_use(&before).await,
+        false => None,
+    };
+    session.sign_out().await?;
+    let mut stuck = false;
+    let (config, model, _) = change_default(core, account, |current, model, unset| {
+        let same = model.is_some() && current.default_model == before.default_model;
+        let could = match &served {
+            Some(served) => on_account(current, served, account),
+            // Once its session is gone, the account can no longer say.
+            None => current.providers == before.providers,
+        };
+        let theirs = on_account(current, &current.default_model, account)
+            || (unset && same && could && core.state.catalog.only_on(current, account));
+        stuck = unset && !theirs;
+        Ok((unset && theirs).then(|| json!({"defaultModel": null})))
+    })
+    .await
+    .context("Signed out, but new threads may still be set to a model of this account")?;
+    let model = model.filter(|_| !stuck);
+    Ok(json!({"model": model.map(|model| named(&config, &model))}))
+}
+
+/// What `sign-in` says of new threads: the `model` they start on, the one
+/// `account` would `offer` them, and whether its newest sign-in with a code
+/// `kept` them on a default nobody had chosen. With `model`, only makes that
+/// the default.
+pub(crate) async fn default_beside(
+    core: &Core,
+    account: &str,
+    model: Option<&Value>,
+) -> Result<Value> {
+    if let Some(model) = model {
+        crate::config::patch(core, json!({"defaultModel": model})).await?;
+        return Ok(json!({}));
+    }
+    let catalog = &core.state.catalog;
+    let config = core.state.config.lock().clone();
+    let mut theirs = config.clone();
+    let on = |provider: &Provider| provider.account() == Some(account);
+    theirs.providers.retain(on);
+    let offer = Box::pin(catalog.recommended(&theirs, Asking::List));
+    let (model, offer) = tokio::join!(catalog.in_use(&config), offer);
+    let chosen = || (config.default_model_explicit).then(|| config.default_model.clone());
+    let kept = core.state.sign_ins.kept.lock().get(account).cloned();
+    Ok(json!({
+        "model": model.or_else(chosen).map(|model| named(&config, &model)),
+        "offer": offer.map(|model| named(&config, &model)),
+        "kept": kept.is_some_and(|(model, _)| model == config.default_model),
+    }))
+}
+
+/// `reference` by its last part, and the provider it names as Settings calls
+/// it.
+fn named(config: &Config, reference: &str) -> Value {
+    let provider = crate::provider::split(&config.providers, reference).map(|(p, _)| p);
+    let leads = crate::provider::group_leads(&config.providers);
+    json!({
+        "reference": reference,
+        "name": reference.rsplit('/').next(),
+        "provider": provider.map(|provider| leads[provider.id.as_str()].display_name()),
+        "account": provider.and_then(Provider::account),
+    })
+}
+
 /// Starts a sign-in to `account` with a code, and returns the page to open:
 /// its own session's where it is set up here, or else one held in memory for
-/// the first of `presets` that signs in to it.
-pub(crate) async fn begin_code(core: &Core, presets: &[Preset], account: &str) -> Result<String> {
+/// the first of `presets` that signs in to it. New threads stay on the model
+/// they start on (`keep_default`), unless a window may be asking: Settings
+/// signs in with a code only where the sign-in names its own page, and only
+/// a shell says to `keep_default` there.
+pub(crate) async fn begin_code(
+    core: &Core,
+    presets: &[Preset],
+    account: &str,
+    keep_default: bool,
+) -> Result<String> {
     let sign_ins = &core.state.sign_ins;
     let unset = match sign_ins.get(account) {
         Ok(session) => {
             make_way(&mut sign_ins.staged.lock(), account)?;
-            return session.begin_code().await;
+            let keeps = keep_default || session.config().code_redirect.is_none();
+            let keep = keeps.then(|| core.clone());
+            return session.start_keeping(Mode::Code, keep).await;
         }
         Err(unset) => unset,
     };
@@ -90,6 +273,7 @@ pub(crate) async fn begin_code(core: &Core, presets: &[Preset], account: &str) -
         let stage = Stage::Pending(Pending {
             cancel,
             relay: Some(relay),
+            replacing: false,
         });
         staged.insert(account.to_owned(), Staged { state, what, stage });
     }
@@ -168,8 +352,20 @@ async fn keep(
     let account = remote.account.as_str();
     let sign_ins = &core.state.sign_ins;
     let config = &attempt.config;
-    let added = crate::linked_sign_in::add(core, account, config.clone(), Some(preset), || {
-        sign_ins.claim_staged(account, &attempt.state)
+    let added = keep_default(core, account, |current| {
+        if current.sign_ins.contains_key(account) || !sign_ins.claim_staged(account, &attempt.state)
+        {
+            return Ok(None);
+        }
+        let addition = crate::linked_sign_in::addition;
+        let mut patch = addition(current, account, config.clone(), Some(preset))?;
+        // After the host's own, so that no name for a model, a nickname or
+        // the reviewer's, finds the account's first.
+        if let Some(Value::Array(providers)) = patch.get_mut("providers") {
+            let added = providers.len() - current.providers.len();
+            providers.rotate_left(added);
+        }
+        Ok(Some(patch))
     })
     .await;
     let refused = match (added, sign_ins.get(account)) {
@@ -179,7 +375,9 @@ async fn keep(
                 Stage::Keeping(epoch) => epoch,
                 Stage::Pending(_) | Stage::Ended(_) => None,
             });
-            return session.install(config, epoch, stored).await;
+            session.install(config, epoch, stored).await?;
+            sign_ins.finish_kept(account);
+            return Ok(());
         }
         (Ok(false), Ok(_)) => anyhow!(
             "{} was set up on this computer while you were signing in. Start signing in again.",
@@ -224,6 +422,14 @@ impl SignIns {
             let decides = status.pending && !status.awaiting_code;
             Some((status, decides))
         })
+    }
+
+    /// A sign-in to `account` has its session saved: the default it kept is
+    /// the person's to answer for now, and the next one takes it for theirs.
+    pub(super) fn finish_kept(&self, account: &str) {
+        if let Some((_, finished)) = self.kept.lock().get_mut(account) {
+            *finished = true;
+        }
     }
 
     /// What messages call `account`'s attempt here, while it goes on.

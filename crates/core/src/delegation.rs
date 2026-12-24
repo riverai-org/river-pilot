@@ -1101,7 +1101,9 @@ impl Store {
         Ok(thread)
     }
 
-    pub fn make_independent(&mut self, child: &str) -> Result<Thread> {
+    /// Ends `child`'s delegation; the PRs its family attached come back to
+    /// it from whichever threads held them (`follow_prs`), returned with it.
+    pub fn make_independent(&mut self, child: &str) -> Result<(Thread, Vec<String>)> {
         let mut thread = self.thread(child)?;
         if thread.published.is_some() {
             bail!(
@@ -1110,8 +1112,142 @@ impl Store {
         }
         thread.parent = None;
         thread.delegation = None;
-        self.save_thread(&thread)?;
-        Ok(thread)
+        thread.delivery = None;
+        thread.acknowledged = None;
+        let holders = self.atomically("make_independent", |store| {
+            store.save_thread(&thread)?;
+            store.follow_prs(child)
+        })?;
+        Ok((thread, holders))
+    }
+
+    /// Puts `child`, a thread with no parent, under `parent`, as if `parent`
+    /// had spawned it (`delegate`), without disturbing it: it keeps its
+    /// conversation, requests, questions, persistence, and sleep, and its
+    /// PRs follow it to its new top-level ancestor (`pr_owner`). What it
+    /// finished before is no result for `parent` to accept: unless a turn is
+    /// answering a request, it is left settled with nothing to review, as
+    /// `acknowledge_result` leaves a child, which every daemon still ticks
+    /// and lets sleep. `make_independent` undoes it, so the two threads must
+    /// already be in the same section of the sidebar. Returns the thread and
+    /// the threads whose PRs changed hands.
+    pub fn set_parent(&mut self, child: &str, parent: &str) -> Result<(Thread, Vec<String>)> {
+        let thread = self.thread(child)?;
+        let owner = self.thread(parent)?;
+        if thread.published.is_some() || owner.published.is_some() {
+            bail!("A teammate's conversation cannot move or take threads under it");
+        }
+        // Checked against this store's rows alone, so every thread the move
+        // touches runs here: the moved family, whose PRs move with it, and
+        // the new parent's ancestors. Otherwise two computers moving threads
+        // at once could make a cycle neither sees.
+        let family = self.family(child)?;
+        let lineage = self.thread_lineage(parent)?;
+        for member in &family {
+            if !self.owns(&self.thread(member)?) {
+                bail!("Every thread under this one must run on this computer to move it");
+            }
+        }
+        if lineage.iter().any(|ancestor| !self.owns(ancestor)) {
+            bail!("The new parent and the threads above it must run on this computer");
+        }
+        // A share of a thread covers the threads under it: moving one there
+        // would show its history to teammates nobody asked.
+        if let Some(shares) =
+            crate::team_sharing::TeamSharingDb::open_if_exists_read_only(self.data_root())?
+        {
+            for ancestor in &lineage {
+                let kind = crate::team_sharing::ShareTargetKind::Thread;
+                if shares.get_share_by_target(kind, &ancestor.id)?.is_some() {
+                    bail!(
+                        "{} is shared with teammates; stop sharing it before moving a thread under it",
+                        ancestor.title
+                    );
+                }
+            }
+        }
+        // A PR attached by a thread no longer in the family (deleted, say)
+        // keeps naming that thread, whose settings guard it; moving it would
+        // leave it there or rename it, so it stays with its holder.
+        if self.pr_rows()?.into_iter().any(|(_, holder, via)| {
+            family.contains(&holder) && via.is_some_and(|via| !family.contains(&via))
+        }) {
+            bail!(
+                "This thread holds a pull request that a thread no longer under it attached; detach it before moving"
+            );
+        }
+        // Only a standing child may sleep (`sleep_ready`): another would lose
+        // the reminder it set.
+        if thread.persistent.is_none() && thread.sleep.is_some() {
+            bail!(
+                "This thread has a reminder set; wake it or let the reminder come before moving it"
+            );
+        }
+        // A thread spawned under `parent` would carry these from the start.
+        let inherited = crate::modules::inherited_thread_flags(&self.host, &owner);
+        for member in &family {
+            if let Some(flag) = inherited.difference(&self.thread(member)?.flags).next() {
+                bail!(
+                    "The new parent gives the threads under it the {flag} setting; turn it on for this thread and every thread under it first"
+                );
+            }
+        }
+        if thread.placement != owner.placement {
+            bail!(
+                "Move the thread to the same section as its new parent first; making it independent again leaves it there"
+            );
+        }
+        let answering = matches!(thread.status, Status::Running | Status::Waiting)
+            && !self.requests(child, RequestState::Active)?.is_empty();
+        self.atomically("set_parent", |store| {
+            let mut thread = store.delegate(child, parent)?;
+            if !answering {
+                thread.await_review();
+                thread.acknowledged = thread.delivery.take();
+                store.save_thread(&thread)?;
+            }
+            let holders = store.follow_prs(child)?;
+            Ok((thread, holders))
+        })
+    }
+
+    /// Every PR row: its id, the thread holding it, and the one that
+    /// attached it when that is another (`via`).
+    fn pr_rows(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        Ok(self
+            .conn
+            .prepare("SELECT id, thread_id, json_extract(body,'$.via') FROM prs")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Moves the PRs that `child`'s family attached to the thread that
+    /// holds them now (`pr_owner`), recording the attacher as `via` when that
+    /// is another thread; returns the threads that gave or took PRs.
+    fn follow_prs(&mut self, child: &str) -> Result<Vec<String>> {
+        let family = self.family(child)?;
+        let mut holders = Vec::new();
+        for (id, holder, via) in self.pr_rows()? {
+            let attacher = match via {
+                Some(via) if family.contains(&via) => via,
+                None if family.contains(&holder) => holder.clone(),
+                _ => continue,
+            };
+            let owner = self.pr_owner(&attacher)?;
+            if owner == holder {
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE prs SET thread_id=?2, body=CASE WHEN ?2=?3 THEN json_remove(json_set(body,'$.threadId',?2),'$.via') ELSE json_set(body,'$.threadId',?2,'$.via',?3) END WHERE id=?1",
+                params![id, owner, attacher],
+            )?;
+            for thread in [holder, owner] {
+                if !holders.contains(&thread) {
+                    holders.push(thread);
+                }
+            }
+        }
+        Ok(holders)
     }
 
     pub fn save_thread(&self, thread: &Thread) -> Result<()> {
@@ -1358,13 +1494,16 @@ impl Store {
 
     /// A reviewer's active request came from a live thread: completing it
     /// delivers the report, after which the reviewer retires (`store.rs`).
+    /// A child reviewer's report must reach its parent, which then holds
+    /// the result it would otherwise accept with `warp finish`.
     pub fn reviewer_reporting(&self, id: &str) -> Result<bool> {
-        let thread = self.thread(id)?;
-        if !matches!(thread.role, Some(Role::Reviewer { .. })) {
+        let reviewer = self.thread(id)?;
+        if !matches!(reviewer.role, Some(Role::Reviewer { .. })) {
             return Ok(false);
         }
         Ok(self.requests(id, RequestState::Active)?.iter().any(|request| {
-            matches!(&request.caller, Caller::Thread { thread } if self.thread(thread).is_ok_and(|caller| caller.placement != Placement::Retired))
+            matches!(&request.caller, Caller::Thread { thread } if self.thread(thread).is_ok_and(|caller| caller.placement != Placement::Retired)
+                && (!reviewer.delegated() || reviewer.parent.as_ref() == Some(thread)))
         }))
     }
 

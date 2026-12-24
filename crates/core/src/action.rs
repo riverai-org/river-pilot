@@ -170,6 +170,14 @@ pub enum Action {
         #[schemars(transform = thread_ref)]
         id: String,
     },
+    /// Puts thread `id`, which has no parent, under `parent` in its warp
+    /// (`Store::set_parent`); `MakeIndependent` undoes it.
+    SetParent {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        #[schemars(transform = thread_ref)]
+        parent: String,
+    },
     ForkThread {
         #[schemars(transform = thread_ref)]
         id: String,
@@ -577,6 +585,7 @@ pub fn on_behalf_permits(authority: crate::delegation::Authority, action: &Actio
             | Action::SetTitle { .. }
             | Action::SetInstructions { .. }
             | Action::MakeIndependent { .. }
+            | Action::SetParent { .. }
             | Action::DismissNeed { .. }
             | Action::RestoreNeed { .. }
             | Action::CompleteNeed { .. }
@@ -651,6 +660,7 @@ impl Action {
             | Self::AssignWarp { id, .. }
             | Self::FinishDelegation { id }
             | Self::MakeIndependent { id }
+            | Self::SetParent { id, .. }
             | Self::ForkThread { id, .. }
             | Self::ForkToHost { id, .. }
             | Self::CloseThread { id, .. }
@@ -783,6 +793,7 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::DeleteWarp { .. }
             | Action::FinishDelegation { .. }
             | Action::MakeIndependent { .. }
+            | Action::SetParent { .. }
             | Action::ForkThread { .. }
             | Action::ForkToHost { .. }
             | Action::CloseThread { .. }
@@ -1190,7 +1201,7 @@ pub(crate) async fn dispatch_with_receipt(
                     .flatten()
                     .is_some_and(|parent| parent.placement != Placement::Retired)
             });
-            let thread = state.store.lock().make_independent(&id)?;
+            let thread = make_independent(core, &id)?;
             crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
             if let Some(parent) = parent {
                 let event = state.store.lock().post_peer(&parent, &id, None, crate::delegation::PeerKind::Message, "The user made this child independent. Outstanding request results will still be delivered to their callers.")?;
@@ -1198,6 +1209,23 @@ pub(crate) async fn dispatch_with_receipt(
                 state.agent.wake_peer(core, &parent)?;
             }
             json!(thread)
+        }
+        Action::SetParent { id, parent } => {
+            // A window's or a forwarded `warp act` reaches the thread's owner
+            // (`session::routed_to`, `warps::foreign_target`); an owner that
+            // cannot run it is refused by the link (`link::SET_PARENT`).
+            // Nobody is told or woken: the move changes no one's work.
+            let (threads, holders) = {
+                let mut store = state.store.lock();
+                let (thread, holders) = store.set_parent(&id, &parent)?;
+                (vec![thread, store.thread(&parent)?], holders)
+            };
+            crate::warps::emit_threads(core, &threads)?;
+            for holder in &holders {
+                core.emit("river-pilot-changed", holder)?;
+            }
+            crate::waiting::refresh(core, &holders)?;
+            json!(threads[0])
         }
         Action::DeleteThread { id } => delete_thread(core, &id).await?,
         Action::CloseThread { id, if_untitled } => {
@@ -2159,6 +2187,18 @@ async fn end_wait(core: &Core, id: &str) -> Result<()> {
     end_turn(core, id).await
 }
 
+/// Makes this host's thread `id` independent (`Store::make_independent`).
+/// Its PRs come back to it from the threads that held them, so each says so
+/// and shows what it waits on now.
+fn make_independent(core: &Core, id: &str) -> Result<Thread> {
+    let (thread, holders) = core.state.store.lock().make_independent(id)?;
+    for holder in &holders {
+        core.emit("river-pilot-changed", holder)?;
+    }
+    crate::waiting::refresh(core, &holders)?;
+    Ok(thread)
+}
+
 /// Deletes thread `id` from any placement. A published thread, or one whose
 /// workspace setup or history copy runs, is refused before anything of it
 /// is changed. Otherwise its live subthreads are made independent on the
@@ -2197,7 +2237,7 @@ async fn delete_thread(core: &Core, id: &str) -> Result<Value> {
     };
     for (child, owned) in &children {
         let child = if *owned {
-            state.store.lock().make_independent(child)?
+            make_independent(core, child)?
         } else {
             let answer = crate::peers::forward_to_owner(
                 core,
@@ -2752,6 +2792,48 @@ pub(crate) fn is_silent_fold_tick(
         )
 }
 
+/// Whether `message`, delivered into `thread`'s turn under way (waiting on
+/// running tools, or by then on an approval), joins it quietly: it asks
+/// nothing of the turn, settles as it joins, and leaves the turn's own
+/// request current. A safety-net tick does, and so does a persistent
+/// thread's dated reminder, which takes the tick's place. The memory agent's
+/// asks borrow the reminder notice and need an answer, so they never join.
+pub(crate) fn joins_quietly(thread: &Thread, message: &crate::queue::QueuedMessage) -> bool {
+    matches!(thread.status, Status::Running | Status::Waiting)
+        && message.attachments.is_empty()
+        && message.skills.is_empty()
+        && match &message.message {
+            Some(crate::message::Message::Notice { notice }) => match notice {
+                crate::message::Notice::Tick { .. } => true,
+                crate::message::Notice::Reminder { .. } => {
+                    thread.persistent.is_some() && !thread.memory_agent
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+}
+
+/// Decides, as `message` is handed to `thread`'s session, whether it joins
+/// the turn under way quietly (`joins_quietly`), and records that on the
+/// queued message, where the store reads it when the session takes it. The
+/// harness joins on the same decision (`fold_if_silent`), so a later change
+/// to the thread, such as Persist turned off, cannot set the two apart.
+pub(crate) fn mark_joining(
+    store: &mut crate::store::Store,
+    thread: &Thread,
+    message: &crate::queue::QueuedMessage,
+) -> Result<bool> {
+    let joins = joins_quietly(thread, message);
+    if joins != message.joins {
+        store.save_queued(&crate::queue::QueuedMessage {
+            joins,
+            ..message.clone()
+        })?;
+    }
+    Ok(joins)
+}
+
 pub(crate) async fn send(
     core: &Core,
     message: &QueuedMessage,
@@ -2765,7 +2847,7 @@ pub(crate) async fn send(
     #[cfg(test)]
     crate::agent::gate_hook::run(id, "send");
     let team_cfg = state.config.lock().team_sharing;
-    let prompt = {
+    let (prompt, joins) = {
         let mut store = state.store.lock();
         // The single lowest-level turn gate (`Agent::admit_turn`): enforces
         // Stop/Kill epochs, queue pause, AND live external-team authorization
@@ -2806,12 +2888,10 @@ pub(crate) async fn send(
             }
         }
         let mut thread = store.thread(id)?;
-        // A tick that joins a turn under way leaves that turn's request
-        // current: the replies it owes stay that request's.
-        if !(thread.status.busy()
-            && thread.status != Status::Delegating
-            && is_silent_fold_tick(message, attachments))
-        {
+        // A tick or reminder that joins a turn under way leaves that turn's
+        // request current: the replies it owes stay that request's.
+        let joins = mark_joining(&mut store, &thread, message)?;
+        if !joins {
             thread.request_id = Some(message.id.clone());
             thread.peer_only = false;
         }
@@ -2844,9 +2924,13 @@ pub(crate) async fn send(
                 json!({"threadId":id,"kind":"status","status":"running"}),
             );
         }
-        crate::message::queued_prompt(&store, message)?
+        (crate::message::queued_prompt(&store, message)?, joins)
     };
-    let fold_if_silent = is_silent_fold_tick(message, attachments);
+    // The harness joins a turn quietly with a `fold_if_silent` input. A
+    // reminder is one only when it joins: one that starts a turn of its own
+    // because the turn ended meanwhile may then be folded if silent, as a
+    // tick is.
+    let fold_if_silent = joins || is_silent_fold_tick(message, attachments);
     let turn = Turn {
         id: message.id.clone(),
         prompt,

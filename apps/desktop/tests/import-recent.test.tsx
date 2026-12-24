@@ -67,6 +67,39 @@ const tick = (index: number) =>
   act(async () => rows()[index].querySelector<HTMLInputElement>('input')!.click());
 const status = (index: number) => rows()[index].querySelector('.setup-import-where')?.textContent;
 
+it('uses one Continue button for a fresh thread or the selected sessions', async () => {
+  const start = vi.fn(async () => {});
+  const finished = vi.fn();
+  vi.mocked(workflow)
+    .mockResolvedValueOnce([session(0), session(1)])
+    .mockResolvedValue({});
+  await act(async () => root.render(<ImportRecent start={start} finished={finished} />));
+  const choices = container.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+  expect(choices).toHaveLength(2);
+  expect(choices[0].checked).toBe(true);
+  expect(container.querySelector('.setup-session-panel')?.hasAttribute('inert')).toBe(true);
+  await act(async () => button('Continue')!.click());
+  expect(start).toHaveBeenCalledOnce();
+  expect(workflow).toHaveBeenCalledTimes(1);
+  await act(async () => choices[1].click());
+  expect(container.querySelector('.setup-session-panel')?.hasAttribute('inert')).toBe(false);
+  expect(container.querySelectorAll('button.primary')).toHaveLength(1);
+  await act(async () => button('Select none')!.click());
+  expect(button('Continue')!.disabled).toBe(true);
+  expect(container.querySelector('h3')?.textContent).toBe('0 of 2 selected');
+  await tick(1);
+  expect(container.querySelector('h3')?.textContent).toBe('1 of 2 selected');
+  await act(async () => button('Continue')!.click());
+  expect(workflow).toHaveBeenCalledTimes(2);
+  expect(workflow).toHaveBeenLastCalledWith(
+    expect.any(String),
+    'import',
+    expect.objectContaining({ path: session(1).path }),
+  );
+  expect(finished).toHaveBeenCalledOnce();
+  expect(start).toHaveBeenCalledOnce();
+});
+
 it('asks for recent sessions from every project, and offers Claude Code and Codex ones, marked', async () => {
   await render([session(0), session(1), session(2, 'cursor')]);
   expect(workflow).toHaveBeenCalledWith('', 'import_candidates', {});

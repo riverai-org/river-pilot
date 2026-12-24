@@ -70,4 +70,6 @@ export interface SettingTarget {
   group?: string;
   /** Open the sign-in group for this provider after a billing refusal. */
   providerId?: string;
+  /** Open the Add provider sheet as Settings opens on Providers. */
+  addProvider?: boolean;
 }

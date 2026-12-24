@@ -627,7 +627,9 @@
 .provider-details > details > summary:has(.muted)::after {
   margin-left: 4px;
 }
-.provider-details .provider-models > button .muted,
+.provider-details .provider-models > button .provider-glyph {
+  margin-left: auto;
+}
 .provider-details > details > summary .muted {
   margin-left: auto;
   text-align: right;
@@ -880,21 +882,10 @@
   container-type: inline-size;
 }
 .provider-billing-card .provider-limits-card-title {
-  margin-right: auto;
   font-weight: 500;
 }
 .provider-billing-card .provider-limits-card-head .billing-meta {
-  text-align: right;
-  flex: 1 1 110px;
-}
-@container (max-width: 390px) {
-  .provider-billing-card .provider-limits-card-head .billing-meta {
-    flex-basis: 60%;
-    text-align: left;
-  }
-  .provider-billing-card .provider-limits-card-title {
-    width: 100%;
-  }
+  flex: 1 1 200px;
 }
 .provider-limits-card-head {
   display: flex;

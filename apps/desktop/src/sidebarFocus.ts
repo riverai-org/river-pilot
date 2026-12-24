@@ -174,6 +174,36 @@ export function joinLoose<S extends { warp?: Warp; branches: ThreadBranch[] }>(s
   return joined;
 }
 
+// The host orders threads. Empty groups have no thread position, so remember their
+// slots in this sidebar until the first thread gives them a host position.
+export const EMPTY_SLOTS = 'river-pilot-empty-warp-slots';
+export function savedEmptySlots(): Record<string, number> {
+  try {
+    const slots = JSON.parse(localStorage.getItem(EMPTY_SLOTS) ?? '{}');
+    return Object.fromEntries(
+      Object.entries(slots).filter(
+        ([, slot]) => typeof slot === 'number' && Number.isSafeInteger(slot) && slot >= 0,
+      ),
+    ) as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+export function placeEmptyWarps(
+  segments: { warp?: Warp; branches: ThreadBranch[] }[],
+  empty: Warp[],
+  slots: Record<string, number>,
+) {
+  if (!empty.length) return segments;
+  const result = [...segments];
+  const slot = (warp: Warp) => slots[warp.id] ?? Infinity;
+  for (const warp of [...empty].sort((a, b) => slot(a) - slot(b))) {
+    result.splice(slot(warp), 0, { warp, branches: [] });
+  }
+  return result;
+}
+
 const FOCUS_KEY = 'river-pilot-sidebar-focus';
 
 export function savedFocus(): SidebarFocus {

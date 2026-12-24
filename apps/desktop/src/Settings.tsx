@@ -252,18 +252,26 @@ export function Settings({
     initial === 'hosts' ||
     initial === 'phones' ||
     initial === 'connections';
+  const wantsAddProvider = (target: SettingsSectionInput) =>
+    typeof target === 'object' && target.page === 'endpoints' && Boolean(target.addProvider);
   const [section, setSection] = useState<Page>(resolvedInitial.page);
+  const [addProvider, setAddProvider] = useState(() => wantsAddProvider(initial));
   const [query, setQuery] = useState('');
   // A target chosen while Settings is open ends any search and turns the page.
   const [shownInitial, setShownInitial] = useState(initial);
-  if (initial !== shownInitial) {
+  const targetChanged = initial !== shownInitial;
+  if (targetChanged) {
     setShownInitial(initial);
     setSection(resolvedInitial.page);
+    setAddProvider(wantsAddProvider(initial));
     setQuery('');
   }
   // Typing stays on the next frame; the pages filter behind it.
   const filter = useDeferredValue(query);
   const searching = searchTerms(filter).length > 0;
+  if (!targetChanged && !searching && section !== 'endpoints' && addProvider) {
+    setAddProvider(false);
+  }
   const searchBox = useRef<HTMLInputElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const [providerTools, setProviderTools] = useState<HTMLDivElement | null>(null);
@@ -571,7 +579,10 @@ export function Settings({
               spellCheck={false}
               autoFocus
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                if (addProvider) setAddProvider(false);
+                setQuery(event.target.value);
+              }}
               onKeyDown={(event) => {
                 if (event.key !== 'ArrowDown' && event.key !== 'Enter') return;
                 if (imeKey(event.nativeEvent) || !body.current) return;
@@ -1234,6 +1245,8 @@ export function Settings({
                       ? initial.providerId
                       : undefined
                   }
+                  adding={addProvider}
+                  setAdding={setAddProvider}
                   providers={
                     (edits.get('providers')?.value as ProviderConfig[] | undefined) ??
                     providerEcho.pending ??

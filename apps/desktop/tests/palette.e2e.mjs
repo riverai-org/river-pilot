@@ -154,7 +154,9 @@ describe('Model selection confirmation', () => {
           );
         }, key);
         await $('.palette').waitForExist({ reverse: true });
-        const loggedBefore = await browser.execute(() => (window.__riverPilotDebugLog ?? []).length);
+        const loggedBefore = await browser.execute(
+          () => (window.__riverPilotDebugLog ?? []).length,
+        );
         await browser.execute(() => window.failModelApply());
         await browser.waitUntil(async () =>
           browser.execute(
@@ -346,5 +348,23 @@ describe('Model selection confirmation', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('opens Add provider in Settings from the model picker', async () => {
+    await $('[aria-label="Model"]').click();
+    await search().waitForDisplayed();
+    const addButton = $('.palette-actions').$('button=Add provider');
+    await addButton.waitForDisplayed();
+    await addButton.click();
+    await $('.palette').waitForExist({ reverse: true });
+    await $('.settings-window').waitForDisplayed();
+    const sheet = $('dialog.add-provider');
+    await sheet.waitForDisplayed();
+    await sheet.$('[aria-label="Search providers"]').waitForDisplayed();
+    await sheet.$('[aria-label="Close"]').click();
+    await sheet.waitForExist({ reverse: true });
+    await $('.provider-list').waitForDisplayed();
+    await $('[aria-label="Close settings"]').click();
+    await $('.settings-window').waitForExist({ reverse: true });
   });
 });

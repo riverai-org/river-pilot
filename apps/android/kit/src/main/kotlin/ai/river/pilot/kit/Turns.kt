@@ -150,16 +150,15 @@ object Turns {
     ): ItemHeaders {
         val decoded = reply.decode<Headers>()
         if (decoded.threadId != thread) throw StoreError.WrongThread(decoded.threadId, thread)
-        return ItemHeaders(decoded.items.mapNotNull { (it as? JsonObject)?.let { fields -> item(fields, thread) } }.filterNot(::isEmpty), decoded.next)
+        val headers = decoded.items.mapNotNull { raw ->
+            val fields = raw as? JsonObject ?: return@mapNotNull null
+            val value = item(fields, thread) ?: return@mapNotNull null
+            if (value.isSilentReply) return@mapNotNull null
+            val call = value.tool ?: return@mapNotNull value
+            value.copy(tool = call.copy(fromHeader = true))
+        }
+        return ItemHeaders(headers, decoded.next)
     }
-
-    /**
-     * A reply that ended with no text or files. A row counts it and shows nothing for it, without ending
-     * the run of work around it, so a run's range can hold one; as a message it would be a blank
-     * row that splits the run. One still being written is kept: its text follows.
-     */
-    private fun isEmpty(item: Item): Boolean =
-        item.kind == ItemKind.Assistant && item.state != ItemState.Running && item.attachments.isNullOrEmpty() && item.text.isBlank()
 
     private fun item(
         fields: JsonObject,

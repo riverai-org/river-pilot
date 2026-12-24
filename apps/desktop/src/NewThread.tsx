@@ -125,6 +125,7 @@ export function NewThread({
   config,
   loadingSettings,
   initialHost,
+  initialWarp,
   extensionMetadata,
 }: {
   close(): void;
@@ -133,6 +134,8 @@ export function NewThread({
   importSessions?(): void;
   /** The host preselected; the configured default otherwise. */
   initialHost?: string;
+  /** The warp preselected to join when compatible with the chosen host. */
+  initialWarp?: string;
   threads: Thread[];
   warps: Warp[];
   project?: Project;
@@ -333,14 +336,20 @@ export function NewThread({
   const chosen = choices.find((choice) => choice.value === host)?.link ?? null;
   const chosenShared =
     chosen?.shared === true || chosen?.daemon?.shared === true ? (chosen.id ?? '') : undefined;
-  const sharedWarp = fresh
-    ? undefined
-    : warps.find(
-        (w) =>
-          (w.sharedHost ?? undefined) === chosenShared &&
-          threads.some((t) => t.cwd === cwd && t.warp === w.id),
-      );
-  const [joinWarp, setJoinWarp] = useState(false);
+  const requestedWarp = initialWarp
+    ? warps.find((w) => w.id === initialWarp && (w.sharedHost ?? undefined) === chosenShared)
+    : undefined;
+  const sharedWarp =
+    requestedWarp ??
+    (fresh
+      ? undefined
+      : warps.find(
+          (w) =>
+            (w.sharedHost ?? undefined) === chosenShared &&
+            threads.some((t) => t.cwd === cwd && t.warp === w.id),
+        ));
+  const [joinWarp, setJoinWarp] = useState<string | null>(() => initialWarp ?? null);
+  const joiningWarp = sharedWarp && joinWarp === sharedWarp.id ? sharedWarp : undefined;
   const availableFlags = getExtensionThreadFlags().filter((flag) =>
     hasExtensionCapability(extensionMetadata, flag.requiredCapability),
   );
@@ -352,13 +361,14 @@ export function NewThread({
       let thread = await runThreadWorkflow(threadId, 'create', config, {
         ...input,
         host,
+        ...(joiningWarp ? { warp: joiningWarp.id } : {}),
         ...effectiveModel,
       });
-      if (sharedWarp && joinWarp) {
+      if (joiningWarp && thread.warp !== joiningWarp.id) {
         const moved = await act<Thread[]>({
           action: 'assign_warp',
           id: thread.id,
-          warp: sharedWarp.id,
+          warp: joiningWarp.id,
         });
         thread = moved.find((t) => t.id === thread.id) ?? thread;
       }
@@ -573,8 +583,8 @@ export function NewThread({
             <input
               type="checkbox"
               aria-label="Join warp"
-              checked={joinWarp}
-              onChange={(e) => setJoinWarp(e.target.checked)}
+              checked={Boolean(joiningWarp)}
+              onChange={(e) => setJoinWarp(e.target.checked ? sharedWarp.id : null)}
             />
             Join warp “{sharedWarp.name}”
           </label>

@@ -21,10 +21,11 @@ River Pilot checks the provider by listing its models before it saves it, and th
 models appear in the model picker (`⌘/`). Any number of providers can stand
 side by side, and River Pilot works fully with nothing but your own keys.
 
-In **Settings → Providers**, expand a provider and click **Models** to see
+In **Settings → Providers**, expand a provider and click **View models** to see
 its list without changing your selection. Press Escape to return to the same
 provider. Use **Refresh providers** to check again. If a refresh fails, Pilot
-marks the previous list as possibly out of date.
+marks the previous list as possibly out of date. Open **Provider settings**
+to rename, reorder, or remove a provider or edit its base URL when available.
 
 ### OpenRouter
 
@@ -111,7 +112,8 @@ you.
 Signing in adds the preset's sign-in and puts its providers ahead of the
 others; your own providers open **Settings → Providers**. Either way only
 adds providers, so the other can be added later, and setup ends once a
-configured provider answers.
+configured provider answers. A sign-in from a shell
+[keeps the model new threads use](#signing-in-with-a-code) instead.
 
 Choose **Settings → Agent → Model for new threads** to set `defaultModel`.
 New threads keep that model even if the provider stops listing it. If it’s
@@ -240,8 +242,10 @@ with `WWW-Authenticate: Bearer error="invalid_token"`. Sign-out removes the
 session and revokes its refresh token (RFC 7009). Each host signs in for
 itself.
 
-A server that refuses to renew a session (`invalid_grant`) ended it: Settings
-and a card on Needs you say it expired, with **Sign in again**. When the
+If a server refuses to renew a session (`invalid_grant`), choose **Sign in
+again** beside the expired session in the model picker. Finish in your browser
+and the picker refreshes automatically. This works for the current host’s
+accounts. You can also sign in from Settings or the card on Needs you. When the
 refusal's `error_uri` is exactly the `appealUrl` of the preset the sign-in came
 from, the account is blocked: they say that instead and link that page, and
 River Pilot does not ask the server about the session again. It keeps the ended
@@ -320,6 +324,7 @@ account this build has; for an account of your own, use its `[signIns]` name:
 river-pilot-daemon sign-in code example      # prints a page, then reads the code
 river-pilot-daemon sign-in status example
 river-pilot-daemon sign-in sharing example   # what its service asks to share, and your answer
+river-pilot-daemon sign-in default example   # start new threads on the account's model
 river-pilot-daemon sign-in sign-out example
 ```
 
@@ -327,8 +332,29 @@ The page opens in any browser, on any device. It shows a code to paste back
 into the terminal, and nowhere else. The code works once and for a few
 minutes. An account a preset signs in to needs no setup first: the sign-in
 and the preset's providers are added once the server has accepted the code.
-An attempt that is stopped, refused or left for 10 minutes changes nothing on
-the host, and running the command again starts a new one.
+An attempt that is stopped, refused or left for 10 minutes before the server
+has accepted the code changes nothing on the host. One that fails after that,
+because its session can't be saved, can leave the account added but signed
+out, and the model new threads were using saved as `defaultModel`. Either way,
+running the command again starts a new one.
+
+If the host already had a model for new threads, they stay on it. If you had
+not chosen one, the sign-in saves the model they were using as `defaultModel`
+before the account can be used, and adds the account's providers after your
+own. The command names the model and, in a terminal, asks once whether to use
+the account's instead; anything but `y` keeps yours. It doesn't ask if you
+chose the default yourself, or if the account's models need data sharing you
+declined. With the account's model it says whether what new threads send to it
+is shared with the service, or may be, if the service didn't say. Without a
+terminal it keeps the model and prints the `sign-in default` command that
+changes it. That command refuses while the account's models need data sharing
+that is off. A host with no working model starts new threads on the account's.
+
+`sign-in sign-out` moves new threads off the account's model if another
+provider here has one. A `defaultModel` without its provider stays while
+another provider here might serve it: one that needs a key or a sign-in, or
+doesn't answer. To choose any other model, change `defaultModel` in
+`config.toml`, or in Settings from a linked computer.
 
 The server decides whether this works, by naming its page as
 `code_redirect_uri` in its metadata. River Pilot takes only a page at the

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deliverPagePreview, onPreviewSwipe } from '../src/pagePreview';
 
 /** The real isolated-world script of `page_preview.rs`, run in a page of `contentType`. */
@@ -39,7 +39,8 @@ function frame(html: string, contentType = 'text/html') {
   };
   let time = 0;
   win.performance.now = () => time;
-  let wheel: ((event: unknown) => void) | undefined;
+  /** What the script listens for on the window, to call with events jsdom cannot make trusted. */
+  const heard = new Map<string, (event: unknown) => void>();
   const add = win.EventTarget.prototype.addEventListener;
   win.EventTarget.prototype.addEventListener = function (
     this: EventTarget,
@@ -47,8 +48,8 @@ function frame(html: string, contentType = 'text/html') {
     listener: EventListenerOrEventListenerObject | null,
     options?: boolean | AddEventListenerOptions,
   ) {
-    if (this === (dom.window as unknown) && type === 'wheel' && typeof listener === 'function')
-      wheel = listener as (event: unknown) => void;
+    if (this === (dom.window as unknown) && typeof listener === 'function')
+      heard.set(type, listener as (event: unknown) => void);
     return add.call(this, type, listener, options);
   };
   dom.window.eval(script);
@@ -61,7 +62,7 @@ function frame(html: string, contentType = 'text/html') {
     time += 1_000;
     for (let index = 0; index < 10; index++) {
       time += 16;
-      wheel?.({
+      heard.get('wheel')?.({
         isTrusted: true,
         deltaX: total / 10,
         deltaY: 0,
@@ -73,7 +74,7 @@ function frame(html: string, contentType = 'text/html') {
       });
     }
   };
-  return { dom, sent, swipe, hasWheel: () => !!wheel };
+  return { dom, sent, swipe, heard, hasWheel: () => heard.has('wheel') };
 }
 
 const swipes = (sent: Record<string, unknown>[]) => sent.filter((each) => each.kind === 'swipe');
@@ -139,5 +140,97 @@ describe('the window', () => {
     stop();
     deliverPagePreview({ kind: 'swipe', session: 'pdf-session', back: false });
     expect(heard).toEqual([true]);
+  });
+});
+
+describe('the scroll of a preview frame', () => {
+  /** A page `height` tall in a 400px frame, laid out by hand as jsdom lays nothing out. */
+  function page(height: number) {
+    const { dom, sent, heard } = frame('<!doctype html><body><p>Page</p></body>');
+    close = () => dom.window.close();
+    let tall = height;
+    const win = dom.window as unknown as Record<string, unknown>;
+    win.scrollY = 0;
+    const scroll = (top: number) => {
+      const next = Math.max(0, Math.min(top, tall - 400));
+      if (next === win.scrollY) return;
+      win.scrollY = next;
+      setTimeout(() => heard.get('scroll')!({ isTrusted: true }));
+    };
+    win.scrollTo = ({ top }: { top: number }) => scroll(top);
+    return {
+      scroll,
+      top: () => win.scrollY,
+      /** More to scroll to, with no element of the page resized: its root has a fixed height. */
+      grow(next: number) {
+        tall = next;
+        vi.advanceTimersByTime(100);
+      },
+      restore: (top: number, source: unknown = win.parent) =>
+        heard.get('message')!({
+          isTrusted: true,
+          source,
+          data: { type: 'river-pilot.scroll', top },
+        }),
+      reports: () => sent.filter((each) => each.kind === 'scroll'),
+    };
+  }
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('tells the window where the user scrolls to, once for a burst of events', () => {
+    const { scroll, reports } = page(5000);
+    for (let top = 10; top <= 900; top += 10) scroll(top);
+    vi.advanceTimersByTime(90);
+    expect(reports()).toEqual([]);
+    vi.advanceTimersByTime(20);
+    expect(reports()).toEqual([{ kind: 'scroll', session: 'session-1', top: 900 }]);
+  });
+
+  it('returns to the place the window sends as the page grows, and never reports a shorter one', () => {
+    const { grow, restore, reports, top } = page(1000);
+    restore(1800);
+    expect(top()).toBe(600);
+    vi.advanceTimersByTime(100);
+    expect(reports()).toEqual([]);
+    grow(5000);
+    expect(top()).toBe(1800);
+  });
+
+  it('stays where the user scrolls while the page still grows', () => {
+    const { grow, restore, reports, scroll, top } = page(1000);
+    restore(1800);
+    vi.advanceTimersByTime(1);
+    scroll(200);
+    vi.advanceTimersByTime(1);
+    grow(5000);
+    expect(top()).toBe(200);
+    vi.advanceTimersByTime(100);
+    expect(reports()).toEqual([{ kind: 'scroll', session: 'session-1', top: 200 }]);
+  });
+
+  it('never pulls back a scroll whose event has not come yet', () => {
+    const { restore, scroll, top } = page(1000);
+    restore(1800);
+    vi.advanceTimersByTime(99);
+    scroll(200);
+    vi.advanceTimersByTime(1);
+    expect(top()).toBe(200);
+  });
+
+  it('stops waiting for a page that stays short, so later growth moves nothing', () => {
+    const { grow, restore, reports, top } = page(1000);
+    restore(1800);
+    vi.advanceTimersByTime(10_000);
+    grow(5000);
+    expect(top()).toBe(600);
+    expect(reports()).toEqual([]);
+  });
+
+  it('takes a place only from the window', () => {
+    const { restore, top } = page(5000);
+    restore(1800, {});
+    expect(top()).toBe(0);
   });
 });

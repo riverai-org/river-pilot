@@ -2213,8 +2213,16 @@ async fn shell(
         .stdout(stdout_to)
         .stderr(stderr_to);
     #[cfg(windows)]
-    if let Some(dir) = &tmpdir {
-        launcher.env("TEMP", dir).env("TMP", dir);
+    match &tmpdir {
+        Some(dir) => {
+            launcher.env("TEMP", dir).env("TMP", dir);
+        }
+        // Never without a value: a path from it would start at the drive's
+        // root (`crate::tmpdir::NAME`).
+        None if std::env::var_os("TMPDIR").is_none_or(|dir| dir.is_empty()) => {
+            launcher.env("TMPDIR", std::env::temp_dir());
+        }
+        None => {}
     }
     let (mut child, signal) = executor
         .spawns
@@ -2753,6 +2761,28 @@ mod tests {
             ),
             "{}",
             inherited.output
+        );
+    }
+
+    /// Where no private directory could be made, `$env:TMPDIR` names the
+    /// inherited one, so a path from it never starts at the drive's root.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_command_never_finds_tmpdir_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path()).with_thread_tmpdir(|| anyhow::bail!("no room for a TMPDIR"));
+        let print = Operation::Shell {
+            command: r#""<$env:TMPDIR>""#.into(),
+            max_output: 4000,
+            timeout_secs: 60,
+        };
+        let output = execute(&ctx, "c1", print).await.output;
+        let inherited = std::env::var_os("TMPDIR")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        assert!(
+            output.contains(&format!("<{}>", inherited.display())),
+            "{output}"
         );
     }
 

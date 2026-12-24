@@ -27,6 +27,7 @@ const WHAT: &str = "ChatGPT sign-in";
 /// Names the session file in errors.
 const LABEL: &str = "River Pilot ChatGPT session";
 const REAUTH: &str = "Your ChatGPT session could not be refreshed. Sign in to ChatGPT again.";
+const UNREADABLE: &str = "The saved ChatGPT session could not be read. Sign in to ChatGPT again.";
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -61,6 +62,10 @@ struct Inner {
     /// Ignore observations pinned before a saved reset without revoking the login.
     reset_epoch: u64,
     revoked: bool,
+    /// The saved session is there but could not be read (`Storage::load`). The account
+    /// asks for a new sign-in rather than showing as signed out, which would
+    /// drop ChatGPT from a default provider list without saying why.
+    unreadable: bool,
     pending: Option<Pending>,
     error: Option<String>,
     /// Whether a `requires_reauth` session loaded from disk gets one automatic
@@ -71,9 +76,26 @@ struct Inner {
     recovering: bool,
 }
 
+impl Inner {
+    /// Why the account needs a new sign-in, if it does.
+    fn reauth(&self) -> Option<&'static str> {
+        if self.revoked {
+            None
+        } else if self.unreadable {
+            Some(UNREADABLE)
+        } else {
+            let credentials = self.credentials.as_ref()?;
+            credentials.requires_reauth.then_some(REAUTH)
+        }
+    }
+}
+
 struct Pending {
     cancel: oneshot::Sender<()>,
     relay: Option<Relayed>,
+    /// The sign-in went through and its session is being saved, which
+    /// replaces the file: too late to cancel (`persist`).
+    saving: bool,
 }
 
 /// A relayed sign-in waiting for its code. `state` names the attempt, so a
@@ -151,24 +173,18 @@ impl Session {
             path: root.join("chatgpt-session.json"),
             mutation: Mutex::new(()),
         };
-        let credentials = match crate::private_file::read(&storage.path, LABEL)? {
-            Some(bytes) => {
-                let stored: Stored = serde_json::from_slice(&bytes)
-                    .map_err(|_| anyhow!("River Pilot ChatGPT session file is invalid"))?;
-                ensure!(
-                    !stored.access_token.is_empty()
-                        && !stored.refresh_token.is_empty()
-                        && !stored.account_id.is_empty(),
-                    "River Pilot ChatGPT session file is incomplete"
-                );
-                Some(stored)
+        let (credentials, unreadable) = match storage.load() {
+            Ok(credentials) => (credentials, false),
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "reading the saved ChatGPT session failed");
+                (None, true)
             }
-            None => None,
         };
         let recovery_pending = credentials.as_ref().is_some_and(|c| c.requires_reauth);
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
                 credentials,
+                unreadable,
                 recovery_pending,
                 ..Inner::default()
             })),
@@ -264,35 +280,25 @@ impl Session {
 
     pub fn status(&self) -> Status {
         let inner = self.inner.lock();
-        let requires_reauth = !inner.revoked
-            && inner
-                .credentials
-                .as_ref()
-                .is_some_and(|credentials| credentials.requires_reauth);
+        let reauth = inner.reauth();
         Status {
-            signed_in: inner.credentials.is_some() || inner.revoked,
+            signed_in: inner.credentials.is_some() || inner.unreadable || inner.revoked,
             ready: !inner.revoked
                 && inner.pending.is_none()
                 && inner
                     .credentials
                     .as_ref()
                     .is_some_and(|credentials| !credentials.requires_reauth),
-            requires_reauth,
+            requires_reauth: reauth.is_some(),
             appeal_url: None,
             email: inner.credentials.as_ref().and_then(|c| c.email.clone()),
             plan: inner.credentials.as_ref().and_then(|c| c.plan.clone()),
             pending: inner.pending.is_some(),
-            error: inner.error.clone().or_else(|| {
-                inner
-                    .credentials
-                    .as_ref()
-                    .filter(|credentials| credentials.requires_reauth)
-                    .map(|_| REAUTH.into())
-            }),
+            error: inner.error.clone().or(reauth.map(Into::into)),
             code_sign_in: false,
             awaiting_code: false,
             unavailable: None,
-            can_retry: requires_reauth,
+            can_retry: reauth.is_some() && !inner.unreadable,
             attempt_error: None,
             signed_in_by: None,
         }
@@ -458,6 +464,7 @@ impl Session {
             let mut inner = self.inner.lock();
             inner.generation += 1;
             inner.revoked = false;
+            inner.unreadable = false;
             inner.error = None;
             inner.recovery_pending = false;
             inner.credentials = Some(Stored {
@@ -555,7 +562,11 @@ impl Session {
             };
             let (cancel, cancelled) = oneshot::channel();
             inner.generation += 1;
-            inner.pending = Some(Pending { cancel, relay });
+            inner.pending = Some(Pending {
+                cancel,
+                relay,
+                saving: false,
+            });
             inner.error = None;
             (inner.generation, source, cancelled, port)
         };
@@ -628,10 +639,11 @@ impl Session {
         Ok(url.into())
     }
 
+    /// Ends a sign-in, unless it went through and is being saved.
     pub fn cancel(&self) {
         let pending = {
             let mut inner = self.inner.lock();
-            let pending = inner.pending.take();
+            let pending = inner.pending.take_if(|pending| !pending.saving);
             if pending.is_some() {
                 inner.generation += 1;
                 inner.error = None;
@@ -787,7 +799,7 @@ impl Session {
         tokio::task::spawn_blocking(move || {
             let mutation = storage.mutation.lock();
             {
-                let inner = state.lock();
+                let mut inner = state.lock();
                 if inner.generation != generation {
                     ensure!(credentials.is_none(), "ChatGPT session changed");
                     let clear = inner.credentials.is_none() || inner.revoked;
@@ -796,6 +808,9 @@ impl Session {
                         storage.write(None)?;
                     }
                     return Ok(());
+                }
+                if let Some(pending) = &mut inner.pending {
+                    pending.saving = true;
                 }
             }
             storage.write(credentials.as_ref())?;
@@ -824,6 +839,7 @@ impl Session {
                 inner.usage = None;
             }
             inner.credentials = credentials;
+            inner.unreadable = false;
             inner.revoked = false;
             inner.error = None;
             drop(inner);
@@ -971,7 +987,10 @@ impl Session {
             );
             let current = inner.credentials.clone().ok_or_else(|| {
                 anyhow!(inner.error.clone().unwrap_or_else(|| {
-                    "Sign in to ChatGPT in Settings to use this provider.".into()
+                    inner
+                        .reauth()
+                        .unwrap_or("Sign in to ChatGPT in Settings to use this provider.")
+                        .into()
                 }))
             })?;
             ensure!(!current.requires_reauth, REAUTH);
@@ -1267,12 +1286,8 @@ impl crate::providers::Account for Session {
 impl Session {
     pub(crate) fn source_revision(&self) -> crate::providers::SourceRevision {
         let inner = self.inner.lock();
-        let signed_in = !inner.revoked && inner.credentials.is_some();
-        let requires_reauth = !inner.revoked
-            && inner
-                .credentials
-                .as_ref()
-                .is_some_and(|credentials| credentials.requires_reauth);
+        let signed_in = !inner.revoked && (inner.credentials.is_some() || inner.unreadable);
+        let requires_reauth = inner.reauth().is_some();
         let account_id = if inner.revoked {
             None
         } else {
@@ -1357,6 +1372,23 @@ impl TokenResponse {
 }
 
 impl Storage {
+    /// The saved session, or `None` when there is none. Errors never quote
+    /// the file.
+    fn load(&self) -> Result<Option<Stored>> {
+        let Some(bytes) = crate::saved_session::read(&self.path, LABEL)? else {
+            return Ok(None);
+        };
+        let stored: Stored = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("River Pilot ChatGPT session file is invalid"))?;
+        ensure!(
+            !stored.access_token.is_empty()
+                && !stored.refresh_token.is_empty()
+                && !stored.account_id.is_empty(),
+            "River Pilot ChatGPT session file is incomplete"
+        );
+        Ok(Some(stored))
+    }
+
     fn write(&self, credentials: Option<&Stored>) -> Result<()> {
         let Some(credentials) = credentials else {
             return crate::private_file::remove(&self.path, LABEL);

@@ -22,7 +22,7 @@ afterEach(async () => {
 
 const prompt = () => container.querySelector('.usage-prompt');
 const box = () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-const proceed = () => container.querySelector<HTMLButtonElement>('button.primary')!.click();
+const proceed = () => container.querySelector<HTMLButtonElement>('.usage-prompt button')!.click();
 
 it('offers usage analytics only in a build that reports them until answered', () => {
   expect(promptUsage({ available: true, on: true, asked: false })).toBe(true);
@@ -42,6 +42,7 @@ it('asks about usage analytics alone, already checked, and saves the choice', as
   expect(prompt()!.getAttribute('aria-label')).toBe('Usage analytics');
   expect(container.querySelector('label.check span')!.textContent).toBe('Share usage analytics');
   expect(box().checked).toBe(true);
+  expect(prompt()!.querySelector('button')?.textContent).toBe('OK');
   expect(prompt()!.textContent).toContain('which features you use');
   expect(prompt()!.textContent).not.toMatch(/update/i);
 

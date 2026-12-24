@@ -1,5 +1,17 @@
 <resources>
-    <string name="work_details_label">Details</string>
+    <string name="work_partial_preview">Partial preview · Open work details for available arguments</string>
+    <string name="work_thinking">Thinking</string>
+    <string name="work_thought">Thought</string>
+    <string name="work_explored">Explored %1$s</string>
+    <string name="work_exploring">Exploring %1$s</string>
+    <plurals name="work_files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <plurals name="work_searches">
+        <item quantity="one">%1$d search</item>
+        <item quantity="other">%1$d searches</item>
+    </plurals>
     <string name="work_command_exit">Exit %1$d</string>
-    <string name="work_reasoning">Reasoning</string>
+    <string name="work_inline_exit">exit %1$d</string>
 </resources>

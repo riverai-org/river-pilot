@@ -2,7 +2,7 @@
     clippy::disallowed_methods,
     reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
 )]
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 /// The machine that holds a thread's workspace: the one this core runs on.
 #[derive(Clone, Copy, Debug, Default)]
@@ -65,12 +65,14 @@ impl Machine {
     /// host, not for itself.
     pub async fn directory(&self, path: &str) -> Result<String> {
         let path = expand_home(path);
-        let resolved = river_pilot_installer::ipc::strip_windows_verbatim(
-            fs_err::canonicalize(&path).with_context(|| format!("opening workspace {path}"))?,
-        )
-        .to_string_lossy()
-        .into_owned();
-        if !self.stat(&resolved).await?.is_dir {
+        let canonical =
+            fs_err::canonicalize(&path).map_err(|error| directory_io_error(&path, error))?;
+        let resolved = river_pilot_installer::ipc::strip_windows_verbatim(canonical)
+            .to_string_lossy()
+            .into_owned();
+        let metadata =
+            fs_err::metadata(&resolved).map_err(|error| directory_io_error(&path, error))?;
+        if !metadata.is_dir() {
             bail!("Workspace is not a directory: {resolved}");
         }
         Ok(resolved)
@@ -78,6 +80,20 @@ impl Machine {
 
     pub fn label(&self, path: &str) -> String {
         path.to_owned()
+    }
+}
+
+/// Turns user-actionable workspace lookup failures into plain refusals so
+/// `errors::refusal` surfaces them instead of collapsing them into a store
+/// error; unexpected I/O failures keep their `std::io::Error` cause.
+fn directory_io_error(path: &str, error: std::io::Error) -> anyhow::Error {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => anyhow!("opening workspace {path}: no such folder"),
+        std::io::ErrorKind::PermissionDenied => {
+            anyhow!("opening workspace {path}: permission denied")
+        }
+        std::io::ErrorKind::NotADirectory => anyhow!("Workspace is not a directory: {path}"),
+        _ => anyhow::Error::new(error).context(format!("opening workspace {path}")),
     }
 }
 

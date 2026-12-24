@@ -308,6 +308,10 @@ pub const NEXT_MESSAGE_PREFETCH: &str = "next_message_prefetch";
 /// show a thread's Changes tab.
 pub const THREAD_DIFF: &str = "thread_diff";
 
+/// A daemon capability: it runs `set_parent`, which puts a thread under
+/// another; an older one would not know the action.
+pub const SET_PARENT: &str = "set_parent";
+
 /// A daemon capability: it runs the `thread_prs` workflow, so a window may
 /// show a thread's owned and recently mentioned pull requests in its PRs tab.
 pub const THREAD_PRS: &str = "thread_prs";
@@ -600,6 +604,12 @@ pub const PEER_ANSWER: &str = "peer_answer";
 /// the answer. A daemon without it records the answer and drops them, so a
 /// window offers them only for a thread whose owner lists this.
 pub const ANSWER_ATTACHMENTS: &str = "answer_attachments";
+/// A daemon capability: the user's answer to a form may carry a note for
+/// the whole form (`answer_question`'s `note`), which reaches the thread's
+/// agent with the answers. A daemon without it ignores the field, so a
+/// noted answer is handed to one with the note folded into the answers'
+/// text instead (`questions::fold_note`).
+pub const ANSWER_NOTE: &str = "answer_note";
 /// A dialing daemon capability: it recognizes `Hello.shared` and keeps
 /// shared-host links one-way (no upward frames, no inbound calls, no openers).
 pub const ONE_WAY_SHARED_HOST: &str = "one_way_shared_host";

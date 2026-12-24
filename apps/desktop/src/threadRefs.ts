@@ -66,6 +66,7 @@ export const THREAD_REFERENCES: Readonly<Record<string, ThreadReferences>> = {
       set_hold: ['action.id'],
       set_instructions: ['action.id'],
       set_model: ['action.id'],
+      set_parent: ['action.id', 'action.parent'],
       set_persistent: ['action.id'],
       set_placement: ['action.id'],
       set_reports_to: ['action.id', 'action.thread'],
