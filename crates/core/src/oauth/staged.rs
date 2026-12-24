@@ -141,37 +141,46 @@ pub(crate) async fn keep_default(
     Ok(saved)
 }
 
-/// Signs out of `account` as a shell asks to, then unsets a default model
-/// only it serves, so new threads start on another provider's: the `model`
-/// they start on, if one is known. A default that names no provider is only
-/// known to be the account's once every other has answered
-/// (`Catalog::only_on`).
+/// Signs out of `account` as a shell asks to, then moves new threads off it
+/// (`move_off`): the `model` they start on, if one is known.
 pub(crate) async fn sign_out(core: &Core, account: &str) -> Result<Value> {
-    let session = core.state.sign_ins.get(account)?;
     let before = core.state.config.lock().clone();
-    // Who serves such a default shows only now.
-    let served = match before.default_model_explicit {
-        true => core.state.catalog.in_use(&before).await,
-        false => None,
-    };
-    session.sign_out().await?;
+    let (epoch, _) = core.state.sign_ins.get(account)?.sign_out_noting().await?;
+    let model = move_off(core, account, &before, epoch)
+        .await
+        .context("Signed out, but new threads may still be set to a model of this account")?;
+    Ok(json!({"model": model}))
+}
+
+/// Once `account` is signed out of, which began with the settings `before`
+/// and recorded `epoch`, unsets a default model only it serves, so new
+/// threads start on another provider's: the one they start on, if one is
+/// known. A default that names no provider is only known to be the account's
+/// once every other has answered (`Catalog::only_on`), and none has gone
+/// since. One set since stays, as does any once the account is signed in
+/// again.
+pub(crate) async fn move_off(
+    core: &Core,
+    account: &str,
+    before: &Config,
+    epoch: u64,
+) -> Result<Option<Value>> {
+    let session = core.state.sign_ins.get(account)?;
     let mut stuck = false;
     let (config, model, _) = change_default(core, account, |current, model, unset| {
-        let same = model.is_some() && current.default_model == before.default_model;
-        let could = match &served {
-            Some(served) => on_account(current, served, account),
-            // Once its session is gone, the account can no longer say.
-            None => current.providers == before.providers,
-        };
-        let theirs = on_account(current, &current.default_model, account)
-            || (unset && same && could && core.state.catalog.only_on(current, account));
-        stuck = unset && !theirs;
-        Ok((unset && theirs).then(|| json!({"defaultModel": null})))
+        let same = current.default_model == before.default_model && session.epoch() == epoch;
+        let mut all = before.providers.iter();
+        let could = model.is_some() && all.all(|provider| current.providers.contains(provider));
+        let moves = unset
+            && same
+            && (on_account(current, &current.default_model, account)
+                || (could && core.state.catalog.only_on(current, account)));
+        stuck = unset && !moves;
+        Ok(moves.then(|| json!({"defaultModel": null})))
     })
-    .await
-    .context("Signed out, but new threads may still be set to a model of this account")?;
+    .await?;
     let model = model.filter(|_| !stuck);
-    Ok(json!({"model": model.map(|model| named(&config, &model))}))
+    Ok(model.map(|model| named(&config, &model)))
 }
 
 /// What `sign-in` says of new threads: the `model` they start on, the one

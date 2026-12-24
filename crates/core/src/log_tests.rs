@@ -1707,6 +1707,122 @@ mod tail {
         Ok(())
     }
 
+    /// A reset of a peer's thread's inherited history (`peers::defer_open`)
+    /// writes an unowned `log` row and its `fork_inheritance_cleared` marker.
+    /// When another connection (as `fork::execute`'s copy does) commits an
+    /// owned row right after the reset's first commit and a window reads
+    /// through it, the window must still be told to drop the inherited pages:
+    /// a marker committed after the window's cursor passed its seq is never
+    /// replayed, live or on reconnect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_window_that_reads_past_an_inherited_reset_still_hears_of_it() -> Result<()> {
+        const OWNED: &str = "22222222-2222-4222-8222-222222222222";
+        let root = tempfile::tempdir()?;
+        let (core, broadcast) = core(root.path())?;
+        let workspace = crate::model::Workspace {
+            cwd: root.path().to_str().unwrap().into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        };
+        let path = {
+            let mut store = core.state.store.lock();
+            store.create(THREAD, "A peer's thread", workspace.clone())?;
+            let mut copy = store.thread(THREAD)?;
+            copy.host = "remote-owner-host".into();
+            store.save_thread(&copy)?;
+            std::path::PathBuf::from(store.conn.path().context("the store's path")?)
+        };
+        let boot = tail::rows(&core).await?;
+        let after = Seq(boot["through"].as_i64().context("bootstrap through")?);
+        let generation = boot["generation"]
+            .as_str()
+            .context("generation")?
+            .to_owned();
+        let mut window = App::connect(&core, &broadcast).await?;
+        window.tail(after, &generation).await?;
+
+        // After the reset's first commit, commit an owned row on the store's
+        // connection and hold the reset until the window has read through it.
+        let mut reset = rusqlite::Connection::open(&path)?;
+        reset.busy_timeout(WAIT)?;
+        let (owned_tx, mut owned_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Seq>>();
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+        let hook_core = core.clone();
+        let hook_workspace = workspace.clone();
+        let mut first = true;
+        reset.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, _: i32| {
+            if std::mem::take(&mut first) {
+                let owned = (|| {
+                    let mut store = hook_core.state.store.lock();
+                    store.create(OWNED, "Owned", hook_workspace.clone())?;
+                    crate::log::head(&store.conn)
+                })();
+                let _ = owned_tx.send(owned);
+                let _ = read_rx.recv_timeout(WAIT);
+            }
+            Ok(())
+        }))?;
+        let resetting = tokio::task::spawn_blocking(move || {
+            crate::fork::record_inheritance_cleared_conn(&reset, THREAD)
+        });
+
+        let mut inherited = false;
+        let mut note = |msg: &DataMsg| -> Result<()> {
+            if let DataMsg::Event { name, payload } = msg
+                && name == crate::peers::TRANSCRIPT_STALE
+            {
+                let value: Value = serde_json::from_str(payload.get())?;
+                inherited |= value["inherited"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == THREAD));
+            }
+            Ok(())
+        };
+        let owned = tokio::time::timeout(WAIT, owned_rx.recv())
+            .await?
+            .context("the owned write")??;
+        loop {
+            let msg = window.next().await?;
+            note(&msg)?;
+            if let DataMsg::Batch(batch) = msg
+                && batch.through >= owned
+            {
+                break;
+            }
+        }
+        read_tx.send(())?;
+        resetting.await??;
+
+        // A later owned write moves the window on; by its batch the window
+        // must have heard of the reset.
+        let later = {
+            let mut store = core.state.store.lock();
+            store.create("33333333-3333-4333-8333-333333333333", "Later", workspace)?;
+            crate::log::head(&store.conn)?
+        };
+        loop {
+            let msg = window.next().await?;
+            note(&msg)?;
+            if let DataMsg::Batch(batch) = msg
+                && batch.through >= later
+            {
+                break;
+            }
+        }
+        assert!(
+            inherited,
+            "the window must be told to drop {THREAD}'s inherited pages"
+        );
+
+        window.close();
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
     /// Regression: an older desktop without `FORK_COPY_FILTER` (even one that
     /// already advertised `TRANSCRIPT_STALE_REBUILD`) must never have its
     /// cursor advanced past unfiltered copied fork items while copying: an

@@ -30,6 +30,7 @@ use crate::{
     app::{Core, State},
     config::{Config, WindowOverride},
     provider::{Api, Provider},
+    saved_listing::InUse,
 };
 
 /// Why an account is or is not ready to authorize requests right now.
@@ -683,6 +684,8 @@ struct Flight {
     providers: Vec<(Provider, bool)>,
     mode: ListMode,
     key_generation: u64,
+    /// Whether nothing it lists is kept (`Config::supposed`).
+    supposed: bool,
     done: Landed,
     abort: tokio::task::AbortHandle,
 }
@@ -705,8 +708,9 @@ struct Listed {
     /// change to either makes the references stale.
     providers: Vec<(Provider, bool)>,
     ids: Vec<String>,
-    /// The picker rows published with these exact references. Individual
-    /// provider slots can advance before the whole listing is ready.
+    /// The picker rows published with these exact references, unless a
+    /// provider failed to answer. Individual provider slots can advance
+    /// before the whole listing is ready.
     rows: Option<Vec<Value>>,
 }
 
@@ -792,6 +796,13 @@ impl Slot {
 /// others' models. A linked host's list is waited for this long and a margin
 /// (`session::Request::peer_timeout`).
 pub(crate) const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long what a person does waits for a provider that may still hang: a
+/// new thread, for a listing made again (`Catalog::default_for_create`), and
+/// a sign-out by a linked host, for new threads to move (`LinkedSignIns`).
+/// One that works answers at once. One that hangs must not hold up a new
+/// thread, which the iPhone app gives up on after 18 seconds.
+pub(crate) const HANGING_WAIT: Duration = Duration::from_secs(5);
 
 /// Budget bound for model recovery and listing. In production this is a
 /// monotonic deadline (`At`); tests may also drive expiration explicitly
@@ -926,6 +937,7 @@ impl Catalog {
         }
         if let Some(flight) = flights.iter().find(|flight| {
             flight.key_generation == config.key_generation
+                && flight.supposed == config.supposed
                 && flight.providers == providers
                 && (flight.mode == mode
                     || (flight.mode == ListMode::Fresh
@@ -938,7 +950,7 @@ impl Catalog {
         let (sender, done) = tokio::sync::watch::channel(None);
         let id = self.flight_ids.fetch_add(1, Ordering::AcqRel);
         let catalog = self.handle();
-        let key_generation = config.key_generation;
+        let (key_generation, supposed) = (config.key_generation, config.supposed);
         let config = config.clone();
         let task = tokio::spawn(async move {
             let landing = Landing {
@@ -959,6 +971,7 @@ impl Catalog {
             providers,
             mode,
             key_generation,
+            supposed,
             done: done.clone(),
             abort: task.abort_handle(),
         });
@@ -1362,6 +1375,17 @@ impl Catalog {
         })
     }
 
+    /// Whether the listing `listed` answers from is one that a provider failed
+    /// to answer.
+    fn listing_failed(&self, config: &Config) -> bool {
+        let current = self.listed_for(config);
+        self.listed.lock().as_ref().is_some_and(|listed| {
+            listed.providers == current
+                && listed.loaded.elapsed() < LISTING_TTL
+                && listed.rows.is_none()
+        })
+    }
+
     /// Resolves an exact listed reference, a model id, or a case-insensitive
     /// fragment, through the providers in their configured order
     /// (`resolve_in`). Multiple versions of one model family select the
@@ -1470,12 +1494,18 @@ impl Catalog {
     /// itself changed since.
     pub async fn relist(&self, config: &Config, models: &[Value], failed: &[&str]) {
         let providers = self.listed_for(config);
+        // What new threads start on, where nobody chose it (`in_use`): as
+        // creating one finds it, though some provider may not have answered.
+        let model = match config.default_model_explicit {
+            true => None,
+            false => Some(Box::pin(self.served_default(config, Asking::Listed)).await),
+        };
         let pending = {
             let flights = self.flights.lock();
             if config.key_generation != self.key_generation.load(Ordering::Relaxed) {
                 return;
             }
-            let pending = self.record_listing(config, providers, models, failed);
+            let pending = self.record_listing(config, providers, models, failed, model);
             drop(flights);
             pending
         };
@@ -1493,6 +1523,7 @@ impl Catalog {
         providers: Vec<(Provider, bool)>,
         models: &[Value],
         failed: &[&str],
+        model: Option<String>,
     ) -> Option<(u64, crate::saved_listing::SavedListing)> {
         let mut ids: Vec<String> = models
             .iter()
@@ -1529,13 +1560,21 @@ impl Catalog {
         self.saved_file.as_ref()?;
         Some({
             let mut saved = self.saved.lock();
+            let previous = saved.as_ref().map(|(_, saved)| saved);
             let next = crate::saved_listing::SavedListing::relisted(
-                saved.as_ref().map(|(_, saved)| saved),
+                previous,
                 &config.providers,
                 &ids,
                 failed,
                 crate::store::utc_now(),
             );
+            let next = match model {
+                Some(model) => {
+                    let model = with_provider(config, model, &ids);
+                    next.using(InUse::of(config, model), previous, failed)
+                }
+                None => next,
+            };
             let unchanged = saved
                 .as_ref()
                 .filter(|(_, current)| current.names_the_same(&next))
@@ -1601,7 +1640,24 @@ impl Catalog {
         if config.default_model_explicit && qualified && !handle_reference(config, model) {
             return Ok(model.clone());
         }
-        let ids = self.listed(config).await?;
+        let failed = self.listing_failed(config);
+        let mut ids = self.listed(config).await?;
+        // A listing that a provider failed to answer does not show that nobody
+        // serves the default, so it is made again. A chosen one is looked for
+        // again when it is used (`provider_for`).
+        let now = tokio::time::Instant::now();
+        if failed
+            && !config.supposed
+            && !config.default_model_explicit
+            && self.served_default(config, Asking::Listed).await == *model
+            && self.serves_before(config, model, Asking::Listed, now).await != Some(true)
+        {
+            // It goes on by itself, for the threads after this one.
+            let again = crate::app::models(config, self, false);
+            if tokio::time::timeout(HANGING_WAIT, again).await.is_ok() {
+                ids = self.listed(config).await?;
+            }
+        }
         if config.default_model_explicit
             && let Some((provider, id)) = self
                 .excluded_route(config, model, Asking::Listed, tokio::time::Instant::now())
@@ -1613,12 +1669,7 @@ impl Catalog {
         if selected != *model || qualified {
             return Ok(selected);
         }
-        Ok(config
-            .providers
-            .iter()
-            .map(|provider| format!("{}/{model}", provider.id))
-            .find(|reference| ids.contains(reference))
-            .unwrap_or_else(|| model.clone()))
+        Ok(with_provider(config, model.clone(), &ids))
     }
 
     /// A bare ID routes in provider order. Removing a model from one
@@ -1735,8 +1786,10 @@ impl Catalog {
     /// The model new threads start on, with its provider, as creating one
     /// finds it (`default_for_create`). Where no provider lists it now, the
     /// first that did when it last answered: proof enough of a model in use,
-    /// though not to pick another by. None is run to tell. `None` when no
-    /// provider is known to serve one.
+    /// though not to pick another by. Where nobody chose one, the one they
+    /// were on when their provider last answered, so that an outage after a
+    /// restart is not taken for having none. None is run to tell. `None` when
+    /// no provider is known to serve one.
     pub(crate) async fn in_use(&self, config: &Config) -> Option<String> {
         // Boxed: every backend call's future has room for this one.
         let model = Box::pin(self.default_for_create(config)).await.ok()?;
@@ -1745,8 +1798,26 @@ impl Catalog {
             let refused = !config.default_model_explicit && self.excludes_fixed(provider, id);
             return (!refused).then_some(model);
         }
-        let mut named = config.providers.iter().map(|p| format!("{}/{model}", p.id));
-        named.find(|reference| self.listed_before(config, reference))
+        let last = self.saved.lock().as_ref().and_then(|s| s.1.in_use.clone());
+        // Only where nobody chose one, and as it is all set up now.
+        let last = last.filter(|it| {
+            !config.default_model_explicit
+                && InUse::of(config, it.model.clone()).as_ref() == Some(it)
+        });
+        // Whether its provider names it, once that has answered: then an old
+        // listing no longer counts, nor does a model that nobody chose and
+        // that was not picked again.
+        let answers = |reference: &str| {
+            let (provider, id) = crate::provider::split(&config.providers, reference)?;
+            let models = self.known_models(provider)?;
+            Some(models.iter().any(|entry| entry.id == id))
+        };
+        let named = config.providers.iter().map(|p| format!("{}/{model}", p.id));
+        last.map(|last| last.model)
+            .filter(|reference| answers(reference).is_none())
+            .into_iter()
+            .chain(named.filter(|reference| answers(reference) != Some(false)))
+            .find(|reference| self.listed_before(config, reference))
     }
 
     /// What new threads start on without `account`, if that is known, and
@@ -1756,6 +1827,7 @@ impl Catalog {
         let mut config = config.clone();
         let theirs = on_account(&config, &config.default_model, account);
         let others = |provider: &Provider| provider.account() != Some(account);
+        config.supposed = !config.providers.iter().all(others);
         config.providers.retain(others);
         if !theirs && let Some(model) = self.in_use(&config).await {
             return (Some(model), false);
@@ -1765,6 +1837,7 @@ impl Catalog {
         }
         config.default_model = Config::default().default_model;
         config.default_model_explicit = false;
+        config.supposed = true;
         (self.in_use(&config).await, true)
     }
 
@@ -2175,6 +2248,16 @@ pub enum Asking {
     /// The first listing finished. Use the providers that answered even
     /// when another failed, without issuing a second round of requests.
     Listed,
+}
+
+/// `model` by the provider it names, or by the first that lists it, if one
+/// does (`ids`).
+fn with_provider(config: &Config, model: String, ids: &[String]) -> String {
+    if crate::provider::split(&config.providers, &model).is_some() {
+        return model;
+    }
+    let mut named = config.providers.iter().map(|p| format!("{}/{model}", p.id));
+    named.find(|it| ids.contains(it)).unwrap_or(model)
 }
 
 /// Whether `reference` names a provider on `account`.

@@ -5829,7 +5829,7 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
     let selected = core.state.view.lock().selected.clone();
     let count = {
         let mut store = core.state.store.lock();
-        let mut recorded_inherited = false;
+        let mut inherited_reset = Vec::new();
         for (id, open, changed, max_item_seq, inherited_changed) in items {
             let Some(thread) = store
                 .find_thread(&id)?
@@ -5868,11 +5868,7 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
                 discarded.push((id.clone(), stale));
             }
             if inherited_changed {
-                // Persist a durable replayable invalidation marker on this hub
-                // BEFORE `peer_cursors` advances so interrupted multi-page
-                // catch-ups and reconnecting desktop windows never miss a reset.
-                crate::fork::record_inheritance_cleared_conn(&store.conn, &id)?;
-                recorded_inherited = true;
+                inherited_reset.push(id.clone());
             }
             if inherited_changed || !is_selected || !peer.selection_confirmed(&id) || settled {
                 notify.push(id.clone());
@@ -5890,8 +5886,8 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
             }
             deferred.push((id, catch_up));
         }
-        if recorded_inherited {
-            crate::store::sync_flag_schema_version_conn(&store.conn)?;
+        if !inherited_reset.is_empty() {
+            record_inherited_resets(&mut store.conn, &inherited_reset)?;
         }
         let count = deferred.len();
         store.replica_defer(deferred)?;
@@ -5982,21 +5978,28 @@ fn settle_read_through(
         }
     }
     if !inherited_reset.is_empty() {
-        // Persist durable replayable invalidation markers BEFORE `peer_cursors`
-        // advances so interrupted multi-page catch-ups and desktop reconnects
-        // replay `TRANSCRIPT_STALE` (or `Rebase` for legacy windows).
-        let mut store = core.state.store.lock();
-        let tx = store.conn.write_transaction()?;
-        for tid in &inherited_reset {
-            crate::fork::record_inheritance_cleared_conn(&tx, tid)?;
-        }
-        crate::store::sync_flag_schema_version_conn(&tx)?;
-        tx.commit()?;
+        record_inherited_resets(&mut core.state.store.lock().conn, &inherited_reset)?;
     }
     for result in replica::apply_runtime(core, &peer.host, settled) {
         result.with_context(|| format!("dropping {}'s settled open items", peer.host))?;
     }
     Ok((stale, shown_gap))
+}
+
+/// Persists a durable, replayable invalidation marker for each of `ids` (the
+/// copies of a peer's threads whose inherited history changed) and the store
+/// fence the markers need, in one transaction. Callers write them BEFORE
+/// `peer_cursors` advances, so interrupted multi-page catch-ups and
+/// reconnecting desktop windows replay `TRANSCRIPT_STALE` (or `Rebase` for
+/// legacy windows) and never miss a reset.
+fn record_inherited_resets(conn: &mut crate::store::StoreConnection, ids: &[String]) -> Result<()> {
+    let tx = conn.write_transaction()?;
+    for id in ids {
+        crate::fork::record_inheritance_cleared_conn(&tx, id)?;
+    }
+    crate::store::sync_flag_schema_version_conn(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Defers the item catch-ups of `threads`, copies of `peer`'s threads, to

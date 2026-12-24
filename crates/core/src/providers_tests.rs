@@ -4274,6 +4274,133 @@ async fn a_corrupt_newer_or_shared_saved_listing_proves_nothing() -> anyhow::Res
     Ok(())
 }
 
+/// Creates a thread in `cwd` as a person does who names no model.
+async fn create_on_default(core: &Core, cwd: &std::path::Path) -> anyhow::Result<Value> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let input = json!({"title": "New thread", "cwd": cwd, "humanCreated": true});
+    let created = crate::workflow::execute(core, &id, "create", input, false).await?;
+    Ok(created["model"].clone())
+}
+
+/// A host whose only provider hung as it started is on that provider's model
+/// once it answers: the listing that failed does not stand for one that found
+/// nobody to serve the default. New threads made meanwhile share one more,
+/// and start as before if it takes longer than `HANGING_WAIT`.
+#[tokio::test]
+async fn a_failed_listing_does_not_settle_the_default() -> anyhow::Result<()> {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let (gated, asked, held) = gated_provider("gated", &["model-x"], gate).await?;
+    let config = config_with(vec![gated]);
+    let (root, core) = core_with(config.clone(), None);
+    let catalog = &core.state.catalog;
+    let requests = || asked.load(std::sync::atomic::Ordering::SeqCst);
+    let (over, end) = tokio::sync::oneshot::channel::<()>();
+    let end = futures_util::FutureExt::boxed(async move { drop(end.await) });
+    let budget = Deadline::Signal(futures_util::FutureExt::shared(end));
+    let start = crate::app::list_models_until(&config, catalog, ListMode::Cached, budget);
+    let ends = async {
+        eventually("the provider is asked", || requests() == 1).await;
+        over.send(()).unwrap();
+    };
+    let (start, ()) = tokio::join!(start, ends);
+    assert_eq!(start?["errors"][0]["provider"], "gated");
+    // While it still hangs, a new thread starts without it after a while,
+    // though the listing that failed gets too old to count meanwhile.
+    let hangs = async {
+        eventually("the provider is asked again", || requests() == 2).await;
+        catalog.listed.lock().as_mut().unwrap().loaded -= LISTING_TTL;
+        tokio::time::pause();
+        tokio::time::Instant::now()
+    };
+    let (model, since) = tokio::join!(create_on_default(&core, root.path()), hangs);
+    let waited = since.elapsed();
+    tokio::time::resume();
+    catalog.listed.lock().as_mut().unwrap().loaded += LISTING_TTL;
+    assert_eq!(model?, config.default_model);
+    assert!(waited <= HANGING_WAIT, "{waited:?}");
+    let answers = async {
+        eventually("all wait for one listing", || {
+            catalog.joined.load(std::sync::atomic::Ordering::SeqCst) == 2
+        })
+        .await;
+        open.send_replace(true);
+    };
+    let create = || create_on_default(&core, root.path());
+    let (one, another, ()) = tokio::join!(create(), create(), answers);
+    assert_eq!([one?, another?], ["gated/model-x", "gated/model-x"]);
+    assert_eq!(create().await?, "gated/model-x");
+    assert_eq!(requests(), 2);
+    held.abort();
+    Ok(())
+}
+
+/// A provider that is down is not asked again for each new thread where
+/// another serves one to start on, or somebody chose the default.
+#[tokio::test]
+async fn a_failed_provider_is_not_asked_again_for_a_settled_default() -> anyhow::Result<()> {
+    let built_in = Config::default().default_model;
+    for (chosen, served) in [
+        (None, "quick-1"),
+        (None, &built_in),
+        (Some("other"), "quick-1"),
+    ] {
+        let (down, asked, held) = failing_after("down", Duration::ZERO).await?;
+        let quick = ModelServer::serving(&[(served, "vendor")]).await;
+        let mut config = config_with(vec![down, quick.provider("quick", Api::Responses)]);
+        if let Some(chosen) = chosen {
+            config.default_model = chosen.to_owned();
+            config.default_model_explicit = true;
+        }
+        let expected = chosen.map_or_else(|| format!("quick/{served}"), str::to_owned);
+        let (root, core) = core_with(config, None);
+        for _ in 0..3 {
+            assert_eq!(create_on_default(&core, root.path()).await?, expected);
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        held.abort();
+    }
+    Ok(())
+}
+
+/// Nor is it asked twice for one new thread, or one sign-in, which looks for
+/// the default it finds chosen and for the one it would leave.
+#[tokio::test]
+async fn a_failed_provider_is_asked_once_at_a_time() -> anyhow::Result<()> {
+    let (down, asked, held) = failing_after("down", Duration::ZERO).await?;
+    let mut config = config_with(vec![down]);
+    let (root, core) = core_with(config.clone(), None);
+    let catalog = &core.state.catalog;
+    let requests = || asked.load(std::sync::atomic::Ordering::SeqCst);
+    create_on_default(&core, root.path()).await?;
+    assert_eq!(requests(), 1);
+    let too_old = || catalog.listed.lock().as_mut().unwrap().loaded -= LISTING_TTL;
+    too_old();
+    create_on_default(&core, root.path()).await?;
+    assert_eq!(requests(), 2);
+    too_old();
+    config.default_model = "chosen".into();
+    config.default_model_explicit = true;
+    assert_eq!(catalog.without(&config, "theirs").await, (None, true));
+    assert_eq!(requests(), 3);
+    held.abort();
+    Ok(())
+}
+
+/// Nor is one asked again that answered and has no model to start on.
+#[tokio::test]
+async fn a_default_nobody_serves_is_looked_for_once() -> anyhow::Result<()> {
+    let server = ModelServer::serving(&[("text-embedding-3-small", "vendor")]).await;
+    let config = config_with(vec![server.provider("local", Api::Responses)]);
+    let (root, core) = core_with(config.clone(), None);
+    for _ in 0..3 {
+        let model = create_on_default(&core, root.path()).await?;
+        assert_eq!(model, config.default_model);
+    }
+    let listings = &core.state.catalog.flight_ids;
+    assert_eq!(listings.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}
+
 /// A create that takes a saved reference starts one background listing;
 /// more such creates never stack another while it runs.
 #[tokio::test]
@@ -5604,6 +5731,33 @@ async fn a_joined_listing_whose_first_caller_goes_away_still_answers() -> anyhow
         .await
         .expect("the joined caller is answered")??;
     assert!(answer.to_string().contains("gated/model-x"));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    held.abort();
+    Ok(())
+}
+
+/// A listing of the settings in use never joins one of the same providers
+/// that is only supposed (`Config::supposed`) and keeps nothing: what it lists
+/// is kept, though the provider is asked once for both.
+#[tokio::test]
+async fn a_listing_never_joins_one_that_is_only_supposed() -> anyhow::Result<()> {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let (gated, asked, held) = gated_provider("gated", &["model-x"], gate).await?;
+    let config = config_with(vec![gated]);
+    let supposed = Config {
+        supposed: true,
+        ..config.clone()
+    };
+    let (_root, core) = core_with(config.clone(), None);
+    let catalog = &core.state.catalog;
+    let (mut without, started) = catalog.flight(&supposed, ListMode::Cached);
+    assert!(started);
+    let (mut real, _) = catalog.flight(&config, ListMode::Cached);
+    open.send_replace(true);
+    for landed in [&mut without, &mut real] {
+        timeout(Duration::from_secs(5), landed.wait_for(Option::is_some)).await??;
+    }
+    assert!(catalog.listed_before(&config, "gated/model-x"));
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     held.abort();
     Ok(())
@@ -9322,6 +9476,254 @@ async fn explicit_epoch_rejected_or_failed_patch_preserves_or_invalidates_secret
         epoch_before_save_err + 1,
         "failing Secrets::save that already committed a key must still invalidate epoch"
     );
+}
+
+/// `provider` with no key: one in the settings keeps its model from being
+/// remembered (`InUse::of`).
+fn keyless(provider: &Provider) -> Provider {
+    Provider {
+        credential: Credential::None,
+        ..provider.clone()
+    }
+}
+
+/// What new threads were on where nobody chose a model is remembered with the
+/// listing, for a start at which nothing answers: the last one, while its
+/// provider is set up as it was and listed it last. An earlier build's file,
+/// which has none, proves none, and none is used where one was chosen.
+#[tokio::test]
+async fn the_model_in_use_is_remembered_with_the_listing() {
+    let builtin = Config::default().default_model;
+    let up = ModelServer::serving(&[("first", "x"), ("a-later", "x")]).await;
+    let mut config = config_with(vec![keyless(&up.provider("own", Api::Responses))]);
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(crate::saved_listing::FILE);
+    let started = || Catalog::new(Accounts::default()).keeping_listing(file.clone());
+    let last = |config: &Config| {
+        let catalog = started();
+        let saved = catalog.saved.lock().clone()?.1;
+        let last = saved.in_use?.model;
+        catalog.listed_before(config, &last).then_some(last)
+    };
+    let list = |config: &Config| {
+        let (catalog, config) = (started(), config.clone());
+        async move { crate::app::models(&config, &catalog, true).await.unwrap() }
+    };
+    list(&config).await;
+    assert_eq!(last(&config).as_deref(), Some("own/first"));
+    // An earlier build leaves its file without one, and still reads this
+    // one. The next listing adds it, though it names the same models.
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["inUse"]["model"], "own/first");
+    assert_eq!(saved["version"], 1);
+    saved.as_object_mut().unwrap().remove("inUse");
+    std::fs::write(&file, saved.to_string()).unwrap();
+    assert_eq!(last(&config), None);
+    list(&config).await;
+    assert_eq!(last(&config).as_deref(), Some("own/first"));
+    drop(up);
+    let down = started();
+    crate::app::models(&config, &down, true).await.unwrap();
+    assert_eq!(down.in_use(&config).await.as_deref(), Some("own/first"));
+    assert_eq!(
+        started().in_use(&config).await.as_deref(),
+        Some("own/first")
+    );
+
+    // One that was chosen, and is not known, says nothing of another, and
+    // leaves none to remember.
+    let whole = std::fs::read(&file).unwrap();
+    config.default_model = "chosen".into();
+    config.default_model_explicit = true;
+    assert_eq!(started().in_use(&config).await, None);
+    assert_eq!(last(&config), None);
+    std::fs::write(&file, &whole).unwrap();
+    config.default_model = builtin.clone();
+    config.default_model_explicit = false;
+
+    // One its provider lists no more is forgotten, and so is one whose
+    // provider is set up otherwise.
+    let another = [json!({"id": "own/another"})];
+    started().relist(&config, &another, &[]).await;
+    assert_eq!(started().in_use(&config).await, None);
+    std::fs::write(&file, whole).unwrap();
+    assert_eq!(last(&config).as_deref(), Some("own/first"));
+    let own = config.providers[0].clone();
+    config.providers[0].models.prefixes = vec!["a-".into()];
+    assert_eq!(started().in_use(&config).await, None);
+    config.providers[0] = own.clone();
+    assert_eq!(last(&config).as_deref(), Some("own/first"));
+    // Nor with another default, though nobody chose either: an earlier
+    // installer wrote this one.
+    config.default_model = "gpt-5.5".into();
+    assert_eq!(started().in_use(&config).await, None);
+    config.default_model = builtin.clone();
+    let again = started().in_use(&config).await;
+    assert_eq!(again.as_deref(), Some("own/first"));
+    config.providers[0].base_url = "http://127.0.0.1:9/v1".into();
+    assert_eq!(started().in_use(&config).await, None);
+    config.providers[0] = own;
+    assert_eq!(started().in_use(&config).await, None);
+
+    // The built-in default, by the provider that lists it.
+    let served = ModelServer::serving(&[(builtin.as_str(), "x")]).await;
+    config.providers = vec![keyless(&served.provider("own", Api::Responses))];
+    list(&config).await;
+    drop(served);
+    let expected = Some(format!("own/{builtin}"));
+    assert_eq!(last(&config), expected);
+    assert_eq!(started().in_use(&config).await, expected);
+
+    // New threads start on a provider that answers, though one before it
+    // never has; so that is the model to remember, and by that provider,
+    // though another lists one by its whole name.
+    let silent = ModelServer::start("404 Not Found", "", "").await;
+    let up = ModelServer::serving(&[("first", "x")]).await;
+    let router = ModelServer::serving(&[("own/first", "x")]).await;
+    config.providers = vec![
+        keyless(&silent.provider("silent", Api::Responses)),
+        keyless(&up.provider("own", Api::Responses)),
+        keyless(&router.provider("router", Api::Responses)),
+    ];
+    list(&config).await;
+    drop((up, router));
+    let restarted = started();
+    assert_eq!(
+        restarted.in_use(&config).await.as_deref(),
+        Some("own/first")
+    );
+}
+
+/// A remembered model outlasts only an outage: not an answer after which it
+/// is not the one, even if the same models are listed, nor its provider being
+/// set up otherwise or its key replaced.
+#[test]
+fn a_remembered_model_outlasts_only_an_outage() {
+    use crate::saved_listing::{InUse, SavedListing};
+    let own = |url: &str| [Provider::new("own", Api::Responses, url, Credential::None)];
+    let (here, elsewhere) = (own("http://127.0.0.1:1/v1"), own("http://127.0.0.1:2/v1"));
+    let after = |previous: Option<&SavedListing>, own: &[Provider], ids: &[&str], model: &str| {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        let failed: &[&str] = if ids.is_empty() { &["own"] } else { &[] };
+        SavedListing::relisted(previous, own, &ids, failed, "now".into()).using(
+            InUse::of(&config_with(own.to_vec()), model.into()),
+            previous,
+            failed,
+        )
+    };
+    let before = after(None, &here, &["own/a"], "own/a");
+    assert_eq!(
+        before.in_use,
+        InUse::of(&config_with(here.to_vec()), "own/a".into())
+    );
+    let kept = |previous: &SavedListing, own: &[Provider], ids: &[&str]| {
+        after(Some(previous), own, ids, "not listed").in_use
+    };
+    assert!(before.in_use.is_some());
+    assert_eq!(kept(&before, &here, &[]), before.in_use);
+    assert_eq!(kept(&before, &here, &["own/a"]), None);
+    assert_eq!(kept(&before, &elsewhere, &[]), None);
+    let path = std::path::Path::new("config.toml");
+    let account = crate::api_keys::account_for(path, "own");
+    let mut replaced = before.clone();
+    assert!(replaced.forget_keys(path, &[account.as_str()].into()));
+    assert_eq!(kept(&replaced, &here, &[]), None);
+    // A key in the settings themselves could change unseen, and so could who
+    // is signed in to an account; a stored key could not (`forget_keys`).
+    let chatgpt = crate::oauth::CHATGPT.to_owned();
+    for (credential, remembered) in [
+        (Credential::Token("typed".into()), false),
+        (Credential::Session(chatgpt), false),
+        (Credential::Session(account), true),
+    ] {
+        let mut own = here.clone();
+        own[0].credential = credential;
+        let model = InUse::of(&config_with(own.to_vec()), "own/a".into());
+        assert_eq!(model.is_some(), remembered, "{:?}", own[0].credential);
+    }
+}
+
+/// In a second outage, the model new threads were on in the first counts, not
+/// an older listing that names the built-in default.
+#[tokio::test]
+async fn a_second_outage_keeps_the_model_of_the_first() {
+    let builtin = Config::default().default_model;
+    let first = ModelServer::serving(&[(builtin.as_str(), "x")]).await;
+    let second = ModelServer::serving(&[("other", "x")]).await;
+    let config = config_with(vec![
+        keyless(&first.provider("first", Api::Responses)),
+        keyless(&second.provider("second", Api::Responses)),
+    ]);
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(crate::saved_listing::FILE);
+    let in_use = || {
+        let catalog = Catalog::new(Accounts::default()).keeping_listing(file.clone());
+        let config = config.clone();
+        async move { catalog.in_use(&config).await }
+    };
+    assert_eq!(in_use().await, Some(format!("first/{builtin}")));
+    drop(first);
+    assert_eq!(in_use().await.as_deref(), Some("second/other"));
+    drop(second);
+    assert_eq!(in_use().await.as_deref(), Some("second/other"));
+}
+
+/// What a provider listed before proves nothing once it has answered without
+/// it, also to settings that are only supposed, whose listings are not kept.
+#[tokio::test]
+async fn a_saved_listing_proves_nothing_after_an_answer_without_the_model() {
+    let lists = Arc::new(Mutex::new("chosen"));
+    let listed = lists.clone();
+    let up = ModelServer::respond(move |_| {
+        let body = json!({"data": [{"id": *listed.lock()}]}).to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let mut config = config_with(vec![up.provider("own", Api::Responses)]);
+    config.default_model = "chosen".into();
+    config.default_model_explicit = true;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(crate::saved_listing::FILE);
+    let started = || Catalog::new(Accounts::default()).keeping_listing(file.clone());
+    let model = started().in_use(&config).await;
+    assert_eq!(model.as_deref(), Some("own/chosen"));
+    *lists.lock() = "another";
+    config.supposed = true;
+    assert_eq!(started().in_use(&config).await, None);
+}
+
+/// A provider that answers and still lists the remembered model may have
+/// taken its tools away, so that new threads no longer start on it: then it
+/// is in no use, also to settings that are only supposed.
+#[tokio::test]
+async fn a_remembered_model_that_lost_its_tools_is_in_no_use() {
+    let supports = Arc::new(Mutex::new("tools"));
+    let listed = supports.clone();
+    let up = ModelServer::respond(move |_| {
+        let model = json!({"id": "some-model", "supported_parameters": [*listed.lock()]});
+        let body = json!({"data": [model]}).to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let mut config = config_with(vec![keyless(&up.provider("own", Api::Responses))]);
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join(crate::saved_listing::FILE);
+    let started = || Catalog::new(Accounts::default()).keeping_listing(file.clone());
+    for supposed in [false, true] {
+        *supports.lock() = "tools";
+        config.supposed = false;
+        let model = started().in_use(&config).await;
+        assert_eq!(model.as_deref(), Some("own/some-model"));
+        *supports.lock() = "reasoning";
+        config.supposed = supposed;
+        assert_eq!(started().in_use(&config).await, None, "{supposed}");
+    }
 }
 
 /// A provider that cannot be asked, as after a restart in an outage, still

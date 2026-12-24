@@ -24,7 +24,8 @@
 //! for the host (`given`) and what the host did for it (`received`).
 //! Failures are kept until the next attempt, which the next link-up or
 //! sign-in change makes. The person signs a host out from here
-//! (`Op::Release`), which revokes its session at the server; neither that
+//! (`Op::Release`), which revokes its session at the server and moves a
+//! server's new threads off its models (`oauth::move_off`); neither that
 //! nor a sign-out on the host itself is undone until they sign in again,
 //! there or from here (`explicit`).
 
@@ -1089,7 +1090,8 @@ pub(crate) async fn answer_as(
         Op::Release { account } => {
             let session = core.state.sign_ins.get(&account)?;
             let label = session.display_name();
-            let note = session.sign_out_noting().await?;
+            let before = core.state.config.lock().clone();
+            let (epoch, note) = session.sign_out_noting().await?;
             core.state.linked_sign_ins.record(
                 from,
                 &account,
@@ -1101,6 +1103,17 @@ pub(crate) async fn answer_as(
                 )),
             );
             emit(core);
+            if daemon.is_some() {
+                let (core, account) = (core.clone(), account.clone());
+                let moving = core.runtime().clone().spawn(async move {
+                    let moved = crate::oauth::move_off(&core, &account, &before, epoch).await;
+                    if let Err(error) = moved {
+                        warn!(%account, error = %format!("{error:#}"), "moving new threads off a signed-out account");
+                    }
+                });
+                // It goes on by itself where a provider is slow to answer.
+                let _ = tokio::time::timeout(crate::providers::HANGING_WAIT, moving).await;
+            }
             Ok(json!({ "note": note }))
         }
     }

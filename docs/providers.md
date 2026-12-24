@@ -288,8 +288,10 @@ does, is asked again at the next link-up or sign-in change.
 
 **Settings → Hosts** shows, under each linked host, what happened both
 ways: "Signed vm-1 in to Example" with **Sign out**, which signs that host
-out and revokes its session at the server; a failure, with why and
-**Try again**; and, on the host that was signed in, which host signed it in.
+out and revokes its session with the service. If that host is a server, its new
+threads also move off the account's model, as with
+[`sign-in sign-out`](#signing-in-with-a-code). It shows a failure too, with why
+and **Try again**; and, on the host that was signed in, which host signed it in.
 Its **Settings → Providers** says "Signed in by <host>".
 
 The person's sign-out always wins. Each host keeps an epoch for each
@@ -363,6 +365,9 @@ is shared with the service, or may be, if the service didn't say. Without a
 terminal it keeps the model and prints the `sign-in default` command that
 changes it. That command refuses while the account's models need data sharing
 that is off. A host with no working model starts new threads on the account's.
+One whose own provider doesn't answer after a restart keeps the model that new
+threads last started on, if its settings are still the same and it uses neither
+a signed-in account nor a key written into `config.toml`.
 
 `sign-in sign-out` moves new threads off the account's model if another
 provider here has one. A `defaultModel` without its provider stays while

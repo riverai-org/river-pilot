@@ -242,6 +242,11 @@ pub struct Config {
     /// The catalog revision this snapshot was applied with. Never persisted.
     #[serde(skip)]
     pub key_generation: u64,
+    /// Not the settings in use, but what they would be without an account
+    /// (`crate::providers::Catalog::without`): what it lists is for its
+    /// caller alone. Never persisted.
+    #[serde(skip)]
+    pub supposed: bool,
     /// Whether `providers` are the file's or the defaults, which the core
     /// settles against the accounts signed in (`crate::provider::settle`).
     #[serde(skip)]
@@ -1714,6 +1719,7 @@ impl Default for Config {
             default_model: "claude-opus-5-5".to_owned(),
             default_model_explicit: false,
             key_generation: 0,
+            supposed: false,
             default_effort: "high".to_owned(),
             default_workspace: String::new(),
             policy: Policy {

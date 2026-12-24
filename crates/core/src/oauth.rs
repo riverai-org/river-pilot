@@ -49,7 +49,7 @@ use crate::{
 };
 
 mod staged;
-pub(crate) use staged::{begin_code, default_beside, keep_default, kept, sign_out};
+pub(crate) use staged::{begin_code, default_beside, keep_default, kept, move_off, sign_out};
 
 /// `[signIns.<account>]`: an authorization server River Pilot signs in to.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -554,6 +554,11 @@ type Notify = Arc<dyn Fn(&str, u64, bool) + Send + Sync>;
 /// One configured sign-in's account.
 #[derive(Clone)]
 pub struct Session(Arc<Shared>);
+
+/// What a sign-out ended here (`Session::end_here`), after the epoch and the
+/// generation it left: the session, the sign-in in progress, and the
+/// configuration both used.
+type Ended = ((u64, u64), Option<Stored>, Option<Pending>, SignInConfig);
 
 /// What talking to an account's sign-in server takes, for its session and
 /// for a sign-in to an account not set up here yet (`staged`). It holds no
@@ -1756,14 +1761,14 @@ impl Session {
 
     /// `sign_out`, saying what it could not do at the server: none when the
     /// server ended the session, or a note for the person when it could not
-    /// be told, as Settings shows it.
-    pub async fn sign_out_noting(&self) -> Result<Option<String>> {
+    /// be told, as Settings shows it. First, the epoch it recorded (`epoch`).
+    pub async fn sign_out_noting(&self) -> Result<(u64, Option<String>)> {
         // One step, under the lock every save takes: the sign-out is
         // recorded with a new epoch, and the session forgotten and its file
         // removed. Whatever was in flight (a renewal, a sign-in, a hand-off
         // from a linked host) then fails to save, and ends what it made.
         let session = self.clone();
-        let (generation, ended, pending, config) =
+        let ((epoch, generation), ended, pending, config) =
             tokio::task::spawn_blocking(move || session.end_here())
                 .await
                 .context("Sign out")??;
@@ -1790,14 +1795,14 @@ impl Session {
         // Sessions ended earlier that the server could not be told about
         // are tried again only now, so none of them holds the sign-out up.
         self.retry_ends().await;
-        Ok(note)
+        Ok((epoch, note))
     }
 
     /// The sign-out's one step (`sign_out`), under `saving`: the `declined`
     /// file with the new epoch first, then the session forgotten and its
     /// file removed. An error leaves everything as it was, or signed out
     /// with the file still to remove, which the next start honours.
-    fn end_here(&self) -> Result<(u64, Option<Stored>, Option<Pending>, SignInConfig)> {
+    fn end_here(&self) -> Result<Ended> {
         let _saving = self.0.saving.lock();
         let epoch = self.0.inner.lock().epoch + 1;
         crate::private_file::write(
@@ -1805,7 +1810,7 @@ impl Session {
             epoch.to_string().as_bytes(),
             &format!("{} sign-out", self.label()),
         )?;
-        let (generation, ended, pending) = {
+        let (ended_at, ended, pending) = {
             let mut inner = self.0.inner.lock();
             inner.epoch = epoch;
             inner.declined = true;
@@ -1813,7 +1818,7 @@ impl Session {
             inner.error = None;
             inner.unreadable = None;
             (
-                inner.generation,
+                (epoch, inner.generation),
                 inner.credentials.take(),
                 inner.pending.take(),
             )
@@ -1826,7 +1831,7 @@ impl Session {
             ));
             return Err(error);
         }
-        Ok((generation, ended, pending, config))
+        Ok((ended_at, ended, pending, config))
     }
 
     /// Whether this session holds credentials in memory.

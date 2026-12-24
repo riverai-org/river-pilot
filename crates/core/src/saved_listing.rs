@@ -1,6 +1,7 @@
 //! The last successful model listing, kept in the data directory so a start
 //! can tell an exact model reference from a nickname without listing again
-//! (`providers::Catalog::listed_before`).
+//! (`providers::Catalog::listed_before`), and what new threads were on
+//! while a provider does not answer (`providers::Catalog::in_use`).
 //!
 //! It holds model references only. Each provider is named by its id and a
 //! hash of its id, wire API and base URL ([`fingerprint`]), never by the URL
@@ -18,10 +19,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
+use river_pilot_harness::Credential;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
+use crate::config::Config;
 use crate::provider::Provider;
 
 /// Its name in the data directory.
@@ -40,6 +43,39 @@ pub struct SavedListing {
     listed_at: String,
     /// By provider id.
     providers: BTreeMap<String, SavedProvider>,
+    /// The one of these that new threads started on, last known where nobody
+    /// had chosen one. Not in an earlier build's file, which ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_use: Option<InUse>,
+}
+
+/// A model new threads start on, with a hash of the settings behind it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InUse {
+    pub model: String,
+    settings: String,
+}
+
+impl InUse {
+    /// `model` by the provider it names, as `config` sets that and the default
+    /// up. `None` where another key or person could take over unseen: with a
+    /// key in the settings themselves, which is not kept here in any form, or
+    /// an account to sign in to.
+    pub fn of(config: &Config, model: String) -> Option<Self> {
+        let (provider, _) = crate::provider::split(&config.providers, &model)?;
+        let person =
+            |account| account == crate::oauth::CHATGPT || config.sign_ins.contains_key(account);
+        if matches!(provider.credential, Credential::Token(_))
+            || provider.account().is_some_and(person)
+        {
+            return None;
+        }
+        let settings = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&config.default_model, provider)).ok()?,
+        ));
+        Some(Self { model, settings })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,7 +144,24 @@ impl SavedListing {
             version: VERSION,
             listed_at,
             providers,
+            in_use: None,
         }
+    }
+
+    /// Keeps what new threads start on, `now`, if it is listed, or else what
+    /// `previous` kept, while its provider is one that `failed` to answer:
+    /// had it answered, that would have been picked again.
+    pub fn using(mut self, now: Option<InUse>, previous: Option<&Self>, failed: &[&str]) -> Self {
+        let listed = |it: &InUse, silent: bool| {
+            let mut all = self.providers.iter();
+            all.any(|(id, saved)| {
+                saved.references.contains(&it.model) && (!silent || failed.contains(&id.as_str()))
+            })
+        };
+        let before = previous.and_then(|previous| previous.in_use.clone());
+        let before = before.filter(|it| listed(it, true));
+        self.in_use = now.filter(|it| listed(it, false)).or(before);
+        self
     }
 
     /// Whether `provider`, configured as it is now, listed `reference`.
@@ -139,10 +192,10 @@ impl SavedListing {
         before != self.providers.len()
     }
 
-    /// Whether `other` names the same references for the same providers,
-    /// whenever it was listed: nothing to write.
+    /// Whether `other` names the same references for the same providers, and
+    /// the same one in use, whenever it was listed: nothing to write.
     pub fn names_the_same(&self, other: &Self) -> bool {
-        self.providers == other.providers
+        self.providers == other.providers && self.in_use == other.in_use
     }
 }
 

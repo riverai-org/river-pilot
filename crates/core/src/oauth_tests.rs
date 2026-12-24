@@ -48,7 +48,7 @@ pub(crate) struct Mock {
     /// Revocations to fail with 503 before answering.
     revoke_unavailable: u32,
     /// Holds each revocation until given a permit.
-    hold_revoke: Option<Arc<tokio::sync::Semaphore>>,
+    pub(crate) hold_revoke: Option<Arc<tokio::sync::Semaphore>>,
     /// Observed `(endpoint, User-Agent)` headers across discovery, token, and revoke calls.
     user_agents: Vec<(&'static str, Option<String>)>,
     /// Override metadata responses with `(status, content_type, body)`.

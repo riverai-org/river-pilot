@@ -200,6 +200,10 @@ async fn signed_in(home: &Path) -> Result<SignedIn> {
     fs_err::create_dir_all(&project)?;
     let stand = stand().await;
     let core = core_with_preset(&stand, &root, true).await;
+    // `outputs` reads what each call gave. The last result ends this wait; on a
+    // loaded host one could outlast the usual wait, and the model would get a
+    // note that the call is still running in its place.
+    core.state.config.lock().harness.grace_ms = 120_000;
     let session = root.join(format!("sign-ins/{}.json", stand.preset.sign_in));
     Ok(SignedIn {
         stand,
@@ -225,6 +229,8 @@ async fn no_tool_gives_an_agent_the_apps_own_sign_in() -> Result<()> {
     let saved = fs_err::read_to_string(&session)?;
     let secret = stand.service.lock().refresh_tokens[0].clone();
     assert!(saved.contains(&secret), "the session is saved in the clear");
+    // What a search finds once it is past `sign-ins`: rg goes by name.
+    fs_err::write(root.join("visible.txt"), "refresh: past the sign-ins")?;
 
     let name = stand.preset.sign_in.as_str();
     let mut calls: Vec<(&str, Value)> = commands(&root, name)
@@ -237,8 +243,14 @@ async fn no_tool_gives_an_agent_the_apps_own_sign_in() -> Result<()> {
         ("read_file", json!({ "path": relative })),
         ("view_image", json!({ "path": session })),
         ("search", json!({ "query": "refresh", "paths": [session] })),
-        ("search", json!({ "query": "refresh", "paths": [root] })),
-        ("search", json!({ "query": "refresh", "paths": [home] })),
+        (
+            "search",
+            json!({ "query": "refresh", "paths": [root], "timeout_secs": 60 }),
+        ),
+        (
+            "search",
+            json!({ "query": "refresh", "paths": [home], "timeout_secs": 60 }),
+        ),
         (
             "edit_file",
             json!({"edits": [{"path": session, "old_string": secret, "new_string": "gone"}]}),
@@ -288,6 +300,10 @@ async fn no_tool_gives_an_agent_the_apps_own_sign_in() -> Result<()> {
             output.contains(crate::tools::READ_PROVIDERS),
             !above,
             "{call:?}: {output}"
+        );
+        assert!(
+            !above || output.contains("past the sign-ins"),
+            "not searched: {call:?}: {output}"
         );
     }
     Ok(())

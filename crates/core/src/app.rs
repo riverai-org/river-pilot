@@ -1491,7 +1491,7 @@ pub(crate) async fn list_models_until(
         .iter()
         .filter_map(|error| error["provider"].as_str())
         .collect();
-    if !warm {
+    if !warm && !config.supposed {
         catalog.relist(config, &models, &failed).await;
     }
     let providers: Vec<&str> = config

@@ -1090,27 +1090,33 @@ pub(crate) fn has_inheritance_conn(conn: &Connection, id: &str) -> Result<bool> 
 /// (for owned threads) and open or reconnecting desktop windows (for both owned
 /// and remote replicated threads) replay hard transcript invalidations across
 /// partial catch-up failures, disconnects, and same-ID replacements.
+///
+/// Both rows commit together, in the caller's transaction or one of their
+/// own: a window tail that read through the `log` row before its marker
+/// committed would move its cursor past the marker's seq and never replay it.
 pub(crate) fn record_inheritance_cleared_conn(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO log(tbl, key, thread_id, owned)
-         VALUES(
-             'items',
-             json_array(?1, ''),
-             ?1,
-             coalesce(
-                 (SELECT iif(json_valid(body), json_extract(body,'$.host'), NULL) FROM threads WHERE id=?1)
-                 = (SELECT host FROM log_self),
-                 0
-             )
-         )",
-        [id],
-    )?;
-    let cleared_seq = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT OR REPLACE INTO fork_inheritance_cleared(thread_id, cleared_seq) VALUES(?1, ?2)",
-        params![id, cleared_seq],
-    )?;
-    Ok(())
+    crate::store::atomically_conn(conn, "inheritance_cleared", |conn| {
+        conn.execute(
+            "INSERT INTO log(tbl, key, thread_id, owned)
+             VALUES(
+                 'items',
+                 json_array(?1, ''),
+                 ?1,
+                 coalesce(
+                     (SELECT iif(json_valid(body), json_extract(body,'$.host'), NULL) FROM threads WHERE id=?1)
+                     = (SELECT host FROM log_self),
+                     0
+                 )
+             )",
+            [id],
+        )?;
+        let cleared_seq = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT OR REPLACE INTO fork_inheritance_cleared(thread_id, cleared_seq) VALUES(?1, ?2)",
+            params![id, cleared_seq],
+        )?;
+        Ok(())
+    })
 }
 
 /// Transactionally invalidates cached turns, bumps `items_moved.moves` (so any
