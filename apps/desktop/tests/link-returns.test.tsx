@@ -1026,8 +1026,8 @@ it('shows a card the app raised before the window listened, and one it raises la
   await raise();
   await raise();
   expect(card(later)).toHaveLength(1);
-  const dismiss = [...card(storage)[0].querySelectorAll('button')].find(
-    (button) => button.textContent === 'Dismiss',
+  const dismiss = card(storage)[0].querySelector<HTMLButtonElement>(
+    `button[aria-label="Dismiss: ${storage}"]`,
   )!;
   await act(async () => dismiss.click());
   expect(card(storage)).toHaveLength(0);

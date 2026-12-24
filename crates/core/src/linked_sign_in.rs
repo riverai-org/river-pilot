@@ -9,7 +9,9 @@
 //! token, named for the host, and it travels over the link once
 //! (`Op::Handoff`), to be kept by the host as its own sign-in
 //! (`oauth::Session::adopt`), which adds the sign-in and its preset's
-//! providers there if they are missing.
+//! providers there if they are missing. A server stays on the model it had
+//! (`oauth::keep_default`), and says so when it takes the session and when
+//! asked where it stands.
 //!
 //! Only a linked host gets one: a daemon this one dials from `hosts.toml`,
 //! or one that dialed it over its own socket, both the person's own. Nothing
@@ -39,8 +41,9 @@ use tracing::{info, warn};
 
 use crate::{
     app::Core,
+    config::Config,
     link,
-    oauth::{ExchangeError, Grant, SignInConfig, SignedInBy, Standing},
+    oauth::{ExchangeError, Grant, Kept, SignInConfig, SignedInBy, Standing},
     peers::Peer,
     session::Request,
 };
@@ -153,6 +156,9 @@ pub struct Outcome {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// The model the host kept for new threads when this daemon signed it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
     pub at: String,
 }
 
@@ -161,6 +167,7 @@ impl Outcome {
         Self {
             kind,
             detail,
+            kept: None,
             at: crate::store::utc_now(),
         }
     }
@@ -439,6 +446,17 @@ pub fn peer_changed(core: &Core, host: &str, payload: &Value) {
     }
 }
 
+/// The linked host `host` says its settings changed: where it kept a model
+/// for new threads, it is asked whether they are still on it.
+pub fn settings_changed(core: &Core, host: &str) {
+    let entries = core.state.linked_sign_ins.summary();
+    for (account, entry) in entries.get(host).into_iter().flatten() {
+        if entry.given.as_ref().is_some_and(|it| it.kept.is_some()) {
+            peer_changed(core, host, &json!({"account": account}));
+        }
+    }
+}
+
 fn spawn_offer(core: &Core, host: &str, account: &str, explicit: bool) {
     let (core, host, account) = (core.clone(), host.to_owned(), account.to_owned());
     core.runtime().clone().spawn(async move {
@@ -471,17 +489,14 @@ pub async fn offer(core: &Core, host: &str, account: &str, explicit: bool) -> Re
         .with_context(|| format!("No linked host has the id {host}"))?;
     let session = core.state.sign_ins.get(account)?;
     let label = session.display_name();
-    let record = |kind: Kind, detail: Option<String>| {
+    let record_kept = |kind: Kind, detail: Option<String>, kept: Option<Kept>| {
         linked.attempted(host, account, kind);
-        linked.record(
-            host,
-            account,
-            &label,
-            Some(Outcome::new(kind, detail)),
-            None,
-        );
+        let mut given = Outcome::new(kind, detail);
+        given.kept = kept;
+        linked.record(host, account, &label, Some(given), None);
         emit(core);
     };
+    let record = |kind: Kind, detail: Option<String>| record_kept(kind, detail, None);
     if !session.status().ready {
         if explicit {
             bail!("Sign in to {label} here first");
@@ -564,7 +579,13 @@ pub async fn offer(core: &Core, host: &str, account: &str, explicit: bool) -> Re
         } else {
             (Kind::Skipped, standing.reason.clone())
         };
-        record(kind, detail);
+        // Said of the session this very sign-in made: an earlier one may be
+        // another person's, who shares otherwise.
+        let kept = standing.kept.filter(|_| {
+            let by = standing.signed_in_by.as_ref();
+            by.is_some_and(|by| by.host == core.state.host && by.epoch == session.sign_in_id())
+        });
+        record_kept(kind, detail, kept);
         return Ok(());
     }
     let handoff = uuid::Uuid::new_v4().to_string();
@@ -646,9 +667,11 @@ pub async fn offer(core: &Core, host: &str, account: &str, explicit: bool) -> Re
         .call(deliver(Some(grant.clone()), exchanged.epoch, None))
         .await
     {
-        Ok(_) => {
+        Ok(answer) => {
             info!(%host, %account, "signed a linked host in");
-            record(Kind::SignedIn, None);
+            // Not there from a host that kept none, or from before it said so.
+            let kept = serde_json::from_value(answer["kept"].clone());
+            record_kept(Kind::SignedIn, None, kept.unwrap_or_default());
         }
         Err(error) if unknown_outcome(&error) => {
             // The host may have kept it: the next attempt asks about this
@@ -889,6 +912,19 @@ fn ensure_peer_runs(peer: &Peer) -> Result<()> {
 /// Answers a linked host's `op`. `from` is the host's id, as its link says,
 /// never what the op claims.
 pub async fn answer(core: &Core, from: &str, op: Op) -> Result<Value> {
+    answer_as(core, from, op, crate::instance::own_command()).await
+}
+
+/// `answer`, by a server that runs `daemon`, or by a desktop, whose window
+/// shows the model before anything is sent. A daemon for Windows ships only
+/// in the desktop's bundle, as the window's own (`docs/install.md`), so there
+/// `own_command` rightly names none.
+pub(crate) async fn answer_as(
+    core: &Core,
+    from: &str,
+    op: Op,
+    daemon: Option<&str>,
+) -> Result<Value> {
     let name = core
         .state
         .peers
@@ -941,6 +977,9 @@ pub async fn answer(core: &Core, from: &str, op: Op) -> Result<Value> {
                     .filter(|(id, _)| *id == asked)
                     .map(|(_, received)| received.name());
                 standing.handoff = Some(received.unwrap_or("unknown").to_owned());
+            }
+            if standing.signed_in {
+                standing.kept = daemon.and_then(|it| crate::oauth::kept(core, &account, it));
             }
             Ok(serde_json::to_value(standing)?)
         }
@@ -1019,6 +1058,7 @@ pub async fn answer(core: &Core, from: &str, op: Op) -> Result<Value> {
                 by,
                 explicit,
                 since,
+                daemon.is_some(),
             )
             .await;
             let outcome = match &result {
@@ -1043,7 +1083,8 @@ pub async fn answer(core: &Core, from: &str, op: Op) -> Result<Value> {
                 .linked_sign_ins
                 .record(from, &account, &label, None, Some(outcome));
             emit(core);
-            result.map(|()| json!({}))
+            let kept = || daemon.and_then(|it| crate::oauth::kept(core, &account, it));
+            result.map(|()| json!({"kept": kept()}))
         }
         Op::Release { account } => {
             let session = core.state.sign_ins.get(&account)?;
@@ -1069,7 +1110,8 @@ pub async fn answer(core: &Core, from: &str, op: Op) -> Result<Value> {
 /// sign-in when it has none by that name: `preset`'s, from this build's own
 /// presets, with that preset's providers unless one already uses the
 /// account, or else `config` alone. A sign-in this daemon has is never
-/// changed: one set up for another server refuses the grant.
+/// changed: one set up for another server refuses the grant. New threads on
+/// a `server` stay on the model they start on.
 #[expect(clippy::too_many_arguments, reason = "one hand-off's whole content")]
 async fn keep(
     core: &Core,
@@ -1080,31 +1122,49 @@ async fn keep(
     by: SignedInBy,
     explicit: bool,
     since: u64,
+    server: bool,
 ) -> Result<()> {
     config.validate(account)?;
     anyhow::ensure!(
         grant.issuer == config.issuer && grant.client_id == config.client_id,
         "The session is for another server than the sign-in it came with"
     );
-    if core.state.sign_ins.get(account).is_err() {
-        // A vendor sign-in this build leaves out says so; any other is added.
-        if let Some(reason) = core
-            .state
-            .sign_ins
+    let sign_ins = &core.state.sign_ins;
+    let missing = sign_ins.get(account).is_err();
+    // A vendor sign-in this build leaves out says so; any other is added.
+    if missing
+        && let Some(reason) = sign_ins
             .status(account)
             .ok()
             .and_then(|status| status.unavailable)
-        {
-            bail!(reason);
-        }
-        let preset = preset.and_then(crate::provider::preset);
+    {
+        bail!(reason);
+    }
+    let preset = preset.and_then(crate::provider::preset);
+    if server {
+        let make = |current: &Config| {
+            // Nothing for a session that is refused (`adopt_since`), as after
+            // a change here since the linked host asked.
+            if !current.sign_ins.contains_key(account) {
+                let add = || addition_after(current, account, config.clone(), preset);
+                return (since == 0).then(add).transpose();
+            }
+            let wanted = sign_ins.get(account).is_ok_and(|session| {
+                let (host, epoch) = (&by.host, by.epoch.as_deref());
+                let now = session.assess(host, epoch, &grant.issuer, &grant.client_id, explicit);
+                now.wanted && session.epoch() == since
+            });
+            Ok(wanted.then(|| json!({})))
+        };
+        // Boxed: every linked call's future has room for this one.
+        Box::pin(crate::oauth::keep_default(core, account, make)).await?;
+    } else if missing {
         add(core, account, config, preset).await?;
     }
-    core.state
-        .sign_ins
-        .get(account)?
-        .adopt_since(grant, by, explicit, since)
-        .await
+    let session = sign_ins.get(account)?;
+    session.adopt_since(grant, by, explicit, since).await?;
+    sign_ins.finish_kept(account);
+    Ok(())
 }
 
 /// Adds the sign-in `account` to the settings (`addition`), unless they have
@@ -1174,6 +1234,22 @@ pub(crate) fn addition(
             .collect();
         providers.extend(current.providers.iter().cloned());
         patch["providers"] = serde_json::to_value(&providers)?;
+    }
+    Ok(patch)
+}
+
+/// `addition` with the preset's providers after the others, so that no name
+/// for a model, a nickname or the reviewer's, finds the account's first.
+pub(crate) fn addition_after(
+    current: &Config,
+    account: &str,
+    config: SignInConfig,
+    preset: Option<&crate::provider::Preset>,
+) -> Result<Value> {
+    let mut patch = addition(current, account, config, preset)?;
+    if let Some(Value::Array(providers)) = patch.get_mut("providers") {
+        let added = providers.len() - current.providers.len();
+        providers.rotate_left(added);
     }
     Ok(patch)
 }

@@ -8,6 +8,7 @@ import { backend } from '../src/api';
 import { hostsSnapshot, setHostsForTest } from '../src/hosts';
 import { HostsSettings } from '../src/HostsSettings';
 import { DaemonCapabilities } from '../src/hooks';
+import { refreshSharing } from '../src/sharingOffers';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
@@ -16,6 +17,7 @@ vi.mock('../src/api', () => ({ backend: vi.fn(), act: vi.fn() }));
 let container: HTMLDivElement;
 let root: Root;
 const fail = vi.fn();
+const props = { fail, setAccess: vi.fn() };
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -224,6 +226,52 @@ it('shows each linked host’s sign-ins both ways, and signs it out or in', asyn
     host: 'box',
     account: 'stand-in',
   });
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it('says which model a server kept, how to change it, and what sharing that means', async () => {
+  const kept = {
+    model: 'own-model (Own)',
+    command: 'river-pilot-daemon sign-in default stand-in',
+    shares: true,
+  };
+  const stays = 'vm-dana keeps using own-model (Own) for new threads.';
+  const change = `${stays} To use Stand-in’s model instead, run ${kept.command} on vm-dana.`;
+  const sends = (is: string) => `What new threads send to that model ${is} shared with Stand-in.`;
+  const offer = { account: 'stand-in', name: 'Stand-in', signIn: 1, revision: 1, offered: true };
+  const on = { ...offer, enabled: true, required: true };
+  const off = { ...offer, enabled: false, required: true };
+  for (const [said, offers, expected] of [
+    // Nothing read of what it shares.
+    [kept, [], `${change} ${sends('may be')}`],
+    [kept, [on], `${change} ${sends('is')}`],
+    // The account's model needs sharing, which is off.
+    [kept, [off], stays],
+    [kept, [{ ...off, required: false }], change],
+    // Off, and not offered to this account.
+    [kept, [{ ...off, required: false, offered: false }], change],
+    // Another account's sharing says nothing of this one's.
+    [kept, [{ ...on, account: 'other' }], `${change} ${sends('may be')}`],
+    // A service that asks to share nothing.
+    [{ ...kept, shares: false }, [], change],
+    // A server from before it said so, or one that kept nothing.
+    [undefined, [on], undefined],
+  ] as const) {
+    const given = { kind: 'signed_in', at: '2026-11-25T00:00:00Z', kept: said };
+    vi.mocked(backend).mockImplementation(async (method: string) => {
+      if (method === 'linked_sign_ins')
+        return { hosts: { vm: { 'stand-in': { label: 'Stand-in', given } } } };
+      if (method === 'provider_sharing') return { accounts: ['stand-in', 'other'], offers };
+      return { hosts: [] };
+    });
+    await act(async () => refreshSharing());
+    await act(async () => root.render(<HostsSettings key={Math.random()} {...props} />));
+    const lines = [...container.querySelectorAll('tr.linked-sign-in [role="status"]')];
+    expect(lines.map((line) => line.textContent)).toEqual([
+      'Signed vm-dana in to Stand-inSign out',
+      ...(expected ? [expected] : []),
+    ]);
+  }
   expect(fail).not.toHaveBeenCalled();
 });
 

@@ -8,11 +8,13 @@ import { visit } from 'unist-util-visit';
  * whose segments begin with punctuation (such as `C:\Users\ada\.config\_tmp\shot.png`
  * turning into `C:\Users\ada.config_tmp\shot.png`).
  *
- * Only single-backslash Windows paths (`C:\...`, `.\...`, `..\...`, excluding
+ * Only single-backslash Windows paths (`C:\...`, `.\...`, `..\...`, or one from
+ * a thread's own temporary folder, `$env:TMPDIR\...`, excluding
  * already double-escaped `C:\\...`) are restored, and only when CommonMark
  * unescaping the extracted raw destination reproduces `node.url`.
  */
-const SINGLE_BACKSLASH_WINDOWS_PATH = /^(?:[a-z]:|\.{1,2}|~)\\(?!\\)/i;
+const SINGLE_BACKSLASH_WINDOWS_PATH =
+  /^(?:[a-z]:|\.{1,2}|~|\$(?:env:)?TMPDIR|\$\{(?:env:)?TMPDIR\})\\(?!\\)/i;
 const COMMONMARK_ESCAPE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
 
 interface ExtractedDestination {

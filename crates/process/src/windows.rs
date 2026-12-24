@@ -387,6 +387,8 @@ fn attach_and_resume(
     raw_handle: HANDLE,
     leftovers: Leftovers,
 ) -> io::Result<(Option<Arc<JobHandle>>, Arc<ProcessHandle>)> {
+    #[cfg(feature = "test-hooks")]
+    reached(Paused::Created, pid);
     let leader = Arc::new(ProcessHandle::duplicate_from(raw_handle)?);
     let job = if leftovers == Leftovers::Shared {
         None
@@ -418,6 +420,8 @@ fn attach_and_resume(
             Some(Arc::new(job))
         }
     };
+    #[cfg(feature = "test-hooks")]
+    reached(Paused::InJob, pid);
     if let Err(error) = resume_process_threads(pid) {
         if let Some(job) = &job {
             job.terminate();
@@ -569,6 +573,38 @@ pub struct LiveHold {
 #[cfg(feature = "test-hooks")]
 pub fn hold_live_groups() -> LiveHold {
     LiveHold { _live: live() }
+}
+
+/// A point in the start of a `Kill` or `Keep` child at which the child is
+/// still paused (`hold_starts`).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paused {
+    Created,
+    InJob,
+}
+
+#[cfg(feature = "test-hooks")]
+type Hold = (Paused, Box<dyn Fn(u32) + Send + Sync>);
+
+#[cfg(feature = "test-hooks")]
+static HOLD: std::sync::OnceLock<Hold> = std::sync::OnceLock::new();
+
+/// From now on a start in this process that reaches `point` tells `held` the
+/// paused child's pid and goes no further, for a test to end this process there.
+#[cfg(feature = "test-hooks")]
+pub fn hold_starts(point: Paused, held: impl Fn(u32) + Send + Sync + 'static) {
+    let _ = HOLD.set((point, Box::new(held)));
+}
+
+#[cfg(feature = "test-hooks")]
+fn reached(point: Paused, pid: u32) {
+    if let Some((_, held)) = HOLD.get().filter(|(at, _)| *at == point) {
+        held(pid);
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

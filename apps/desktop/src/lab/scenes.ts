@@ -647,6 +647,24 @@ function crowded(): Scene {
   return { ...base, threads: { ...base.threads, ...threadReads } };
 }
 
+/** The crowded sidebar on a daemon that can put one thread under another (`set_parent`). */
+function moveUnder(): Scene {
+  const base = crowded();
+  const { attach } = recorded.backend;
+  return {
+    ...base,
+    about:
+      'Workers at the top of their warps: right-click one and open Move under… to put it under another thread there.',
+    backend: {
+      ...base.backend,
+      attach: {
+        ...attach,
+        daemon: { ...attach.daemon, capabilities: [...attach.daemon.capabilities, 'set_parent'] },
+      },
+    },
+  };
+}
+
 /** An ML lab with every warp at work, which the lab keeps moving. */
 function flight(): Scene {
   const { threadReads, backend, ...state } = flightScene(rows, snapshot, transcripts, reads);
@@ -838,6 +856,7 @@ export const scenes = {
   ),
   populated: populated(),
   crowded: crowded(),
+  'move-under': moveUnder(),
   flight: flight(),
   'chief-hint': { ...opened, about: 'The first invitation to set up a Chief of Staff.' },
   chief: chiefHome(),
@@ -1104,7 +1123,7 @@ export const scenes = {
   ),
   changes: changesScene(),
   'linked-hosts': scene(
-    'Settings with two linked hosts: this computer signed one in to its Example sign-in, and could not sign the other in.',
+    'Settings with two linked hosts: this computer signed one in to its Example sign-in, which kept its own model for new threads, and could not sign the other in.',
     {
       rows,
       snapshot,
@@ -1132,7 +1151,15 @@ export const scenes = {
             'vm-host': {
               example: {
                 label: 'Example',
-                given: { kind: 'signed_in', at: '2026-11-25T00:00:00Z' },
+                given: {
+                  kind: 'signed_in',
+                  kept: {
+                    model: 'gpt-5.5 (OpenAI)',
+                    command: 'river-pilot-daemon sign-in default example',
+                    shares: true,
+                  },
+                  at: '2026-11-25T00:00:00Z',
+                },
               },
             },
             'desk-host': {

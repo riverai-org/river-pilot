@@ -1958,7 +1958,8 @@ async fn a_code_from_another_issuer_never_reaches_this_one() {
 }
 
 /// A code that lost its end as it was copied is said to have, whichever part
-/// it ends in, and nothing of it is sent. Any other is from elsewhere.
+/// it ends in: nothing of it is sent, and the attempt waits on for the whole
+/// one. Any other is from elsewhere.
 #[tokio::test]
 async fn a_code_that_lost_its_end_is_called_incomplete() {
     let server = server().await;
@@ -1967,37 +1968,86 @@ async fn a_code_that_lost_its_end_is_called_incomplete() {
     let root = tempfile::tempdir().unwrap();
     let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
     let begin = async || Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    let issuer = server.issuer.as_str();
+    // Another issuer's ends the attempt.
+    let state = parameter(&begin().await, "state");
+    let longer = format!("code#{state}#{issuer}/x");
+    session.finish_code(&longer).unwrap();
+    settled(&session).await;
+    let error = session.status().error.unwrap();
+    assert!(error.contains("another issuer"), "{error}");
+    // In the state, before the issuer, or in it.
     let url = begin().await;
+    let shown = format!("{}#{issuer}", shown_code(&server, &url));
     let state = parameter(&url, "state");
-    // In the state: refused here, and the attempt waits on.
-    for (state, says) in [
+    for (cut, says) in [
         (&state[..1], INCOMPLETE),
         (&state[..state.len() - 1], INCOMPLETE),
         (&format!("{state}x"), "another sign-in"),
         ("other", "another sign-in"),
+        (&state, INCOMPLETE),
+        (&format!("{state}#h"), INCOMPLETE),
+        (
+            &format!("{state}#{}", &issuer[..issuer.len() - 1]),
+            INCOMPLETE,
+        ),
     ] {
-        let error = session.finish_code(&format!("code#{state}")).unwrap_err();
-        assert!(error.to_string().contains(says), "{state}: {error}");
-        assert!(session.status().awaiting_code);
-    }
-    // In the issuer, or before it: the attempt ends, as with another issuer.
-    let issuer = server.issuer.as_str();
-    let cut = format!("#{}", &issuer[..issuer.len() - 1]);
-    let longer = format!("#{issuer}/x");
-    for (iss, says) in [
-        ("", INCOMPLETE),
-        ("#h", INCOMPLETE),
-        (&cut, INCOMPLETE),
-        (&longer, "another issuer"),
-    ] {
-        let url = begin().await;
-        let state = parameter(&url, "state");
-        session.finish_code(&format!("code#{state}{iss}")).unwrap();
-        settled(&session).await;
-        let error = session.status().error.unwrap();
-        assert!(error.contains(says), "{iss}: {error}");
+        let error = session.finish_code(&format!("code#{cut}")).unwrap_err();
+        assert!(error.to_string().contains(says), "{cut}: {error}");
+        assert!(session.status().awaiting_code, "{cut}");
     }
     assert!(server.mock.lock().token_requests.is_empty());
+    session.finish_code(&shown).unwrap();
+    settled(&session).await;
+    assert!(session.status().ready, "{:?}", session.status());
+}
+
+/// A paste no code can be, though its state and issuer are right, is not
+/// sent, which would use up the attempt: the whole one still signs in.
+#[tokio::test]
+async fn a_damaged_code_is_never_sent() {
+    let server = server().await;
+    open_code_page(&server);
+    server.mock.lock().iss_supported = true;
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    let url = Url::parse(&session.begin_code().await.unwrap()).unwrap();
+    let shown = format!("{}#{}", shown_code(&server, &url), server.issuer);
+    let (start, end) = shown.split_at(3);
+    for damage in [
+        " ",
+        "\t",
+        "\n",
+        "\r\n",
+        "\0",
+        "\x7f",
+        "\x1b[D",
+        "\x1b[200~",
+        "\u{85}",
+        "\u{a0}",
+        "\u{200b}",
+        "\u{fffd}",
+        "\u{ff03}",
+    ] {
+        for paste in [
+            format!("{start}{damage}{end}"),
+            format!("{shown}{damage}{shown}"),
+        ] {
+            let error = session.finish_code(&paste).unwrap_err().to_string();
+            // It says nothing of the code itself.
+            assert_eq!(
+                error,
+                "That code has a space in it, or another character no code has. Copy the whole code from the sign-in page again.",
+                "{paste:?}"
+            );
+            assert!(session.status().awaiting_code, "{paste:?}");
+        }
+    }
+    assert!(server.mock.lock().token_requests.is_empty());
+    session.finish_code(&shown).unwrap();
+    settled(&session).await;
+    assert!(session.status().ready, "{:?}", session.status());
+    assert_eq!(server.mock.lock().token_requests.len(), 1);
 }
 
 /// The desktop's own sign-ins ask exactly what they did, whatever the

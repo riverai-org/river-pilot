@@ -27,8 +27,7 @@ use crate::{
     ops::{Discovery, Executor},
     repetition::Repetition,
     responses::{
-        Completion, Outage, REQUEST_TOO_LARGE_MESSAGE, RequestError, ResponsesClient, Retry,
-        Routing, StreamEvent, Usage,
+        Completion, Outage, RequestError, ResponsesClient, Retry, Routing, StreamEvent, Usage,
     },
     skills::Skill,
     tools::{self, Approval, Effect, Host, Operation, Outcome, Spec},
@@ -693,6 +692,9 @@ struct ModelRun {
     omitted_images: Option<LeftOut>,
     /// Whether `IMAGES_OMITTED_NOTICE` has already been emitted for this run.
     omitted_notice_emitted: bool,
+    /// `Loop::sent` before this request, which stands if the model never
+    /// got it.
+    sent_before: usize,
 }
 
 /// What the loop is doing. Tools run independently in `Loop::running`; they
@@ -1644,11 +1646,27 @@ impl Loop {
                         }
                         Ok(Err(error)) => {
                             self.held.clear();
+                            let can_omit_images = run.omitted_images.is_none()
+                                && self.should_retry_without_images(&error);
+                            if can_omit_images
+                                && error
+                                    .downcast_ref()
+                                    .is_some_and(RequestError::over_size_limit)
+                                && has_images(&self.originals[run.sent_before..])
+                            {
+                                // The model has yet to see the images this
+                                // request added. Compaction leaves them be;
+                                // if they do not fit after it, they go with
+                                // the notice, never silently. Once that was
+                                // tried, a later compaction may take them,
+                                // or the thread could never recover.
+                                self.sent = run.sent_before;
+                            }
                             if self.should_compact_and_retry(&error)
                                 && self.host.tool_unavailable("compact").is_none()
                             {
                                 self.retried_after_compaction = true;
-                                if self.compact(true).await? {
+                                if self.compact(Some(&error)).await? {
                                     warn!(%error, "model call failed near the context limit; compacting and retrying");
                                     if matches!(self.phase, Phase::Turn) {
                                         self.call_model().await?;
@@ -1656,9 +1674,7 @@ impl Loop {
                                     continue;
                                 }
                             }
-                            if run.omitted_images.is_none()
-                                && self.should_retry_without_images(&error)
-                            {
+                            if can_omit_images {
                                 warn!(%error, "model call still too large after compaction; retrying without images");
                                 self.disqualify_silent_tick();
                                 self.retried_without_images = true;
@@ -1668,10 +1684,10 @@ impl Loop {
                             if let Some(RequestError::Exhausted { outage: Some(outage), .. }) = error.downcast_ref::<RequestError>() {
                                 self.emit(Event::Outage(outage.clone())).await;
                             }
-                            if matches!(
-                                error.downcast_ref::<RequestError>(),
-                                Some(RequestError::ContextLimit(_))
-                            ) {
+                            if error
+                                .downcast_ref()
+                                .is_some_and(RequestError::over_limit)
+                            {
                                 warn!(%error, "model call failed at context or request size limit");
                             }
                             self.failed(format!("{error:#}")).await?
@@ -2367,7 +2383,7 @@ impl Loop {
             &self.settings.thread_id,
             self.settings.web_search.as_ref(),
         );
-        self.sent = self.originals.len();
+        let sent_before = std::mem::replace(&mut self.sent, self.originals.len());
         let (sink_tx, sink) = mpsc::channel(STREAM_BUFFER);
         let client = self.client.clone();
         let task = tokio::spawn(async move { client.stream(&request, sink_tx).await });
@@ -2384,6 +2400,7 @@ impl Loop {
             reasoning_included: None,
             omitted_images: pending_omission,
             omitted_notice_emitted: false,
+            sent_before,
         });
         self.last_activity = Instant::now();
         Ok(())
@@ -2465,12 +2482,13 @@ impl Loop {
         )
     }
 
+    /// What every request holds besides the history.
+    fn fixed_tokens(&self) -> u64 {
+        self.fixed.system + self.fixed.project_docs + self.fixed.skills + self.fixed.tools
+    }
+
     fn estimated_context_tokens(&self) -> u64 {
-        self.fixed.system
-            + self.fixed.project_docs
-            + self.fixed.skills
-            + self.fixed.tools
-            + compaction::estimate_total(&self.history)
+        self.fixed_tokens() + compaction::estimate_total(&self.history)
     }
 
     fn context_tokens(&self) -> u64 {
@@ -2495,33 +2513,29 @@ impl Loop {
             return Ok(());
         }
         debug!(used, trigger, "compacting");
-        let _ = self.compact(false).await?;
+        let _ = self.compact(None).await?;
         Ok(())
     }
 
     /// One compaction per failing model call after a failure that looks like
     /// the context limit; a repeat failure of the retried call ends the turn.
-    /// An explicit `ContextLimit` qualifies on its own; an unclassified error
+    /// An explicit limit (`over_limit`) qualifies on its own; an unclassified error
     /// only once the last usage reached half the window.
     fn should_compact_and_retry(&self, error: &anyhow::Error) -> bool {
         let window = self.settings.window;
         let near_limit = match error.downcast_ref::<RequestError>() {
-            Some(RequestError::ContextLimit(_)) => true,
-            Some(_) => false,
+            Some(refused) => refused.over_limit(),
             None => self.last_usage.total_tokens as f64 >= window as f64 * 0.5,
         };
         !self.retried_after_compaction && window > 0 && self.history.len() > 1 && near_limit
     }
 
-    /// Bounded fallback after compaction cannot bring a `ContextLimit` / 413
-    /// request under the limit: resend once without images if any un-omitted
+    /// Bounded fallback after compaction cannot bring an over-limit request
+    /// under the limit: resend once without images if any un-omitted
     /// images remain in the active history.
     fn should_retry_without_images(&self, error: &anyhow::Error) -> bool {
         !self.retried_without_images
-            && matches!(
-                error.downcast_ref::<RequestError>(),
-                Some(RequestError::ContextLimit(_))
-            )
+            && error.downcast_ref().is_some_and(RequestError::over_limit)
             && self.has_unomitted_images()
     }
 
@@ -2539,15 +2553,28 @@ impl Loop {
         has_images(&self.history[start..])
     }
 
-    /// `rejected` says the last request failed at the context limit (see
+    /// `rejected` is why the last request failed, at a limit (see
     /// `should_compact_and_retry`). The provider's verdict outranks the
     /// estimate behind the stuck-head backoff: a pass that
     /// left the history over the trigger has to run again now, not once the
     /// head grows, or every later call is refused the same way.
-    async fn compact(&mut self, rejected: bool) -> Result<bool> {
-        let stuck = (self.compaction_left_us_over_trigger && !rejected)
+    async fn compact(&mut self, rejected: Option<&anyhow::Error>) -> Result<bool> {
+        let stuck = (self.compaction_left_us_over_trigger && rejected.is_none())
             .then_some(self.compacted_head_tokens);
-        let Some(plan) = compaction::plan(&self.originals, self.sent, &self.budget(), stuck) else {
+        let mut budget = self.budget();
+        if let Some(RequestError::OverSizeLimit { limit, .. }) =
+            rejected.and_then(|error| error.downcast_ref())
+        {
+            // Text can be over the size limit well within the window. Tokens
+            // are estimated at four serialized bytes, so this budget keeps
+            // the summary request and the next one under the limit too. The
+            // newest messages, kept as they are, get half of its target.
+            let room = (limit / 4).saturating_sub(self.fixed_tokens()) * 9 / 10;
+            let cap = budget.max_trigger_tokens.filter(|&max| max > 0);
+            budget.max_trigger_tokens = Some(cap.map_or(room, |cap| cap.min(room)).max(1));
+            budget.keep_tokens = budget.keep_tokens.min(room / 4);
+        }
+        let Some(plan) = compaction::plan(&self.originals, self.sent, &budget, stuck) else {
             debug!("compaction: nothing to compact yet");
             return Ok(false);
         };
@@ -3591,10 +3618,10 @@ fn omit_images(items: &[Item], through: usize) -> Vec<Item> {
 }
 
 fn compaction_failure_reason(error: &anyhow::Error) -> String {
-    if matches!(
-        error.downcast_ref::<RequestError>(),
-        Some(RequestError::ContextLimit(detail)) if detail == REQUEST_TOO_LARGE_MESSAGE
-    ) {
+    if error
+        .downcast_ref()
+        .is_some_and(RequestError::over_size_limit)
+    {
         return "the request was too large for the model service".to_owned();
     }
     format!("{error:#}")

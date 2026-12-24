@@ -1833,6 +1833,7 @@ impl ResponsesClient for MessagesClient {
                 .await
                 .context("preparing Messages API request")??
             };
+            self.dialect.check_size(&body)?;
             // A request too large to send in time is sent again without its
             // images: their text stays, and each image becomes a note.
             let (body, lean, stalled, resends) = (

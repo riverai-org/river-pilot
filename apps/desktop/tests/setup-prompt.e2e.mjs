@@ -71,21 +71,23 @@ describe('Provider setup after first run', () => {
       await act({ action: 'set_config', patch: { providers: [] } });
       await prompt().waitForDisplayed();
       const choices = await prompt()
-        .$$('button')
+        .$$('.setup-choices button')
         .map((button) => button.getText());
-      assert.match(choices[0], /^Sign in to \S/, JSON.stringify(choices));
-      assert.deepEqual(choices.slice(-2), ['Other providers…', 'Not now']);
+      const presets = await invoke('backend', { method: 'provider_presets', params: {} });
+      const primary = presets.find((preset) => preset.firstRun && preset.connect === 'sign-in');
+      assert.deepEqual(choices, [`Continue with ${primary.name}`, 'Use other providers']);
+      assert.equal(await prompt().$('.primary svg').isExisting(), false);
       // It never blocks: the window answers underneath it.
       assert.equal(await $('.modal').isExisting(), false);
       // Settings, where one's own providers go, has the window to itself:
       // the card waits for it to close, and nothing covers its controls.
-      await prompt().$('button=Other providers…').click();
+      await prompt().$('button=Use other providers').click();
       await $('[role="dialog"][aria-label="Settings"]').waitForDisplayed();
       await prompt().waitForExist({ reverse: true });
       await browser.keys('Escape');
       await $('[role="dialog"][aria-label="Settings"]').waitForExist({ reverse: true });
       await prompt().waitForDisplayed();
-      await prompt().$('button=Not now').click();
+      await prompt().$('button[aria-label="Not now"]').click();
       await prompt().waitForExist({ reverse: true });
       // The next launch asks again while nothing is set up.
       await browser.refresh();
@@ -93,7 +95,7 @@ describe('Provider setup after first run', () => {
       await prompt().waitForDisplayed();
       // One click sets the preset up and opens its sign-in.
       await fakeSignIn();
-      await prompt().$('button*=Sign in to').click();
+      await prompt().$('button*=Continue with').click();
       // The card says so at once; the sign-in begins once the account's
       // first state is read, which a loaded machine can take a while to do.
       await browser.waitUntil(async () => (await prompt().getText()).includes('in your browser'));
@@ -111,7 +113,7 @@ describe('Provider setup after first run', () => {
     // that sign-in is done or the card is put away.
     await browser.pause(500);
     assert.equal(await prompt().isDisplayed(), true);
-    await prompt().$('button=Not now').click();
+    await prompt().$('button[aria-label="Not now"]').click();
     await prompt().waitForExist({ reverse: true });
     // Set up, it does not come back.
     await browser.refresh();

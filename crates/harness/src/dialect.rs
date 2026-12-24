@@ -128,6 +128,14 @@ pub struct Dialect {
     /// river-pilot-core), as it does `inline_developer_as_user`.
     #[serde(skip)]
     pub prefers_search_tool: bool,
+    /// The most bytes a request's body may have, where the service says so.
+    /// A larger one is not sent: it ends as `RequestError::OverSizeLimit`,
+    /// and the coordinator shortens the thread as it does after a 413.
+    ///
+    /// Never read from or written to a provider's configuration: the route
+    /// sets it (`Catalog::max_request_bytes` in river-pilot-core).
+    #[serde(skip)]
+    pub max_request_bytes: Option<u64>,
 }
 
 /// Where a late tool result goes.

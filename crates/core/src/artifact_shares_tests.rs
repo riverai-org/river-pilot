@@ -9785,6 +9785,8 @@ async fn live_sync_grace_fence_reschedules_without_burning_retry_budget_or_pausi
     let brief_id = brief["id"].as_str().unwrap().to_owned();
 
     // 1. Publish live-synced brief.
+    let (reconcile_entered, reconcile_release) =
+        core.state.shares.arm_before_live_sync_preflight_hook();
     let created = handle(
         &core,
         Actor::User,
@@ -9802,6 +9804,23 @@ async fn live_sync_grace_fence_reschedules_without_burning_retry_budget_or_pausi
     .await?;
     let share_id = created["share"]["id"].as_str().unwrap().to_owned();
     let v1_sha = created["share"]["sha256"].as_str().unwrap().to_owned();
+
+    // Let the reconcile that publishing starts finish on Version 1 before editing. If it
+    // read Version 2 instead, it would make the real attempt itself, and the edit's own
+    // sync would queue behind it and add a second fenced attempt of its own.
+    tokio::time::timeout(Duration::from_secs(10), reconcile_entered)
+        .await
+        .expect("timed out waiting for the publish reconcile to reach preflight")?;
+    let source_key = get_share(&core.state.store.lock(), &share_id)?
+        .unwrap()
+        .source_key;
+    let source_lock = core.state.shares.source_lock(&source_key);
+    let _ = reconcile_release.send(());
+    drop(
+        tokio::time::timeout(Duration::from_secs(10), source_lock.lock())
+            .await
+            .expect("timed out waiting for the publish reconcile to finish"),
+    );
 
     // 2. Edit brief once -> initial live-sync update fails transiently, arming
     //    the 120s monotonic grace window and scheduling retry #1 at +2s.

@@ -573,6 +573,13 @@ impl Request {
         {
             return crate::providers::LISTING_TIMEOUT + MODELS_LINK_MARGIN;
         }
+        // A server handed a session first asks its providers which model its
+        // new threads are on, and again what they would be on without it.
+        if let Self::LinkedSignIn { op } = self
+            && matches!(**op, crate::linked_sign_in::Op::Handoff(_))
+        {
+            return crate::providers::LISTING_TIMEOUT * 2 + MODELS_LINK_MARGIN;
+        }
         std::time::Duration::from_secs(match self {
             Self::ItemsSince { .. } | Self::ImportThread { .. } | Self::HandoffOffer { .. } => 300,
             Self::Snapshot

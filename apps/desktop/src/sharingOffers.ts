@@ -166,6 +166,12 @@ export function useSharingOffers(): SharingOffer[] | undefined {
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 
+/** What the service last answered for `account`, offered or not; undefined while it is not known. */
+export function useSharingState(account: string): SharingOffer | undefined {
+  const state = () => (answered.has(account) ? states.get(account) : undefined);
+  return useSyncExternalStore(subscribe, state, state);
+}
+
 export function useSharingToAsk(account: string | undefined): SharingOffer | undefined {
   const current = useSyncExternalStore(subscribe, snapshot, snapshot);
   return account

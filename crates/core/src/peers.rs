@@ -3384,7 +3384,11 @@ pub fn receive(core: &Core, host: &str, event: &str, payload: &Value) -> Result<
             host_models_changed(core, host)
         }
         // Its ChatGPT sign-in or its settings, providers among them, changed.
-        "river-pilot-chatgpt" | "river-pilot-config" => host_models_changed(core, host),
+        "river-pilot-config" => {
+            crate::linked_sign_in::settings_changed(core, host);
+            host_models_changed(core, host)
+        }
+        "river-pilot-chatgpt" => host_models_changed(core, host),
         crate::github_cli::EVENT => {
             crate::github_cli::peer_health(core, host, payload, true);
             Ok(())

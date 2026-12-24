@@ -75,6 +75,7 @@ function host(patch: Partial<ThreadMenuHost> = {}): ThreadMenuHost {
     openDocument: vi.fn(),
     sleep: vi.fn(),
     subthreadHistory: vi.fn(),
+    moveUnder: vi.fn(async () => {}),
     createWarp: vi.fn(),
     copyReference: vi.fn(async () => {}),
     changeWorkspace: vi.fn(),
@@ -524,4 +525,29 @@ it('runs a menu bar action through the handlers its shortcut reaches', async () 
   window.removeEventListener('keydown', hear);
   // `swap_panes` has no chord by default: the menu reaches it all the same.
   expect(heard).toEqual(['toggle_sidebar', 'swap_panes']);
+});
+
+it('offers Move under only to a thread with a thread in its warp and section to go under', () => {
+  const warped = (id: string, patch: Partial<Thread> = {}) =>
+    thread(id, { warp: 'warp', ...patch });
+  const worker = warped('worker');
+  const ids = (subject: ThreadMenuTarget) =>
+    threadMenuGroups(subject).flatMap(({ items }) => items.map((item) => item.id));
+  expect(ids(target(worker, { threads: [worker, warped('captain')] }))).toContain('move_under');
+  // The menu bar has no room for its choices.
+  expect(
+    nativeThreadMenu(target(worker, { threads: [worker, warped('captain')] })).map(
+      (item) => item.id,
+    ),
+  ).not.toContain('move_under');
+  for (const threads of [
+    [worker],
+    [worker, thread('elsewhere')],
+    [worker, warped('later', { placement: 'backlog' })],
+    [worker, warped('child', { parent: 'worker' })],
+  ])
+    expect(ids(target(worker, { threads }))).not.toContain('move_under');
+  expect(
+    ids(target(warped('child', { parent: 'captain' }), { threads: [warped('captain')] })),
+  ).not.toContain('move_under');
 });

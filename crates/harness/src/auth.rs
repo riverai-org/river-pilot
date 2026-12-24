@@ -473,14 +473,21 @@ impl Authorizer {
     }
 }
 
-/// Reads a model-listing response body and rejects non-2xx answers cleanly,
-/// turning HTML error pages into plain-language errors instead of raw markup.
+/// Reads a model-listing response: its body, and the largest request its
+/// server takes, if it says (`MAX_REQUEST_BYTES_HEADER`). Rejects non-2xx
+/// answers cleanly, turning HTML error pages into plain-language errors
+/// instead of raw markup.
 pub(crate) async fn read_listing_body(
     response: reqwest::Response,
     url: &str,
     label: &str,
-) -> Result<String> {
+) -> Result<(String, Option<u64>)> {
     let status = response.status();
+    let max_request_bytes = response
+        .headers()
+        .get(crate::responses::MAX_REQUEST_BYTES_HEADER)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .filter(|bytes| *bytes > 0);
     let html_content_type = crate::responses::is_html_content_type(response.headers());
     // A body cut short, by a dropped connection or a proxy's timeout, fails
     // the listing and says so, rather than reading as an empty one.
@@ -504,7 +511,7 @@ pub(crate) async fn read_listing_body(
         }
         bail!("{label}: HTTP {status}: {}", refusal_text(&text));
     }
-    Ok(text)
+    Ok((text, max_request_bytes))
 }
 
 /// The models an OpenAI-shaped listing at `url` names: `data[]` entries
@@ -519,7 +526,7 @@ pub async fn list_models(
         .fetch("models", || build().timeout(Duration::from_secs(20)))
         .await
         .with_context(|| format!("listing models at {url}"))?;
-    let text = read_listing_body(response, url, "models").await?;
+    let (text, max_request_bytes) = read_listing_body(response, url, "models").await?;
     let body: serde_json::Value = serde_json::from_str(&text).context("decoding model list")?;
     Ok(body["data"]
         .as_array()
@@ -530,6 +537,7 @@ pub async fn list_models(
                 id: model["id"].as_str()?.to_owned(),
                 owned_by: model["owned_by"].as_str().map(str::to_owned),
                 chat: crate::responses::ChatCapabilities::from_listing(model),
+                max_request_bytes,
             })
         })
         .collect())

@@ -2,6 +2,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { backend } from './api';
 import { errorText, report } from './report';
+import { refreshSharing, useSharingState } from './sharingOffers';
 
 /** What happened between this daemon and a linked host for one sign-in
  * (crates/core/src/linked_sign_in.rs, `Kind`). */
@@ -18,6 +19,9 @@ export type LinkedSignInKind =
 export interface LinkedSignInOutcome {
   kind: LinkedSignInKind;
   detail?: string;
+  /** The model the host kept for new threads when this daemon signed it in;
+   * absent from a host or a daemon from before it said so. */
+  kept?: { model: string; command: string; shares: boolean };
   at: string;
 }
 
@@ -142,6 +146,43 @@ function received(outcome: LinkedSignInOutcome, host: string, label: string): st
   }
 }
 
+/**
+ * What the host `host` kept for new threads, and how to use the account's
+ * model there instead, with what sharing that means: the account is the one
+ * signed in here, so what it shares is known here. A model that needs sharing
+ * while it is off is not led to.
+ */
+function KeptModel({
+  kept,
+  host,
+  account,
+  label,
+}: {
+  kept: NonNullable<LinkedSignInOutcome['kept']>;
+  host: string;
+  account: string;
+  label: string;
+}) {
+  useEffect(() => void refreshSharing(), []);
+  const offer = useSharingState(account);
+  const shared = offer ? offer.enabled && 'is' : kept.shares && 'may be';
+  return (
+    <div role="status" data-kind="kept">
+      <span className="muted">
+        {`${host} keeps using ${kept.model} for new threads.`}
+        {(!offer || offer.enabled || !offer.required) && (
+          <>
+            {` To use ${label}’s model instead, run `}
+            <code>{kept.command}</code>
+            {` on ${host}.`}
+            {shared && ` What new threads send to that model ${shared} shared with ${label}.`}
+          </>
+        )}
+      </span>
+    </div>
+  );
+}
+
 /** Whether the host holds a session this daemon can sign it out of. */
 const signedIn = (outcome?: LinkedSignInOutcome) =>
   outcome?.kind === 'signed_in' || outcome?.kind === 'signed_in_elsewhere';
@@ -213,6 +254,14 @@ export function LinkedSignInLines({
                   </button>
                 )}
               </div>
+            )}
+            {signIn.given?.kept && (
+              <KeptModel
+                kept={signIn.given.kept}
+                host={name}
+                account={account}
+                label={signIn.label}
+              />
             )}
             {signIn.cleanup && (
               <div role="status" data-kind="cleanup">

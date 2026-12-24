@@ -711,15 +711,18 @@ pub const NAME: &str = if cfg!(windows) {
     "$TMPDIR"
 };
 
+/// Every way to write it: a shell's, then PowerShell's.
+pub const NAMES: [&str; 4] = ["${TMPDIR}", "$TMPDIR", "${env:TMPDIR}", "$env:TMPDIR"];
+
 /// `path` with a leading `$TMPDIR` or `${TMPDIR}`, or on Windows PowerShell's
 /// `$env:TMPDIR` or `${env:TMPDIR}`, replaced by `tmpdir`, as a shell would
 /// expand it, for the file tools, which take paths but run no shell. `None`
 /// when `path` names no `TMPDIR` first, or `tmpdir` is not UTF-8.
 pub fn expand(path: &str, tmpdir: &Path) -> Option<String> {
-    let names: &[&str] = if cfg!(windows) {
-        &["${TMPDIR}", "$TMPDIR", "${env:TMPDIR}", "$env:TMPDIR"]
+    let names = if cfg!(windows) {
+        &NAMES[..]
     } else {
-        &["${TMPDIR}", "$TMPDIR"]
+        &NAMES[..2]
     };
     let rest = names.iter().find_map(|name| {
         let (first, rest) = path.split_at_checked(name.len())?;

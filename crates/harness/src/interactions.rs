@@ -557,7 +557,7 @@ impl InteractionsClient {
                     })
                     .await
                     .context("Listing Interactions models")?;
-                let text =
+                let (text, max_request_bytes) =
                     crate::auth::read_listing_body(response, url.as_str(), "Interactions models")
                         .await?;
                 let body: Value =
@@ -578,6 +578,7 @@ impl InteractionsClient {
                     {
                         models.push(ModelEntry {
                             id: id.to_owned(),
+                            max_request_bytes,
                             ..ModelEntry::default()
                         });
                     }
@@ -870,6 +871,7 @@ impl ResponsesClient for InteractionsClient {
                 .await
                 .context("preparing Interactions API request")??
             };
+            self.dialect.check_size(&body)?;
             let (body, lean, stalled, output_error, resends) = (
                 &body,
                 &OnceLock::new(),
@@ -897,6 +899,7 @@ impl ResponsesClient for InteractionsClient {
                             if let Some(input) = with_note["input"].as_array_mut() {
                                 input.push(json!({"type":"user_input","content":[{"type":"text","text":format!("Your previous attempt at this response failed with this error, so it was discarded: {error}")}]}));
                             }
+                            self.dialect.check_size(&with_note)?;
                             self.stream_once(
                                 &with_note,
                                 sink,

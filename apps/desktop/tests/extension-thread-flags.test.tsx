@@ -166,6 +166,7 @@ function makeMenuHost(patch: Partial<ThreadMenuHost> = {}): ThreadMenuHost {
     openDocument: vi.fn(),
     sleep: vi.fn(),
     subthreadHistory: vi.fn(),
+    moveUnder: vi.fn(async () => {}),
     createWarp: vi.fn(),
     copyReference: vi.fn(async () => {}),
     changeWorkspace: vi.fn(),

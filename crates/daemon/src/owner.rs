@@ -54,6 +54,37 @@ pub(crate) fn process_creation_time(handle: windows_sys::Win32::Foundation::HAND
         .then_some(((u64::from(created.dwHighDateTime)) << 32) | u64::from(created.dwLowDateTime))
 }
 
+/// Every process there is and its parent's id, by its own; `None` when they
+/// cannot be listed.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_parents() -> Option<std::collections::HashMap<u32, u32>> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    // SAFETY: taking a read-only process snapshot.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut parents = std::collections::HashMap::new();
+    // SAFETY: POD Win32 struct with `dwSize` initialized before calling `Process32FirstW`.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snap, &raw mut entry) };
+    while ok != 0 {
+        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        ok = unsafe { Process32NextW(snap, &raw mut entry) };
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    Some(parents)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn windows_same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {

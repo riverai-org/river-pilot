@@ -319,6 +319,7 @@ impl ResponsesClient for ChatClient {
                         object.insert("max_tokens".to_owned(), json!(tokens));
                     }
                 }
+                self.dialect.check_size(&body)?;
                 let result = with_retries_with(
                     &self.retry,
                     Some(&sink),

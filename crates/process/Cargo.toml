@@ -11,7 +11,8 @@ name = "river_pilot_process"
 
 [features]
 # A test's hold on the registry of live groups (`hold_live_groups`), to show
-# what waits on it; never for a build that ships.
+# what waits on it, and on a start while its child is paused (`hold_starts`,
+# Windows); never for a build that ships.
 test-hooks = []
 tokio = ["dep:tokio"]
 

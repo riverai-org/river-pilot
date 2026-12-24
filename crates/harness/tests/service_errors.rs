@@ -15,13 +15,16 @@ use std::sync::{
 
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     http::{StatusCode, header},
     response::Response,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use parking_lot::Mutex;
 use river_pilot_harness::{
-    AuthScheme, ChatClient, Credential, Endpoint, HttpClient, InteractionsClient, Item,
+    AuthScheme, ChatClient, Credential, Dialect, Endpoint, HttpClient, InteractionsClient, Item,
     MessagesClient, ResponsesClient, RetryPolicy,
+    item::Content,
     responses::{Request, RequestError},
 };
 use serde_json::{Value, json};
@@ -67,16 +70,37 @@ const CLIENTS: [&str; 4] = ["responses", "messages", "chat", "interactions"];
 
 /// The client for `api` at `base_url`, with no dialect flags at all.
 fn client(api: &str, base_url: String) -> Box<dyn ResponsesClient> {
+    client_with(api, base_url, Dialect::default())
+}
+
+fn client_with(api: &str, base_url: String, dialect: Dialect) -> Box<dyn ResponsesClient> {
     let endpoint = Endpoint {
         base_url,
         auth: AuthScheme::Bearer,
         credential: Credential::Token("key".into()),
     };
     match api {
-        "responses" => Box::new(HttpClient::new(endpoint, retry()).unwrap()),
-        "messages" => Box::new(MessagesClient::new(endpoint, retry()).unwrap()),
-        "chat" => Box::new(ChatClient::new(endpoint, retry()).unwrap()),
-        "interactions" => Box::new(InteractionsClient::new(endpoint, retry()).unwrap()),
+        "responses" => Box::new(
+            HttpClient::new(endpoint, retry())
+                .unwrap()
+                .with_dialect(dialect),
+        ),
+        "messages" => Box::new(
+            MessagesClient::new(endpoint, retry())
+                .unwrap()
+                .with_dialect(dialect)
+                .unwrap(),
+        ),
+        "chat" => Box::new(
+            ChatClient::new(endpoint, retry())
+                .unwrap()
+                .with_dialect(dialect),
+        ),
+        "interactions" => Box::new(
+            InteractionsClient::new(endpoint, retry())
+                .unwrap()
+                .with_dialect(dialect),
+        ),
         other => unreachable!("{other}"),
     }
 }
@@ -268,6 +292,71 @@ async fn a_413_request_too_large_service_error_is_a_context_limit_without_retry(
             );
             server.abort();
         }
+    }
+}
+
+/// Every client measures the body it would send, images included. One of
+/// exactly the service's limit goes out, one byte more does not, and a
+/// provider with no limit is sent anything.
+#[tokio::test]
+async fn a_request_over_the_limit_is_never_sent() {
+    // A real picture, padded, so that every client sends it.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut png = png.into_inner();
+    png.resize(6_000, 0);
+    let mut request = say();
+    // Quotes and line breaks grow when they are written as JSON.
+    request.input = vec![Item::user(vec![
+        Content::input_text("\"two\"\nlines"),
+        Content::InputImage {
+            image_url: format!("data:image/png;base64,{}", STANDARD.encode(png)),
+        },
+    ])];
+    for api in CLIENTS {
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        let app = Router::new().fallback(move |body: Bytes| {
+            seen.lock().push(body.len() as u64);
+            async { StatusCode::BAD_REQUEST }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let send = |max_request_bytes| {
+            let dialect = Dialect {
+                max_request_bytes,
+                ..Dialect::default()
+            };
+            let client = client_with(api, base_url.clone(), dialect);
+            let request = &request;
+            async move {
+                let (sink, _events) = mpsc::channel(256);
+                let error = client.stream(request, sink).await.expect_err("it fails");
+                error.downcast::<RequestError>().unwrap()
+            }
+        };
+        assert!(
+            matches!(send(None).await, RequestError::Terminal(_)),
+            "{api}"
+        );
+        let size = sizes.lock()[0];
+        assert!(size > 8_000, "{api}: sent without its image");
+        let error = send(Some(size)).await;
+        assert!(
+            matches!(error, RequestError::Terminal(_)),
+            "{api}: {error:?}"
+        );
+        assert_eq!(*sizes.lock(), [size, size], "{api}");
+        let error = send(Some(size - 1)).await;
+        assert!(
+            matches!(error, RequestError::OverSizeLimit { size: s, limit } if s == size && limit == size - 1),
+            "{api}: {error:?}"
+        );
+        assert_eq!(sizes.lock().len(), 2, "{api}: it was sent");
+        server.abort();
     }
 }
 

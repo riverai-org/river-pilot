@@ -1,11 +1,13 @@
 use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Barrier};
 
 use anyhow::Result;
 
 use crate::{
     iroh_key::{
         BACKUP_EXCLUSION, FILE, HOST_FILE, KEY_BYTES, backup_exclusion_value, load_or_create, path,
-        record_host, recorded_host,
+        publish_and_read_key_unlocked, publish_and_verify_host_unlocked, record_host,
+        recorded_host,
     },
     snapshot,
     store::Store,
@@ -197,5 +199,177 @@ fn a_snapshot_never_carries_the_key() -> Result<()> {
         !path(&restored).exists(),
         "a restored host makes its own key"
     );
+    Ok(())
+}
+
+#[test]
+fn concurrent_load_or_create_returns_one_key_matching_disk() -> Result<()> {
+    const THREADS: usize = 16;
+    const ITERATIONS: usize = 16;
+
+    for iteration in 0..ITERATIONS {
+        let root = tempfile::tempdir()?;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let keys: Vec<[u8; KEY_BYTES]> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let root_path = root.path();
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        load_or_create(root_path, HOST).map(|key| *key.bytes())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker thread panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?;
+
+        let on_disk = fs_err::read(path(root.path()))?;
+        assert_eq!(on_disk.len(), KEY_BYTES, "iteration {iteration}");
+        for (idx, key) in keys.iter().enumerate() {
+            assert_eq!(
+                key.as_slice(),
+                on_disk.as_slice(),
+                "iteration {iteration}, thread {idx} returned a key different from disk"
+            );
+        }
+        assert_eq!(
+            recorded_host(root.path())?.as_deref(),
+            Some(HOST),
+            "iteration {iteration}"
+        );
+        assert_eq!(
+            fs_err::metadata(path(root.path()))?.permissions().mode() & 0o777,
+            0o600,
+            "iteration {iteration}"
+        );
+        assert_eq!(
+            fs_err::metadata(root.path().join(HOST_FILE))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "iteration {iteration}"
+        );
+        let leftovers: Vec<_> = fs_err::read_dir(root.path())?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "iteration {iteration} left temp files behind: {leftovers:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn publish_and_read_key_never_clobbers_existing_key_or_invalid_entry() -> Result<()> {
+    // Cross-process loser: an existing valid key on disk is never overwritten,
+    // and the caller receives the on-disk key instead of its own candidate.
+    let root = tempfile::tempdir()?;
+    let winner = [0xAA; KEY_BYTES];
+    let loser = [0xBB; KEY_BYTES];
+    crate::private_file::write(&path(root.path()), &winner, "test key")?;
+
+    let returned = publish_and_read_key_unlocked(root.path(), &loser)?;
+    assert_eq!(returned.bytes(), &winner);
+    assert_eq!(fs_err::read(path(root.path()))?, winner.to_vec());
+
+    // Multi-process race simulation (bypasses in-process `KEY_LOCK`): 16
+    // callers simultaneously race to publish distinct candidate keys.
+    const THREADS: usize = 16;
+    for iteration in 0..8 {
+        let race_root = tempfile::tempdir()?;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let results: Vec<[u8; KEY_BYTES]> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|idx| {
+                    let root_path = race_root.path();
+                    let barrier = Arc::clone(&barrier);
+                    let candidate = [idx as u8 + 1; KEY_BYTES];
+                    scope.spawn(move || {
+                        barrier.wait();
+                        publish_and_read_key_unlocked(root_path, &candidate).map(|key| *key.bytes())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker thread panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let on_disk = fs_err::read(path(race_root.path()))?;
+        assert_eq!(on_disk.len(), KEY_BYTES, "iteration {iteration}");
+        for (idx, returned_key) in results.iter().enumerate() {
+            assert_eq!(
+                returned_key.as_slice(),
+                on_disk.as_slice(),
+                "iteration {iteration}, worker {idx} diverged from disk"
+            );
+        }
+        assert_eq!(
+            fs_err::metadata(path(race_root.path()))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = fs_err::read_dir(race_root.path())?
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    // Existing damaged, exposed, or symlinked key files are refused, never clobbered.
+    let bad = tempfile::tempdir()?;
+    let bad_path = path(bad.path());
+    fs_err::write(&bad_path, [5u8; 31])?;
+    fs_err::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o600))?;
+    assert!(publish_and_read_key_unlocked(bad.path(), &loser).is_err());
+    assert_eq!(fs_err::read(&bad_path)?, [5u8; 31]);
+
+    fs_err::write(&bad_path, [5u8; KEY_BYTES])?;
+    fs_err::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o644))?;
+    assert!(publish_and_read_key_unlocked(bad.path(), &loser).is_err());
+    assert_eq!(fs_err::read(&bad_path)?, [5u8; KEY_BYTES]);
+
+    fs_err::remove_file(&bad_path)?;
+    let elsewhere = bad.path().join("elsewhere");
+    fs_err::write(&elsewhere, [6u8; KEY_BYTES])?;
+    fs_err::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600))?;
+    std::os::unix::fs::symlink(&elsewhere, &bad_path)?;
+    assert!(publish_and_read_key_unlocked(bad.path(), &loser).is_err());
+    assert_eq!(fs_err::read(&elsewhere)?, [6u8; KEY_BYTES]);
+    assert!(
+        fs_err::symlink_metadata(&bad_path)?
+            .file_type()
+            .is_symlink()
+    );
+    Ok(())
+}
+
+#[test]
+fn publish_and_verify_host_never_clobbers_existing_host_record() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    publish_and_verify_host_unlocked(root.path(), HOST)?;
+    assert_eq!(recorded_host(root.path())?.as_deref(), Some(HOST));
+
+    // Same host racing an already-created record succeeds cleanly.
+    publish_and_verify_host_unlocked(root.path(), HOST)?;
+    assert_eq!(recorded_host(root.path())?.as_deref(), Some(HOST));
+
+    // A different host racing an existing record is refused without clobbering it.
+    let error = publish_and_verify_host_unlocked(root.path(), "another-host").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("before a Full reset"),
+        "{error:#}"
+    );
+    assert_eq!(recorded_host(root.path())?.as_deref(), Some(HOST));
     Ok(())
 }

@@ -45,6 +45,8 @@ pub mod steps;
 pub mod swap_guard;
 #[cfg(test)]
 mod swap_guard_tests;
+#[cfg(windows)]
+mod unstarted;
 
 pub use cli::main;
 pub use dirs::Dirs;

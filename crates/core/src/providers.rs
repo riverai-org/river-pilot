@@ -1184,6 +1184,16 @@ impl Catalog {
         Some(entry.chat.clone())
     }
 
+    /// The most bytes a request to `provider` may have, as its model list
+    /// said last. None when it does not say: a 413 still does. Like
+    /// `known_chat`, never waits on a list.
+    fn max_request_bytes(&self, provider: &Provider) -> Option<u64> {
+        let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
+        let cached = slot.cached.read();
+        // One answer for the whole list, so any entry has it.
+        cached.as_ref()?.models.first()?.max_request_bytes
+    }
+
     /// Use a listed context length as the default only. An explicit choice,
     /// even one saved before the provider published metadata, still wins.
     pub(crate) fn session_window(&self, config: &Config, reference: &str, chosen: u64) -> u64 {
@@ -3142,6 +3152,7 @@ impl RoutedClient {
         if let Some(id) = settings.model_id.as_deref() {
             route.dialect = route.provider.dialect_for(id, route.owned_by.as_deref());
         }
+        route.dialect.max_request_bytes = state.catalog.max_request_bytes(&route.provider);
         let (header_policy, thread_flags, preflight) =
             if let Some(thread_id) = self.thread_id.as_deref() {
                 let thread = state.store.lock().find_thread(thread_id)?.ok_or_else(|| {

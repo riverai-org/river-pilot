@@ -270,6 +270,16 @@ signs out of it on its own, and adds the sign-in to its settings if it was
 missing, with the providers of the preset it came from. No session file is
 copied between hosts, and this host keeps nothing of what it sent.
 
+A server, which runs `river-pilot-daemon`, stays on the model its new threads
+were using, as when it is [signed in from a shell](#signing-in-with-a-code).
+If nobody had chosen that model, **Settings → Hosts** names it once the server
+is signed in, with the command to run there to use the account's instead. That
+is news, not a setting: it goes when the server's model is changed, and when
+its daemon restarts, which leaves the model as it is. A server with no
+working model starts new threads on the account's. So does a desktop that a
+linked host signs in, unless you chose its default: its window shows the model
+before anything is sent.
+
 Such a server is told each host's name with every sign-in and renewal
 (`device_name`, which servers ignore as RFC 6749 3.2 has them do), so the
 sessions it lists can be told apart. One that does not offer token
@@ -330,7 +340,11 @@ river-pilot-daemon sign-in sign-out example
 
 The page opens in any browser, on any device. It shows a code to paste back
 into the terminal, and nowhere else. The code works once and for a few
-minutes. An account a preset signs in to needs no setup first: the sign-in
+minutes. A paste that can't be the whole code, such as one that lost its end
+or was broken across lines, isn't sent. In a terminal, the command says what
+was wrong and asks again, for the same link and in the same 10 minutes, up to
+five pastes in all. A code that was sent and refused needs a new link: run the
+command again. An account a preset signs in to needs no setup first: the sign-in
 and the preset's providers are added once the server has accepted the code.
 An attempt that is stopped, refused or left for 10 minutes before the server
 has accepted the code changes nothing on the host. One that fails after that,
@@ -353,8 +367,8 @@ that is off. A host with no working model starts new threads on the account's.
 `sign-in sign-out` moves new threads off the account's model if another
 provider here has one. A `defaultModel` without its provider stays while
 another provider here might serve it: one that needs a key or a sign-in, or
-doesn't answer. To choose any other model, change `defaultModel` in
-`config.toml`, or in Settings from a linked computer.
+doesn't answer. To choose any other model, change `defaultModel` in the host's
+`config.toml`; Settings on a linked computer changes only that computer's.
 
 The server decides whether this works, by naming its page as
 `code_redirect_uri` in its metadata. River Pilot takes only a page at the
@@ -546,6 +560,15 @@ Once a request has gone through without its images, later requests leave the
 same images out from the start and send any image added since, for as long as
 the thread's session lasts. A history that compaction rewrote starts over, and
 so does one whose request failed without its images too.
+
+A request can also have more bytes than its service takes, mostly from images,
+well before the thread fills the model's context window. A service can say its
+limit in a header of its model list, `x-river-pilot-max-request-bytes`. Then
+River Pilot measures each request as it would go out, and one over the limit
+is not sent: the thread is compacted first, which keeps its newest messages and
+their images, and only if it is still too large are its images left out, which
+the thread then says. A service that states no limit is sent every request, and
+an HTTP 413 from any provider starts the same recovery.
 
 A rate limit or provider overload (HTTP 429 or 529, or an `overloaded_error`,
 `rate_limit_error`, or `rate_limit_exceeded` stream event) is waited out for

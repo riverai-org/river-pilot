@@ -17,6 +17,7 @@ import {
 import { useOwnerSupports } from './HostChip';
 import { hasCustomHeader, label as shortcutLabel } from './keys';
 import { attachMenuBar } from './menuBar';
+import { MoveUnderMenu, parentChoices } from './MoveUnderMenu';
 import { shownUnread } from './state';
 import { mentionToken } from './threadMentions';
 import { showToast } from './Toast';
@@ -74,6 +75,11 @@ export interface ThreadMenuActions {
   openDocument(thread: Thread, kind: 'instructions' | 'scratchpad'): void;
   sleep(thread: Thread): void;
   subthreadHistory(thread: Thread): void;
+  /**
+   * Puts `thread` under `parent` and closes its menu; rejects with the host's
+   * reason when it refuses.
+   */
+  moveUnder(thread: Thread, parent: string): Promise<unknown>;
   createWarp(thread: Thread): void;
   copyReference(thread: Thread): Promise<unknown>;
   changeWorkspace(id: string): void;
@@ -365,6 +371,19 @@ export const THREAD_MENU: ThreadMenuItem[] = [
     label: 'Make independent',
     shown: ({ thread }) => !!thread.parent && !thread.published,
     run: ({ thread, commit }) => commit({ action: 'make_independent', id: thread.id }),
+  },
+  {
+    id: 'move_under',
+    group: 'organise',
+    shown: ({ thread, threads }) => parentChoices(thread, threads).length > 0,
+    render: ({ thread, threads, moveUnder }) => (
+      <MoveUnderMenu
+        key={thread.id}
+        thread={thread}
+        threads={threads}
+        move={(parent) => moveUnder(thread, parent)}
+      />
+    ),
   },
   {
     id: 'subthread_history',

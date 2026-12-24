@@ -79,7 +79,21 @@ export function NoticeCards({
     <section className="notice-cards" aria-label="Needs you">
       {shown.map((notice) => (
         <article key={notice.id} className="notice-card" aria-label={notice.title}>
-          <h2>Needs you · {notice.title}</h2>
+          <header className="notice-heading">
+            <h2>{notice.title}</h2>
+            <span aria-hidden="true">Needs you</span>
+            <button
+              type="button"
+              title="Dismiss"
+              aria-label={`Dismiss: ${notice.title}`}
+              onClick={() => {
+                if (notice.id.startsWith(APP_NOTICE)) dismissApp?.(notice.id);
+                else void act({ action: 'dismiss_notice', notice: notice.id }).catch(fail);
+              }}
+            >
+              ×
+            </button>
+          </header>
           <p>{notice.text}</p>
           {notice.url && !notice.urlLabel && (
             <p>
@@ -127,14 +141,6 @@ export function NoticeCards({
               </button>
             )}
             {notice.url && notice.urlLabel && <PageLink url={notice.url} label={notice.urlLabel} />}
-            <button
-              onClick={() => {
-                if (notice.id.startsWith(APP_NOTICE)) dismissApp?.(notice.id);
-                else void act({ action: 'dismiss_notice', notice: notice.id }).catch(fail);
-              }}
-            >
-              Dismiss
-            </button>
           </div>
         </article>
       ))}

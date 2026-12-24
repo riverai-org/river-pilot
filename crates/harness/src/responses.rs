@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::Instant};
-use tracing::warn;
+use tracing::{info, warn};
 
 pub use crate::{
     auth::{
@@ -29,7 +29,43 @@ use crate::{
     item::{FunctionCall, Item, ReasoningSource, Role},
 };
 
+/// Counts what is written to it.
+struct ByteCount(u64);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Dialect {
+    /// Refuses a `body` the service would not take (`max_request_bytes`),
+    /// measured as it goes out: images and all.
+    pub(crate) fn check_size(&self, body: &Value) -> Result<(), RequestError> {
+        let Some(limit) = self.max_request_bytes else {
+            return Ok(());
+        };
+        let mut size = ByteCount(0);
+        serde_json::to_writer(&mut size, body)
+            .map_err(|error| RequestError::Terminal(format!("measuring the request: {error}")))?;
+        if size.0 <= limit {
+            return Ok(());
+        }
+        info!(
+            size = size.0,
+            limit, "a request is larger than its service takes; not sending it"
+        );
+        Err(RequestError::OverSizeLimit {
+            size: size.0,
+            limit,
+        })
+    }
+
     /// The source this dialect's reasoning items carry.
     pub fn reasoning_source(&self) -> ReasoningSource {
         ReasoningSource::scope(if self.reasoning_scope.is_empty() {
@@ -106,6 +142,9 @@ pub struct ModelEntry {
     pub id: String,
     pub owned_by: Option<String>,
     pub chat: ChatCapabilities,
+    /// The most bytes a request to this list's server may have
+    /// (`MAX_REQUEST_BYTES_HEADER`).
+    pub max_request_bytes: Option<u64>,
 }
 
 /// Optional hints from a Chat catalog. Missing metadata is not a refusal.
@@ -875,6 +914,12 @@ pub struct Outage {
 #[derive(Debug)]
 pub enum RequestError {
     ContextLimit(String),
+    /// The request was not sent: its body has `size` bytes and the service
+    /// takes at most `limit` (`Dialect::max_request_bytes`).
+    OverSizeLimit {
+        size: u64,
+        limit: u64,
+    },
     /// Only the coordinator can retry this with up-to-date inputs.
     EmptyReasoningBurst {
         count: usize,
@@ -1126,6 +1171,21 @@ pub fn service_error(
 }
 
 impl RequestError {
+    /// Whether the request was more than the service takes, in tokens or in
+    /// bytes, which a shorter conversation can fix.
+    pub(crate) fn over_limit(&self) -> bool {
+        matches!(self, Self::ContextLimit(_)) || self.over_size_limit()
+    }
+
+    /// `over_limit`, by its size in bytes: refused with a 413, or not sent.
+    pub(crate) fn over_size_limit(&self) -> bool {
+        match self {
+            Self::ContextLimit(message) => message == REQUEST_TOO_LARGE_MESSAGE,
+            Self::OverSizeLimit { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Classifies an HTTP failure status, with the response's `body`, after
     /// the client's API-specific checks. A 408 is a transport failure,
     /// retried within the unreachable window, so a 408 for an upload a
@@ -1282,6 +1342,7 @@ impl std::fmt::Display for RequestError {
                 "The model kept returning empty reasoning items. Send a message to retry."
             ),
             Self::Terminal(message) | Self::ContextLimit(message) => write!(f, "{message}"),
+            Self::OverSizeLimit { .. } => write!(f, "{REQUEST_TOO_LARGE_MESSAGE}"),
             Self::Paused { message, .. } if message.is_empty() => {
                 write!(f, "Inference is temporarily paused.")
             }
@@ -1306,6 +1367,10 @@ impl std::error::Error for RequestError {}
 /// can count these to see how many apps are waiting out an outage and how
 /// many rode it out, which River Pilot itself never reports.
 pub const RETRY_HEADER: &str = "x-river-pilot-retry";
+
+/// The header a model list says the server's largest request body in, in
+/// bytes. Without it nothing is held back, and a 413 says it.
+pub const MAX_REQUEST_BYTES_HEADER: &str = "x-river-pilot-max-request-bytes";
 
 /// The try being sent: its `RETRY_HEADER` value, and the probe it is when
 /// it asks for every thread whether a service that was down is back.
@@ -2975,6 +3040,7 @@ impl ResponsesClient for HttpClient {
                 {
                     input.iter_mut().for_each(strip_breakpoint);
                 }
+                self.dialect.check_size(&body)?;
                 let result = with_retries_with(
                     &self.retry,
                     Some(&sink),

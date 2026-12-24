@@ -87,6 +87,16 @@ describe('Markdown images', () => {
         expectedPath: String.raw`C:\Users\ada\AppData\Local\Temp\rp-win-live-edit-menu.png`,
       },
       {
+        markdown: '![Own temporary folder]($env:TMPDIR/shot.png)',
+        expectedPath: '$env:TMPDIR/shot.png',
+        cwd: String.raw`C:\repo`,
+      },
+      {
+        markdown: String.raw`![Own folder, punctuation]($env:TMPDIR\_out\.plots\shot.png)`,
+        expectedPath: String.raw`$env:TMPDIR\_out\.plots\shot.png`,
+        cwd: String.raw`C:\repo`,
+      },
+      {
         markdown: String.raw`![Punctuation dirs](C:\Users\ada\.river-pilot\_tmp\-out\shot.png)`,
         expectedPath: String.raw`C:\Users\ada\.river-pilot\_tmp\-out\shot.png`,
       },

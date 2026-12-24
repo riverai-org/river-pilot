@@ -57,26 +57,25 @@ export function needsSetup({
 }
 
 /**
- * The presets the setup prompt offers to sign in to, in the build's own
- * order: those that sign in, which this desktop and its host both have.
+ * Prefer the first-run sign-in. Older hosts may only supply an ordered list.
  */
-export function setupPresets(
+export function setupPreset(
   presets: readonly ProviderPreset[],
   chatgptOffered: boolean,
   desktopSignIns: readonly string[],
-): ProviderPreset[] {
-  return presets.filter((preset) => {
+): ProviderPreset | undefined {
+  const available = presets.filter((preset) => {
     if (preset.connect !== 'sign-in' || !preset.signIn) return false;
     if (preset.signIn === 'chatgpt') return chatgptOffered;
     const vendor = vendorOf(preset.oauth);
     return !vendor || desktopSignIns.includes(vendor.id);
   });
+  return available.find((preset) => preset.firstRun) ?? available[0];
 }
 
 /**
- * The card River Pilot shows at launch while it has no model it can use, as after
- * installing over an older build whose store skips first run: each preset
- * there is to sign in to, one click each, and the providers of one's own.
+ * The card River Pilot shows at launch while it has no model it can use.
+ * Other providers are available in Settings.
  * It never blocks the window; put away, it comes back at the next launch
  * while nothing is set up.
  */
@@ -123,7 +122,7 @@ export function SetupPrompt({
   const [chosen, setChosen] = useState<ProviderPreset>();
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
-  const offered = setupPresets(presets, chatgptOffered, desktopSignIns ?? []);
+  const preset = setupPreset(presets, chatgptOffered, desktopSignIns ?? []);
   const choose = async (preset: ProviderPreset) => {
     started();
     setBusy(preset.id);
@@ -143,6 +142,9 @@ export function SetupPrompt({
   };
   return (
     <section className="setup-prompt" aria-label="Set up a model provider" aria-busy={!!busy}>
+      <button className="setup-dismiss" aria-label="Not now" onClick={dismiss}>
+        ×
+      </button>
       <h3>Set up a model provider</h3>
       {chosen ? (
         chosen.signIn === 'chatgpt' ? (
@@ -174,35 +176,34 @@ export function SetupPrompt({
             <AccountBlocked key={account.label} {...account} />
           ))}
           <div className="setup-choices">
-            {offered.map((preset) => (
-              <div key={preset.id} className="setup-choice">
+            {preset && (
+              <div className="setup-choice">
                 <button
+                  className="primary"
                   disabled={!!busy}
                   aria-busy={busy === preset.id}
                   onClick={() => void choose(preset)}
                 >
-                  Sign in to {preset.name}
+                  Continue with {preset.name}
                 </button>
                 {/* What to know first, as Settings says it. */}
                 <PresetNotice preset={preset} fail={fail} />
               </div>
-            ))}
+            )}
             <button
+              className="setup-other"
               disabled={!!busy}
               onClick={() => {
                 released();
                 providers();
               }}
             >
-              Other providers…
+              Use other providers
             </button>
           </div>
           {error && <p role="alert">{error}</p>}
         </>
       )}
-      <div className="row">
-        <button onClick={dismiss}>Not now</button>
-      </div>
     </section>
   );
 }

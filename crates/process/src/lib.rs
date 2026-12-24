@@ -188,4 +188,4 @@ pub use windows::{
     kill_shared_leaders, output_blocking, own_group, signal_live_groups,
 };
 #[cfg(all(windows, feature = "test-hooks"))]
-pub use windows::{LiveHold, hold_live_groups};
+pub use windows::{LiveHold, Paused, hold_live_groups, hold_starts};

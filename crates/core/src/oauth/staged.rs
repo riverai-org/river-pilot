@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 use tracing::warn;
 
 use super::{
-    Attempt, LOGIN_TIMEOUT, Mode, Pending, Relayed, Remote, SignIns, Status, Stored, left_out,
-    left_out_reason, pasted_answer,
+    Attempt, Kept, LOGIN_TIMEOUT, Mode, Pending, Relayed, Remote, SignIns, Status, Stored,
+    left_out, left_out_reason, pasted_answer,
 };
 use crate::{
     app::Core,
@@ -92,18 +92,17 @@ async fn change_default(
     bail!("The model settings kept changing meanwhile. Try again.")
 }
 
-/// Saves the change `make` makes for a sign-in with a code to `account`,
-/// which has its session but cannot be used yet, and with it, as the
-/// default, the model new threads start on: they stay on it until the person
-/// chooses another, since with no window nothing shows which model a new
-/// thread is about to use. `make` makes none once the attempt is over.
+/// Saves the change `make` makes for a sign-in to `account` from a shell or
+/// by a linked host, which has its session but cannot be used yet, and with
+/// it, as the default, the model new threads start on: they stay on it until
+/// the person chooses another, since with no window nothing shows which model
+/// a new thread is about to use. `make` makes none once the attempt is over.
 /// Whether anything was saved.
-pub(super) async fn keep_default(
+pub(crate) async fn keep_default(
     core: &Core,
     account: &str,
     make: impl Fn(&Config) -> Result<Option<Value>>,
 ) -> Result<bool> {
-    let mut kept = None;
     let (.., saved) = change_default(core, account, |current, model, unset| {
         let Some(mut patch) = make(current)? else {
             return Ok(None);
@@ -127,21 +126,18 @@ pub(super) async fn keep_default(
         if let Some(model) = &own {
             patch["defaultModel"] = json!(model);
         }
-        let recorded = own.filter(|_| !current.default_model_explicit);
-        kept = Some((recorded, current.default_model.clone()));
+        // In one step with the settings: an attempt that is over, or one
+        // beside this, leaves what this one kept.
+        let mut all = core.state.sign_ins.kept.lock();
+        match own.filter(|_| !current.default_model_explicit) {
+            Some(model) => drop(all.insert(account.to_owned(), (model, false))),
+            // Recorded by an attempt that never finished: still to be asked.
+            None if all.get(account) == Some(&(current.default_model.clone(), false)) => {}
+            None => drop(all.remove(account)),
+        }
         Ok((patch != json!({})).then_some(patch))
     })
     .await?;
-    // An attempt that is over leaves what a newer one kept.
-    if let Some((recorded, default)) = kept {
-        let mut all = core.state.sign_ins.kept.lock();
-        match recorded {
-            Some(model) => drop(all.insert(account.to_owned(), (model, false))),
-            // Recorded by an attempt that never finished: still to be asked.
-            None if all.get(account) == Some(&(default, false)) => {}
-            None => drop(all.remove(account)),
-        }
-    }
     Ok(saved)
 }
 
@@ -207,6 +203,30 @@ pub(crate) async fn default_beside(
     }))
 }
 
+/// The model the newest sign-in to `account` kept new threads on, while they
+/// are on it, for the linked host that made it: `daemon` is what to run here.
+/// It is said where the sign-in finishes, not for good: a restart keeps the
+/// model and forgets, by design, that there is news of it (`SignIns::kept`).
+pub(crate) fn kept(core: &Core, account: &str, daemon: &str) -> Option<Kept> {
+    let config = core.state.config.lock().clone();
+    let kept = core.state.sign_ins.kept.lock().get(account).cloned();
+    // An account with no provider here has no model to use instead.
+    let on = |provider: &Provider| provider.account() == Some(account);
+    let instead = config.providers.iter().any(on);
+    let (reference, _) = kept.filter(|(it, _)| instead && *it == config.default_model)?;
+    let named = named(&config, &reference);
+    let shares = |preset: &Preset| preset.sign_in == account && preset.sharing.is_some();
+    Some(Kept {
+        model: format!(
+            "{} ({})",
+            named["name"].as_str()?,
+            named["provider"].as_str()?
+        ),
+        command: format!("{daemon} sign-in default {account}"),
+        shares: crate::provider::presets().iter().any(shares),
+    })
+}
+
 /// `reference` by its last part, and the provider it names as Settings calls
 /// it.
 fn named(config: &Config, reference: &str) -> Value {
@@ -258,13 +278,13 @@ pub(crate) async fn begin_code(
     let metadata = remote.server(&config, &config.issuer, true).await?;
     let page = remote.code_page(&config, &metadata)?;
     let state = crate::loopback::random_secret();
-    let attempt = Attempt::new(config, metadata, page, state.clone(), true);
+    let attempt = Attempt::new(config, metadata.clone(), page, state.clone(), true);
     let url = attempt.url()?;
     let (cancel, cancelled) = oneshot::channel();
     let (callback, answer) = oneshot::channel();
     let relay = Relayed {
         state: state.clone(),
-        pasted: true,
+        pasted: Some(Box::new(metadata)),
         callback,
     };
     {
@@ -357,15 +377,8 @@ async fn keep(
         {
             return Ok(None);
         }
-        let addition = crate::linked_sign_in::addition;
-        let mut patch = addition(current, account, config.clone(), Some(preset))?;
-        // After the host's own, so that no name for a model, a nickname or
-        // the reviewer's, finds the account's first.
-        if let Some(Value::Array(providers)) = patch.get_mut("providers") {
-            let added = providers.len() - current.providers.len();
-            providers.rotate_left(added);
-        }
-        Ok(Some(patch))
+        let addition = crate::linked_sign_in::addition_after;
+        addition(current, account, config.clone(), Some(preset)).map(Some)
     })
     .await;
     let refused = match (added, sign_ins.get(account)) {
@@ -426,7 +439,7 @@ impl SignIns {
 
     /// A sign-in to `account` has its session saved: the default it kept is
     /// the person's to answer for now, and the next one takes it for theirs.
-    pub(super) fn finish_kept(&self, account: &str) {
+    pub(crate) fn finish_kept(&self, account: &str) {
         if let Some((_, finished)) = self.kept.lock().get_mut(account) {
             *finished = true;
         }

@@ -58,15 +58,19 @@ const columns = () =>
         document.querySelector('.transcript-scroll'),
         document.querySelector('.messages-floor'),
       ),
+      notice: column(
+        document.querySelector('.conversation'),
+        document.querySelector('.notice-card[aria-label="Reading column"]'),
+      ),
       plan: column(plan, plan.querySelector(':scope > .markdown')),
     };
   });
 
-const same = (plan, chat, label) => {
+const same = (content, chat, label) => {
   for (const key of ['pane', 'left', 'right', 'width'])
     assert.ok(
-      Math.abs(plan[key] - chat[key]) <= 1,
-      `${label}: the plan's ${key} matches the chat's: plan ${JSON.stringify(plan)}, chat ${JSON.stringify(chat)}`,
+      Math.abs(content[key] - chat[key]) <= 1,
+      `${label}: ${key} should match the chat's, got ${JSON.stringify(content)}, chat ${JSON.stringify(chat)}`,
     );
 };
 
@@ -78,7 +82,7 @@ const body = Array.from(
 ).join('\n');
 
 describe('The document reading column', () => {
-  it('gives a plan the chat column’s width and side margins at every pane width', async () => {
+  it('gives plans and notices the chat column’s width and side margins at every pane width', async () => {
     const threadId = randomUUID();
     await invoke('workflow', {
       threadId,
@@ -116,16 +120,23 @@ describe('The document reading column', () => {
     await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed({
       timeout: 15_000,
     });
+    await invoke('plugin:event|emit', {
+      event: 'river-pilot-app-notice',
+      payload: { title: 'Reading column', text: paragraph },
+    });
+    await $('.notice-card[aria-label="Reading column"]').waitForDisplayed();
 
     await setPaneWidth(1000);
-    const wide = await columns();
+    const widePlan = await columns();
     await shot('document-column-plan-wide');
-    await setPaneWidth(Math.round(wide.chat.pane));
-    const narrow = await columns();
+    await setPaneWidth(Math.round(widePlan.chat.pane));
+    const narrowPlan = await columns();
     await shot('document-column-plan-narrow');
 
-    same(narrow.plan, wide.chat, `at ${Math.round(wide.chat.pane)} px`);
-    same(wide.plan, narrow.chat, `at ${Math.round(narrow.chat.pane)} px`);
+    same(narrowPlan.plan, widePlan.chat, 'Narrow plan');
+    same(widePlan.plan, narrowPlan.chat, 'Wide plan');
+    same(widePlan.notice, widePlan.chat, 'Notice in narrow chat');
+    same(narrowPlan.notice, narrowPlan.chat, 'Notice in wide chat');
   });
 
   it('keeps a plan’s task list in its reading column in Preview', async () => {

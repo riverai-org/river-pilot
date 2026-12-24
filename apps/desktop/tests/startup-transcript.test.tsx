@@ -3115,10 +3115,13 @@ async function startWithModel(
       providers: noProviders ? [] : defaultConfig.providers,
     }),
   );
-  const dismiss = [...container.querySelectorAll<HTMLButtonElement>('.setup-prompt button')].find(
-    (button) => button.textContent === 'Not now',
-  );
-  if (dismiss) await act(async () => dismiss.click());
+  const prompt = container.querySelector('.setup-prompt');
+  if (prompt) {
+    // Fail here, not downstream, if the prompt's dismiss control changes.
+    const dismiss = prompt.querySelector<HTMLButtonElement>('button[aria-label="Not now"]');
+    expect(dismiss).not.toBeNull();
+    await act(async () => dismiss!.click());
+  }
   if (manual) {
     await act(async () => {
       pressNewThread();

@@ -2486,6 +2486,100 @@ async fn turn(client: &RoutedClient, model: &str) -> anyhow::Result<()> {
     result.map(|_| ())
 }
 
+/// A provider's requests are held to the limit its service's model list says,
+/// whichever wire API reads the list. One that says none is sent everything.
+#[tokio::test]
+async fn a_model_list_sets_how_large_a_request_its_provider_is_sent() {
+    let told: Arc<Mutex<Option<u64>>> = Arc::default();
+    let says = told.clone();
+    let server = ModelServer::respond(move |request| {
+        let (kind, limit, body) = if request.starts_with("GET ") {
+            let limit = says.lock().map_or_else(String::new, |limit| {
+                format!("X-River-Pilot-Max-Request-Bytes: {limit}\r\n")
+            });
+            // One list reads as an OpenAI-shaped one and as Google's own.
+            let list = json!({
+                "data": [{"id": "m", "owned_by": "vendor"}],
+                "models": [{"name": "models/m", "supportedGenerationMethods": ["generateContent"]}],
+            })
+            .to_string();
+            ("application/json", limit, list)
+        } else {
+            ("text/event-stream", String::new(), completed(request))
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: {kind}\r\n{limit}\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let other = ModelServer::serving(&[("m", "vendor")]).await;
+    let mut providers = vec![
+        other.provider("other", Api::Responses),
+        server.provider("native", Api::Interactions),
+    ];
+    // Three more share one list, as a hosted service's do.
+    for (id, api) in [
+        ("responses", Api::Responses),
+        ("messages", Api::Messages),
+        ("interactions", Api::Interactions),
+    ] {
+        let mut provider = server.provider(id, api);
+        provider.credential = Credential::Token("shared-key".into());
+        provider.models.url = Some(format!("{}/models", server.base_url));
+        providers.push(provider);
+    }
+    let (_root, core) = core_with(config_with(providers.clone()), None);
+    let list = async || {
+        let config = core.state.config.lock().clone();
+        crate::app::models(&config, &core.state.catalog, true)
+            .await
+            .unwrap()
+    };
+    let limits = || {
+        providers
+            .iter()
+            .map(|provider| core.state.catalog.max_request_bytes(provider))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(limits(), [None; 5], "not listed yet");
+
+    // Even "hi" is over ten bytes. Clients made under one limit follow the
+    // next.
+    let clients: Vec<_> = (providers[1..].iter())
+        .map(|provider| (&provider.id, RoutedClient::new(core.clone())))
+        .collect();
+    for (limit, sent) in [
+        (None, true),
+        (Some(10), false),
+        (Some(100_000), true),
+        (Some(10), false),
+        (None, true),
+    ] {
+        *told.lock() = limit;
+        list().await;
+        assert_eq!(limits(), [None, limit, limit, limit, limit]);
+        for (id, client) in &clients {
+            let before = server.posts().len();
+            let result = turn(client, &format!("{id}/m")).await;
+            assert_eq!(server.posts().len() - before, usize::from(sent), "{id}");
+            match result {
+                Ok(()) => assert!(sent, "{id}"),
+                Err(error) => assert!(
+                    matches!(
+                        error.downcast_ref(),
+                        Some(RequestError::OverSizeLimit { limit: 10, .. })
+                    ),
+                    "{id}: {error:#}"
+                ),
+            }
+        }
+        turn(&RoutedClient::new(core.clone()), "other/m")
+            .await
+            .unwrap();
+    }
+}
+
 fn listed<'a>(list: &'a Value, provider: &str) -> Vec<&'a str> {
     list["models"]
         .as_array()

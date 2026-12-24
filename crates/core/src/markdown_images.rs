@@ -207,8 +207,8 @@ struct ExtractedDestination<'a> {
     span: std::ops::Range<usize>,
 }
 
-/// Mirrors `SINGLE_BACKSLASH_WINDOWS_PATH = /^(?:[a-z]:|\.{1,2}|~)\\(?!\\)/i`
-/// from `apps/desktop/src/remarkWindowsPaths.ts`.
+/// Mirrors `SINGLE_BACKSLASH_WINDOWS_PATH` from
+/// `apps/desktop/src/remarkWindowsPaths.ts`.
 fn is_single_backslash_windows_path(s: &str) -> bool {
     let bytes = s.as_bytes();
     let after_prefix = if (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
@@ -217,6 +217,11 @@ fn is_single_backslash_windows_path(s: &str) -> bool {
         &bytes[2..]
     } else if bytes.starts_with(b".") || bytes.starts_with(b"~") {
         &bytes[1..]
+    } else if let Some(name) = river_pilot_harness::tmpdir::NAMES.iter().find(|name| {
+        let first = bytes.get(..name.len());
+        first.is_some_and(|first| first.eq_ignore_ascii_case(name.as_bytes()))
+    }) {
+        &bytes[name.len()..]
     } else {
         return false;
     };
@@ -565,24 +570,12 @@ fn is_single_normal_component(name: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-/// Expands `$TMPDIR/...` / `${TMPDIR}/...` against `thread_tmpdir`, then
-/// resolves `~/` and relative paths against `cwd`.
+/// Expands a leading `$TMPDIR` against `thread_tmpdir`, as the file tools do
+/// (`tmpdir::expand`), then resolves `~/` and relative paths against `cwd`.
 pub(crate) fn resolve_ref_path(ref_path: &str, cwd: &str, thread_tmpdir: Option<&Path>) -> PathBuf {
-    if let Some(tmpdir) = thread_tmpdir {
-        if let Some(rest) = ref_path
-            .strip_prefix("$TMPDIR/")
-            .or_else(|| ref_path.strip_prefix("${TMPDIR}/"))
-        {
-            return tmpdir.join(rest);
-        }
-        if let Some(rest) = ref_path
-            .strip_prefix("$TMPDIR\\")
-            .or_else(|| ref_path.strip_prefix("${TMPDIR}\\"))
-        {
-            return tmpdir.join(rest);
-        }
-    }
-    join_document_path(ref_path, cwd)
+    thread_tmpdir
+        .and_then(|dir| river_pilot_harness::tmpdir::expand(ref_path, dir))
+        .map_or_else(|| join_document_path(ref_path, cwd), PathBuf::from)
 }
 
 enum ProtectedClass {
@@ -956,13 +949,89 @@ fn reuse_existing_capture(
     None
 }
 
+/// `read_captured_image_at` for `path`, or else for the Windows path it is
+/// what is left of (`written_windows_path`).
+pub(crate) async fn read_captured_image(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    path: &str,
+    cwd: &str,
+) -> Result<Option<ImageDocument>> {
+    let found = read_captured_image_at(core, actor, policy, path, cwd).await?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    match written_windows_path(core, path, cwd).await? {
+        Some(written) => read_captured_image_at(core, actor, policy, &written, cwd).await,
+        None => Ok(None),
+    }
+}
+
+/// `read_captured_image`, for a part of an image or a video.
+pub(crate) async fn read_captured_media_slice(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    path: &str,
+    cwd: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Option<files::MediaSlice>> {
+    let found =
+        read_captured_media_slice_at(core, actor, policy, path, cwd, offset, length).await?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    match written_windows_path(core, path, cwd).await? {
+        Some(written) => {
+            read_captured_media_slice_at(core, actor, policy, &written, cwd, offset, length).await
+        }
+        None => Ok(None),
+    }
+}
+
+/// The path of a captured image that CommonMark leaves `path` of: the phones
+/// ask for that, as they lack `restore_windows_dest`. The latest, if several;
+/// none if an image was captured by `path` itself. It is only a path to look
+/// at: whoever asks for it is held to what holds for that path.
+async fn written_windows_path(core: &Core, path: &str, cwd: &str) -> Result<Option<String>> {
+    // Only agents on this host wrote the paths of its captures.
+    if !cfg!(any(windows, test)) {
+        return Ok(None);
+    }
+    let (core, path, cwd) = (core.clone(), path.to_owned(), cwd.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let reader = core.state.reader.lock();
+        // The two differ in backslashes only.
+        let mut stmt = reader.conn.prepare(
+            "SELECT ref_path, captured_at FROM image_captures \
+             WHERE (cwd = ?1 OR ?1 = '') \
+               AND replace(ref_path, '\\', '') = replace(?2, '\\', '')",
+        )?;
+        let mut rows = stmt.query(params![cwd, path])?;
+        let mut latest = None;
+        while let Some(row) = rows.next()? {
+            let (written, at): (String, String) = (row.get(0)?, row.get(1)?);
+            if written == path {
+                return Ok(None);
+            }
+            if is_single_backslash_windows_path(&written) && unescape_commonmark(&written) == path {
+                latest = latest.max(Some((at, written)));
+            }
+        }
+        Ok(latest.map(|(_, written)| written))
+    })
+    .await?
+}
+
 /// Serves a previously captured (or safely lazy-backfilled assistant-cited)
 /// image from `<root>/captures/<thread_id>/` using an `O_NOFOLLOW`-anchored
 /// handle.
 ///
 /// Returns `Ok(None)` when the requested path cannot be resolved, lies inside a
 /// protected River Pilot directory, or has no authorized capture.
-pub(crate) async fn read_captured_image(
+async fn read_captured_image_at(
     core: &Core,
     actor: &Actor,
     policy: &CallPolicy,
@@ -1116,7 +1185,7 @@ async fn find_matching_captures(
     .await?
 }
 
-pub(crate) async fn read_captured_media_slice(
+async fn read_captured_media_slice_at(
     core: &Core,
     actor: &Actor,
     policy: &CallPolicy,

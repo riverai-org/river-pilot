@@ -12,9 +12,9 @@ use super::*;
 use crate::{
     app::{Events, Install, NoopPlatform, State},
     config::Config,
-    linked_sign_in::{Op, answer},
+    linked_sign_in::{Op, answer, answer_as},
     oauth::{
-        Gate, Session,
+        Gate, Session, SignInConfig,
         tests::{self as stand_in, Server, open_code_page, parameter, shown_code},
     },
     phones::PhoneTestGuard,
@@ -297,12 +297,29 @@ async fn an_attempt_that_does_not_sign_in_leaves_nothing_behind() {
     assert!(error.contains("another sign-in"), "{error}");
     assert_eq!(host.disk(), before);
 
-    // Left until it times out.
+    // Left until it times out, which pastes that are refused put off no
+    // more than none do.
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
+    let shown = host.shown(&url);
+    let (cut, _) = shown.rsplit_once('#').unwrap();
+    let last = std::time::Duration::from_secs(1);
     tokio::time::pause();
-    tokio::time::advance(LOGIN_TIMEOUT).await;
+    tokio::time::advance(LOGIN_TIMEOUT - last).await;
+    for wrong in [
+        "",
+        "code",
+        "a code#x",
+        "code#another",
+        &cut[..cut.len() - 1],
+        &shown[..shown.len() - 1],
+    ] {
+        assert!(host.sign_ins().finish_code(host.account(), wrong).is_err());
+        let status = host.sign_ins().status(host.account()).unwrap();
+        assert!(status.awaiting_code, "{wrong}: {status:?}");
+    }
+    tokio::time::advance(last).await;
     tokio::time::resume();
     let status = host.settled().await;
     assert_eq!(
@@ -1645,4 +1662,254 @@ async fn a_default_its_provider_refuses_is_not_kept() {
         let model = if chosen { default } else { "seat/gpt-5.5-mini" };
         assert_eq!(host.new_threads().await, [model, model]);
     }
+}
+
+/// A server with its own key, where nobody chose a default model, is signed
+/// in by a linked desktop: its new threads stay on the model they were on.
+/// This goes through what a linked host reaches, so it runs as the program a
+/// server runs, which is told by its name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_server_with_its_own_key_stays_on_its_model() {
+    if crate::instance::own_command().is_none() {
+        let this = std::env::current_exe().unwrap();
+        let beside = tempfile::tempdir_in(this.parent().unwrap()).unwrap();
+        let name = crate::flavor::current().installer.daemon_name;
+        std::fs::hard_link(&this, beside.path().join(name)).unwrap();
+        let path = module_path!().split_once("::").unwrap().1;
+        let test = "a_linked_server_with_its_own_key_stays_on_its_model";
+        let run = std::process::Command::new(beside.path().join(name))
+            .args(["--exact", &format!("{path}::{test}"), "--nocapture"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        let error = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{said}{error}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    host.set_up(Value::Null).await;
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    let since = host.standing().await["version"].clone();
+    let issuer = &host.server.issuer;
+    let handed: Op = serde_json::from_value(json!({
+        "op": "handoff",
+        "account": host.account(),
+        "handoff": "first",
+        "config": stand_in::config(issuer),
+        "explicit": true,
+        "since": since,
+        "grant": {
+            "issuer": issuer,
+            "clientId": "river-pilot-test",
+            "accessToken": "handed",
+            "expiresIn": 3600,
+        },
+    }))
+    .unwrap();
+    answer(&host.core, "laptop", handed).await.unwrap();
+    let session = host.sign_ins().get(host.account()).unwrap();
+    assert!(session.status().ready);
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    assert_eq!(host.standing().await["kept"]["model"], "own-model (OWN)");
+}
+
+/// A linked desktop signing a daemon in, as `daemon`, or as a desktop.
+impl Served {
+    async fn stands(&self, daemon: Option<&str>) -> Value {
+        let op = Op::Standing {
+            account: self.account().into(),
+            issuer: self.server.issuer.clone(),
+            client_id: "river-pilot-test".into(),
+            explicit: true,
+            epoch: None,
+            handoff: None,
+        };
+        answer_as(&self.core, "laptop", op, daemon).await.unwrap()
+    }
+
+    async fn hand_over(
+        &self,
+        daemon: Option<&str>,
+        since: &Value,
+        explicit: bool,
+        config: &SignInConfig,
+        preset: Option<&str>,
+    ) -> Result<Value> {
+        let handed = json!({
+            "op": "handoff",
+            "account": self.account(),
+            "handoff": uuid::Uuid::new_v4().to_string(),
+            "config": config,
+            "preset": preset,
+            "explicit": explicit,
+            "since": since,
+            "grant": {
+                "issuer": config.issuer,
+                "clientId": config.client_id,
+                "accessToken": "handed",
+                "refreshToken": "handed-refresh",
+                "expiresIn": 3600,
+            },
+        });
+        answer_as(
+            &self.core,
+            "laptop",
+            serde_json::from_value(handed)?,
+            daemon,
+        )
+        .await
+    }
+}
+
+const SERVER: Option<&str> = Some("river-pilot-daemon");
+
+/// A linked desktop's sign-in leaves a server's new threads on the model they
+/// were on, whether a person asked for it or not, and it says which when it
+/// is asked where it stands. A default somebody chose stays as they wrote it,
+/// and a server with no model that works gets the account's. A desktop a
+/// server signs in changes as it did before.
+#[tokio::test]
+async fn a_hand_off_keeps_a_server_on_the_model_it_had() {
+    for (case, daemon, now, kept) in [
+        ("its own", SERVER, "own", true),
+        ("chosen", SERVER, "own", false),
+        ("none that works", SERVER, "theirs", false),
+        ("a desktop", None, "theirs", false),
+    ] {
+        for explicit in [true, false] {
+            let what = format!("{case}, explicit: {explicit}");
+            let host = Served::new(&["own-model", "other"], &["hosted-model"]).await;
+            let config = stand_in::config(&host.server.issuer);
+            let mut theirs = json!(host.presets[0].providers[0]);
+            theirs["credential"] = json!(format!("session:{}", host.account()));
+            let chosen = (case == "chosen").then_some("own/other");
+            let mut own = host.own.provider("own");
+            if case == "none that works" {
+                own["credential"] = json!("env:RIVER_PILOT_TEST_KEY_THAT_IS_NEVER_SET");
+            }
+            host.patch(json!({
+                "signIns": {host.account(): config},
+                "providers": [theirs, own],
+                "defaultModel": chosen,
+            }))
+            .await;
+            let session = host.sign_ins().get(host.account()).unwrap();
+            let gate = session.gate("adopt:entered");
+            let since = host.stands(daemon).await["version"].clone();
+            let (handed, ()) = tokio::join!(
+                host.hand_over(daemon, &since, explicit, &config, None),
+                async {
+                    Listing::asked(&gate).await;
+                    // Kept before the session can be used at all.
+                    let saved = host.saved_config();
+                    assert_eq!(saved.default_model_explicit, now == "own", "{what}");
+                    gate.release.notify_one();
+                }
+            );
+            let handed = handed.unwrap();
+            assert!(session.status().ready, "{what}");
+            let model = match (now, chosen) {
+                ("own", chosen) => chosen.unwrap_or(OWN).to_owned(),
+                _ => host.their("hosted-model"),
+            };
+            assert_eq!(host.new_threads().await, [&*model, &model], "{what}");
+            let said = &host.stands(daemon).await["kept"];
+            let expected = json!({
+                "model": "own-model (OWN)",
+                "command": format!("river-pilot-daemon sign-in default {}", host.account()),
+                "shares": host.presets[0].sharing.is_some(),
+            });
+            let expected = if kept { expected } else { Value::Null };
+            assert_eq!(*said, expected, "{what}");
+            assert_eq!(handed["kept"], expected, "{what}");
+
+            // Signed in again, there is nothing new to say of it.
+            session.sign_out().await.unwrap();
+            let since = host.stands(daemon).await["version"].clone();
+            let handed = host.hand_over(daemon, &since, true, &config, None).await;
+            handed.unwrap();
+            assert_eq!(host.new_threads().await, [&*model, &model], "{what}");
+            assert_eq!(host.stands(daemon).await["kept"], Value::Null, "{what}");
+        }
+    }
+}
+
+/// A hand-off to a server that was signed out since the linked host asked
+/// saves nothing, one that fails later is still said by the next, and a
+/// default changed since is no longer said to be kept.
+#[tokio::test]
+async fn a_hand_off_that_is_over_changes_nothing() {
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    host.set_up(Value::Null).await;
+    let config = stand_in::config(&host.server.issuer);
+    let since = host.stands(SERVER).await["version"].clone();
+    let session = host.sign_ins().get(host.account()).unwrap();
+    session.sign_out().await.unwrap();
+    let before = host.config_text();
+    let late = host.hand_over(SERVER, &since, true, &config, None).await;
+    late.unwrap_err();
+    assert_eq!(host.config_text(), before);
+    assert!(!session.status().signed_in);
+
+    // So does one that comes while somebody signs in there, or once the
+    // account is no longer set up there.
+    let since = host.stands(SERVER).await["version"].clone();
+    host.begin().await.unwrap();
+    let beside = host.hand_over(SERVER, &since, true, &config, None).await;
+    beside.unwrap_err();
+    assert_eq!(host.config_text(), before);
+    host.sign_ins().cancel(host.account(), None).unwrap();
+    let set_up = json!(host.saved_config().sign_ins);
+    host.patch(json!({"signIns": {host.account(): null}})).await;
+    let removed = host.config_text();
+    let gone = host.hand_over(SERVER, &since, true, &config, None).await;
+    gone.unwrap_err();
+    assert_eq!(host.config_text(), removed);
+    host.patch(json!({"signIns": set_up})).await;
+
+    // No file can be saved where a folder is.
+    std::fs::create_dir(host.session_file()).unwrap();
+    let since = host.stands(SERVER).await["version"].clone();
+    let failed = host.hand_over(SERVER, &since, true, &config, None).await;
+    failed.unwrap_err();
+    assert_eq!(host.saved_config().default_model, OWN);
+    std::fs::remove_dir(host.session_file()).unwrap();
+    let since = host.stands(SERVER).await["version"].clone();
+    let handed = host.hand_over(SERVER, &since, true, &config, None).await;
+    handed.unwrap();
+    assert!(host.stands(SERVER).await["kept"].is_object());
+    host.patch(json!({"defaultModel": host.their("hosted-model")}))
+        .await;
+    assert_eq!(host.stands(SERVER).await["kept"], Value::Null);
+}
+
+/// An account a server is not set up for is added after its own providers,
+/// and a desktop's before them, as it always was.
+#[tokio::test]
+async fn a_hand_off_adds_the_account_after_a_server_s_own_providers() {
+    let preset = crate::first_run_tests::first_run();
+    let config = preset.oauth.as_ref().unwrap();
+    for (daemon, first, explicit) in [(SERVER, true, true), (None, false, false)] {
+        let host = Served::new(&["own-model"], &["hosted-model"]).await;
+        let since = json!(0);
+        let handed = host.hand_over(daemon, &since, false, config, Some(&preset.id));
+        handed.await.unwrap();
+        let saved = host.saved_config();
+        assert_eq!(saved.providers.len(), preset.providers.len() + 1);
+        assert_eq!(saved.providers[0].id == "own", first, "{daemon:?}");
+        assert_eq!(saved.default_model_explicit, explicit, "{daemon:?}");
+        assert_eq!(saved.default_model == OWN, explicit, "{daemon:?}");
+    }
+    // One of no preset brings the server no model to use instead, so there is
+    // nothing to say of the one it is on.
+    let host = Served::new(&["own-model"], &["hosted-model"]).await;
+    let config = stand_in::config(&host.server.issuer);
+    let since = json!(0);
+    let handed = host.hand_over(SERVER, &since, false, &config, None).await;
+    assert_eq!(handed.unwrap()["kept"], Value::Null);
+    assert_eq!(host.stands(SERVER).await["kept"], Value::Null);
+    assert_eq!(host.saved_config().providers.len(), 1);
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
 }

@@ -6903,6 +6903,11 @@ export function App() {
               },
               sleep: setSleeping,
               subthreadHistory: setHistory,
+              // Closes the menu only if it is still this thread's.
+              moveUnder: (target, parent) =>
+                act({ action: 'set_parent', id: target.id, parent }).then(() =>
+                  setMenu((current) => (current?.id === target.id ? undefined : current)),
+                ),
               createWarp: (target) => setWarpDialog({ thread: target }),
               copyReference,
               changeWorkspace: setChangingWorkspace,

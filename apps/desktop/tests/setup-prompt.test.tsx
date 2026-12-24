@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ChatgptAccount, ChatgptStatus } from '../src/ChatgptControls';
-import { needsSetup, setupError, setupPresets, SetupPrompt } from '../src/SetupPrompt';
+import { needsSetup, setupError, setupPreset, SetupPrompt } from '../src/SetupPrompt';
 import { defaultConfig, type ProviderPreset } from '../src/types';
 
 const native = vi.hoisted(() => ({
@@ -176,34 +176,27 @@ it('is called for after first run while nothing serves the default or a model in
   );
 });
 
-it('offers each preset that signs in, in the build’s order, that this desktop has', () => {
-  const all = [keyed, claude, chatgptPreset, hosted].sort((a, b) => a.order - b.order);
-  expect(setupPresets(all, true, ['anthropic']).map((each) => each.id)).toEqual([
-    'hosted',
-    'chatgpt',
-    'claude',
-  ]);
-  expect(setupPresets(all, false, []).map((each) => each.id)).toEqual(['hosted']);
+it('prefers the first-run sign-in and falls back to a supported preset on older hosts', () => {
+  const api = { ...hosted, id: 'hosted-api', signIn: 'hosted-api', firstRun: false };
+  expect(setupPreset([api, chatgptPreset, hosted], true, [])).toBe(hosted);
+  expect(setupPreset([keyed, claude, chatgptPreset], true, [])).toBe(chatgptPreset);
+  expect(setupPreset([keyed, claude], false, [])).toBeUndefined();
 });
 
-it('lists the sign-ins first and the providers of one’s own after them', async () => {
+it('offers a primary sign-in and a link to provider settings, with a separate dismiss control', async () => {
   const calls = await mount({ waiting: ['Hosted'] });
   expect(container.querySelector('h3')?.textContent).toBe('Set up a model provider');
   expect(container.textContent).toContain('Hosted waits for a sign-in.');
-  // Claude's sign-in is one this desktop build leaves out.
-  expect(buttons()).toEqual([
-    'Sign in to Hosted',
-    'Sign in to ChatGPT',
-    'Other providers…',
-    'Not now',
-  ]);
+  expect(buttons()).toEqual(['×', 'Continue with Hosted', 'Use other providers']);
   // A preset's notice shows before its sign-in, as Settings shows it.
   expect(container.querySelector('[data-notice="hosted"]')?.textContent).toBe(
     'Experimental. Billed apart from your plan.',
   );
-  await act(async () => button('Other providers…').click());
+  await act(async () => button('Use other providers').click());
   expect(calls.providers).toHaveBeenCalledTimes(1);
-  await act(async () => button('Not now').click());
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-label="Not now"]')!.click(),
+  );
   expect(calls.dismiss).toHaveBeenCalledTimes(1);
 });
 
@@ -214,7 +207,7 @@ it('sets a preset up and opens its sign-in in one click, and goes back on Cancel
     // The prompt is held before the host hears of the new providers.
     held = calls.started.mock.calls.length > 0;
   });
-  await act(async () => button('Sign in to Hosted').click());
+  await act(async () => button('Continue with Hosted').click());
   expect(held).toBe(true);
   expect(calls.setUp).toHaveBeenCalledWith({
     signIns: { hosted: hosted.oauth },
@@ -225,18 +218,18 @@ it('sets a preset up and opens its sign-in in one click, and goes back on Cancel
   expect(calls.released).not.toHaveBeenCalled();
   await act(async () => button('Cancel').click());
   expect(native.calls.map(([command]) => command)).toContain('sign_in_cancel');
-  expect(buttons()).toContain('Sign in to Hosted');
+  expect(buttons()).toContain('Continue with Hosted');
   // Back at the choices, nothing holds the prompt open.
   expect(calls.released).toHaveBeenCalledTimes(1);
   // Settings, for one's own providers, lets it go too.
-  await act(async () => button('Other providers…').click());
+  await act(async () => button('Use other providers').click());
   expect(calls.released).toHaveBeenCalledTimes(2);
   expect(calls.providers).toHaveBeenCalledTimes(1);
 });
 
 it('says when the sign-in is done while the models load, and is done once a model is usable', async () => {
   const calls = await mount();
-  await act(async () => button('Sign in to Hosted').click());
+  await act(async () => button('Continue with Hosted').click());
   native.status = { ...native.status, pending: false, signedIn: true, ready: true };
   await act(async () => native.handlers.get('river-pilot-sign-in')?.());
   expect(status()).toBe('Signed in to Hosted. Loading its models…');
@@ -262,8 +255,8 @@ it('points only errors a provider’s setup answers at it', () => {
 
 it('signs in to ChatGPT with its own commands', async () => {
   const account = chatgptAccount();
-  await mount({ chatgpt: account });
-  await act(async () => button('Sign in to ChatGPT').click());
+  await mount({ chatgpt: account, presets: [chatgptPreset] });
+  await act(async () => button('Continue with ChatGPT').click());
   expect(account.act).toHaveBeenCalledWith('begin');
 });
 

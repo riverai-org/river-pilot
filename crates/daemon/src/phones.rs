@@ -275,24 +275,7 @@ impl Answers {
     /// and says the moment no line read before answers it.
     fn question_shows(&self) -> Instant {
         let shown = Instant::now();
-        // Not a terminal (a pipe, `--json`'s input): nothing to flush there.
-        #[cfg(unix)]
-        let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::{
-                Foundation::INVALID_HANDLE_VALUE,
-                System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE},
-            };
-            // SAFETY: returns a standard handle or INVALID_HANDLE_VALUE;
-            // `FlushConsoleInputBuffer` is a no-op returning 0 on non-console handles.
-            let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-            if !stdin.is_null() && stdin != INVALID_HANDLE_VALUE {
-                unsafe {
-                    let _ = FlushConsoleInputBuffer(stdin);
-                }
-            }
-        }
+        drop_unread();
         shown
     }
 
@@ -312,6 +295,28 @@ impl Answers {
                 Some(_) => {}
                 None if read >= shown => return Some(answer),
                 None => {}
+            }
+        }
+    }
+}
+
+/// Drops what the terminal on standard input holds unread. Not a terminal (a
+/// pipe, `--json`'s input): nothing to drop there.
+pub(crate) fn drop_unread() {
+    #[cfg(unix)]
+    let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE},
+        };
+        // SAFETY: returns a standard handle or INVALID_HANDLE_VALUE;
+        // `FlushConsoleInputBuffer` is a no-op returning 0 on non-console handles.
+        let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if !stdin.is_null() && stdin != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = FlushConsoleInputBuffer(stdin);
             }
         }
     }

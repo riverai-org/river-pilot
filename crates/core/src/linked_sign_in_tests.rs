@@ -558,3 +558,118 @@ async fn a_hand_off_that_does_not_say_where_a_fresh_host_stood_is_refused() {
         "the sign-in was added"
     );
 }
+
+/// A linked host that answers every question with the words it holds, and
+/// counts the questions.
+struct Says(Mutex<(Value, usize)>);
+
+impl crate::peers::Session for Says {
+    fn request(
+        &self,
+        _: Request,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(async {
+            let mut says = self.0.lock();
+            says.1 += 1;
+            Ok(says.0.clone())
+        })
+    }
+
+    fn connected(&self) -> bool {
+        true
+    }
+
+    fn state(&self) -> Value {
+        json!({"daemon": {"capabilities": [link::LINKED_SIGN_IN]}})
+    }
+}
+
+/// What a server kept for new threads is shown where this daemon signed it
+/// in, and only there. One from before it said so is not said to have kept
+/// anything.
+#[tokio::test]
+async fn a_server_this_daemon_signed_in_says_what_it_kept() {
+    let server = stand_in::server().await;
+    let root = tempfile::tempdir().unwrap();
+    drop(stand_in::signed_in(&server, &root).await);
+    let laptop = receiver(root.path(), &server.issuer);
+    assert!(laptop.state.sign_ins.get("test").unwrap().status().ready);
+    let kept = json!({"model": "own-model (Own)", "command": "daemon sign-in", "shares": true});
+    let mut here = json!({"host": laptop.state.host, "name": "Laptop", "handoff": "first"});
+    let earlier = here.clone();
+    here["epoch"] = json!(laptop.state.sign_ins.get("test").unwrap().sign_in_id());
+    let mut desk = here.clone();
+    desk["host"] = json!("desk");
+    desk["name"] = json!("Desk");
+    for (case, by, kept, shown) in [
+        ("signed in here", Some(&here), Some(&kept), true),
+        ("an older server", Some(&here), None, false),
+        ("by an earlier sign-in", Some(&earlier), Some(&kept), false),
+        ("signed in by another", Some(&desk), Some(&kept), false),
+        ("signed in there", None, Some(&kept), false),
+    ] {
+        let mut standing = json!({"signedIn": true, "wanted": false});
+        for (field, value) in [("signedInBy", by), ("kept", kept)] {
+            if let Some(value) = value {
+                standing[field] = value.clone();
+            }
+        }
+        let says = Arc::new(Says(Mutex::new((standing, 0))));
+        let peer = Peer::new(case.into(), case.into(), says.clone());
+        laptop.state.peers.register(Arc::new(peer)).unwrap();
+        offer(&laptop, case, "test", false).await.unwrap();
+        let given = || summary(&laptop)["hosts"][case]["test"]["given"].clone();
+        let expected = kept.filter(|_| shown);
+        assert_eq!(given().get("kept"), expected, "{case}: {}", given());
+
+        // Its settings changed, and with them the model: that is said no more.
+        says.0.lock().0["kept"].take();
+        for event in ["river-pilot-chatgpt", "river-pilot-config"] {
+            crate::peers::receive(&laptop, case, event, &json!({})).unwrap();
+        }
+        for _ in 0..if shown { 1000 } else { 20 } {
+            if says.0.lock().1 > 1 && given().get("kept").is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(given().get("kept"), None, "{case}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(says.0.lock().1, if shown { 2 } else { 1 }, "{case}");
+    }
+}
+
+/// What a server kept is shown as soon as it has taken its session, for which
+/// it is waited for while it asks its providers.
+#[tokio::test]
+async fn a_hand_off_s_answer_says_what_the_server_kept() {
+    let server = stand_in::server().await;
+    server.mock.lock().exchanges = true;
+    let root = tempfile::tempdir().unwrap();
+    drop(stand_in::signed_in(&server, &root).await);
+    let laptop = receiver(root.path(), &server.issuer);
+    let kept = json!({"model": "own-model (Own)", "command": "daemon sign-in", "shares": true});
+    for (host, kept) in [("vm-1", Some(&kept)), ("an older server", None)] {
+        let mut says = json!({"signedIn": false, "wanted": true, "version": 0});
+        if let Some(kept) = kept {
+            says["kept"] = kept.clone();
+        }
+        let says = Arc::new(Says(Mutex::new((says, 0))));
+        let peer = Peer::new(host.into(), host.into(), says.clone());
+        laptop.state.peers.register(Arc::new(peer)).unwrap();
+        offer(&laptop, host, "test", false).await.unwrap();
+        assert_eq!(says.0.lock().1, 2, "asked, then handed over");
+        let given = &summary(&laptop)["hosts"][host]["test"]["given"];
+        assert_eq!(given["kind"], "signed_in", "{given}");
+        assert_eq!(given.get("kept"), kept, "{given}");
+    }
+    let handed = json!({
+        "op": "handoff",
+        "account": "test",
+        "handoff": "first",
+        "config": stand_in::config(&server.issuer),
+    });
+    let op = Box::new(serde_json::from_value(handed).unwrap());
+    let waits = Request::LinkedSignIn { op }.peer_timeout();
+    assert!(waits > Some(crate::providers::LISTING_TIMEOUT * 2));
+}

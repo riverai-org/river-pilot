@@ -209,8 +209,8 @@ afterEach(async () => {
 it('keeps the card and starts ChatGPT sign-in when its config event precedes the action response', async () => {
   await act(async () => root.render(<App />));
   expect(prompt()).not.toBeNull();
-  expect(button('Sign in to ChatGPT')).toBeDefined();
-  await act(async () => button('Sign in to ChatGPT').click());
+  expect(button('Continue with ChatGPT')).toBeDefined();
+  await act(async () => button('Continue with ChatGPT').click());
   expect(hostConfig.providers).toHaveLength(1);
   const kept = !!prompt();
   await act(async () => completePatch());
@@ -227,19 +227,19 @@ it('shows launch setup for a single saved signed-out provider', async () => {
 it('moves the setup card out of the way of the provider settings it opens', async () => {
   await act(async () => root.render(<App />));
   expect(prompt()).not.toBeNull();
-  await act(async () => button('Other providers…').click());
+  await act(async () => button('Use other providers').click());
   expect(container.querySelector('[aria-label="Settings"]')).not.toBeNull();
   expect(prompt()).toBeNull();
 });
 
 it('ends the sign-in hold when Cancel returns to choices and own-provider setup succeeds', async () => {
   await act(async () => root.render(<App />));
-  await act(async () => button('Sign in to ChatGPT').click());
+  await act(async () => button('Continue with ChatGPT').click());
   await act(async () => completePatch());
   expect(status.pending).toBe(true);
   await act(async () => button('Cancel').click());
   expect(status.pending).toBe(false);
-  await act(async () => button('Other providers…').click());
+  await act(async () => button('Use other providers').click());
   expect(container.querySelector('[aria-label="Settings"]')).not.toBeNull();
   await act(async () => {
     hostConfig = {
@@ -265,7 +265,7 @@ it('ends the sign-in hold when Cancel returns to choices and own-provider setup 
 
 it('does not forget a pending sign-in when Settings temporarily hides the card', async () => {
   await act(async () => root.render(<App />));
-  await act(async () => button('Sign in to ChatGPT').click());
+  await act(async () => button('Continue with ChatGPT').click());
   await act(async () => completePatch());
   expect(status.pending).toBe(true);
   await act(async () => emit('river-pilot-open-settings', null));

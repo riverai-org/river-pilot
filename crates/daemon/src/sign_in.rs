@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
@@ -23,6 +23,15 @@ use crate::{Dirs, control};
 const WAIT: Duration = Duration::from_secs(60);
 /// How long a finished code sign-in may take to settle.
 const SETTLE: Duration = Duration::from_secs(60);
+/// How many pastes one attempt takes. A newer attempt may have taken this
+/// one's place, and then none of them ever fits.
+const PASTES: usize = 5;
+/// How long the rest of a paste broken across lines may take to arrive: time
+/// enough for a packet lost on its way over ssh to be sent again. A terminal
+/// says nothing of where a paste ends, so a piece that comes later still can
+/// use up the attempt, as any broken paste did when one was all it took.
+const REST: Duration = Duration::from_secs(1);
+const PROMPT: &str = "Code: ";
 
 pub const ABOUT: &str = "Signs this host's daemon in to a provider's account, as Settings → Providers does in a window on this host.
 
@@ -78,6 +87,10 @@ pub fn run(dirs: &Dirs, args: SignInArgs) -> Result<()> {
         input: &mut std::io::stdin().lock(),
         prompts: &mut std::io::stderr(),
         results: &mut std::io::stdout(),
+        drop_rest: &|wait| {
+            std::thread::sleep(wait);
+            crate::phones::drop_unread();
+        },
     };
     Daemon { call: &call }.run(&mut console, args.command)
 }
@@ -90,6 +103,9 @@ struct Console<'a> {
     input: &'a mut dyn BufRead,
     prompts: &'a mut dyn Write,
     results: &'a mut dyn Write,
+    /// Drops what a terminal holds unread after this long: the rest of a
+    /// broken paste, which must answer no later question, nor reach the shell.
+    drop_rest: &'a dyn Fn(Duration),
 }
 
 struct Daemon<'a> {
@@ -248,33 +264,79 @@ impl Daemon<'_> {
             console.prompts,
             "To sign in to {name}, open this page on any device, such as your phone or laptop:\n\n  {page}\n\n\
              When you have signed in, the page shows a code. Copy it, paste it here and press Enter.\n\
-             Paste it only into this terminal, and never send it to anyone.\n\n\
-             Code: "
+             Paste it only into this terminal, and never send it to anyone.\n\n"
         )?;
-        console.prompts.flush()?;
-        let code = match read_line(console.input) {
-            Ok(Some(code)) if !code.is_empty() => code,
-            read => {
-                let _ = cancel();
-                read?;
-                bail!("No code was pasted, so the sign-in was cancelled. Nothing was changed.");
-            }
-        };
-        if let Err(error) = self.account_call("sign_in_code_finish", account, json!({"code": code}))
-        {
+        let new_link = format!(
+            "To try again with a new link, run `{}`.",
+            typed("code", account)
+        );
+        let asks_again = console.interactive && !older;
+        let taken = self.take_code(console, account, asks_again, &new_link);
+        if taken.is_err() {
             let _ = cancel();
-            return Err(error);
         }
-        let status = self.settled(account)?;
+        let status = taken.and_then(|()| self.settled(account));
+        if console.interactive {
+            (console.drop_rest)(Duration::ZERO);
+        }
+        let status = status?;
         // The account may be ready with a session it had before.
         let failed = text(&status["attemptError"]);
-        ensure!(failed.is_empty(), "{failed}");
+        ensure!(failed.is_empty(), "{failed}\n{new_link}");
         if status["ready"] != true {
             let error = text(&status["error"]);
-            ensure!(!error.is_empty(), "The sign-in did not finish. Try again.");
-            bail!("{error}");
+            ensure!(!error.is_empty(), "The sign-in did not finish. {new_link}");
+            bail!("{error}\n{new_link}");
         }
         Ok(status)
+    }
+
+    /// Reads the code the page shows and hands it to the daemon. With
+    /// `asks_again`, it asks again after each line of which nothing was sent
+    /// on, up to `PASTES` in all, while the attempt waits for its code: that
+    /// gives it no more time.
+    fn take_code(
+        &self,
+        console: &mut Console<'_>,
+        account: &str,
+        asks_again: bool,
+        new_link: &str,
+    ) -> Result<()> {
+        let nothing = "No code was pasted, so the sign-in was cancelled. Nothing was changed.";
+        let mut left = PASTES;
+        loop {
+            write!(console.prompts, "{PROMPT}")?;
+            console.prompts.flush()?;
+            let line = read_line(console.input)?.context(nothing)?;
+            let code = unwrapped(&line);
+            let refused = if code.is_empty() {
+                anyhow!("No code was pasted.")
+            } else {
+                match self.account_call("sign_in_code_finish", account, json!({"code": code})) {
+                    Ok(_) => return Ok(()),
+                    Err(error) => error,
+                }
+            };
+            let unsent = code.is_empty() || refused.is::<control::Refused>();
+            let waits = |status: Value| status["awaitingCode"] == true;
+            if !(asks_again && unsent && self.status(account).is_ok_and(waits)) {
+                ensure!(!code.is_empty(), nothing);
+                return Err(refused);
+            }
+            left -= 1;
+            ensure!(
+                left > 0,
+                "{refused}\nThat was the last of {PASTES} tries, so this sign-in was cancelled. {new_link}"
+            );
+            writeln!(console.prompts, "\n{refused}")?;
+            // Enter alone starts no paste, and one may come right after it.
+            let rest = if line.is_empty() {
+                Duration::ZERO
+            } else {
+                REST
+            };
+            (console.drop_rest)(rest);
+        }
     }
 
     /// The status once the sign-in in progress has ended.
@@ -636,11 +698,23 @@ fn notice(preset: &Value) -> Option<String> {
     (!notice.is_empty()).then_some(notice)
 }
 
-/// One line from `input`, trimmed; none at its end.
+/// One line from `input`, trimmed; none at its end. Bytes that are no text
+/// stay in it as `U+FFFD`, which no answer has.
 fn read_line(input: &mut dyn BufRead) -> Result<Option<String>> {
-    let mut line = String::new();
-    let read = input.read_line(&mut line).context("reading from stdin")?;
-    Ok((read > 0).then(|| line.trim().to_owned()))
+    let mut line = Vec::new();
+    let read = input.read_until(b'\n', &mut line);
+    let read = read.context("reading from stdin")?;
+    Ok((read > 0).then(|| String::from_utf8_lossy(&line).trim().to_owned()))
+}
+
+/// A pasted `line` without what is around the code: a terminal's marks of
+/// where a paste starts and ends, and `PROMPT`, copied along.
+fn unwrapped(line: &str) -> &str {
+    let line = line
+        .trim_start_matches("\x1b[200~")
+        .trim_end_matches("\x1b[201~")
+        .trim_start();
+    line.strip_prefix(PROMPT.trim_end()).unwrap_or(line).trim()
 }
 
 /// An account's status as one line: what Settings shows for it.
@@ -755,6 +829,8 @@ mod tests {
     struct Script {
         answers: RefCell<Vec<(&'static str, Result<Value, &'static str>)>>,
         asked: RefCell<Vec<(String, Value)>>,
+        /// How long each wait was before what the terminal held was dropped.
+        dropped: RefCell<Vec<Duration>>,
     }
 
     impl Script {
@@ -762,6 +838,7 @@ mod tests {
             Self {
                 answers: RefCell::new(answers),
                 asked: RefCell::default(),
+                dropped: RefCell::default(),
             }
         }
 
@@ -821,6 +898,7 @@ mod tests {
                 input: &mut std::io::Cursor::new(input.as_bytes().to_vec()),
                 prompts: &mut prompts,
                 results: &mut results,
+                drop_rest: &|wait| self.dropped.borrow_mut().push(wait),
             };
             let call = |method: &str, params: Value| self.answer(method, params);
             let result = Daemon { call: &call }.run(&mut console, command);
@@ -986,7 +1064,7 @@ mod tests {
         let (result, _, results) = script.run(code(), "abc#def\n", true);
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Hosted did not accept the code."
+            format!("Hosted did not accept the code.\n{}", new_link())
         );
         assert!(results.is_empty());
         // The new session was not kept, though an earlier one is ready.
@@ -1001,7 +1079,10 @@ mod tests {
             ("sign_in_code_finish", Ok(json!({}))),
         ]);
         let (result, _, results) = script.run(code(), "abc#def\n", true);
-        assert_eq!(result.unwrap_err().to_string(), "The disk is full");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("The disk is full\n{}", new_link())
+        );
         assert!(results.is_empty(), "{results}");
         // The server has no such sign-in yet: nothing is asked.
         let script = Script::new(vec![
@@ -1015,6 +1096,217 @@ mod tests {
             "Hosted does not support it yet"
         );
         assert!(prompts.is_empty(), "{prompts}");
+    }
+
+    /// How a sign-in that is over says to start another.
+    fn new_link() -> String {
+        let command = typed("code", "hosted");
+        format!("To try again with a new link, run `{command}`.")
+    }
+
+    const REFUSED: &str = "That code looks incomplete.";
+    /// What a daemon answers whose attempt waits for its code, and one whose
+    /// attempt is over.
+    const WAITS: &str = r#"{"pending": true, "awaitingCode": true}"#;
+    const OVER: &str = r#"{"pending": false, "awaitingCode": false, "error": "It timed out."}"#;
+
+    /// A host that signs in to `hosted`, whose status is then each of
+    /// `statuses`, and which answers each paste as `pastes` do.
+    fn asked_for_a_code(statuses: &[&str], pastes: &[Result<(), &'static str>]) -> Script {
+        let mut answers = vec![
+            ("provider_presets", Ok(json!([]))),
+            ("sign_in_code_begin", Ok(json!(PAGE))),
+            ("sign_in_cancel", Ok(json!({}))),
+            ("provider_sharing", nothing_offered()),
+            ("sign_in_default", Ok(Value::Null)),
+            ("sign_in_status", Err(NOT_SET_UP)),
+        ];
+        let statuses = statuses.iter().map(|it| serde_json::from_str(it).unwrap());
+        answers.extend(statuses.map(|status| ("sign_in_status", Ok(status))));
+        let pastes = pastes.iter().map(|paste| paste.map(|()| json!({})));
+        answers.extend(pastes.map(|paste| ("sign_in_code_finish", paste)));
+        Script::new(answers)
+    }
+
+    fn pasted(script: &Script) -> Vec<String> {
+        let calls = script.calls("sign_in_code_finish");
+        let code = |call: &Value| call["code"].as_str().unwrap().to_owned();
+        calls.iter().map(code).collect()
+    }
+
+    #[test]
+    fn a_wrong_paste_is_asked_for_again_on_the_same_link() {
+        const READY: &str = r#"{"ready": true, "signedIn": true}"#;
+        let script = asked_for_a_code(&[WAITS, WAITS, WAITS, READY], &[Err(REFUSED), Ok(())]);
+        // Cut, Enter alone, and an empty paste, then the right one.
+        let input = "abc\n\n\x1b[200~\x1b[201~\nabc#def\n";
+        let (result, prompts, results) = script.run(code(), input, true);
+        result.unwrap();
+        assert_eq!(results, "hosted: signed in\n");
+        assert_eq!(pasted(&script), ["abc", "abc#def"]);
+        assert_eq!(script.calls("sign_in_code_begin").len(), 1);
+        assert!(script.calls("sign_in_cancel").is_empty());
+        assert_eq!(prompts.matches(PAGE).count(), 1, "{prompts}");
+        let nothing = "\nNo code was pasted.\nCode: ";
+        assert!(
+            prompts.ends_with(&format!("\n\nCode: \n{REFUSED}\nCode: {nothing}{nothing}")),
+            "{prompts}"
+        );
+        // What was left of each wrong one answered nothing, however late it
+        // came, nor did an Enter after the right one.
+        let now = Duration::ZERO;
+        assert_eq!(*script.dropped.borrow(), [REST, now, REST, now]);
+    }
+
+    #[test]
+    fn five_pastes_that_do_not_fit_end_the_attempt() {
+        let script = asked_for_a_code(&[WAITS], &[Err(REFUSED)]);
+        let (result, prompts, _) = script.run(code(), "a\n\nb\nc\nd\nabc#def\n", true);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "{REFUSED}\nThat was the last of 5 tries, so this sign-in was cancelled. {}",
+                new_link()
+            )
+        );
+        assert_eq!(pasted(&script), ["a", "b", "c", "d"]);
+        assert_eq!(prompts.matches(PROMPT).count(), 5, "{prompts}");
+        // Its own attempt alone, as a newer one may have taken its place.
+        assert_eq!(
+            script.calls("sign_in_cancel"),
+            [json!({"account": "hosted", "state": "abc"})]
+        );
+        // What is left of the last one does not reach the shell.
+        let now = Duration::ZERO;
+        assert_eq!(*script.dropped.borrow(), [REST, now, REST, REST, now]);
+    }
+
+    /// All that ended an attempt before still ends it, with the same words.
+    #[test]
+    fn a_code_is_asked_for_once_where_asking_again_is_no_use() {
+        const NOTHING: &str =
+            "No code was pasted, so the sign-in was cancelled. Nothing was changed.";
+        for (what, status, input, interactive, says) in [
+            (
+                "a script's wrong code",
+                WAITS,
+                "abc\nabc#def\n",
+                false,
+                REFUSED,
+            ),
+            (
+                "a script's empty line",
+                WAITS,
+                "\nabc#def\n",
+                false,
+                NOTHING,
+            ),
+            (
+                "an attempt that is over",
+                OVER,
+                "abc\nabc#def\n",
+                true,
+                REFUSED,
+            ),
+            ("Enter once it is over", OVER, "\nabc#def\n", true, NOTHING),
+            ("the end of the input", WAITS, "", true, NOTHING),
+        ] {
+            let script = asked_for_a_code(&[status], &[Err(REFUSED), Ok(())]);
+            let (result, prompts, results) = script.run(code(), input, interactive);
+            assert_eq!(result.unwrap_err().to_string(), says, "{what}");
+            assert_eq!(prompts.matches(PROMPT).count(), 1, "{what}: {prompts}");
+            assert!(results.is_empty(), "{what}: {results}");
+            assert!(pasted(&script).len() <= 1, "{what}");
+            assert_eq!(script.calls("sign_in_cancel").len(), 1, "{what}");
+            // Nothing is left for the shell: a script's input is its own.
+            let dropped = vec![Duration::ZERO; usize::from(interactive)];
+            assert_eq!(*script.dropped.borrow(), dropped, "{what}");
+        }
+        // The input ends after a wrong paste.
+        let script = asked_for_a_code(&[WAITS], &[Err(REFUSED)]);
+        let (result, ..) = script.run(code(), "abc\n", true);
+        assert_eq!(result.unwrap_err().to_string(), NOTHING);
+        assert_eq!(script.calls("sign_in_cancel").len(), 1);
+        // A code that was sent, and that the server refused.
+        let script = asked_for_a_code(&[OVER], &[Ok(())]);
+        let (result, prompts, _) = script.run(code(), "abc#def\nabc#def\n", true);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("It timed out.\n{}", new_link())
+        );
+        assert_eq!(prompts.matches(PROMPT).count(), 1, "{prompts}");
+        assert_eq!(pasted(&script), ["abc#def"]);
+        // A daemon that no longer answers may have sent it.
+        let script = asked_for_a_code(&[WAITS], &[Ok(())]);
+        let call = |method: &str, params: Value| match method {
+            "sign_in_code_finish" => bail!("the daemon closed the control socket"),
+            _ => script.answer(method, params),
+        };
+        let (mut prompts, mut results) = (Vec::new(), Vec::new());
+        let mut console = Console {
+            interactive: true,
+            input: &mut std::io::Cursor::new("abc#def\nabc#def\n"),
+            prompts: &mut prompts,
+            results: &mut results,
+            drop_rest: &|_| {},
+        };
+        let result = Daemon { call: &call }.run(&mut console, code());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "the daemon closed the control socket"
+        );
+        let prompts = String::from_utf8(prompts).unwrap();
+        assert_eq!(prompts.matches(PROMPT).count(), 1, "{prompts}");
+    }
+
+    /// A daemon an update has not restarted yet, which knows no
+    /// `sign_in_default`, is asked as it was: one paste, then its cancel.
+    #[test]
+    fn an_older_daemon_is_given_one_paste() {
+        for input in ["abc\nabc#def\n", "\nabc#def\n"] {
+            let script = Script::new(vec![
+                ("sign_in_status", Err(NOT_SET_UP)),
+                (
+                    "sign_in_status",
+                    Ok(json!({"pending": true, "awaitingCode": true})),
+                ),
+                ("provider_presets", Ok(json!([]))),
+                ("sign_in_code_begin", Ok(json!(PAGE))),
+                ("sign_in_code_finish", Err(REFUSED)),
+                ("sign_in_cancel", Err("it does not take state")),
+                ("sign_in_cancel", Ok(json!({}))),
+            ]);
+            let (result, prompts, _) = script.run(code(), input, true);
+            result.unwrap_err();
+            assert!(prompts.contains(OLDER), "{prompts}");
+            assert_eq!(prompts.matches(PROMPT).count(), 1, "{prompts}");
+            assert!(pasted(&script).len() <= 1);
+            assert_eq!(script.calls("sign_in_cancel").len(), 2);
+        }
+    }
+
+    #[test]
+    fn what_a_terminal_puts_around_a_paste_is_no_part_of_the_code() {
+        for (line, code) in [
+            ("abc#def", "abc#def"),
+            ("\x1b[200~abc#def\x1b[201~", "abc#def"),
+            ("\x1b[200~ Code: abc#def \x1b[201~", "abc#def"),
+            // The paste's own end of line parted it from its end.
+            ("\x1b[200~abc#def", "abc#def"),
+            ("Code:abc#def", "abc#def"),
+            ("Code:", ""),
+            ("\x1b[200~\x1b[201~", ""),
+            // What is inside is not guessed at: the daemon refuses it.
+            ("x\x1b[200~abc#def\x1b[201~", "x\x1b[200~abc#def"),
+            ("abc #def", "abc #def"),
+            ("abc#Code:def", "abc#Code:def"),
+        ] {
+            assert_eq!(unwrapped(line), code, "{line:?}");
+        }
+        // Bytes that are no text stay seen, for the daemon to refuse.
+        let mut input = std::io::Cursor::new(b"ab\xffc#def\n");
+        let line = read_line(&mut input).unwrap();
+        assert_eq!(line.as_deref(), Some("ab\u{fffd}c#def"));
     }
 
     #[test]
@@ -1602,6 +1894,9 @@ mod tests {
             let (result, prompts, results) = script.run(code(), input, interactive);
             result.unwrap();
             assert_eq!(prompts.contains("[y/N]"), interactive, "{what}");
+            // Only a terminal holds input that nothing has asked for.
+            let dropped = vec![Duration::ZERO; usize::from(interactive)];
+            assert_eq!(*script.dropped.borrow(), dropped, "{what}");
             assert_eq!(results, format!("hosted: signed in\n{}", stays()), "{what}");
             let calls = script.calls("sign_in_default");
             assert_eq!(calls, [json!({"account": "hosted"})], "{what}");

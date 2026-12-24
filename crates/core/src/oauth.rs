@@ -49,7 +49,7 @@ use crate::{
 };
 
 mod staged;
-pub(crate) use staged::{begin_code, default_beside, sign_out};
+pub(crate) use staged::{begin_code, default_beside, keep_default, kept, sign_out};
 
 /// `[signIns.<account>]`: an authorization server River Pilot signs in to.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -459,6 +459,12 @@ impl Metadata {
         }
         Ok(())
     }
+
+    /// Whether a pasted answer that names `iss` lost its end: the issuer
+    /// this server says it sends, or part of it.
+    fn cut(&self, iss: Option<&str>) -> bool {
+        self.check_callback(iss).is_err() && iss.is_none_or(|iss| self.issuer.starts_with(iss))
+    }
 }
 
 /// One sign-in attempt: what its authorization request asks, and what
@@ -649,11 +655,13 @@ struct Pending {
 impl Pending {
     /// Whether it still waits for a code to be `pasted`.
     fn awaits_code(&self) -> bool {
-        self.relay.as_ref().is_some_and(|relay| relay.pasted)
+        let relay = self.relay.as_ref();
+        relay.is_some_and(|relay| relay.pasted.is_some())
     }
 
     /// Hands `pending`, the attempt `state` of the sign-in `what`, relayed
-    /// or `pasted`, its answer.
+    /// or `pasted`, its answer. One that lost its end, or is another
+    /// attempt's, is refused and sent nowhere, and the attempt waits on.
     fn deliver(
         pending: Option<&mut Self>,
         what: &str,
@@ -666,10 +674,17 @@ impl Pending {
         };
         let relay = pending
             .map(|pending| &mut pending.relay)
-            .filter(|relay| relay.as_ref().is_some_and(|relay| relay.pasted == pasted))
+            .filter(|relay| {
+                let relay = relay.as_ref();
+                relay.is_some_and(|relay| relay.pasted.is_some() == pasted)
+            })
             .with_context(gone)?;
         let relay = relay
-            .take_if(|relay| relay.state == state)
+            .take_if(|relay| {
+                let server = relay.pasted.as_ref();
+                let cut = server.is_some_and(|server| server.cut(callback.iss.as_deref()));
+                relay.state == state && !cut
+            })
             .with_context(|| {
                 let own = relay.as_ref().map_or("", |relay| &relay.state);
                 if pasted && own.starts_with(state) {
@@ -701,6 +716,13 @@ fn pasted_answer(pasted: &str) -> Result<(&str, Callback)> {
         [code, state, iss] => (code, state, Some(iss)),
         _ => ("", "", None),
     };
+    // A damaged code would use up the attempt. All parts are visible ASCII:
+    // a URL, a state made here, and a code (RFC 6749, appendix A.11, allows
+    // it a space, but none shown to be copied has one).
+    ensure!(
+        pasted.trim().chars().all(|it| it.is_ascii_graphic()),
+        "That code has a space in it, or another character no code has. Copy the whole code from the sign-in page again."
+    );
     ensure!(
         !code.is_empty() && !state.is_empty() && iss != Some(""),
         "Paste the whole code the sign-in page shows, with the part after #."
@@ -717,7 +739,8 @@ fn pasted_answer(pasted: &str) -> Result<(&str, Callback)> {
 /// attempt, so an answer from an earlier attempt cannot finish this one.
 struct Relayed {
     state: String,
-    pasted: bool,
+    /// The server whose page shows the code, for one the person pastes.
+    pasted: Option<Box<Metadata>>,
     callback: oneshot::Sender<Callback>,
 }
 
@@ -900,6 +923,22 @@ pub struct Standing {
     /// wins, even over the person's word given before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// The model it kept for new threads when it was signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+}
+
+/// The model a server's new threads stayed on when a sign-in could have
+/// moved them to its account's (`staged::keep_default`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Kept {
+    /// The model, and its provider as Settings calls it.
+    pub model: String,
+    /// What to run there to use the account's instead.
+    pub command: String,
+    /// The account's service asks to share what threads send it.
+    pub shares: bool,
 }
 
 #[derive(Deserialize)]
@@ -1194,11 +1233,7 @@ impl Session {
                     })
                 }),
             code_sign_in: self.0.config.lock().code_redirect.is_some(),
-            awaiting_code: inner
-                .pending
-                .as_ref()
-                .and_then(|pending| pending.relay.as_ref())
-                .is_some_and(|relay| relay.pasted),
+            awaiting_code: inner.pending.as_ref().is_some_and(Pending::awaits_code),
             unavailable: None,
             can_retry: false,
             attempt_error: appeal.and_then(|_| inner.error.clone()),
@@ -1370,11 +1405,7 @@ impl Remote {
         let Attempt {
             config, metadata, ..
         } = attempt;
-        let iss = callback.iss.as_deref();
-        metadata.check_callback(iss).map_err(|error| {
-            let cut = attempt.pasted && iss.is_none_or(|iss| metadata.issuer.starts_with(iss));
-            if cut { anyhow!(INCOMPLETE) } else { error }
-        })?;
+        metadata.check_callback(callback.iss.as_deref())?;
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", callback.code.as_str()),
@@ -1512,18 +1543,17 @@ impl Session {
                     (CodeSource::Listener(listener), None, redirect)
                 }
                 Mode::Relay(port) => {
-                    let (source, relay) = relayed(false);
+                    let (source, relay) = relayed(None);
                     (source, relay, config.loopback_redirect(port)?)
                 }
                 Mode::Code => {
-                    let page = paged
-                        .as_ref()
+                    let (_, server, page) = paged
+                        .clone()
                         .filter(|(asked, ..)| *asked == config)
-                        .map(|(.., page)| page.clone())
                         .with_context(|| {
                             format!("The {what} changed meanwhile. Start signing in again.")
                         })?;
-                    let (source, relay) = relayed(true);
+                    let (source, relay) = relayed(Some(Box::new(server)));
                     (source, relay, page)
                 }
             };
@@ -2116,7 +2146,7 @@ impl Session {
     }
 
     /// `standing` as it is now, without an epoch given out.
-    fn assess(
+    pub(crate) fn assess(
         &self,
         from: &str,
         epoch: Option<&str>,

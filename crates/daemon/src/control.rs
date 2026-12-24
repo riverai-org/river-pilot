@@ -865,12 +865,15 @@ pub fn supervise_with_grace(
                         let _ = child.kill();
                         let _ = child.wait();
                     }
+                    end_unstarted_children(&child, log);
                     return Ok(());
                 }
                 continue;
             }
             std::thread::sleep(Duration::from_millis(100));
         };
+        #[cfg(windows)]
+        end_unstarted_children(&child, log);
         if status.success() {
             return Ok(());
         }
@@ -880,18 +883,13 @@ pub fn supervise_with_grace(
         {
             return Ok(());
         }
-        if let Ok(mut file) = fs_err::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
-        {
-            let _ = writeln!(
-                file,
-                "{} river-pilot-daemon exited with status {status}; restarting in {}s",
-                river_pilot_core::store::utc_now(),
+        note(
+            log,
+            &format!(
+                "river-pilot-daemon exited with status {status}; restarting in {}s",
                 delay.as_secs()
-            );
-        }
+            ),
+        );
         #[cfg(windows)]
         if let Some(handle) = &stop_handle {
             if handle.wait_timeout(delay).unwrap_or(false) {
@@ -906,6 +904,29 @@ pub fn supervise_with_grace(
             delay = (delay * 2).min(Duration::from_secs(60));
         }
     }
+}
+
+/// Adds `line` to the daemon's log, for its supervisor.
+fn note(log: &Path, line: &str) {
+    if let Ok(mut file) = fs_err::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        let _ = writeln!(file, "{} {line}", river_pilot_core::store::utc_now());
+    }
+}
+
+/// Ends the programs the daemon `gone`, which has exited, had created but not
+/// yet let run (`crate::unstarted`).
+#[cfg(windows)]
+fn end_unstarted_children(gone: &std::process::Child, log: &Path) {
+    let line = match crate::unstarted::end_unstarted_children(gone) {
+        Ok(0) => return,
+        Ok(ended) => format!("ended programs the daemon never started: {ended}"),
+        Err(error) => format!("ending programs the daemon never started: {error}"),
+    };
+    note(log, &line);
 }
 
 /// Parses a Windows `daemon.pid` entry (`"<pid> <creation_time_100ns>"` or legacy `"<pid>"`).
@@ -1048,16 +1069,9 @@ impl Drop for PinnedWindowsProcess {
 /// PID reuse) so a daemon tool command cannot `stop` its own host daemon.
 #[cfg(windows)]
 fn windows_descends_from(ancestor_pid: u32) -> bool {
-    use std::collections::HashMap;
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-                TH32CS_SNAPPROCESS,
-            },
-            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-        },
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     };
     let me = std::process::id();
     if ancestor_pid == 0 {
@@ -1066,23 +1080,9 @@ fn windows_descends_from(ancestor_pid: u32) -> bool {
     if me == ancestor_pid {
         return true;
     }
-    // SAFETY: taking a read-only process snapshot.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+    let Some(parents) = crate::owner::windows_parents() else {
         return false;
-    }
-    let mut parents: HashMap<u32, u32> = HashMap::new();
-    // SAFETY: POD Win32 struct with `dwSize` initialized before calling `Process32FirstW`.
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut ok = unsafe { Process32FirstW(snap, &raw mut entry) };
-    while ok != 0 {
-        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-        ok = unsafe { Process32NextW(snap, &raw mut entry) };
-    }
-    unsafe {
-        let _ = CloseHandle(snap);
-    }
+    };
 
     let created_of = |pid: u32| -> Option<u64> {
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };

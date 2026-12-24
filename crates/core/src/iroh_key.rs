@@ -20,7 +20,15 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
+use parking_lot::Mutex;
 use zeroize::{Zeroize, Zeroizing};
+
+/// Serializes in-process key and host-record operations so concurrent startup
+/// callers (e.g. `phone_endpoint` and team directory registration) never race
+/// `iroh.key` or `iroh.key.host`. A single leaf mutex avoids path-aliasing
+/// pitfalls (symlinks, relative paths, `/tmp` vs `/private/tmp`) and holds no
+/// other locks.
+static KEY_LOCK: Mutex<()> = Mutex::new(());
 
 /// Names the key in errors, never its value.
 const LABEL: &str = "River Pilot connection key";
@@ -67,6 +75,11 @@ pub fn path(root: &Path) -> PathBuf {
 
 /// The host the key under `root` was made for, as recorded beside it.
 pub fn recorded_host(root: &Path) -> Result<Option<String>> {
+    let _guard = KEY_LOCK.lock();
+    recorded_host_unlocked(root)
+}
+
+fn recorded_host_unlocked(root: &Path) -> Result<Option<String>> {
     crate::private_file::read(&root.join(HOST_FILE), HOST_LABEL)?
         .map(|bytes| {
             String::from_utf8(bytes)
@@ -78,7 +91,64 @@ pub fn recorded_host(root: &Path) -> Result<Option<String>> {
 
 /// Records `host` as the one the key under `root` is for.
 pub fn record_host(root: &Path, host: &str) -> Result<()> {
+    let _guard = KEY_LOCK.lock();
     crate::private_file::write(&root.join(HOST_FILE), host.as_bytes(), HOST_LABEL)
+}
+
+fn verify_recorded_host(root: &Path, recorded: &str, host: &str) -> Result<()> {
+    ensure!(
+        recorded == host,
+        "{} was made for this computer before a Full reset, and could not be removed; Reset connection key makes a new one",
+        path(root).display()
+    );
+    Ok(())
+}
+
+/// Publishes `host` to `root/iroh.key.host` without clobbering any existing
+/// host record, then re-reads and checks that the on-disk record matches
+/// `host`.
+pub(crate) fn publish_and_verify_host_unlocked(root: &Path, host: &str) -> Result<()> {
+    let host_path = root.join(HOST_FILE);
+    crate::private_file::write_if_absent(&host_path, host.as_bytes(), HOST_LABEL)?;
+    let recorded = recorded_host_unlocked(root)?
+        .ok_or_else(|| anyhow::anyhow!("{} disappeared after creation", host_path.display()))?;
+    verify_recorded_host(root, &recorded, host)
+}
+
+fn ensure_recorded_host_unlocked(root: &Path, host: &str) -> Result<()> {
+    match recorded_host_unlocked(root)? {
+        Some(recorded) => verify_recorded_host(root, &recorded, host),
+        // A key from before the record: this host's, as nothing reset it
+        // since this build first started. Use no-clobber creation so two
+        // processes racing first startup never overwrite each other's record.
+        None => publish_and_verify_host_unlocked(root, host),
+    }
+}
+
+fn read_key_unlocked(key_path: &Path) -> Result<Option<EndpointKey>> {
+    let Some(bytes) = crate::private_file::read(key_path, LABEL)?.map(Zeroizing::new) else {
+        return Ok(None);
+    };
+    ensure!(
+        bytes.len() == KEY_BYTES,
+        "{} is not a {KEY_BYTES}-byte key; Reset connection key makes a new one",
+        key_path.display()
+    );
+    let mut key = EndpointKey([0u8; KEY_BYTES]);
+    key.0.copy_from_slice(&bytes);
+    Ok(Some(key))
+}
+
+/// Publishes `candidate` to `root/iroh.key` without clobbering any existing
+/// key file, then re-reads and validates whatever is actually on disk.
+pub(crate) fn publish_and_read_key_unlocked(
+    root: &Path,
+    candidate: &[u8; KEY_BYTES],
+) -> Result<EndpointKey> {
+    let key_path = path(root);
+    crate::private_file::write_if_absent(&key_path, candidate, LABEL)?;
+    read_key_unlocked(&key_path)?
+        .ok_or_else(|| anyhow::anyhow!("{} disappeared after creation", key_path.display()))
 }
 
 /// The key kept under `root` for `host`, made on first use. Each call also
@@ -87,34 +157,19 @@ pub fn record_host(root: &Path, host: &str) -> Result<()> {
 /// recorded for another host is refused: a Full reset by an older build ran
 /// here, and the start that saw it could not remove what it left.
 pub fn load_or_create(root: &Path, host: &str) -> Result<EndpointKey> {
-    match recorded_host(root)? {
-        Some(recorded) => ensure!(
-            recorded == host,
-            "{} was made for this computer before a Full reset, and could not be removed; Reset connection key makes a new one",
-            path(root).display()
-        ),
-        // A key from before the record: this host's, as nothing reset it
-        // since this build first started.
-        None => record_host(root, host)?,
-    }
-    let path = path(root);
-    let mut key = EndpointKey([0u8; KEY_BYTES]);
-    match crate::private_file::read(&path, LABEL)?.map(Zeroizing::new) {
-        Some(bytes) => {
-            ensure!(
-                bytes.len() == KEY_BYTES,
-                "{} is not a {KEY_BYTES}-byte key; Reset connection key makes a new one",
-                path.display()
-            );
-            key.0.copy_from_slice(&bytes);
-        }
+    let _guard = KEY_LOCK.lock();
+    ensure_recorded_host_unlocked(root, host)?;
+    let key_path = path(root);
+    let key = match read_key_unlocked(&key_path)? {
+        Some(key) => key,
         None => {
-            aws_lc_rs::rand::fill(&mut key.0)
+            let mut candidate = Zeroizing::new([0u8; KEY_BYTES]);
+            aws_lc_rs::rand::fill(&mut *candidate)
                 .map_err(|_| anyhow::anyhow!("drawing a new {LABEL}"))?;
-            crate::private_file::write(&path, &key.0, LABEL)?;
+            publish_and_read_key_unlocked(root, &candidate)?
         }
-    }
-    if let Err(error) = exclude_from_backups(&path) {
+    };
+    if let Err(error) = exclude_from_backups(&key_path) {
         tracing::warn!(error = %format!("{error:#}"), "could not exclude the connection key from backups");
     }
     Ok(key)
@@ -124,23 +179,13 @@ pub fn load_or_create(root: &Path, host: &str) -> Result<EndpointKey> {
 /// absent. Returns `None` when no key file exists or when the recorded host
 /// names another host (after an older Full reset).
 pub fn load_existing(root: &Path, host: &str) -> Result<Option<EndpointKey>> {
-    if let Some(recorded) = recorded_host(root)?
+    let _guard = KEY_LOCK.lock();
+    if let Some(recorded) = recorded_host_unlocked(root)?
         && recorded != host
     {
         return Ok(None);
     }
-    let path = path(root);
-    let Some(bytes) = crate::private_file::read(&path, LABEL)?.map(Zeroizing::new) else {
-        return Ok(None);
-    };
-    ensure!(
-        bytes.len() == KEY_BYTES,
-        "{} is not a {KEY_BYTES}-byte key; Reset connection key makes a new one",
-        path.display()
-    );
-    let mut key = EndpointKey([0u8; KEY_BYTES]);
-    key.0.copy_from_slice(&bytes);
-    Ok(Some(key))
+    read_key_unlocked(&path(root))
 }
 
 /// Removes the key under `root` and its record, for Reset connection key:
@@ -148,7 +193,8 @@ pub fn load_existing(root: &Path, host: &str) -> Result<Option<EndpointKey>> {
 /// before knows, and records this host for it. The record goes too, so a
 /// key refused for another host's record is cleared by this reset.
 pub fn reset(root: &Path) -> Result<()> {
-    remove_key(root)?;
+    let _guard = KEY_LOCK.lock();
+    remove_key_unlocked(root)?;
     crate::private_file::remove(&root.join(HOST_FILE), HOST_LABEL)
 }
 
@@ -157,6 +203,11 @@ pub fn reset(root: &Path) -> Result<()> {
 /// last, so one that stops part way is retried at the next start and the
 /// key is refused meanwhile.
 pub fn remove_key(root: &Path) -> Result<()> {
+    let _guard = KEY_LOCK.lock();
+    remove_key_unlocked(root)
+}
+
+fn remove_key_unlocked(root: &Path) -> Result<()> {
     crate::private_file::remove(&path(root), LABEL)
 }
 

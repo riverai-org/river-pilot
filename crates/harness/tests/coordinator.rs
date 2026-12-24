@@ -11991,3 +11991,440 @@ async fn user_message_with_identical_tick_text_is_never_folded() {
         "user message with identical tick text must stay in history: {final_json}"
     );
 }
+
+/// A Responses server that refuses a body of more than `limit` bytes with a
+/// 413. It answers a request for
+/// a summary with one, and any other with the next of `replies`, then "done".
+struct SizeLimited {
+    limit: u64,
+    replies: Mutex<VecDeque<Vec<Item>>>,
+    seen: Mutex<Vec<SizedRequest>>,
+}
+
+#[derive(Clone)]
+struct SizedRequest {
+    size: u64,
+    refused: bool,
+    input: String,
+}
+
+impl SizedRequest {
+    fn is_summary(&self) -> bool {
+        self.input
+            .contains("The conversation above is being compacted.")
+    }
+}
+
+impl SizeLimited {
+    async fn serve(limit: u64, replies: Vec<Vec<Item>>) -> (Arc<Self>, String) {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            extract::DefaultBodyLimit,
+            http::{StatusCode, header},
+            response::Response,
+            routing::post,
+        };
+        let server = Arc::new(Self {
+            limit,
+            replies: Mutex::new(replies.into()),
+            seen: Mutex::default(),
+        });
+        let served = server.clone();
+        let app = Router::new()
+            .route(
+                "/responses",
+                post(move |bytes: Bytes| {
+                    let request = SizedRequest {
+                        size: bytes.len() as u64,
+                        refused: bytes.len() as u64 > served.limit,
+                        input: serde_json::from_slice::<Value>(&bytes).unwrap()["input"]
+                            .to_string(),
+                    };
+                    let items = if request.refused {
+                        None
+                    } else if request.is_summary() {
+                        Some(vec![assistant("[a summary]")])
+                    } else {
+                        let next = served.replies.lock().pop_front();
+                        Some(next.unwrap_or_else(|| vec![assistant("done")]))
+                    };
+                    served.seen.lock().push(request);
+                    let (status, kind, body) = match items {
+                        None => (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "application/json",
+                            json!({"error": {
+                                "code": "request_too_large",
+                                "message": "the model service does not take a request body this large",
+                                "retryable": false,
+                            }})
+                            .to_string(),
+                        ),
+                        Some(items) => (
+                            StatusCode::OK,
+                            "text/event-stream",
+                            items
+                                .iter()
+                                .map(|item| json!({"type": "response.output_item.done", "item": item}))
+                                .chain([json!({"type": "response.completed", "response": {"usage": {"total_tokens": 120}}})])
+                                .map(|event| format!("data: {event}\n\n"))
+                                .collect(),
+                        ),
+                    };
+                    async move {
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, kind)
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                }),
+            )
+            .layer(DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (server, base_url)
+    }
+
+    /// A thread with `history` on this server. With `told`, the app knows the
+    /// server's limit; without, only the 413 says it.
+    fn thread(
+        self: &Arc<Self>,
+        base_url: &str,
+        dir: &std::path::Path,
+        history: Vec<Item>,
+        told: bool,
+    ) -> (river_pilot_harness::Handle, mpsc::Receiver<Event>) {
+        self.thread_keeping(20_000, base_url, dir, history, told)
+    }
+
+    /// `thread`, whose compaction keeps `keep_tokens` of its newest messages.
+    fn thread_keeping(
+        self: &Arc<Self>,
+        keep_tokens: u64,
+        base_url: &str,
+        dir: &std::path::Path,
+        history: Vec<Item>,
+        told: bool,
+    ) -> (river_pilot_harness::Handle, mpsc::Receiver<Event>) {
+        use river_pilot_harness::{
+            AuthScheme, Credential, Dialect, Endpoint, HttpClient, RetryPolicy,
+        };
+        let client = HttpClient::new(
+            Endpoint {
+                base_url: base_url.to_owned(),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("test".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap()
+        .with_dialect(Dialect {
+            max_request_bytes: told.then_some(self.limit),
+            ..Dialect::default()
+        });
+        let mut settings = settings(dir);
+        settings.window = 1_000_000;
+        settings.compaction_threshold = 0.8;
+        settings.compaction_keep_tokens = keep_tokens;
+        // How large a step's request is depends on all its results being in
+        // it. The last one ends this wait, where a loaded host could take
+        // longer than the usual grace and split them over several requests.
+        settings.grace = Duration::from_secs(60);
+        let (tx, events) = mpsc::channel(1024);
+        let handle = spawn(
+            settings,
+            History::from(history),
+            Arc::new(client),
+            host(),
+            tx,
+        );
+        (handle, events)
+    }
+
+    /// What arrived since the last call.
+    fn take(&self) -> Vec<SizedRequest> {
+        std::mem::take(&mut self.seen.lock())
+    }
+}
+
+fn count_compacted(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::Compacted(_)))
+        .count()
+}
+
+fn errors(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Error(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `len` characters of an image no other `seed` shares, which no decoder
+/// reads, so it goes out as it is.
+fn image(seed: char, len: usize) -> String {
+    seed.to_string().repeat(len)
+}
+
+fn shows(text: &str, image: String) -> Item {
+    Item::user(vec![
+        Content::input_text(text),
+        Content::InputImage {
+            image_url: format!("data:image/png;base64,{image}"),
+        },
+    ])
+}
+
+async fn attach(handle: &river_pilot_harness::Handle, dir: &std::path::Path, sizes: &[usize]) {
+    let attachments = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, size)| {
+            let path = dir.join(format!("new-{index}.png"));
+            fs_err::write(&path, vec![b'n'; *size]).unwrap();
+            river_pilot_harness::coordinator::Attachment {
+                path,
+                name: format!("new-{index}.png"),
+                media_type: "image/png".into(),
+            }
+        })
+        .collect();
+    handle
+        .send(Input::User {
+            id: None,
+            text: "and these".into(),
+            attachments,
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+}
+
+/// How each of `attach`'s pictures starts as a request holds it.
+const NEW_IMAGE_START: &str = "base64,bm5ubm5u";
+
+/// New images take a thread from under the server's limit to well over it in
+/// one step. Told the limit, the app shortens the thread first and sends
+/// nothing the server refuses; not told, it does the same after the 413. A
+/// thread under the limit is left alone either way.
+#[tokio::test]
+async fn images_that_take_a_thread_past_the_size_limit_shorten_it_before_it_is_sent() {
+    for told in [true, false] {
+        let (server, base_url) = SizeLimited::serve(400_000, vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let history = ('a'..='f')
+            .flat_map(|seed| [shows("earlier", image(seed, 50_000)), assistant("seen")])
+            .collect();
+        let (handle, mut events) = server.thread(&base_url, dir.path(), history, told);
+
+        say(&handle, "just under").await;
+        let turn = drain_until(&mut events, idle).await;
+        let sent = server.take();
+        assert_eq!(sent.len(), 1, "told {told}: {turn:?}");
+        assert!(
+            (300_000..400_000).contains(&sent[0].size),
+            "{}",
+            sent[0].size
+        );
+        assert_eq!(count_compacted(&turn), 0, "told {told}");
+
+        attach(&handle, dir.path(), &[60_000, 60_000]).await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
+        assert_eq!(count_compacted(&turn), 1, "told {told}");
+        assert_eq!(errors(&turn), Vec::<&str>::new(), "told {told}");
+        let sent = server.take();
+        let refused = sent.iter().filter(|request| request.refused).count();
+        assert_eq!(refused, usize::from(!told), "told {told}");
+        let answered = sent.last().unwrap();
+        assert!(answered.size < 400_000);
+        assert_eq!(answered.input.matches(NEW_IMAGE_START).count(), 2);
+        assert!(!answered.input.contains(&image('a', 50_000)), "told {told}");
+        handle.kill();
+    }
+}
+
+/// Many small new images outweigh a small limit's token budget, though their
+/// bytes fit: they are all still there once the older ones are gone.
+#[tokio::test]
+async fn new_images_that_fit_are_all_kept_by_the_shortening_they_cause() {
+    for told in [true, false] {
+        let (server, base_url) = SizeLimited::serve(400_000, vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let history = ('a'..='f')
+            .flat_map(|seed| [shows("earlier", image(seed, 50_000)), assistant("seen")])
+            .collect();
+        let (handle, mut events) = server.thread(&base_url, dir.path(), history, told);
+        say(&handle, "just under").await;
+        drain_until(&mut events, idle).await;
+        server.take();
+
+        attach(&handle, dir.path(), &[15_000; 12]).await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
+        assert_eq!(errors(&turn), Vec::<&str>::new(), "told {told}");
+        let sent = server.take();
+        let answered = sent.last().unwrap();
+        assert!(!answered.refused);
+        assert_eq!(answered.input.matches("input_image").count(), 12);
+        handle.kill();
+    }
+}
+
+/// Images too large together for any request go only once shortening the
+/// thread was not enough, and the user is told; none of it is refused first.
+#[tokio::test]
+async fn images_too_large_for_any_request_are_left_out_without_a_refusal() {
+    let (server, base_url) = SizeLimited::serve(400_000, vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let history = vec![shows("earlier", image('a', 50_000)), assistant("seen")];
+    let (handle, mut events) = server.thread(&base_url, dir.path(), history, true);
+    attach(&handle, dir.path(), &[120_000; 4]).await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
+    assert_eq!(
+        errors(&turn),
+        [river_pilot_harness::coordinator::IMAGES_OMITTED_NOTICE]
+    );
+    let sent = server.take();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].refused && !sent[0].input.contains("input_image"));
+
+    // They stay out of the thread's later requests, without a second notice.
+    say(&handle, "go on").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert_eq!(errors(&turn), Vec::<&str>::new());
+    assert_eq!(count_compacted(&turn), 0);
+    let sent = server.take();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].refused);
+    handle.kill();
+}
+
+/// A real picture, which the tool that shows it checks, padded to `len` bytes.
+fn picture(dir: &std::path::Path, name: &str, len: usize, padding: u8) -> std::path::PathBuf {
+    let path = dir.join(format!("{name}.png"));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut png = png.into_inner();
+    png.resize(len, padding);
+    fs_err::write(&path, png).unwrap();
+    path
+}
+
+/// A turn whose new content is too large even without its images fails, and
+/// the next one recovers: nothing holds that content back from compaction
+/// for good.
+#[tokio::test]
+async fn a_thread_recovers_after_a_turn_too_large_without_its_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut calls = vec![call(
+        "view",
+        "view_image",
+        json!({"path": picture(dir.path(), "new", 6_000, b'a')}),
+    )];
+    for index in 0..12 {
+        let path = dir.path().join(format!("{index}.txt"));
+        fs_err::write(&path, "text ".repeat(3_600)).unwrap();
+        let id = format!("read{index}");
+        calls.push(call(&id, "read_file", json!({ "path": path })));
+    }
+    let (server, base_url) = SizeLimited::serve(150_000, vec![calls]).await;
+    let (handle, mut events) = server.thread(&base_url, dir.path(), vec![], true);
+    say(&handle, "Read all of these").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+
+    say(&handle, "go on").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(
+        matches!(turn.last(), Some(Event::Status(Status::Idle))),
+        "{:?}",
+        errors(&turn)
+    );
+    let sent = server.take();
+    assert!(sent.iter().all(|request| !request.refused));
+    assert!(sent.last().unwrap().input.contains("go on"));
+    handle.kill();
+}
+
+/// In one long turn, the image that takes the thread past the limit is one the
+/// model asked for and has yet to see: shortening the thread keeps it.
+#[tokio::test]
+async fn an_image_the_model_asked_for_outlives_the_shortening_it_causes() {
+    for told in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut replies = Vec::new();
+        for (index, byte) in (*b"abcdefg").into_iter().enumerate() {
+            let path = picture(dir.path(), &index.to_string(), 45_000, byte);
+            replies.push(vec![call(
+                &format!("view{index}"),
+                "view_image",
+                json!({ "path": path }),
+            )]);
+        }
+        let (server, base_url) = SizeLimited::serve(400_000, replies).await;
+        let (handle, mut events) = server.thread(&base_url, dir.path(), vec![], told);
+        say(&handle, "Compare the seven pictures").await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
+        assert_eq!(errors(&turn), Vec::<&str>::new(), "told {told}");
+        assert_eq!(count_compacted(&turn), 1, "told {told}");
+        let sent = server.take();
+        let refused = sent.iter().filter(|request| request.refused).count();
+        assert_eq!(refused, usize::from(!told), "told {told}");
+        // The last picture's padding, and the first's, in base64.
+        let last = sent.last().unwrap();
+        assert!(last.input.contains("Z2dnZ2dnZ2dn"), "told {told}");
+        assert!(!last.input.contains("YWFhYWFhYWFh"), "told {told}");
+        handle.kill();
+    }
+}
+
+/// A long thread with no images is summarized, by a request that is itself
+/// under the limit, before any request the server would refuse. That holds
+/// too when compaction is set to keep nearly as much as the limit allows.
+#[tokio::test]
+async fn a_long_thread_of_text_is_summarized_before_it_is_too_large_to_send() {
+    for keep_tokens in [0, 20_000, 90_000] {
+        let (server, base_url) = SizeLimited::serve(400_000, vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let history = (0..60)
+            .flat_map(|turn| {
+                [
+                    Item::user_text(format!("question {turn} {}", "q".repeat(5_000))),
+                    assistant(&format!("answer {turn} {}", "a".repeat(5_000))),
+                ]
+            })
+            .collect();
+        let (handle, mut events) =
+            server.thread_keeping(keep_tokens, &base_url, dir.path(), history, true);
+        say(&handle, "go on").await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
+        assert_eq!(errors(&turn), Vec::<&str>::new(), "keep {keep_tokens}");
+        assert_eq!(count_compacted(&turn), 1, "keep {keep_tokens}");
+        let sent = server.take();
+        assert_eq!(sent.len(), 2, "keep {keep_tokens}");
+        assert!(sent[0].is_summary() && !sent[0].refused);
+        let answered = &sent[1];
+        assert!(!answered.refused && answered.input.contains("[a summary]"));
+        assert!(answered.input.contains("go on"), "keep {keep_tokens}");
+        // The newest exchange is in one of them, whichever.
+        assert!(
+            sent.iter()
+                .any(|request| request.input.contains("answer 59"))
+        );
+        handle.kill();
+    }
+}

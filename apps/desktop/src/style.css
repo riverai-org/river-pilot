@@ -6403,17 +6403,16 @@ body,
   font-size: 12px;
 }
 .setup-prompt h3 {
-  margin: 0 0 8px;
+  margin: 0 24px 8px 0;
   font-size: 14px;
 }
 .setup-prompt p {
   margin: 0 0 10px;
 }
-.setup-choices {
+.setup-prompt .setup-choices {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-bottom: 10px;
 }
 .setup-choice {
   display: flex;
@@ -6421,13 +6420,36 @@ body,
 }
 .setup-choice > button {
   width: 100%;
+  min-height: 36px;
+  font-weight: 600;
+}
+.setup-prompt .setup-other {
+  align-self: center;
+  padding: 4px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.setup-prompt .setup-other:hover:not(:disabled) {
+  color: var(--accent-hover);
+  cursor: pointer;
 }
 .setup-choice p.muted {
   margin: 4px 2px 0;
   color: var(--muted);
 }
-.setup-prompt .row {
-  justify-content: flex-end;
+.setup-prompt .setup-dismiss {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 18px;
 }
 .message.error .error-setup,
 .message.error .retry-turn {
@@ -8391,17 +8413,27 @@ body,
   font-size: 12px;
 }
 .context-window-menu,
-.context-window-options {
+.context-window-options,
+.move-under-menu,
+.move-under-options {
   display: grid;
 }
-.context-window-menu > button {
+.context-window-menu > button,
+.move-under-menu > button {
   display: flex;
   justify-content: space-between;
   gap: 16px;
 }
-.context-window-options {
+.context-window-options,
+.move-under-options {
   margin-left: 12px;
   border-left: 1px solid var(--border);
+}
+.move-under-refused {
+  max-width: 260px;
+  margin: 4px 8px;
+  color: var(--error);
+  font-size: 12px;
 }
 .context-window-options [aria-checked='true'] {
   background: var(--hover);
@@ -12888,8 +12920,14 @@ button.attachment-file:hover .attachment-file-footer {
 
 .notice-cards {
   display: grid;
+  grid-template-columns: minmax(0, var(--column-width));
+  justify-content: center;
   gap: 8px;
-  margin: 8px 12px;
+  margin: 10px 0 4px;
+  /* As in the transcript, reserve the scrollbar inside the right inset. */
+  padding-inline: var(--column-inset) calc(var(--column-inset) - var(--scrollbar-size));
+  max-height: 35%;
+  overflow-y: scroll;
 }
 
 .notice-card {
@@ -12897,17 +12935,71 @@ button.attachment-file:hover .attachment-file-footer {
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--sidebar);
+  overflow-wrap: anywhere;
 }
 
-.notice-card h2 {
-  margin: 0 0 6px;
-  font-size: 12px;
+article.notice-card {
+  padding-inline: 15px;
+  border-radius: 12px;
+  border-color: color-mix(in srgb, var(--warning) 30%, var(--border));
+  background: color-mix(in srgb, var(--warning) 4%, var(--canvas));
+}
+
+.notice-heading {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding-right: 24px;
+}
+
+.notice-heading h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.notice-heading span {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: color-mix(in srgb, var(--warning) 65%, var(--text));
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.notice-heading button {
+  position: absolute;
+  top: -4px;
+  right: -8px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.notice-heading button:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 
 .notice-card p {
-  margin: 0 0 8px;
+  margin: 4px 0 0;
   white-space: pre-wrap;
   user-select: text;
+}
+
+.notice-card > p {
+  color: var(--muted);
+}
+
+.notice-card > .notice-actions:not(:empty) {
+  margin-top: 8px;
 }
 
 .notice-actions {

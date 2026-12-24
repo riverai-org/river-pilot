@@ -1681,7 +1681,15 @@ mod tail {
         assert_eq!(legacy_items, 10);
 
         // History the fork no longer inherits is named, so a window drops it at once.
-        crate::fork::record_inheritance_cleared_conn(&core.state.store.lock().conn, &fork.id)?;
+        // Its log row and marker commit together, as `settle_read_through`
+        // writes them: two commits would let the tail read the row and pass
+        // its seq before the marker that names it lands.
+        {
+            let mut store = core.state.store.lock();
+            let tx = store.conn.write_transaction()?;
+            crate::fork::record_inheritance_cleared_conn(&tx, &fork.id)?;
+            tx.commit()?;
+        }
         loop {
             if let DataMsg::Event { name, payload } = current.next().await?
                 && name == crate::peers::TRANSCRIPT_STALE

@@ -32,6 +32,71 @@ fn create_thread(core: &crate::app::Core, title: &str, cwd: &str) -> Result<crat
     core.state.store.lock().create(&id, title, workspace(cwd))
 }
 
+/// An image's path may start with every name the file tools take for their
+/// thread's temporary directory, and with no other.
+#[test]
+fn an_image_is_found_by_the_names_of_the_threads_tmpdir() {
+    let cwd = std::env::temp_dir().join("repo");
+    let tmpdir = std::env::temp_dir().join("own");
+    let resolve = |path: &str, tmpdir: Option<&std::path::Path>| {
+        crate::markdown_images::resolve_ref_path(path, cwd.to_str().unwrap(), tmpdir)
+    };
+    let own = tmpdir.join("plot.png");
+    let told = format!("{}/plot.png", river_pilot_harness::tmpdir::NAME);
+    for path in [told.as_str(), "$TMPDIR/plot.png", "${TMPDIR}/plot.png"] {
+        assert_eq!(resolve(path, Some(&tmpdir)), own, "{path}");
+        assert_eq!(resolve(path, None), cwd.join(path), "{path}");
+    }
+    for path in ["${env:TMPDIR}/plot.png", "$Env:tmpdir/plot.png"] {
+        assert_eq!(resolve(path, Some(&tmpdir)) == own, cfg!(windows), "{path}");
+    }
+    for path in [
+        "$TMPDIRS/plot.png",
+        "$env:TMPDIRS/plot.png",
+        "$env:TEMP/plot.png",
+    ] {
+        assert_eq!(resolve(path, Some(&tmpdir)), cwd.join(path), "{path}");
+    }
+}
+
+/// A captured image is read back by such a name, which is no path as it is:
+/// `$env:TMPDIR` has a colon in it. It is captured from elsewhere, as these
+/// tests keep a thread's directory in the data root, where images are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captured_image_is_read_back_by_a_name_of_the_threads_tmpdir() -> Result<()> {
+    let (_root, core) = core()?;
+    let workspace = tempfile::tempdir()?;
+    let cwd = workspace.path().to_string_lossy().into_owned();
+    let thread = create_thread(&core, "Thread", &cwd)?;
+    fs_err::write(workspace.path().join("plot.png"), PNG)?;
+    capture(&core, &thread.id, vec!["![Plot](plot.png)".to_owned()]).await;
+    fs_err::remove_file(workspace.path().join("plot.png"))?;
+    let written = r"$env:TMPDIR\_out\plot.png";
+    for (kept, path) in [
+        ("$TMPDIR/plot.png", "$TMPDIR/plot.png"),
+        ("$env:TMPDIR/plot.png", "$env:TMPDIR/plot.png"),
+        (written, written),
+        // As a phone asks for it.
+        (written, r"$env:TMPDIR_out\plot.png"),
+    ] {
+        let renamed = core.state.store.lock().conn.execute(
+            "UPDATE image_captures SET ref_path=?1 WHERE thread_id=?2",
+            [kept, thread.id.as_str()],
+        )?;
+        assert_eq!(renamed, 1);
+        let request = Request::ReadImage {
+            path: path.to_owned(),
+            cwd: cwd.clone(),
+            host: None,
+            known: None,
+        };
+        let reply = handle(&core, Actor::User, request).await?;
+        let url = reply["url"].as_str().unwrap_or_default();
+        assert!(url.starts_with("data:image/png;base64,"), "{path}");
+    }
+    Ok(())
+}
+
 #[test]
 fn extracts_local_markdown_image_refs_and_skips_code_and_urls() {
     let md = r#"
@@ -53,6 +118,8 @@ Windows relative backslash:
 ![WinRel](.\_out\chart.png)
 Windows home backslash:
 ![WinHome](~\.config\shot.png)
+Windows thread temp folder backslash:
+![WinTmp]($env:TMPDIR\_out\plot.png) and ![WinTmpBraces](${env:TMPDIR}\.out\plot.png)
 Windows escaped parens:
 ![WinParen](C:\Users\ada\dir\file\(1\).png)
 Windows angle-bracketed backslash path:
@@ -93,6 +160,8 @@ Reference-style:
             r"C:\Users\ada\.config\shot.png",
             r".\_out\chart.png",
             r"~\.config\shot.png",
+            r"$env:TMPDIR\_out\plot.png",
+            r"${env:TMPDIR}\.out\plot.png",
             r"C:\Users\ada\dir\file(1).png",
             r"C:\Users\my user\.cache\plot-1.png",
             r"C:\Users\ada\.config\ref-shot.png",
@@ -101,6 +170,87 @@ Reference-style:
             "/home/user/scratch/ref_diagram.svg",
         ]
     );
+}
+
+/// A phone asks for an image by the path CommonMark leaves of a Windows one,
+/// without the backslash before punctuation that the window puts back, and
+/// gets it, but never instead of an image that really has that path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reads_an_image_whose_windows_path_lost_a_backslash() -> Result<()> {
+    let (_root, core) = core()?;
+    let workspace = tempfile::tempdir()?;
+    let cwd = workspace.path().to_string_lossy().into_owned();
+    let thread = create_thread(&core, "Thread", &cwd)?;
+    // On Unix files with backslashes in their names.
+    let (written, left) = (r".\_out\plot.png", r"._out\plot.png");
+    let image = |last: &str| [PNG, last.as_bytes()].concat();
+    let show = async |path: &str, last: &str| -> Result<()> {
+        let file = workspace.path().join(path);
+        fs_err::create_dir_all(file.parent().unwrap())?;
+        fs_err::write(&file, image(last))?;
+        capture(&core, &thread.id, vec![format!("![Plot]({path})")]).await;
+        fs_err::remove_file(&file)?;
+        Ok(())
+    };
+    let shown = async |path: &str| -> Result<Vec<u8>> {
+        let request = Request::ReadImage {
+            path: path.to_owned(),
+            cwd: cwd.clone(),
+            host: None,
+            known: None,
+        };
+        let reply = handle(&core, Actor::Peer("phone".into()), request).await?;
+        let url = reply["url"].as_str().unwrap_or_default();
+        let encoded = url
+            .strip_prefix("data:image/png;base64,")
+            .expect("png data URL");
+        Ok(base64::engine::general_purpose::STANDARD.decode(encoded)?)
+    };
+    for last in ["first", "drawn again"] {
+        show(written, last).await?;
+        assert_eq!(shown(written).await?, image(last));
+        assert_eq!(shown(left).await?, image(last));
+    }
+    show(left, "another").await?;
+    show(written, "last").await?;
+    assert_eq!(shown(written).await?, image("last"));
+    assert_eq!(shown(left).await?, image("another"));
+
+    // An image is not found by that path from another workspace.
+    show(r".\_out\ours.png", "ours").await?;
+    let elsewhere = tempfile::tempdir()?;
+    let request = Request::ReadImage {
+        path: r"._out\ours.png".to_owned(),
+        cwd: elsewhere.path().to_string_lossy().into_owned(),
+        host: None,
+        known: None,
+    };
+    let reply = handle(&core, Actor::Peer("phone".into()), request).await;
+    assert!(reply.is_err());
+    assert_eq!(shown(r"._out\ours.png").await?, image("ours"));
+
+    // On Windows the temporary directory's own name starts with a dot.
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("plot.png").display().to_string();
+    show(&path, "scratch").await?;
+    drop(scratch);
+    let left = path.replace(r"\.", ".");
+    assert_eq!(left != path, cfg!(windows));
+    assert_eq!(shown(&left).await?, image("scratch"));
+
+    // One of River Pilot's own files is refused by either path, even if it was
+    // captured once.
+    let own = core.state.root.join("sign-ins").join("plot.png");
+    let own = own.display().to_string();
+    let moved = core.state.store.lock().conn.execute(
+        "UPDATE image_captures SET ref_path=?1, canonical_path=?1 WHERE ref_path=?2",
+        [&own, &path],
+    )?;
+    assert_eq!(moved, 1);
+    for path in [own.replace(r"\.", "."), own] {
+        assert!(shown(&path).await.is_err(), "{path}");
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

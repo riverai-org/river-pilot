@@ -2120,6 +2120,34 @@ async fn mid_stream_malformed_function_call_is_retried_with_the_error_in_the_pro
     }
 }
 
+/// The note about the failed attempt can take a request that just fit over the
+/// size limit: that retry is not sent.
+#[tokio::test]
+async fn a_retry_whose_error_note_is_over_the_size_limit_is_not_sent() {
+    let server = Server::start(vec![
+        failing_stream(json!({"message":MALFORMED,"code":"malformed_function_call"})),
+        (StatusCode::OK, sse(events(true))),
+    ])
+    .await;
+    let limit = body(&request()).unwrap().to_string().len() as u64;
+    let client = InteractionsClient::new(server.endpoint.clone(), retries(4))
+        .unwrap()
+        .with_dialect(crate::Dialect {
+            max_request_bytes: Some(limit),
+            ..crate::Dialect::default()
+        });
+    let (completion, _) = run_retries(&client, &request()).await;
+    let error = completion.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(crate::responses::RequestError::OverSizeLimit { size, .. }) if *size > limit
+        ),
+        "{error:#}"
+    );
+    assert_eq!(server.requests.lock().len(), 1);
+}
+
 #[tokio::test]
 async fn mid_stream_malformed_response_is_retried_with_the_error_in_the_prompt() {
     const UNPARSED: &str =

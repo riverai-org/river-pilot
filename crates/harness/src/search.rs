@@ -12,6 +12,9 @@ use crate::tools::{DEFAULT_MAX_OUTPUT, MAX_OUTPUT};
 #[cfg(all(test, unix))]
 #[path = "search_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "search_unreadable_tests.rs"]
+mod unreadable_tests;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +53,14 @@ struct SearchResult {
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unreadable: Vec<String>,
+    /// Whether more could not be read than is named.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unreadable_more: bool,
+    /// rg sums up a search only when it made one: not for a bad pattern.
+    #[serde(skip)]
+    searched: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +133,7 @@ async fn run(cwd: &Path, args: Args, program: &OsStr) -> Result<String> {
     command.args([
         "--no-config",
         "--no-require-git",
+        "--no-ignore-messages",
         "--json",
         "--color",
         "never",
@@ -173,11 +185,52 @@ async fn run(cwd: &Path, args: Args, program: &OsStr) -> Result<String> {
             let status = child.wait().await.context("waiting for rg search")?;
             Ok::<_, anyhow::Error>((result, status))
         };
-        let ((result, status), stderr) = tokio::try_join!(collected, diagnostics(stderr))?;
-        if (!result.truncated && !status.success() && status.code() != Some(1))
-            || !stderr.is_empty()
-        {
-            bail!("rg search failed ({status}): {stderr}");
+        let ((mut result, status), (said, cut)) = tokio::try_join!(collected, diagnostics(stderr))?;
+        // Windows ends a killed program with 1 too: only the sum tells that rg
+        // was done.
+        let done = match status.code() {
+            Some(0 | 1) => result.searched,
+            Some(2) => result.searched && !said.is_empty(),
+            _ => false,
+        };
+        if !done && !result.truncated {
+            // Without a search, what rg says is about the pattern or the globs
+            // and not about a file, which may be one of River Pilot's own.
+            let unsearched = status.code() == Some(2) && !result.searched;
+            let why: String = said.chars().take(max_output).collect();
+            let why = if unsearched {
+                &why
+            } else {
+                "it did not finish"
+            };
+            bail!("rg search failed ({status}): {why}");
+        }
+        if !said.is_empty() {
+            for path in &args.paths {
+                // rg goes on without it, as it does without a file it cannot read.
+                let there = tokio::fs::try_exists(cwd.join(path)).await;
+                if path.is_empty() || matches!(there, Ok(false)) {
+                    bail!("search path {path:?} does not exist");
+                }
+            }
+            let nothing = result.results.is_empty() && !result.truncated;
+            let cwd = cwd.to_owned();
+            let (names, more) = tokio::task::spawn_blocking(move || unread(&said, &cwd)).await?;
+            result.unreadable_more = more || cut;
+            // With room for the two fields themselves.
+            let mut used = serde_json::to_string(&result)?.chars().count() + 48;
+            for name in names {
+                used += serde_json::to_string(&name)?.chars().count() + 1;
+                if used > max_output {
+                    result.unreadable_more = true;
+                    break;
+                }
+                result.unreadable.push(name);
+            }
+            if nothing && (result.unreadable_more || !result.unreadable.is_empty()) {
+                let result = serde_json::to_string(&result)?;
+                bail!("Nothing found, but not everything could be read: {result}");
+            }
         }
         let output = serde_json::to_string(&result)?;
         debug!(
@@ -210,6 +263,9 @@ async fn collect(
         results: Vec::new(),
         truncated: false,
         reason: None,
+        unreadable: Vec::new(),
+        unreadable_more: false,
+        searched: false,
     };
     let mut used = serde_json::to_string(&result)?.chars().count() + 128;
     if used > max_output {
@@ -241,7 +297,11 @@ async fn collect(
         {
             Event::Match(line) => (line, true),
             Event::Context(line) => (line, false),
-            Event::Begin(_) | Event::End(_) | Event::Summary(_) => continue,
+            Event::Begin(_) | Event::End(_) => continue,
+            Event::Summary(_) => {
+                result.searched = true;
+                continue;
+            }
         };
         let path = line.path.decode()?;
         if file.0 != path {
@@ -256,15 +316,7 @@ async fn collect(
             result.reason = Some("max_results reached; narrow the query, paths, or globs");
             break;
         }
-        let path = Path::new(&path)
-            .strip_prefix(&result.root)
-            .unwrap_or(Path::new(&path));
-        let path = path
-            .strip_prefix(".")
-            .unwrap_or(path)
-            .to_str()
-            .context("search result path is not UTF-8")?
-            .to_owned();
+        let path = named(Path::new(&path), Path::new(&result.root))?;
         let text = line.lines.decode()?;
         let column = line
             .submatches
@@ -293,22 +345,46 @@ async fn collect(
     Ok(result)
 }
 
-async fn diagnostics(mut reader: impl AsyncRead + Unpin) -> Result<String> {
-    let mut captured = Vec::new();
-    let mut buffer = [0; 4096];
-    let mut truncated = false;
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            break;
+/// `path` as rg gives it, without the folder searched from.
+fn named(path: &Path, root: &Path) -> Result<String> {
+    let path = path.strip_prefix(root).unwrap_or(path);
+    let path = path.strip_prefix(".").unwrap_or(path);
+    let path = path.to_str().context("search result path is not UTF-8")?;
+    Ok(if path.is_empty() { "." } else { path }.to_owned())
+}
+
+/// The files and folders that `said`, rg's error output, starts its lines with,
+/// and whether a line starts with none there is. River Pilot's own sign-ins and
+/// keys are left out, as they are of the results. Reads the disk: call it off
+/// the async runtime.
+fn unread(said: &str, cwd: &Path) -> (Vec<String>, bool) {
+    let own = crate::own_credentials::Own::on_this_computer();
+    let (mut names, mut more) = (Vec::new(), false);
+    for line in said.lines() {
+        let line = line.strip_prefix("rg: ").unwrap_or(line);
+        // A path may hold a colon as well: the longest there is is meant.
+        let paths = line.rmatch_indices(": ").map(|(end, _)| &line[..end]);
+        let paths: Vec<_> = paths.map(|path| cwd.join(path)).collect();
+        // Also one that is gone by now, as while a sign-in is saved.
+        if paths.iter().any(|path| own.holds(path)) {
+            continue;
         }
-        let keep = count.min(16_000 - captured.len());
-        captured.extend_from_slice(&buffer[..keep]);
-        truncated |= keep != count;
+        let there = |path: &&std::path::PathBuf| fs_err::symlink_metadata(path).is_ok();
+        match paths.iter().find(there).map(|path| named(path, cwd)) {
+            Some(Ok(name)) => names.push(name),
+            _ => more = true,
+        }
     }
-    let mut text = String::from_utf8_lossy(&captured).into_owned();
-    if truncated {
-        text.push_str("\n[rg diagnostics truncated after 16000 bytes]");
-    }
-    Ok(text)
+    (names, more)
+}
+
+/// The whole lines rg says on stderr, and whether there were more.
+async fn diagnostics(mut reader: impl AsyncRead + Unpin) -> Result<(String, bool)> {
+    let mut said = Vec::new();
+    let most = (MAX_OUTPUT * 80) as u64;
+    (&mut reader).take(most).read_to_end(&mut said).await?;
+    let cut = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await? > 0;
+    let end = said.iter().rposition(|byte| *byte == b'\n');
+    said.truncate(end.map_or(0, |end| end + 1));
+    Ok((String::from_utf8_lossy(&said).into_owned(), cut))
 }
