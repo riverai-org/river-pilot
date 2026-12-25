@@ -8,13 +8,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Files, type FileAccess } from '../src/hooks';
 
 const rendered = vi.hoisted(() => [] as Components[]);
-vi.mock('react-markdown', async (original) => {
-  const actual = await original<typeof import('react-markdown')>();
+vi.mock('hast-util-to-jsx-runtime', async (original) => {
+  const actual = await original<typeof import('hast-util-to-jsx-runtime')>();
   return {
     ...actual,
-    default: (props: Parameters<typeof actual.default>[0]) => {
-      rendered.push(props.components!);
-      return actual.default(props);
+    toJsxRuntime: (
+      tree: Parameters<typeof actual.toJsxRuntime>[0],
+      options: Parameters<typeof actual.toJsxRuntime>[1],
+    ) => {
+      if (options.components) rendered.push(options.components as Components);
+      return actual.toJsxRuntime(tree, options);
     },
   };
 });

@@ -4,6 +4,8 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { devServerUrl, setOpenDevServers, useDevServerOpener } from '../src/devServer';
+import { RunningCalls } from '../src/hooks';
+import { Transcript } from '../src/ThreadChat';
 import { dispatchBrowserTab } from '../src/linkActions';
 import { clearToolOutputCache } from '../src/transcripts';
 import type { Item, Thread } from '../src/types';
@@ -234,4 +236,43 @@ it('sends a failed check to the debug log and opens nothing', async () => {
   expect(dispatchBrowserTab).not.toHaveBeenCalled();
   expect(debug).toHaveBeenCalled();
   debug.mockRestore();
+});
+
+it('opens a server whose call ends after the idle thread stopped listing it', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const render = (items: Item[], status: Thread['status'], running: string[] = []) =>
+    act(async () =>
+      root.render(
+        <RunningCalls.Provider value={{ running: new Set(running), stop: () => Promise.resolve() }}>
+          <Transcript
+            items={items}
+            cwd="/tmp"
+            threadId="t"
+            status={status}
+            openDocument={vi.fn()}
+            fail={vi.fn()}
+            fork={vi.fn()}
+          />
+        </RunningCalls.Provider>,
+      ),
+    );
+  await render([run('a', '', 'running')], 'running', ['a']);
+  // The thread went idle and no longer lists the call before its end arrived:
+  // the transcript shows it finished, but the server opens only on its real end.
+  await render([run('a', '', 'running')], 'idle');
+  expect(dispatchBrowserTab).not.toHaveBeenCalled();
+  await render([run('a', VITE)], 'idle');
+  expect(dispatchBrowserTab).toHaveBeenCalledExactlyOnceWith('http://localhost:5175/', 't');
+  await act(async () => root.unmount());
 });

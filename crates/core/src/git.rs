@@ -853,6 +853,35 @@ pub(crate) async fn run_sandboxed_within(
 
 /// Runs a bounded read-only `git` inspection command with `core.fsmonitor`,
 /// `core.hooksPath`, `log.showSignature`, and `gpg.program` disabled (and
+/// [`SANDBOXED_GIT_ENVS`] on local subcommands), streaming raw stdout up to
+/// `max_stdout_bytes` and `max_nul_records` NUL delimiters and terminating the
+/// child immediately if either limit is exceeded.
+pub(crate) async fn run_inspect_bounded(
+    operation: &Operation,
+    limit: std::time::Duration,
+    cwd: &str,
+    args: &[&str],
+    max_stdout_bytes: usize,
+    max_nul_records: usize,
+) -> std::result::Result<Vec<u8>, crate::workflow::BoundedOutputError> {
+    let mut full = Vec::with_capacity(SAFE_INSPECT_ARGS.len() + args.len());
+    full.extend_from_slice(SAFE_INSPECT_ARGS);
+    full.extend_from_slice(args);
+    crate::workflow::run_raw_bounded(
+        operation,
+        limit,
+        "git",
+        cwd,
+        &full,
+        SANDBOXED_GIT_ENVS,
+        max_stdout_bytes,
+        max_nul_records,
+    )
+    .await
+}
+
+/// Runs a bounded read-only `git` inspection command with `core.fsmonitor`,
+/// `core.hooksPath`, `log.showSignature`, and `gpg.program` disabled (and
 /// [`SANDBOXED_GIT_ENVS`] on local subcommands).
 pub(crate) async fn run_inspect_within(
     machine: &Machine,

@@ -394,7 +394,7 @@ it('names the thread’s model in the chip while a listing failed', async () => 
       },
     ],
   });
-  expect(chip().textContent).toContain('claude-opus-5-5');
+  expect(chip().textContent).toContain('Claude Opus 5.5');
   expect(chip().textContent).not.toContain('Connect a provider');
 });
 
@@ -422,7 +422,7 @@ it('names the thread’s model in the chip while a provider waits for its sign-i
       },
     ],
   });
-  expect(chip().textContent).toContain('claude-opus-5-5');
+  expect(chip().textContent).toContain('Claude Opus 5.5');
   expect(chip().textContent).not.toContain('Connect a provider');
 });
 

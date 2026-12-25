@@ -1270,15 +1270,22 @@ async fn run<'a>(
             if bytes.len() > MAX_IMAGE_BYTES {
                 bail!("image exceeds 20 MiB");
             }
-            let mime = crate::messages::sniffed_media_type(&bytes).with_context(|| {
+            // Decoded here, so an image no model can read is this call's error
+            // rather than a note in the next request.
+            let image = tokio::task::spawn_blocking(move || {
+                crate::messages::resize_image_bytes(&bytes)
+                    .map(|(media_type, resized)| (media_type.to_owned(), resized.unwrap_or(bytes)))
+            })
+            .await?
+            .with_context(|| {
                 format!(
-                    "{} is not a PNG, JPEG, GIF or WebP image",
+                    "{} cannot be read as an image a model can see",
                     resolved.display()
                 )
             })?;
             Ok(Outcome {
                 output: format!("Image {} attached to the next message.", resolved.display()),
-                image: Some((mime.to_owned(), bytes)),
+                image: Some(image),
                 is_error: false,
                 effects: Vec::new(),
             })
@@ -2704,6 +2711,29 @@ mod tests {
         .await;
         assert!(!outcome.is_error, "{}", outcome.output);
         assert_eq!(outcome.image.unwrap().0, "image/png");
+    }
+
+    #[tokio::test]
+    async fn view_image_refuses_an_image_no_model_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut png = Cursor::new(Vec::new());
+        image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8, y as u8, 7]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        // The header reads; the pixels are cut off.
+        fs_err::write(dir.path().join("cut.png"), &png[..png.len() / 2]).unwrap();
+        fs_err::write(
+            dir.path().join("icon.png"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+        for name in ["cut.png", "icon.png"] {
+            let outcome = execute(&ctx, "c1", Operation::ViewImage { path: name.into() }).await;
+            assert!(outcome.is_error, "{name}: {}", outcome.output);
+            assert!(outcome.image.is_none());
+        }
     }
 
     #[cfg(unix)]

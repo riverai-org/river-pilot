@@ -692,6 +692,10 @@ struct ModelRun {
     omitted_images: Option<LeftOut>,
     /// Whether `IMAGES_OMITTED_NOTICE` has already been emitted for this run.
     omitted_notice_emitted: bool,
+    /// The images the request as last built carries as notes because they
+    /// cannot be read (`StreamEvent::ImagesLeftOut`). The user is told of
+    /// them once the server takes the request.
+    left_out_images: Vec<u64>,
     /// `Loop::sent` before this request, which stands if the model never
     /// got it.
     sent_before: usize,
@@ -766,6 +770,9 @@ struct Loop {
     /// Prefix of `self.history` whose images are omitted on the wire without
     /// mutating stored history, remembered once an image-less retry succeeds.
     images_omitted: Option<LeftOut>,
+    /// The images, by `images::image_key`, a request left out as unreadable that
+    /// the user has been told about.
+    refused_told: HashSet<u64>,
     /// One replacement per turn, even when a follow-up joins the stream.
     retried_reasoning_burst: bool,
     retried_empty_completion: bool,
@@ -1078,6 +1085,7 @@ pub fn spawn(
             retried_after_compaction: false,
             retried_without_images: false,
             images_omitted: None,
+            refused_told: HashSet::new(),
             retried_reasoning_burst: false,
             retried_empty_completion: false,
             stalled_truncations: 0,
@@ -1613,6 +1621,8 @@ impl Loop {
                     }
                     match result {
                         Ok(Ok(completion)) => {
+                            // A client that never said it was answered.
+                            self.tell_refused_images(run.left_out_images).await;
                             self.retried_after_compaction = false;
                             self.retried_without_images = false;
                             if let Some(left_out) = run.omitted_images
@@ -2051,7 +2061,9 @@ impl Loop {
             }
             StreamEvent::Answered(routing) => {
                 let mut notify_omitted = false;
+                let mut left_out = Vec::new();
                 if let Phase::Sampling(run) = &mut self.phase {
+                    left_out = std::mem::take(&mut run.left_out_images);
                     run.reasoning_included = routing.reasoning_included;
                     if let Some(left_out) = run.omitted_images
                         && !run.omitted_notice_emitted
@@ -2068,9 +2080,15 @@ impl Loop {
                     self.emit(Event::Error(IMAGES_OMITTED_NOTICE.to_owned()))
                         .await;
                 }
+                self.tell_refused_images(left_out).await;
                 self.emit(Event::Answered(routing)).await
             }
             StreamEvent::Raw(value) => self.emit(Event::Raw(value)).await,
+            StreamEvent::ImagesLeftOut(keys) => {
+                if let Phase::Sampling(run) = &mut self.phase {
+                    run.left_out_images = keys;
+                }
+            }
             StreamEvent::ItemAdded(item) => self.emit(Event::ItemAdded(item)).await,
             StreamEvent::ItemDone(item) => self.emit(Event::ItemDone(item)).await,
             StreamEvent::ArgumentsDelta { item_id, delta } => {
@@ -2400,10 +2418,62 @@ impl Loop {
             reasoning_included: None,
             omitted_images: pending_omission,
             omitted_notice_emitted: false,
+            left_out_images: Vec::new(),
             sent_before,
         });
         self.last_activity = Instant::now();
         Ok(())
+    }
+
+    /// Tells the user, once each, of the images in the history that a
+    /// request carries as notes (`keys`) because they cannot be read.
+    async fn tell_refused_images(&mut self, mut keys: Vec<u64>) {
+        keys.retain(|key| !self.refused_told.contains(key));
+        if keys.is_empty() {
+            return;
+        }
+        let mut told = Vec::new();
+        for item in &self.history {
+            let Item::Message(message) = item else {
+                continue;
+            };
+            let mut label = None;
+            for part in &message.content {
+                match part {
+                    // River Pilot's own line naming an attachment comes
+                    // right before it.
+                    Content::InputText { text, .. } => label = Some(text.trim()),
+                    Content::InputImage { image_url } => {
+                        let key = crate::images::image_key(image_url);
+                        if keys.contains(&key) && self.refused_told.insert(key) {
+                            told.push(match label {
+                                Some(label)
+                                    if !label.is_empty()
+                                        && !label.contains(['\n', '\r'])
+                                        && label.len() <= 300 =>
+                                {
+                                    format!(
+                                        "An image couldn't be read, so it was left out: {label}"
+                                    )
+                                }
+                                _ => {
+                                    "An image in this thread couldn't be read, so it was left out."
+                                        .to_owned()
+                                }
+                            });
+                        }
+                        label = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !told.is_empty() {
+            self.disqualify_silent_tick();
+        }
+        for notice in told {
+            self.emit(Event::Error(notice)).await;
+        }
     }
 
     fn prefix_record(&mut self, override_history: Option<&[Item]>) -> Prefix {

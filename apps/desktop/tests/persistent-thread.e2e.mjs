@@ -166,7 +166,9 @@ describe('River Pilot persistent thread', () => {
     assert.deepEqual(set.reminder, { until, text: 'persistent reminder fixture' });
     assert.equal(set.status, 'delegating');
     await menu();
-    assert.equal(await $('button=Cancel reminder').isExisting(), true);
+    // The window draws a thread's row change on the next frame, so the menu
+    // may open before it holds the reminder the host already set.
+    await $('button=Cancel reminder').waitForExist();
     await browser.keys('Escape');
 
     await browser.waitUntil(

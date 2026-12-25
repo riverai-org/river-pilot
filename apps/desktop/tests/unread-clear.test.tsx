@@ -143,6 +143,7 @@ function emit(event: { thread: Thread }) {
   native.listeners.get('river-pilot-rows')!({
     payload: { entries: [threadEntry(event.thread)], through: seq },
   });
+  return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
 
 function select(id: string) {
@@ -349,7 +350,13 @@ it('toggles unread on the active thread with the keyboard shortcut', async () =>
   const press = (repeat = false) =>
     act(async () => {
       window.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'u', code: 'KeyU', metaKey: true, repeat, cancelable: true }),
+        new KeyboardEvent('keydown', {
+          key: 'u',
+          code: 'KeyU',
+          metaKey: true,
+          repeat,
+          cancelable: true,
+        }),
       );
     });
   await press();

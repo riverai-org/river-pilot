@@ -165,6 +165,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known: Option<String>,
     },
+    /// Resolves only the requested bare basenames against `cwd` using the same
+    /// root-priority / unique / ambiguous-null semantics as the desktop
+    /// basename index, without transferring the full workspace listing.
+    /// Needs `link::RESOLVE_WORKSPACE_BASENAMES`.
+    ResolveWorkspaceBasenames {
+        cwd: String,
+        names: Vec<String>,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
     ClassifyPath {
         path: String,
         cwd: String,
@@ -638,6 +649,7 @@ impl Request {
             | Request::TranscriptRange { .. }
             | Request::ItemsSince { .. }
             | Request::ListWorkspaceFiles { .. }
+            | Request::ResolveWorkspaceBasenames { .. }
             | Request::FileRemoteUrl { .. }
             | Request::PathHash { .. }
             // On the same connection as the hash it stops, so it follows that
@@ -997,6 +1009,9 @@ impl Request {
                 Some(crate::link::PATH_HASH)
             }
             Request::FileRemoteUrl { .. } => Some(crate::link::FILE_REMOTE_URL),
+            Request::ResolveWorkspaceBasenames { .. } => {
+                Some(crate::link::RESOLVE_WORKSPACE_BASENAMES)
+            }
             Request::ReadAttachmentPreview { .. } => Some(crate::link::ATTACHMENT_PREVIEW),
             Request::ReadAttachmentSlice { .. } => Some(crate::link::ATTACHMENT_SLICE),
             Request::ReadMediaSlice { .. } => Some(crate::link::MEDIA_SLICE),
@@ -1176,6 +1191,7 @@ impl Request {
             | Request::TranscriptPage { .. }
             | Request::TranscriptRange { .. }
             | Request::ListWorkspaceFiles { .. }
+            | Request::ResolveWorkspaceBasenames { .. }
             | Request::ClassifyPath { .. }
             | Request::FileRemoteUrl { .. }
             | Request::PathHash { .. }
@@ -1289,6 +1305,7 @@ impl Request {
             Request::Command { .. } => "command",
             Request::Backend { .. } => "backend",
             Request::ListWorkspaceFiles { .. } => "list_workspace_files",
+            Request::ResolveWorkspaceBasenames { .. } => "resolve_workspace_basenames",
             Request::ClassifyPath { .. } => "classify_path",
             Request::FileRemoteUrl { .. } => "file_remote_url",
             Request::PathHash { .. } => "path_hash",
@@ -1349,6 +1366,7 @@ impl Request {
     fn clear_host(&mut self) {
         match self {
             Request::ListWorkspaceFiles { host, .. }
+            | Request::ResolveWorkspaceBasenames { host, .. }
             | Request::ClassifyPath { host, .. }
             | Request::FileRemoteUrl { host, .. }
             | Request::PathHash { host, .. }
@@ -1370,6 +1388,7 @@ impl Request {
     pub(crate) fn cwd(&self) -> Option<&str> {
         match self {
             Request::ListWorkspaceFiles { cwd, .. }
+            | Request::ResolveWorkspaceBasenames { cwd, .. }
             | Request::ClassifyPath { cwd, .. }
             | Request::FileRemoteUrl { cwd, .. }
             | Request::PathHash { cwd, .. }
@@ -4530,16 +4549,23 @@ async fn run_in_session(
                 Some(resolved) => resolved.to_string_lossy().into_owned(),
                 None => cwd,
             };
-            let paths = files::list_workspace_files(cwd).await?;
+            let listing = files::list_workspace_files_cached(cwd).await?;
             let Some(known) = known else {
-                return Ok(json!(paths));
+                return Ok(json!(listing.paths()));
             };
-            let listed = serde_json::to_value(&paths)?;
-            let etag = etag_of(listed.to_string().as_bytes());
-            if known == etag {
-                return Ok(json!({"etag": etag, "unchanged": true}));
+            if known == listing.etag {
+                return Ok(json!({"etag": listing.etag, "unchanged": true}));
             }
-            Ok(json!({"etag": etag, "paths": listed}))
+            Ok(json!({"etag": listing.etag, "paths": listing.paths()}))
+        }
+        Request::ResolveWorkspaceBasenames { cwd, names, .. } => {
+            let cwd = match confine_peer_workspace_dir(core, &actor, shared_client, &cwd).await? {
+                Some(resolved) => resolved.to_string_lossy().into_owned(),
+                None => cwd,
+            };
+            Ok(serde_json::to_value(
+                files::resolve_workspace_basenames(cwd, names).await?,
+            )?)
         }
         Request::ClassifyPath { path, cwd, .. } => {
             let path =
@@ -5443,6 +5469,9 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
             id.to_owned()
         }
         Request::ListWorkspaceFiles {
+            host: Some(host), ..
+        }
+        | Request::ResolveWorkspaceBasenames {
             host: Some(host), ..
         }
         | Request::ClassifyPath {

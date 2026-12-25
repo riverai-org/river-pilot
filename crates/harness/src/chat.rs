@@ -312,7 +312,10 @@ impl ResponsesClient for ChatClient {
             let mut affordable: Option<u64> = None;
             let resends = AtomicU32::new(0);
             loop {
-                let mut body = crate::images::fit(body(request, &self.dialect)).await?;
+                let (mut body, left_out) = crate::images::fit(body(request, &self.dialect)).await?;
+                if !left_out.is_empty() {
+                    let _ = sink.send(StreamEvent::ImagesLeftOut(left_out)).await;
+                }
                 if let Some(object) = body.as_object_mut() {
                     for param in self.refused.lock().iter() {
                         object.remove(param);

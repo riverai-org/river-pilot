@@ -1,6 +1,8 @@
 /*
  * Sortie's model picker. The picker itself (Palette.tsx) is not changed: these
- * rules lay out what it already draws.
+ * rules lay out what it already draws. They are the full picker's alone
+ * (`.model-palette`): the composer's small list keeps the picker's own layout
+ * and its place above the composer.
  *
  * The models stand in columns, one for each provider, every column in a colour
  * of its own beside a ruled bar, across the whole dialog; where there are more
@@ -13,7 +15,7 @@
  *
  * It is a dialog to read and choose from, so nothing in it moves or glows.
  */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] {
   --sortie-band: var(--unread);
   position: relative;
   width: min(860px, calc(100vw - 32px));
@@ -21,7 +23,7 @@
 }
 
 /* Its name, in a label box as the display's are. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model']::before {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model']::before {
   content: 'Choose model';
   display: block;
   width: max-content;
@@ -38,7 +40,7 @@
   text-transform: uppercase;
 }
 
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] input[role='combobox'] {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] input[role='combobox'] {
   display: block;
   box-sizing: border-box;
   width: calc(100% - 28px);
@@ -49,7 +51,7 @@
 }
 /* The keys are always in the search field here, so it says so in its edge alone. */
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   input[role='combobox']:focus-visible {
   border-color: var(--unread);
   outline: 0;
@@ -60,7 +62,7 @@
  * The list. Each row carries its provider's colour as a bar at its left, and
  * the heading over them is that colour filled.
  */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] ul[role='listbox'] {
   /* As tall as the window leaves once what is chosen, and the dialog's own rows, have their room. */
   height: clamp(110px, calc(100vh - 560px), 304px);
   max-height: none;
@@ -69,7 +71,7 @@
   border: 1px solid var(--sortie-rule);
   border-left: 0;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] > li {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] ul[role='listbox'] > li {
   box-sizing: border-box;
   min-width: 0;
   min-height: 25px;
@@ -84,14 +86,22 @@
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] > li > strong {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  ul[role='listbox']
+  > li
+  > strong {
   min-width: 0;
   overflow: hidden;
   font-weight: inherit;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] > li > small {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  ul[role='listbox']
+  > li
+  > small {
   min-width: 0;
   overflow: hidden;
   color: var(--subtle);
@@ -102,7 +112,7 @@
   white-space: nowrap;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   ul[role='listbox']
   > li.palette-group {
   min-height: 18px;
@@ -114,24 +124,36 @@
   font-size: 11px;
   letter-spacing: 0.14em;
 }
+/* The toggle on a heading reads in the heading's own ink, not the muted one, over its colour. */
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
+  li.palette-group
+  .older-models {
+  color: inherit;
+  font: inherit;
+  letter-spacing: 0.04em;
+}
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
   li[role='option']:hover:not(.active) {
   background: color-mix(in srgb, var(--sortie-band) 15%, transparent);
 }
 /* The row the keys are on is its colour filled, as a tab in the list is. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] li[role='option'].active {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] li[role='option'].active {
   background: var(--sortie-band);
   color: var(--canvas);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   li[role='option'].active
   :is(small, .model-favorite) {
   color: inherit;
 }
 /* A free model's tag is read on the filled row too. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] li[role='option'] .model-free {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  li[role='option']
+  .model-free {
   border: 1px solid currentColor;
   border-radius: 3px !important;
   background: none;
@@ -140,13 +162,15 @@
   letter-spacing: 0.12em;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   li[role='option'].active
   .model-free {
   color: inherit;
 }
 /* The thread's own model says so, in a box of its own. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] li[role='option'].current::after {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  li[role='option'].current::after {
   content: 'In use';
   flex: none;
   order: 1;
@@ -158,34 +182,40 @@
   letter-spacing: 0.12em;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   li[role='option'].current
   strong::after {
   content: none;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] li[role='option'] .model-favorite {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  li[role='option']
+  .model-favorite {
   order: 2;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   li[role='option'].current
   .model-favorite {
   margin-left: 0;
 }
 /* A model the thread's host cannot run is refused in the alarm's red, with why under it. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] li[role='option'].unserved {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] li[role='option'].unserved {
   flex-wrap: wrap;
   row-gap: 2px;
   padding-block: 5px;
   border-left-color: var(--sortie-red);
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] li[role='option'].unserved strong {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  li[role='option'].unserved
+  strong {
   color: var(--subtle);
   text-decoration: line-through;
   text-decoration-color: var(--sortie-red);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   li[role='option'].unserved
   .model-unserved {
   flex-basis: 100%;
@@ -193,12 +223,15 @@
   white-space: normal;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   li[role='option'].unserved
   .model-favorite {
   display: none;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] > li.empty {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  ul[role='listbox']
+  > li.empty {
   grid-column: 1 / -1;
   border-left-color: transparent;
   color: var(--muted);
@@ -212,21 +245,21 @@
  * list, what is chosen and an offer, scrolls as one, so an offer's details
  * opened never push its box or Apply out of reach.
  */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] {
   display: flex;
   flex-direction: column;
   max-height: calc(100vh - 32px);
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-body {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-body {
   grid-template-columns: minmax(0, 1fr);
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] > :not(.palette-body) {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] > :not(.palette-body) {
   flex: none;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-side {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-side {
   max-height: none;
   border-left: 0;
   overflow: visible;
@@ -234,13 +267,13 @@
 /* An offer's details opened take the place of what is chosen, as in the picker's own layout,
    and scroll with the rest; they are not held to a column's height here. */
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-side:has(.model-sharing-more)
   .palette-footer {
   display: none;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-side
   .model-sharing
   .model-sharing-more {
@@ -258,26 +291,26 @@
  * more columns than there are providers.
  */
 @media (min-width: 900px) {
-  :root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] {
+  :root[data-palette='sortie'] .model-palette[aria-label='Choose model'] ul[role='listbox'] {
     --sortie-columns: 4;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     ul[role='listbox']:not(:has(> .palette-group:nth-child(4 of .palette-group))) {
     --sortie-columns: 3;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     ul[role='listbox']:not(:has(> .palette-group:nth-child(3 of .palette-group))) {
     --sortie-columns: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     ul[role='listbox']:not(:has(> .palette-group:nth-child(2 of .palette-group))) {
     --sortie-columns: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(1 of .palette-group),
       li.palette-group:nth-child(1 of .palette-group) ~ li
@@ -285,7 +318,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(2 of .palette-group),
       li.palette-group:nth-child(2 of .palette-group) ~ li
@@ -293,7 +326,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(3 of .palette-group),
       li.palette-group:nth-child(3 of .palette-group) ~ li
@@ -301,7 +334,7 @@
     grid-column: 3;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(4 of .palette-group),
       li.palette-group:nth-child(4 of .palette-group) ~ li
@@ -309,7 +342,7 @@
     grid-column: 4;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(5 of .palette-group),
       li.palette-group:nth-child(5 of .palette-group) ~ li
@@ -317,7 +350,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(6 of .palette-group),
       li.palette-group:nth-child(6 of .palette-group) ~ li
@@ -325,7 +358,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(7 of .palette-group),
       li.palette-group:nth-child(7 of .palette-group) ~ li
@@ -333,7 +366,7 @@
     grid-column: 3;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(8 of .palette-group),
       li.palette-group:nth-child(8 of .palette-group) ~ li
@@ -341,7 +374,7 @@
     grid-column: 4;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(9 of .palette-group),
       li.palette-group:nth-child(9 of .palette-group) ~ li
@@ -349,7 +382,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(10 of .palette-group),
       li.palette-group:nth-child(10 of .palette-group) ~ li
@@ -357,7 +390,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(11 of .palette-group),
       li.palette-group:nth-child(11 of .palette-group) ~ li
@@ -365,7 +398,7 @@
     grid-column: 3;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(12 of .palette-group),
       li.palette-group:nth-child(12 of .palette-group) ~ li
@@ -373,7 +406,7 @@
     grid-column: 4;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(13 of .palette-group),
       li.palette-group:nth-child(13 of .palette-group) ~ li
@@ -381,7 +414,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(14 of .palette-group),
       li.palette-group:nth-child(14 of .palette-group) ~ li
@@ -389,7 +422,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(15 of .palette-group),
       li.palette-group:nth-child(15 of .palette-group) ~ li
@@ -397,7 +430,7 @@
     grid-column: 3;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(16 of .palette-group),
       li.palette-group:nth-child(16 of .palette-group) ~ li
@@ -406,16 +439,16 @@
   }
 }
 @media (min-width: 600px) and (max-width: 899.98px) {
-  :root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] {
+  :root[data-palette='sortie'] .model-palette[aria-label='Choose model'] ul[role='listbox'] {
     --sortie-columns: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     ul[role='listbox']:not(:has(> .palette-group:nth-child(2 of .palette-group))) {
     --sortie-columns: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(1 of .palette-group),
       li.palette-group:nth-child(1 of .palette-group) ~ li
@@ -423,7 +456,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(2 of .palette-group),
       li.palette-group:nth-child(2 of .palette-group) ~ li
@@ -431,7 +464,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(3 of .palette-group),
       li.palette-group:nth-child(3 of .palette-group) ~ li
@@ -439,7 +472,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(4 of .palette-group),
       li.palette-group:nth-child(4 of .palette-group) ~ li
@@ -447,7 +480,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(5 of .palette-group),
       li.palette-group:nth-child(5 of .palette-group) ~ li
@@ -455,7 +488,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(6 of .palette-group),
       li.palette-group:nth-child(6 of .palette-group) ~ li
@@ -463,7 +496,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(7 of .palette-group),
       li.palette-group:nth-child(7 of .palette-group) ~ li
@@ -471,7 +504,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(8 of .palette-group),
       li.palette-group:nth-child(8 of .palette-group) ~ li
@@ -479,7 +512,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(9 of .palette-group),
       li.palette-group:nth-child(9 of .palette-group) ~ li
@@ -487,7 +520,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(10 of .palette-group),
       li.palette-group:nth-child(10 of .palette-group) ~ li
@@ -495,7 +528,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(11 of .palette-group),
       li.palette-group:nth-child(11 of .palette-group) ~ li
@@ -503,7 +536,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(12 of .palette-group),
       li.palette-group:nth-child(12 of .palette-group) ~ li
@@ -511,7 +544,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(13 of .palette-group),
       li.palette-group:nth-child(13 of .palette-group) ~ li
@@ -519,7 +552,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(14 of .palette-group),
       li.palette-group:nth-child(14 of .palette-group) ~ li
@@ -527,7 +560,7 @@
     grid-column: 2;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(15 of .palette-group),
       li.palette-group:nth-child(15 of .palette-group) ~ li
@@ -535,7 +568,7 @@
     grid-column: 1;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     :is(
       li.palette-group:nth-child(16 of .palette-group),
       li.palette-group:nth-child(16 of .palette-group) ~ li
@@ -544,7 +577,7 @@
   }
 }
 @media (min-width: 600px) {
-  :root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] {
+  :root[data-palette='sortie'] .model-palette[aria-label='Choose model'] ul[role='listbox'] {
     display: grid;
     grid-template-columns: repeat(var(--sortie-columns), minmax(0, 1fr));
     grid-auto-flow: row dense;
@@ -554,13 +587,16 @@
     background: linear-gradient(to right, var(--sortie-rule) 1px, transparent 1px) 0 0 /
       calc((100% + 12px) / var(--sortie-columns)) 100%;
     background-origin: content-box;
+    /* Measured over what scrolls, as the columns are: a scrollbar takes its width from them,
+       and the lines must give it up too, or they part from the headings. */
+    background-attachment: local;
   }
   /* A row made taller by a neighbour's keeps its own height, and a heading stays on its rows. */
-  :root[data-palette='sortie'] .palette[aria-label='Choose model'] ul[role='listbox'] > li {
+  :root[data-palette='sortie'] .model-palette[aria-label='Choose model'] ul[role='listbox'] > li {
     align-self: start;
   }
   :root[data-palette='sortie']
-    .palette[aria-label='Choose model']
+    .model-palette[aria-label='Choose model']
     ul[role='listbox']
     > li.palette-group {
     align-self: end;
@@ -571,7 +607,7 @@
  * provider follows an earlier one's, so each row takes its own heading's.
  */
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(1 of .palette-group),
     li.palette-group:nth-child(1 of .palette-group) ~ li
@@ -579,7 +615,7 @@
   --sortie-band: var(--warp-0);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(2 of .palette-group),
     li.palette-group:nth-child(2 of .palette-group) ~ li
@@ -587,7 +623,7 @@
   --sortie-band: var(--warp-1);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(3 of .palette-group),
     li.palette-group:nth-child(3 of .palette-group) ~ li
@@ -595,7 +631,7 @@
   --sortie-band: var(--warp-2);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(4 of .palette-group),
     li.palette-group:nth-child(4 of .palette-group) ~ li
@@ -603,7 +639,7 @@
   --sortie-band: var(--warp-3);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(5 of .palette-group),
     li.palette-group:nth-child(5 of .palette-group) ~ li
@@ -611,7 +647,7 @@
   --sortie-band: var(--warp-4);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(6 of .palette-group),
     li.palette-group:nth-child(6 of .palette-group) ~ li
@@ -619,7 +655,7 @@
   --sortie-band: var(--warp-5);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(7 of .palette-group),
     li.palette-group:nth-child(7 of .palette-group) ~ li
@@ -627,7 +663,7 @@
   --sortie-band: var(--warp-6);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(8 of .palette-group),
     li.palette-group:nth-child(8 of .palette-group) ~ li
@@ -635,7 +671,7 @@
   --sortie-band: var(--warp-7);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(9 of .palette-group),
     li.palette-group:nth-child(9 of .palette-group) ~ li
@@ -643,7 +679,7 @@
   --sortie-band: var(--warp-8);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(10 of .palette-group),
     li.palette-group:nth-child(10 of .palette-group) ~ li
@@ -651,7 +687,7 @@
   --sortie-band: var(--warp-9);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(11 of .palette-group),
     li.palette-group:nth-child(11 of .palette-group) ~ li
@@ -659,7 +695,7 @@
   --sortie-band: var(--warp-10);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(12 of .palette-group),
     li.palette-group:nth-child(12 of .palette-group) ~ li
@@ -667,7 +703,7 @@
   --sortie-band: var(--warp-11);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(13 of .palette-group),
     li.palette-group:nth-child(13 of .palette-group) ~ li
@@ -675,7 +711,7 @@
   --sortie-band: var(--warp-12);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(14 of .palette-group),
     li.palette-group:nth-child(14 of .palette-group) ~ li
@@ -683,7 +719,7 @@
   --sortie-band: var(--warp-13);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(15 of .palette-group),
     li.palette-group:nth-child(15 of .palette-group) ~ li
@@ -691,7 +727,7 @@
   --sortie-band: var(--warp-0);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   :is(
     li.palette-group:nth-child(16 of .palette-group),
     li.palette-group:nth-child(16 of .palette-group) ~ li
@@ -704,7 +740,10 @@
  * each in a box, joined through a hexagon. Each lower box has its caption and
  * its value at its head, and under them its control.
  */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-side .palette-footer {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  .palette-side
+  .palette-footer {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 68px minmax(0, 1fr);
   grid-template-rows: auto 18px auto;
@@ -713,7 +752,7 @@
   padding: 18px 14px 14px;
   border-top: 0;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-selection {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-selection {
   grid-area: 1 / 1 / 2 / -1;
   justify-self: center;
   box-sizing: border-box;
@@ -725,7 +764,7 @@
   color: var(--text);
   text-align: center;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-selection::before {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-selection::before {
   content: 'Model';
   display: block;
   margin-bottom: 3px;
@@ -735,7 +774,7 @@
   text-transform: uppercase;
 }
 /* Whose model it is, where the picker says, is a caption over its name. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-selection-from {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-selection-from {
   display: block;
   margin-bottom: 2px;
   color: var(--muted);
@@ -743,12 +782,12 @@
   letter-spacing: 0.14em;
   text-transform: uppercase;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-selection-name {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-selection-name {
   font: 700 21px/1.15 var(--sortie-label);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-setting {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-setting {
   box-sizing: border-box;
   justify-content: flex-start;
   gap: 10px;
@@ -757,34 +796,43 @@
   border: 1px solid var(--unread);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-setting:has(.effort-slider) {
   grid-area: 3 / 1;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-setting:has(.segmented) {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  .palette-setting:has(.segmented) {
   grid-area: 3 / 3;
 }
 /* A model with one setting has its one box across, under the join. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-setting:only-of-type {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  .palette-setting:only-of-type {
   grid-area: 3 / 1 / 4 / -1;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-setting-head {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-setting-head {
   color: var(--unread);
   font: 700 10px/14px var(--sortie-label);
   letter-spacing: 0.16em;
   text-transform: uppercase;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-setting-value {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-setting-value {
   color: var(--text);
   font: inherit;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .effort-slider {
+/* The composer's small list has the same slider. */
+:root[data-palette='sortie']
+  :is(.model-palette, .quick-model)[aria-label='Choose model']
+  .effort-slider {
   --thumb: 22px;
   --fill: var(--accent);
   border: 1px solid var(--sortie-rule);
   background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .effort-thumb {
+:root[data-palette='sortie']
+  :is(.model-palette, .quick-model)[aria-label='Choose model']
+  .effort-thumb {
   top: -3px;
   left: calc((100% - var(--thumb)) * var(--at));
   width: var(--thumb);
@@ -794,10 +842,16 @@
   box-shadow: none;
 }
 /* A stop not yet reached is a small square on the track. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .effort-stop.ahead::after {
+:root[data-palette='sortie']
+  :is(.model-palette, .quick-model)[aria-label='Choose model']
+  .effort-stop.ahead::after {
   background: var(--sortie-rule);
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-footer .segmented button {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  .palette-footer
+  .segmented
+  button {
   padding: 4px 10px 3px;
   border: 1px solid var(--sortie-rule);
   background: transparent;
@@ -807,7 +861,7 @@
   text-transform: uppercase;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-footer
   .segmented
   button:hover:not(:disabled, .active) {
@@ -815,7 +869,7 @@
   color: var(--text);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-footer
   .segmented
   button.active {
@@ -823,12 +877,16 @@
   background: var(--unread);
   color: var(--canvas);
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-footer .segmented small {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  .palette-footer
+  .segmented
+  small {
   color: var(--muted);
 }
 /* The joins: down from the model, and out to each side of the hexagon. */
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-side
   .palette-footer::before {
   content: '';
@@ -839,7 +897,7 @@
     linear-gradient(var(--unread), var(--unread)) right calc(50% + 9px) / 16px 2px no-repeat;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-side
   .palette-footer::after {
   content: '';
@@ -851,21 +909,24 @@
   -webkit-mask: var(--sortie-hexagon) center / contain no-repeat;
   mask: var(--sortie-hexagon) center / contain no-repeat;
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] {
   --sortie-hexagon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 34'%3E%3Cpath d='M15 1.2 28.9 9.2v15.6L15 32.8 1.1 24.8V9.2z' fill='none' stroke='%23000' stroke-width='2'/%3E%3Cpath d='M15 10l6 3.5v7L15 24l-6-3.5v-7z'/%3E%3C/svg%3E");
 }
 /* An offer the picker makes for the chosen model stands under the boxes, across the dialog. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-side .model-sharing {
+:root[data-palette='sortie']
+  .model-palette[aria-label='Choose model']
+  .palette-side
+  .model-sharing {
   margin: 0 14px 12px;
 }
 
 /* Its last row: the keys, and the two answers, the one that applies in the accent. */
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-actions {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-actions {
   padding: 10px 14px 12px;
   border-top: 1px solid var(--sortie-rule);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-actions
   > button:not(.palette-refresh) {
   padding: 6px 14px 5px;
@@ -874,7 +935,7 @@
   text-transform: uppercase;
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-actions
   > button:last-child:not(:disabled) {
   border-color: var(--accent);
@@ -882,25 +943,25 @@
   color: var(--accent-ink);
 }
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']
+  .model-palette[aria-label='Choose model']
   .palette-actions
   > button:last-child:not(:disabled):hover {
   border-color: var(--accent-hover);
   background: var(--accent-hover);
 }
-:root[data-palette='sortie'] .palette[aria-label='Choose model'] .palette-errors {
+:root[data-palette='sortie'] .model-palette[aria-label='Choose model'] .palette-errors {
   border-top-color: var(--sortie-rule);
 }
 
 /* An offer under the boxes takes its room from the list too. */
 :root[data-palette='sortie']
-  .palette[aria-label='Choose model']:has(.model-sharing)
+  .model-palette[aria-label='Choose model']:has(.model-sharing)
   ul[role='listbox'] {
   height: clamp(110px, calc(100vh - 720px), 304px);
 }
 /* A short window starts the picker higher. */
 @media (max-height: 800px) {
-  :root[data-palette='sortie'] .palette-backdrop:has(> .palette[aria-label='Choose model']) {
+  :root[data-palette='sortie'] .palette-backdrop:has(> .model-palette[aria-label='Choose model']) {
     padding-top: 3vh;
   }
 }

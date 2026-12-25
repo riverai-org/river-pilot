@@ -516,18 +516,31 @@ it('keeps each host’s efforts apart, though their providers share an id', asyn
 });
 
 it('labels a thread with the window the host that runs it gives its model', async () => {
-  const window = () => chip().querySelector('.model-button-window')?.textContent;
+  const window = () => chip().title.split(' · ')[2];
   // A provider vm-ada has and this computer lacks: read here, the reference
   // would name no provider and take the generic 200K.
   const model = 'hosted-messages/claude-opus-5-5';
   // Before this window can list the host's models: its provider is taken as the host's.
   await mountChat(linkedThread(model), ['model_availability']);
-  expect(window()).toBe('1M');
+  expect(chip().textContent).toBe('Claude Opus 5.5high');
   expect(chip().title).toContain(`${model} · high · 1M`);
   // Once it has, by the providers that list names.
   await act(async () => ensureModelCatalog(config, 'vm-host'));
   await mountChat(linkedThread(model), ['model_availability', 'host_models']);
   expect(window()).toBe('1M');
+  // The chip names the window only when the user chose one other than the model's default.
+  const shown = () => chip().querySelector('.model-button-window')?.textContent;
+  expect(shown()).toBeUndefined();
+  await mountChat({ ...linkedThread(model), contextWindow: 1_000_000 }, [
+    'model_availability',
+    'host_models',
+  ]);
+  expect(shown()).toBeUndefined();
+  await mountChat({ ...linkedThread(model), contextWindow: 200_000 }, [
+    'model_availability',
+    'host_models',
+  ]);
+  expect(shown()).toBe('200K');
   // A provider the host lacks: it reads the reference whole, as its daemon does.
   await mountChat(linkedThread('chatgpt/claude-opus-5-5'), ['model_availability', 'host_models']);
   expect(window()).toBe('200K');

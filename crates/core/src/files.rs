@@ -3,16 +3,19 @@
     reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
 )]
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ignore::WalkBuilder;
+use ignore::{
+    WalkBuilder,
+    gitignore::{Gitignore, GitignoreBuilder},
+};
 use notify::{EventKind, RecursiveMode};
 use parking_lot::Mutex;
 #[cfg(unix)]
@@ -465,16 +468,1127 @@ pub struct Change {
     pub error: Option<String>,
 }
 
-pub async fn list_workspace_files(cwd: String) -> Result<Vec<String>> {
+const MAX_WORKSPACE_ENTRIES: usize = 250_000;
+const MAX_WORKSPACE_PATHS_BYTES: usize = 32 * 1024 * 1024;
+const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(60);
+const WORKSPACE_CACHE_MAX_ENTRIES: usize = 64;
+const WORKSPACE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESOLVE_BASENAMES: usize = 1_000;
+const MAX_BASENAME_BYTES: usize = 255;
+
+/// A workspace file listing stored as one contiguous NUL-delimited buffer of
+/// sorted, deduplicated workspace-relative paths alongside its SHA-256 content
+/// identity (`etag`). Keeping one buffer instead of `Vec<String>` avoids ~100k
+/// per-string heap allocations in the daemon cache for large monorepos.
+#[derive(Clone, Debug)]
+pub struct WorkspaceListing {
+    blob: Arc<str>,
+    count: usize,
+    pub etag: String,
+}
+
+impl WorkspaceListing {
+    fn from_sorted_paths(paths: &[String]) -> Self {
+        let total_len: usize = paths
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(paths.len().saturating_sub(1));
+        let mut blob = String::with_capacity(total_len);
+        for (idx, path) in paths.iter().enumerate() {
+            if idx > 0 {
+                blob.push('\0');
+            }
+            blob.push_str(path);
+        }
+        let etag = Sha256::digest(blob.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self {
+            blob: Arc::from(blob),
+            count: paths.len(),
+            etag,
+        }
+    }
+
+    /// Materializes the sorted workspace-relative paths.
+    pub fn paths(&self) -> Vec<String> {
+        if self.count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.count);
+        out.extend(self.blob.split('\0').map(str::to_owned));
+        out
+    }
+
+    /// Resolves only the requested basenames against this listing with the same
+    /// semantics as the desktop `buildBasenameIndex`:
+    /// - `Some(path)`: exact root-level file (beats nested duplicates) or a
+    ///   unique nested match;
+    /// - `None`: ambiguous basename present in more than one directory;
+    /// - omitted: basename not present in this workspace.
+    pub fn resolve_basenames(&self, names: &[String]) -> BTreeMap<String, Option<String>> {
+        if self.count == 0 || names.is_empty() {
+            return BTreeMap::new();
+        }
+        #[derive(Clone, Copy)]
+        enum Match<'a> {
+            Root(&'a str),
+            Unique(&'a str),
+            Ambiguous,
+        }
+        let mut wanted: HashMap<&str, Option<Match<'_>>> = HashMap::with_capacity(names.len());
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        for name in names {
+            if name.is_empty() || name.contains('/') || name.contains('\\') {
+                continue;
+            }
+            min_len = min_len.min(name.len());
+            max_len = max_len.max(name.len());
+            wanted.entry(name.as_str()).or_insert(None);
+        }
+        if wanted.is_empty() {
+            return BTreeMap::new();
+        }
+        for raw in self.blob.split('\0') {
+            let path = raw.strip_prefix("./").unwrap_or(raw);
+            let (nested, base) = match path.rfind('/') {
+                Some(idx) => (true, &path[idx + 1..]),
+                None => (false, path),
+            };
+            if base.len() < min_len || base.len() > max_len {
+                continue;
+            }
+            let Some(slot) = wanted.get_mut(base) else {
+                continue;
+            };
+            if !nested {
+                *slot = Some(Match::Root(path));
+            } else {
+                match slot {
+                    None => *slot = Some(Match::Unique(path)),
+                    Some(Match::Unique(_)) => *slot = Some(Match::Ambiguous),
+                    Some(Match::Root(_)) | Some(Match::Ambiguous) => {}
+                }
+            }
+        }
+        let mut resolved = BTreeMap::new();
+        for (name, matched) in wanted {
+            match matched {
+                Some(Match::Root(path) | Match::Unique(path)) => {
+                    resolved.insert(name.to_owned(), Some(path.to_owned()));
+                }
+                Some(Match::Ambiguous) => {
+                    resolved.insert(name.to_owned(), None);
+                }
+                None => {}
+            }
+        }
+        resolved
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitStamp {
+    index: Option<FileStamp>,
+    head_file: Option<FileStamp>,
+    head_content: Option<String>,
+    head_ref: Option<FileStamp>,
+    head_target_oid: Option<String>,
+    packed_refs: Option<FileStamp>,
+    work_tree_gitignore: Option<FileStamp>,
+    root_gitignore: Option<FileStamp>,
+    work_tree_dot_ignore: Option<FileStamp>,
+    root_dot_ignore: Option<FileStamp>,
+    info_exclude: Option<FileStamp>,
+    sparse_checkout: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct GitRepo {
+    work_tree: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+fn read_bounded_text(path: &Path, limit: u64) -> Option<String> {
+    let file = fs_err::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs_err::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn resolve_common_dir(git_dir: &Path) -> PathBuf {
+    if let Some(raw) = read_bounded_text(&git_dir.join("commondir"), 4096) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                git_dir.join(candidate)
+            };
+            if let Ok(canon) = fs_err::canonicalize(&joined) {
+                return canon;
+            }
+        }
+    }
+    git_dir.to_path_buf()
+}
+
+fn find_git_repo(root: &Path) -> Option<GitRepo> {
+    for dir in root.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = fs_err::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        let git_dir = if meta.is_dir() {
+            dot_git
+        } else if meta.is_file() {
+            let raw = read_bounded_text(&dot_git, 4096)?;
+            let rest = raw.trim().strip_prefix("gitdir:")?.trim();
+            if rest.is_empty() {
+                return None;
+            }
+            let candidate = Path::new(rest);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                dir.join(candidate)
+            };
+            fs_err::canonicalize(&joined).ok()?
+        } else {
+            return None;
+        };
+        if !git_dir.join("HEAD").is_file() {
+            return None;
+        }
+        let common_dir = resolve_common_dir(&git_dir);
+        return Some(GitRepo {
+            work_tree: dir.to_path_buf(),
+            git_dir,
+            common_dir,
+        });
+    }
+    None
+}
+
+impl GitRepo {
+    fn stamp(&self, root: &Path) -> GitStamp {
+        let head_path = self.git_dir.join("HEAD");
+        let head_file = file_stamp(&head_path);
+        let head_content = read_bounded_text(&head_path, 512).map(|s| s.trim().to_owned());
+        let (head_ref, head_target_oid) = match head_content
+            .as_deref()
+            .and_then(|s| s.strip_prefix("ref:"))
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && !r.contains(".."))
+        {
+            Some(ref_name) => {
+                let local_ref = self.git_dir.join(ref_name);
+                let ref_path = if local_ref.is_file() {
+                    local_ref
+                } else {
+                    self.common_dir.join(ref_name)
+                };
+                (
+                    file_stamp(&ref_path),
+                    read_bounded_text(&ref_path, 128).map(|s| s.trim().to_owned()),
+                )
+            }
+            None => (None, None),
+        };
+        GitStamp {
+            index: file_stamp(&self.git_dir.join("index")),
+            head_file,
+            head_content,
+            head_ref,
+            head_target_oid,
+            packed_refs: file_stamp(&self.common_dir.join("packed-refs")),
+            work_tree_gitignore: file_stamp(&self.work_tree.join(".gitignore")),
+            root_gitignore: (root != self.work_tree)
+                .then(|| file_stamp(&root.join(".gitignore")))
+                .flatten(),
+            work_tree_dot_ignore: file_stamp(&self.work_tree.join(".ignore")),
+            root_dot_ignore: (root != self.work_tree)
+                .then(|| file_stamp(&root.join(".ignore")))
+                .flatten(),
+            info_exclude: file_stamp(&self.common_dir.join("info").join("exclude")),
+            sparse_checkout: file_stamp(&self.git_dir.join("info").join("sparse-checkout"))
+                .or_else(|| file_stamp(&self.common_dir.join("info").join("sparse-checkout"))),
+        }
+    }
+}
+
+struct CachedWorkspace {
+    stamp: GitStamp,
+    submodules: Vec<(PathBuf, GitRepo, GitStamp)>,
+    ignore_files: Vec<(PathBuf, Option<FileStamp>)>,
+    listing: WorkspaceListing,
+    cached_at: Instant,
+    last_used: u64,
+    bytes: usize,
+}
+
+enum CacheHit {
+    Ready(WorkspaceListing),
+    VerifyAux {
+        listing: WorkspaceListing,
+        submodules: Vec<(PathBuf, GitRepo, GitStamp)>,
+        ignore_files: Vec<(PathBuf, Option<FileStamp>)>,
+    },
+}
+
+#[derive(Default)]
+struct WorkspaceCache {
+    entries: HashMap<PathBuf, CachedWorkspace>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl WorkspaceCache {
+    fn get(&mut self, root: &Path, stamp: &GitStamp) -> Option<CacheHit> {
+        let entry = self.entries.get_mut(root)?;
+        if entry.stamp != *stamp || entry.cached_at.elapsed() >= WORKSPACE_CACHE_TTL {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        if entry.submodules.is_empty() && entry.ignore_files.is_empty() {
+            Some(CacheHit::Ready(entry.listing.clone()))
+        } else {
+            Some(CacheHit::VerifyAux {
+                listing: entry.listing.clone(),
+                submodules: entry.submodules.clone(),
+                ignore_files: entry.ignore_files.clone(),
+            })
+        }
+    }
+
+    fn insert(
+        &mut self,
+        root: PathBuf,
+        stamp: GitStamp,
+        submodules: Vec<(PathBuf, GitRepo, GitStamp)>,
+        ignore_files: Vec<(PathBuf, Option<FileStamp>)>,
+        listing: WorkspaceListing,
+    ) {
+        let bytes = listing.blob.len();
+        if let Some(old) = self.entries.remove(&root) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        if bytes > WORKSPACE_CACHE_MAX_BYTES {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            root.clone(),
+            CachedWorkspace {
+                stamp,
+                submodules,
+                ignore_files,
+                listing,
+                cached_at: Instant::now(),
+                last_used: self.clock,
+                bytes,
+            },
+        );
+        while self.entries.len() > WORKSPACE_CACHE_MAX_ENTRIES
+            || self.total_bytes > WORKSPACE_CACHE_MAX_BYTES
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(key, _)| *key != &root)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+async fn check_cache(root: &Path, stamp: &GitStamp) -> Option<WorkspaceListing> {
+    let hit = WORKSPACE_CACHE.lock().get(root, stamp)?;
+    match hit {
+        CacheHit::Ready(listing) => Some(listing),
+        CacheHit::VerifyAux {
+            listing,
+            submodules,
+            ignore_files,
+        } => {
+            let valid = tokio::task::spawn_blocking(move || {
+                submodules
+                    .into_iter()
+                    .all(|(sub_root, sub_repo, sub_stamp)| sub_repo.stamp(&sub_root) == sub_stamp)
+                    && ignore_files
+                        .into_iter()
+                        .all(|(path, expected)| file_stamp(&path) == expected)
+            })
+            .await
+            .unwrap_or(false);
+            valid.then_some(listing)
+        }
+    }
+}
+
+static WORKSPACE_CACHE: LazyLock<Mutex<WorkspaceCache>> = LazyLock::new(Default::default);
+static WORKSPACE_SCANS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+struct ScanLockGuard {
+    root: PathBuf,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl ScanLockGuard {
+    fn acquire(root: PathBuf) -> Self {
+        let lock = {
+            let mut scans = WORKSPACE_SCANS.lock();
+            scans
+                .entry(root.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        Self { root, lock }
+    }
+}
+
+impl Drop for ScanLockGuard {
+    fn drop(&mut self) {
+        let mut scans = WORKSPACE_SCANS.lock();
+        if let Some(entry) = scans.get(&self.root)
+            && Arc::ptr_eq(entry, &self.lock)
+            && Arc::strong_count(entry) == 2
+        {
+            scans.remove(&self.root);
+        }
+    }
+}
+
+enum GitScanError {
+    Budget(anyhow::Error),
+    Unavailable(anyhow::Error),
+}
+
+struct GitScanResult {
+    paths: Vec<String>,
+    submodules: Vec<(PathBuf, GitRepo, GitStamp)>,
+    ignore_files: Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+fn is_safe_workspace_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') {
+        return false;
+    }
+    if rel.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+        return false;
+    }
+    Path::new(rel)
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+struct DirIgnoreRules {
+    dot_ignore: Option<Gitignore>,
+    gitignore: Option<Gitignore>,
+}
+
+struct WorkspaceIgnoreRules {
+    dirs: HashMap<String, DirIgnoreRules>,
+    ancestors: Vec<DirIgnoreRules>,
+    info_exclude: Option<Gitignore>,
+    global: Gitignore,
+    watched_files: Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+fn load_gitignore_file(base_dir: &Path, rule_file: &Path) -> Option<Gitignore> {
+    if !rule_file.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(base_dir);
+    let _ = builder.add(rule_file);
+    builder.build().ok()
+}
+
+fn match_dir_rules(rules: &DirIgnoreRules, full: &Path, is_dir: bool) -> Option<bool> {
+    if let Some(m) = &rules.dot_ignore {
+        match m.matched(full, is_dir) {
+            ignore::Match::Ignore(_) => return Some(true),
+            ignore::Match::Whitelist(_) => return Some(false),
+            ignore::Match::None => {}
+        }
+    }
+    if let Some(m) = &rules.gitignore {
+        match m.matched(full, is_dir) {
+            ignore::Match::Ignore(_) => return Some(true),
+            ignore::Match::Whitelist(_) => return Some(false),
+            ignore::Match::None => {}
+        }
+    }
+    None
+}
+
+impl WorkspaceIgnoreRules {
+    fn build(root: &Path, git_repo: &GitRepo, verified_dirs: &[String]) -> Self {
+        let mut dirs = HashMap::new();
+        let mut watched_files = Vec::new();
+        for dir_rel in verified_dirs {
+            let dir_path = if dir_rel.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(dir_rel)
+            };
+            let dot_ignore_path = dir_path.join(".ignore");
+            let gitignore_path = dir_path.join(".gitignore");
+            let dot_ignore = load_gitignore_file(&dir_path, &dot_ignore_path);
+            let gitignore = load_gitignore_file(&dir_path, &gitignore_path);
+            if dot_ignore.is_some() {
+                let stamp = file_stamp(&dot_ignore_path);
+                watched_files.push((dot_ignore_path, stamp));
+            }
+            if gitignore.is_some() {
+                let stamp = file_stamp(&gitignore_path);
+                watched_files.push((gitignore_path, stamp));
+            }
+            if dot_ignore.is_some() || gitignore.is_some() {
+                dirs.insert(
+                    dir_rel.clone(),
+                    DirIgnoreRules {
+                        dot_ignore,
+                        gitignore,
+                    },
+                );
+            }
+        }
+        let mut ancestors = Vec::new();
+        for anc in root.ancestors().skip(1) {
+            if !anc.starts_with(&git_repo.work_tree) {
+                break;
+            }
+            let dot_ignore_path = anc.join(".ignore");
+            let gitignore_path = anc.join(".gitignore");
+            let dot_ignore = load_gitignore_file(anc, &dot_ignore_path);
+            let gitignore = load_gitignore_file(anc, &gitignore_path);
+            if dot_ignore.is_some() {
+                let stamp = file_stamp(&dot_ignore_path);
+                watched_files.push((dot_ignore_path, stamp));
+            }
+            if gitignore.is_some() {
+                let stamp = file_stamp(&gitignore_path);
+                watched_files.push((gitignore_path, stamp));
+            }
+            if dot_ignore.is_some() || gitignore.is_some() {
+                ancestors.push(DirIgnoreRules {
+                    dot_ignore,
+                    gitignore,
+                });
+            }
+        }
+        let exclude_path = git_repo.common_dir.join("info").join("exclude");
+        let info_exclude = load_gitignore_file(&git_repo.work_tree, &exclude_path);
+        let (global, _) = Gitignore::global();
+        Self {
+            dirs,
+            ancestors,
+            info_exclude,
+            global,
+            watched_files,
+        }
+    }
+
+    fn is_entry_ignored(&self, root: &Path, rel: &str, is_dir: bool) -> bool {
+        let full = root.join(rel);
+        let mut parent = rel.rfind('/').map(|idx| &rel[..idx]);
+        loop {
+            let key = parent.unwrap_or("");
+            if let Some(rules) = self.dirs.get(key)
+                && let Some(ignored) = match_dir_rules(rules, &full, is_dir)
+            {
+                return ignored;
+            }
+            match parent {
+                Some(p) => parent = p.rfind('/').map(|idx| &p[..idx]),
+                None => break,
+            }
+        }
+        for rules in &self.ancestors {
+            if let Some(ignored) = match_dir_rules(rules, &full, is_dir) {
+                return ignored;
+            }
+        }
+        if let Some(m) = &self.info_exclude {
+            match m.matched(&full, is_dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
+            }
+        }
+        matches!(self.global.matched(&full, is_dir), ignore::Match::Ignore(_))
+    }
+
+    fn dir_is_ignored(&self, root: &Path, dir: &str, cache: &mut HashMap<String, bool>) -> bool {
+        if dir.is_empty() {
+            return false;
+        }
+        if let Some(&ignored) = cache.get(dir) {
+            return ignored;
+        }
+        let parent_ignored = match dir.rfind('/') {
+            Some(idx) => self.dir_is_ignored(root, &dir[..idx], cache),
+            None => false,
+        };
+        let ignored = parent_ignored || self.is_entry_ignored(root, dir, true);
+        cache.insert(dir.to_owned(), ignored);
+        ignored
+    }
+}
+
+fn dir_has_no_symlink_ancestors(root: &Path, dir: &str, cache: &mut HashMap<String, bool>) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    if let Some(&ok) = cache.get(dir) {
+        return ok;
+    }
+    let parent_ok = match dir.rfind('/') {
+        Some(idx) => dir_has_no_symlink_ancestors(root, &dir[..idx], cache),
+        None => true,
+    };
+    let ok = parent_ok
+        && std::fs::symlink_metadata(root.join(dir))
+            .map(|meta| meta.file_type().is_dir())
+            .unwrap_or(false);
+    cache.insert(dir.to_owned(), ok);
+    ok
+}
+
+fn filter_git_candidates_chunk(
+    root: &Path,
+    candidates: &[&str],
+    dir_ok: &HashMap<String, bool>,
+    ignore_rules: &WorkspaceIgnoreRules,
+    deadline: Instant,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut kept = Vec::with_capacity(candidates.len());
+    let mut submodules = Vec::new();
+    let mut dir_ignored = HashMap::new();
+    for (idx, rel) in candidates.iter().enumerate() {
+        if idx % 256 == 0 && Instant::now() >= deadline {
+            bail!(
+                "Workspace file scan exceeded its deadline: {}",
+                root.display()
+            );
+        }
+        let parent = rel.rfind('/').map(|slash| &rel[..slash]).unwrap_or("");
+        if !parent.is_empty() && !dir_ok.get(parent).copied().unwrap_or(false) {
+            continue;
+        }
+        if ignore_rules.dir_is_ignored(root, parent, &mut dir_ignored) {
+            continue;
+        }
+        let full = root.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_file() || (ft.is_symlink() && full.is_file()) {
+            if !ignore_rules.is_entry_ignored(root, rel, false) {
+                kept.push((*rel).to_owned());
+            }
+        } else if ft.is_dir()
+            && full.join(".git").exists()
+            && !ignore_rules.is_entry_ignored(root, rel, true)
+        {
+            submodules.push((*rel).to_owned());
+        }
+    }
+    Ok((kept, submodules))
+}
+
+fn has_dot_ignore_in_ancestors(root: &Path) -> bool {
+    root.ancestors().any(|dir| dir.join(".ignore").is_file())
+}
+
+fn filter_and_expand_git_stdout(
+    root: &Path,
+    git_repo: &GitRepo,
+    stdout: &[u8],
+    maximum_entries: usize,
+    max_bytes: usize,
+    deadline: Instant,
+) -> std::result::Result<GitScanResult, GitScanError> {
+    let mut candidates = Vec::new();
+    for raw in stdout.split(|&b| b == 0) {
+        let raw = raw.strip_suffix(b"/").unwrap_or(raw);
+        if raw.is_empty() {
+            continue;
+        }
+        let rel = std::str::from_utf8(raw)
+            .with_context(|| format!("Workspace path is not UTF-8 under {}", root.display()))
+            .map_err(GitScanError::Budget)?;
+        if !is_safe_workspace_rel_path(rel) {
+            continue;
+        }
+        candidates.push(rel);
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    // Verify all ancestor directories once (rejecting any symlinked directory
+    // ancestors) and collect verified directories so `.ignore` / `.gitignore`
+    // rules are loaded even when the rule files themselves are gitignored.
+    let mut dir_ok = HashMap::new();
+    let mut verified_dirs = vec![String::new()];
+    let mut seen_dirs = HashSet::new();
+    seen_dirs.insert("");
+    for (idx, rel) in candidates.iter().enumerate() {
+        if idx % 256 == 0 && Instant::now() >= deadline {
+            return Err(GitScanError::Budget(anyhow::anyhow!(
+                "Workspace file scan exceeded its deadline: {}",
+                root.display()
+            )));
+        }
+        let mut cur = rel.rfind('/').map(|slash| &rel[..slash]);
+        while let Some(dir) = cur {
+            if !seen_dirs.insert(dir) {
+                break;
+            }
+            if dir_has_no_symlink_ancestors(root, dir, &mut dir_ok) {
+                verified_dirs.push(dir.to_owned());
+            }
+            cur = dir.rfind('/').map(|slash| &dir[..slash]);
+        }
+    }
+    let ignore_rules = WorkspaceIgnoreRules::build(root, git_repo, &verified_dirs);
+    if ignore_rules
+        .dirs
+        .values()
+        .chain(ignore_rules.ancestors.iter())
+        .any(|rules| rules.dot_ignore.is_some())
+    {
+        return Err(GitScanError::Unavailable(anyhow::anyhow!(
+            "Workspace contains .ignore rules; falling back to directory walk"
+        )));
+    }
+
+    let workers = if candidates.len() >= 2_048 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 8)
+    } else {
+        1
+    };
+
+    let (mut paths, submodules_rel) = if workers == 1 {
+        filter_git_candidates_chunk(root, &candidates, &dir_ok, &ignore_rules, deadline)
+            .map_err(GitScanError::Budget)?
+    } else {
+        let chunk_size = candidates.len().div_ceil(workers);
+        std::thread::scope(|scope| -> Result<(Vec<String>, Vec<String>)> {
+            let mut handles = Vec::with_capacity(workers);
+            let dir_ok_ref = &dir_ok;
+            let ignore_ref = &ignore_rules;
+            for chunk in candidates.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    filter_git_candidates_chunk(root, chunk, dir_ok_ref, ignore_ref, deadline)
+                }));
+            }
+            let mut all_paths = Vec::with_capacity(candidates.len());
+            let mut all_submodules = Vec::new();
+            for handle in handles {
+                let (chunk_paths, chunk_subs) = handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Workspace file filter thread panicked"))??;
+                all_paths.extend(chunk_paths);
+                all_submodules.extend(chunk_subs);
+            }
+            Ok((all_paths, all_submodules))
+        })
+        .map_err(GitScanError::Budget)?
+    };
+
+    if paths.len() > maximum_entries {
+        return Err(GitScanError::Budget(anyhow::anyhow!(
+            "Workspace file scan exceeded {maximum_entries} entries: {}",
+            root.display()
+        )));
+    }
+    let mut bytes = 0usize;
+    for path in &paths {
+        bytes = bytes.saturating_add(path.len());
+        if bytes > max_bytes {
+            return Err(GitScanError::Budget(anyhow::anyhow!(
+                "Workspace file paths exceeded {max_bytes} bytes: {}",
+                root.display()
+            )));
+        }
+    }
+
+    let mut submodule_stamps = Vec::with_capacity(submodules_rel.len());
+    let had_submodules = !submodules_rel.is_empty();
+    for sub_rel in submodules_rel {
+        if Instant::now() >= deadline {
+            return Err(GitScanError::Budget(anyhow::anyhow!(
+                "Workspace file scan exceeded its deadline: {}",
+                root.display()
+            )));
+        }
+        let sub_root = root.join(&sub_rel);
+        let remaining_entries = maximum_entries.saturating_sub(paths.len());
+        if remaining_entries == 0 {
+            return Err(GitScanError::Budget(anyhow::anyhow!(
+                "Workspace file scan exceeded {maximum_entries} entries: {}",
+                root.display()
+            )));
+        }
+        let remaining_bytes = max_bytes.saturating_sub(bytes);
+        let prefix_bytes = sub_rel.len().saturating_add(1);
+        if let Ok(canon_sub) = fs_err::canonicalize(&sub_root)
+            && let Some(sub_repo) = find_git_repo(&canon_sub)
+        {
+            let sub_stamp = sub_repo.stamp(&canon_sub);
+            submodule_stamps.push((canon_sub, sub_repo, sub_stamp));
+        }
+        let sub_paths = scan_with_budget(
+            &sub_root,
+            remaining_entries,
+            remaining_bytes,
+            prefix_bytes,
+            deadline,
+        )
+        .map_err(GitScanError::Budget)?;
+        for child in sub_paths {
+            let prefixed = format!("{sub_rel}/{child}");
+            bytes = bytes.saturating_add(prefixed.len());
+            if bytes > max_bytes {
+                return Err(GitScanError::Budget(anyhow::anyhow!(
+                    "Workspace file paths exceeded {max_bytes} bytes: {}",
+                    root.display()
+                )));
+            }
+            paths.push(prefixed);
+        }
+    }
+
+    if had_submodules {
+        paths.sort_unstable();
+        paths.dedup();
+    }
+    if paths.len() > maximum_entries {
+        return Err(GitScanError::Budget(anyhow::anyhow!(
+            "Workspace file scan exceeded {maximum_entries} entries: {}",
+            root.display()
+        )));
+    }
+    debug!(cwd = %root.display(), count = paths.len(), "listed workspace files via git");
+    Ok(GitScanResult {
+        paths,
+        submodules: submodule_stamps,
+        ignore_files: ignore_rules.watched_files,
+    })
+}
+
+async fn git_scan(
+    root: &Path,
+    git_repo: &GitRepo,
+    maximum_entries: usize,
+    max_bytes: usize,
+    deadline: Instant,
+) -> std::result::Result<GitScanResult, GitScanError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(GitScanError::Budget(anyhow::anyhow!(
+            "Workspace file scan exceeded its deadline: {}",
+            root.display()
+        )));
+    }
+    let root_for_ignore = root.to_path_buf();
+    let has_ancestor_ignore =
+        tokio::task::spawn_blocking(move || has_dot_ignore_in_ancestors(&root_for_ignore))
+            .await
+            .unwrap_or(false);
+    if has_ancestor_ignore {
+        return Err(GitScanError::Unavailable(anyhow::anyhow!(
+            "Workspace has ancestor .ignore rules; falling back to directory walk"
+        )));
+    }
+    let cwd = root
+        .to_str()
+        .ok_or_else(|| GitScanError::Unavailable(anyhow::anyhow!("Workspace path is not UTF-8")))?;
+    let max_nul_records = maximum_entries.saturating_mul(4);
+    let max_stdout_bytes = max_bytes.saturating_add(max_nul_records);
+    let operation = crate::credentials::Operation::new();
+    let stdout = match crate::git::run_inspect_bounded(
+        &operation,
+        remaining,
+        cwd,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--exclude=!.ignore",
+            "-z",
+        ],
+        max_stdout_bytes,
+        max_nul_records,
+    )
+    .await
+    {
+        Ok(stdout) => stdout,
+        Err(crate::workflow::BoundedOutputError::Budget(error)) => {
+            return Err(GitScanError::Budget(error));
+        }
+        Err(crate::workflow::BoundedOutputError::Failed(error)) => {
+            return Err(if Instant::now() >= deadline {
+                GitScanError::Budget(error)
+            } else {
+                GitScanError::Unavailable(error)
+            });
+        }
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(GitScanError::Budget(anyhow::anyhow!(
+            "Workspace file scan exceeded its deadline: {}",
+            root.display()
+        )));
+    }
+    let root_owned = root.to_path_buf();
+    let repo_owned = git_repo.clone();
+    tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            filter_and_expand_git_stdout(
+                &root_owned,
+                &repo_owned,
+                &stdout,
+                maximum_entries,
+                max_bytes,
+                deadline,
+            )
+        }),
+    )
+    .await
+    .map_err(|_| {
+        GitScanError::Budget(anyhow::anyhow!(
+            "Workspace file scan exceeded its deadline: {}",
+            root.display()
+        ))
+    })?
+    .map_err(|error| GitScanError::Budget(anyhow::Error::new(error)))?
+}
+
+#[cfg(test)]
+pub(crate) async fn git_scan_with_budget_for_test(
+    root: &Path,
+    maximum_entries: usize,
+    max_bytes: usize,
+) -> Result<Vec<String>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let canon = fs_err::canonicalize(root)?;
+    let repo = find_git_repo(&canon).context("not a git repository")?;
+    git_scan(&canon, &repo, maximum_entries, max_bytes, deadline)
+        .await
+        .map(|result| result.paths)
+        .map_err(|err| match err {
+            GitScanError::Budget(e) | GitScanError::Unavailable(e) => e,
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn is_safe_workspace_rel_path_for_test(rel: &str) -> bool {
+    is_safe_workspace_rel_path(rel)
+}
+
+#[cfg(test)]
+pub(crate) async fn list_workspace_files_with_budget_for_test(
+    cwd: String,
+    maximum_entries: usize,
+    max_bytes: usize,
+) -> Result<Vec<String>> {
+    list_workspace_files_cached_with_budget(cwd, maximum_entries, max_bytes)
+        .await
+        .map(|listing| listing.paths())
+}
+
+pub async fn list_workspace_files_cached(cwd: String) -> Result<WorkspaceListing> {
+    list_workspace_files_cached_with_budget(cwd, MAX_WORKSPACE_ENTRIES, MAX_WORKSPACE_PATHS_BYTES)
+        .await
+}
+
+async fn list_workspace_files_cached_with_budget(
+    cwd: String,
+    maximum_entries: usize,
+    max_bytes: usize,
+) -> Result<WorkspaceListing> {
     let timeout = Duration::from_secs(10);
     let deadline = Instant::now() + timeout;
-    tokio::time::timeout(
+    let probe = tokio::time::timeout(
         timeout,
-        tokio::task::spawn_blocking(move || scan(Path::new(&cwd), 250_000, deadline)),
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, Option<(GitRepo, GitStamp)>)> {
+            let root =
+                fs_err::canonicalize(&cwd).with_context(|| format!("opening workspace {cwd}"))?;
+            if !root.is_dir() {
+                bail!("Workspace is not a directory: {}", root.display());
+            }
+            let git = find_git_repo(&root).map(|repo| {
+                let stamp = repo.stamp(&root);
+                (repo, stamp)
+            });
+            Ok((root, git))
+        }),
     )
     .await
     .context("Workspace file scan exceeded 10 seconds")?
-    .context("Workspace file scan task failed")?
+    .context("Workspace file scan task failed")??;
+
+    let (root, git) = probe;
+    let use_cache =
+        maximum_entries == MAX_WORKSPACE_ENTRIES && max_bytes == MAX_WORKSPACE_PATHS_BYTES;
+    if use_cache
+        && let Some((_, ref stamp)) = git
+        && let Some(cached) = check_cache(&root, stamp).await
+    {
+        return Ok(cached);
+    }
+
+    let Some((git_repo, _)) = git else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("Workspace file scan exceeded 10 seconds");
+        }
+        let paths = tokio::time::timeout(
+            remaining,
+            tokio::task::spawn_blocking(move || {
+                scan_with_budget(&root, maximum_entries, max_bytes, 0, deadline)
+            }),
+        )
+        .await
+        .context("Workspace file scan exceeded 10 seconds")?
+        .context("Workspace file scan task failed")??;
+        return Ok(WorkspaceListing::from_sorted_paths(&paths));
+    };
+
+    let guard = ScanLockGuard::acquire(root.clone());
+    let _permit = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        guard.lock.lock(),
+    )
+    .await
+    .context("Workspace file scan exceeded 10 seconds")?;
+
+    let stamp_before = {
+        let repo = git_repo.clone();
+        let root_for_stamp = root.clone();
+        tokio::task::spawn_blocking(move || repo.stamp(&root_for_stamp))
+            .await
+            .context("Workspace git stamp task failed")?
+    };
+    if use_cache && let Some(cached) = check_cache(&root, &stamp_before).await {
+        return Ok(cached);
+    }
+
+    let (paths, submodules, ignore_files) =
+        match git_scan(&root, &git_repo, maximum_entries, max_bytes, deadline).await {
+            Ok(result) => (result.paths, result.submodules, result.ignore_files),
+            Err(GitScanError::Unavailable(error) | GitScanError::Budget(error)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                debug!(
+                    cwd = %root.display(),
+                    %error,
+                    "git ls-files did not complete; falling back to bounded directory walk"
+                );
+                let walk_root = root.clone();
+                let walked = tokio::time::timeout(
+                    remaining,
+                    tokio::task::spawn_blocking(move || {
+                        scan_with_budget(&walk_root, maximum_entries, max_bytes, 0, deadline)
+                    }),
+                )
+                .await
+                .context("Workspace file scan exceeded 10 seconds")?
+                .context("Workspace file scan task failed")??;
+                (walked, Vec::new(), Vec::new())
+            }
+        };
+
+    let listing = WorkspaceListing::from_sorted_paths(&paths);
+    let stamp_after = {
+        let repo = git_repo;
+        let root_for_stamp = root.clone();
+        tokio::task::spawn_blocking(move || repo.stamp(&root_for_stamp))
+            .await
+            .context("Workspace git stamp task failed")?
+    };
+    if use_cache && stamp_before == stamp_after {
+        WORKSPACE_CACHE
+            .lock()
+            .insert(root, stamp_after, submodules, ignore_files, listing.clone());
+    }
+    Ok(listing)
+}
+
+pub async fn list_workspace_files(cwd: String) -> Result<Vec<String>> {
+    list_workspace_files_cached(cwd)
+        .await
+        .map(|listing| listing.paths())
+}
+
+pub async fn resolve_workspace_basenames(
+    cwd: String,
+    names: Vec<String>,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let mut seen = HashSet::new();
+    let mut wanted = Vec::new();
+    for name in names {
+        if name.is_empty()
+            || name.len() > MAX_BASENAME_BYTES
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            continue;
+        }
+        if seen.insert(name.clone()) {
+            wanted.push(name);
+            if wanted.len() >= MAX_RESOLVE_BASENAMES {
+                break;
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let listing = list_workspace_files_cached(cwd).await?;
+    Ok(listing.resolve_basenames(&wanted))
 }
 
 pub async fn read_image(path: String, cwd: String) -> Result<ImageDocument> {
@@ -2760,6 +3874,22 @@ fn join_path(path: &str, cwd: &str) -> PathBuf {
 /// Every file under `workspace` that its ignore rules keep, as sorted
 /// workspace-relative paths. Fails rather than returning a partial list.
 pub fn scan(workspace: &Path, maximum_entries: usize, deadline: Instant) -> Result<Vec<String>> {
+    scan_with_budget(
+        workspace,
+        maximum_entries,
+        MAX_WORKSPACE_PATHS_BYTES,
+        0,
+        deadline,
+    )
+}
+
+fn scan_with_budget(
+    workspace: &Path,
+    maximum_entries: usize,
+    max_bytes: usize,
+    prefix_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<String>> {
     let cwd = workspace.display();
     let root =
         fs_err::canonicalize(workspace).with_context(|| format!("opening workspace {cwd}"))?;
@@ -2773,7 +3903,7 @@ pub fn scan(workspace: &Path, maximum_entries: usize, deadline: Instant) -> Resu
         .filter_entry(move |entry| Instant::now() < deadline && entry.file_name() != ".git")
         .build();
     let mut paths = Vec::new();
-    let mut bytes = 0;
+    let mut bytes = 0usize;
     for (count, entry) in walker.enumerate() {
         if count >= maximum_entries {
             bail!("Workspace file scan exceeded {maximum_entries} entries: {cwd}");
@@ -2800,9 +3930,11 @@ pub fn scan(workspace: &Path, maximum_entries: usize, deadline: Instant) -> Resu
             .to_str()
             .with_context(|| format!("Workspace path is not UTF-8: {}", entry.path().display()))?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        bytes += path.len();
-        if bytes > 32 * 1024 * 1024 {
-            bail!("Workspace file paths exceeded 32 MiB: {cwd}");
+        bytes = bytes
+            .saturating_add(prefix_bytes)
+            .saturating_add(path.len());
+        if bytes > max_bytes {
+            bail!("Workspace file paths exceeded {max_bytes} bytes: {cwd}");
         }
         paths.push(path);
     }

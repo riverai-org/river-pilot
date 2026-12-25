@@ -420,12 +420,27 @@ export function memoSelector<S, T>(
   };
 }
 
-function memoMap<K, V, T>(derive: (map: ReadonlyMap<K, V>) => T) {
+function memoMap<K, V, T>(derive: (map: ReadonlyMap<K, V>) => T, equals?: (a: T, b: T) => boolean) {
   let last: { map: ReadonlyMap<K, V>; value: T } | undefined;
   return (map: ReadonlyMap<K, V>) => {
-    if (last?.map !== map) last = { map, value: derive(map) };
-    return last.value;
+    if (last && last.map === map) return last.value;
+    const next = derive(map);
+    if (last && equals?.(last.value, next)) {
+      last = { map, value: last.value };
+      return last.value;
+    }
+    last = { map, value: next };
+    return next;
   };
+}
+
+function sameNumberRecord(a: Record<string, number>, b: Record<string, number>): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) if (a[key] !== b[key]) return false;
+  return true;
 }
 
 function compareThreads(a: Thread, b: Thread): number {
@@ -684,7 +699,7 @@ const alertCounts = memoMap((items: ReadonlyMap<string, Item>) => {
     if (item.kind === 'system' && isControlItem(item) && item.state !== 'resolved')
       alerts[item.threadId] = (alerts[item.threadId] ?? 0) + 1;
   return alerts;
-});
+}, sameNumberRecord);
 const queuedList = memoMap((queued: Rows['queued']) =>
   [...queued.values()]
     .filter((message) => !message.answerTo)
@@ -694,7 +709,7 @@ const inboxCounts = memoMap((inbox: ReadonlyMap<string, string>) => {
   const pending: Record<string, number> = {};
   for (const recipient of inbox.values()) pending[recipient] = (pending[recipient] ?? 0) + 1;
   return pending;
-});
+}, sameNumberRecord);
 const warpList = memoMap((warps: ReadonlyMap<string, Warp>) => [...warps.values()]);
 
 /** The snapshot fields rows decide; equal rows give identical arrays. */
@@ -1007,6 +1022,38 @@ let lastShown:
     }
   | undefined;
 
+function hasOwnKeys(record: Record<string, unknown>): boolean {
+  for (const key in record) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) return true;
+  }
+  return false;
+}
+
+function memoMergeRecord<V>() {
+  let lastA: Record<string, V> | undefined;
+  let lastB: Record<string, V> | undefined;
+  let lastMerged: Record<string, V> | undefined;
+  return (a: Record<string, V>, b: Record<string, V>): Record<string, V> => {
+    if (lastMerged && a === lastA && b === lastB) return lastMerged;
+    lastA = a;
+    lastB = b;
+    if (!hasOwnKeys(b)) {
+      lastMerged = a;
+      return a;
+    }
+    if (!hasOwnKeys(a)) {
+      lastMerged = b;
+      return b;
+    }
+    lastMerged = { ...a, ...b };
+    return lastMerged;
+  };
+}
+
+const mergeShownActivity = memoMergeRecord<ThreadActivity>();
+const mergeShownAlerts = memoMergeRecord<number>();
+const mergeShownInbox = memoMergeRecord<number>();
+
 /** What the window shows: this host's rows and the peer threads beside them. */
 export function shownOf(
   rows: Rows,
@@ -1014,10 +1061,11 @@ export function shownOf(
   activity: Record<string, ThreadActivity>,
 ): Pick<Snapshot, 'threads' | 'items' | 'queued' | 'alerts' | 'inboxPending' | 'activity'> {
   const local = snapshotOf(rows);
-  if (!peers.threads.length) return { ...local, activity: { ...activity, ...peers.activity } };
+  const mergedActivity = mergeShownActivity(activity, peers.activity);
+  if (!peers.threads.length) return { ...local, activity: mergedActivity };
   const peerSorted = peerThreadList(peers.threads);
   const threads = peerSorted.filter((thread) => !rows.threads.has(thread.id));
-  if (!threads.length) return { ...local, activity: { ...activity, ...peers.activity } };
+  if (!threads.length) return { ...local, activity: mergedActivity };
   const ids = new Set(threads.map((thread) => thread.id));
   const localIdx = indexThreads(rows.threads);
   let merged: Thread[];
@@ -1070,9 +1118,9 @@ export function shownOf(
     threads: merged,
     items: [...local.items, ...peers.items.filter((item) => ids.has(item.threadId))],
     queued: [...local.queued, ...peers.queued.filter((message) => ids.has(message.threadId))],
-    alerts: { ...peers.alerts, ...local.alerts },
-    inboxPending: { ...peers.inboxPending, ...local.inboxPending },
-    activity: { ...activity, ...peers.activity },
+    alerts: mergeShownAlerts(peers.alerts, local.alerts),
+    inboxPending: mergeShownInbox(peers.inboxPending ?? {}, local.inboxPending ?? {}),
+    activity: mergedActivity,
   };
 }
 

@@ -118,6 +118,8 @@ describe('Transcript spans', () => {
         thread: { ...(await thread(threadId)), status: 'running' },
       }),
     );
+    // A thread's row change draws on the next frame: wait for the window to show it running.
+    await $(`.thread-row[data-thread="${threadId}"][data-status="running"]`).waitForExist();
     await $('[data-scroll-items~="digest-fourth"]').waitForExist();
     for (const row of await collapsedRows()) {
       const members = (await row.getAttribute('data-scroll-items')).split(' ');

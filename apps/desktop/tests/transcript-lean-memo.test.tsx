@@ -237,8 +237,10 @@ describe('incremental transcript grouping & collapsing', () => {
       const refEntries = groupPeers(refWork);
       expect(incEntries).toEqual(refEntries);
 
-      const incRows = collapser(incEntries, busy);
-      const refRows = collapseUpdates(refEntries, busy);
+      // An idle thread may still run a tool call, so it is live.
+      const live = busy || nextRand() < 0.5;
+      const incRows = collapser(incEntries, busy, live);
+      const refRows = collapseUpdates(refEntries, busy, live);
       expect(incRows).toEqual(refRows);
     }
   });

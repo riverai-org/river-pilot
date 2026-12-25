@@ -7513,8 +7513,12 @@ body,
   flex: 1;
   border-top: 1px dashed var(--border);
 }
-.model-button {
-  font-weight: 500;
+.composer-controls .model-button {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  padding: 4px 8px;
+  border-radius: 7px;
 }
 .model-button-content {
   display: flex;
@@ -7791,6 +7795,18 @@ body,
 .palette li > strong {
   min-width: 0;
 }
+.model-choices li > strong {
+  font-weight: 500;
+}
+.model-palette .model-choices {
+  display: contents;
+}
+.quick-model .model-choices {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
 .palette li.active {
   background: var(--selected);
 }
@@ -7801,6 +7817,144 @@ body,
    and the offer stay put on the right. */
 .palette.model-palette {
   width: min(860px, calc(100vw - 32px));
+}
+.quick-model-backdrop {
+  background: transparent;
+  padding: 0;
+}
+.palette.quick-model {
+  position: absolute;
+  background: var(--panel);
+  font-size: 13px;
+  font-weight: 400;
+  box-shadow:
+    0 2px 5px #00000014,
+    0 8px 22px #0000001f;
+  max-height: calc(100vh - 16px);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.quick-model .palette-search {
+  display: flex;
+  align-items: center;
+  padding: 0 6px 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+.quick-model .palette-search input {
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 11px 0;
+  font: inherit;
+}
+.quick-model .palette-body {
+  min-height: 0;
+  overflow: auto;
+}
+.quick-model li small,
+.palette-search .quick-all,
+.quick-model .quick-status {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.quick-model li small {
+  flex-shrink: 0;
+  max-width: 40%;
+}
+.quick-model ul[role='listbox'] {
+  height: auto;
+  max-height: min(290px, 55vh);
+}
+.quick-model li[role='option'] {
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 8px;
+}
+.quick-model li strong,
+.quick-model li small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.quick-summary {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding: 6px 14px 14px;
+}
+.quick-summary .effort-slider {
+  --thumb: 22px;
+}
+.quick-summary .effort-thumb {
+  box-shadow:
+    0 0 0 1px #00000014,
+    0 1px 3px #00000029;
+}
+.quick-model li strong {
+  font-weight: inherit;
+}
+/* The provider follows the model's name, faintly; the check keeps the right edge. */
+.quick-model li[role='option'] small {
+  flex-shrink: 1;
+  margin-right: auto;
+  opacity: 0.7;
+}
+.quick-model .quick-add-provider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 5px;
+  padding: 10px;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.quick-model .quick-add-provider:hover {
+  background: var(--hover);
+}
+.quick-add-provider > span {
+  color: var(--text);
+  font-weight: 500;
+}
+.quick-status:not(:empty) {
+  padding: 6px 14px;
+}
+.quick-check {
+  flex: none;
+  margin-left: auto;
+  align-self: center;
+  color: var(--muted);
+}
+.palette-search .quick-all {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 8px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+}
+.palette .older-models {
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  padding: 4px 6px;
+  text-transform: none;
+  letter-spacing: normal;
+}
+/* On a heading, pointing at the toggle lights its words alone. */
+.palette .older-models:hover {
+  background: transparent;
+  color: var(--text);
+}
+.palette-search .quick-all:hover:enabled {
+  background: var(--hover);
+  color: var(--text);
 }
 .model-palette .palette-body {
   display: grid;
@@ -7818,6 +7972,11 @@ body,
   height: min(420px, 55vh);
   max-height: none;
   overflow-x: hidden;
+  /* Always a scrollbar's room, by the scrollbar itself: WebKit lays the rows out without the
+     reserved gutter until something else changes, 10px too wide, and bringing the chosen row
+     into view then slides the whole list sideways under its edge. Its track is clear, so a
+     list that fits shows nothing. */
+  overflow-y: scroll;
   scrollbar-gutter: stable;
 }
 /* The side is as tall as the list; what does not fit, as the offer's details opened, scrolls
@@ -7859,9 +8018,6 @@ body,
   .model-palette .palette-actions .palette-hint {
     order: -1;
     flex: 1 0 100%;
-  }
-  .model-palette .palette-add-provider {
-    margin-right: auto;
   }
 }
 .model-palette .palette-side .model-sharing {
@@ -7923,12 +8079,16 @@ body,
   border-top: 0;
 }
 /* The search field marks its focus with its caret; the window's focus ring would draw a line. */
-.model-palette .palette-search input:focus-visible {
+.palette .palette-search input:focus-visible {
   outline: none;
 }
-/* The search field, with the offer a sign-in promotes as a pill at its end. */
+/* The search field, with Add provider at its end, as the composer's list has All there. */
 .model-palette .palette-search {
   position: relative;
+  display: flex;
+  align-items: center;
+  padding-right: 8px;
+  border-bottom: 1px solid var(--border);
 }
 .composer-offer {
   margin-left: auto;
@@ -8192,7 +8352,7 @@ body,
   background: none;
   cursor: inherit;
 }
-.effort-slider .effort-stop.ahead::after {
+.effort-slider .effort-stop:not([aria-checked='true'])::after {
   content: '';
   position: absolute;
   inset: 50% auto auto 50%;
@@ -8200,6 +8360,10 @@ body,
   height: 5px;
   margin: -2.5px 0 0 -2.5px;
   border-radius: 50%;
+  /* Under the fill, the levels passed stay marked in the color behind it. */
+  background: color-mix(in srgb, var(--canvas) 40%, transparent);
+}
+.effort-slider .effort-stop.ahead::after {
   background: color-mix(in srgb, var(--text) 45%, transparent);
 }
 .effort-slider .effort-stop:focus-visible {
@@ -8271,6 +8435,84 @@ body,
   width: calc(1lh + 14px);
   flex: none;
   padding: 0;
+}
+/*
+ * The full model picker on one rhythm: its search, rows, settings and actions start 16px from
+ * the edge; rows are one compact height in regular weight, as the composer's list has them;
+ * and the actions are one height, with Apply the only filled one.
+ */
+.model-palette .palette-search input {
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 12px 16px;
+  font-size: 13px;
+}
+.model-palette li[role='option'] {
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.model-palette li[role='option'] > strong {
+  font-weight: 400;
+}
+.model-palette li[role='option'] > small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.model-palette li.palette-group {
+  align-items: center;
+  padding: 12px 10px 4px;
+}
+.model-palette li.palette-group:first-child {
+  padding-top: 4px;
+}
+.model-palette .model-favorite {
+  margin-right: -3px;
+}
+/* The toggle adds no height to its heading, so every group is spaced alike, and its words end
+   where the rows' stars do. */
+.model-palette li.palette-group .older-models {
+  margin: -4px -6px -4px auto;
+  padding: 4px 6px;
+  font-size: 11px;
+  line-height: 1;
+}
+.model-palette .palette-side .palette-footer {
+  gap: 16px;
+  padding: 14px 16px 16px;
+}
+.model-palette .palette-selection-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+.model-palette .palette-setting-value {
+  font-size: 12px;
+  font-weight: 500;
+  text-transform: capitalize;
+}
+.model-palette .palette-actions {
+  padding: 10px 16px;
+}
+.model-palette .palette-actions button {
+  flex: none;
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+/* Listing again is an aside: quiet until pointed at, its square as tall as the buttons beside it. */
+.model-palette .palette-actions .palette-refresh {
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.model-palette .palette-actions .palette-refresh:hover:enabled {
+  background: var(--hover);
+  color: var(--text);
 }
 .palette-refresh[aria-busy='true'] svg {
   animation: delivery-spin 0.9s linear infinite;

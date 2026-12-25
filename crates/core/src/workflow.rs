@@ -6517,21 +6517,152 @@ pub(crate) fn run_raw<'a>(
     ))
 }
 
-async fn run_raw_with_stdin(
+/// Outcome of [`run_raw_bounded`] when a command fails or overflows its output
+/// budget while streaming.
+pub(crate) enum BoundedOutputError {
+    /// Stdout exceeded the caller's byte or NUL-record budget; the child group
+    /// was terminated before buffering the rest of the stream.
+    Budget(anyhow::Error),
+    /// The command could not start, timed out, or exited non-zero.
+    Failed(anyhow::Error),
+}
+
+/// Runs `program` in `cwd` with `envs`, streaming stdout up to
+/// `max_stdout_bytes` and `max_nul_records` NUL delimiters. If either limit is
+/// exceeded while reading, the pipes and child group are dropped immediately
+/// (killing and reaping the process) without buffering the rest of stdout.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirroring run_raw with explicit byte and record bounds"
+)]
+pub(crate) async fn run_raw_bounded(
     operation: &Operation,
     limit: Duration,
     program: &str,
     cwd: &str,
     args: &[&str],
     envs: &[(&str, &str)],
-    stdin: Option<&[u8]>,
-) -> Result<String> {
+    max_stdout_bytes: usize,
+    max_nul_records: usize,
+) -> std::result::Result<Vec<u8>, BoundedOutputError> {
+    use tokio::io::AsyncReadExt as _;
+
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
     #[cfg(test)]
     STARTED.with(|started| {
         started
             .borrow_mut()
             .push((format!("{program} {}", args.join(" ")), limit));
     });
+    let (before, mut child) = spawn_run_command(operation, program, cwd, args, envs, false)
+        .await
+        .map_err(BoundedOutputError::Failed)?;
+    let stdout_pipe = child.take_stdout();
+    let stderr_pipe = child.take_stderr();
+    let read_result = timeout(limit, async {
+        let read_stdout = async move {
+            let mut out = Vec::new();
+            let mut nuls = 0usize;
+            if let Some(mut pipe) = stdout_pipe {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = pipe
+                        .read(&mut buf)
+                        .await
+                        .with_context(|| format!("reading stdout of {program} in {cwd}"))
+                        .map_err(BoundedOutputError::Failed)?;
+                    if n == 0 {
+                        break;
+                    }
+                    nuls = nuls.saturating_add(buf[..n].iter().filter(|&&b| b == 0).count());
+                    if nuls > max_nul_records {
+                        return Err(BoundedOutputError::Budget(anyhow::anyhow!(
+                            "Workspace file scan exceeded {max_nul_records} raw entries: {cwd}"
+                        )));
+                    }
+                    if out.len().saturating_add(n) > max_stdout_bytes {
+                        return Err(BoundedOutputError::Budget(anyhow::anyhow!(
+                            "Workspace file scan output exceeded {max_stdout_bytes} bytes: {cwd}"
+                        )));
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+            }
+            Ok::<Vec<u8>, BoundedOutputError>(out)
+        };
+        let read_stderr = async move {
+            let mut err = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    match pipe.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let room = MAX_STDERR_BYTES.saturating_sub(err.len());
+                            if room > 0 {
+                                err.extend_from_slice(&buf[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok::<Vec<u8>, BoundedOutputError>(err)
+        };
+        let wait_child = async {
+            child
+                .wait()
+                .await
+                .with_context(|| format!("running {program} in {cwd}"))
+                .map_err(BoundedOutputError::Failed)
+        };
+        tokio::try_join!(read_stdout, read_stderr, wait_child)
+    })
+    .await;
+
+    let (stdout, mut stderr, status) = match read_result {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(err)) => {
+            drop(child);
+            return Err(err);
+        }
+        Err(_) => {
+            drop(child);
+            return Err(BoundedOutputError::Failed(
+                anyhow::Error::new(CommandFailure::timeout()).context(format!(
+                    "{program} {} timed out after {}s in {cwd}; inspect state before retrying",
+                    crate::credentials::scrub(&args.join(" ")),
+                    limit.as_secs()
+                )),
+            ));
+        }
+    };
+    before.scrub(&mut stderr);
+    if !status.success() {
+        let said = String::from_utf8_lossy(&stderr).into_owned();
+        let mut scrubbed = before.stderr(program, cwd, &said, envs).await;
+        if scrubbed.starts_with(crate::credentials::WITHHELD) && crate::pr::rate_limited(&said) {
+            scrubbed = format!("GitHub's rate limit refused it. {scrubbed}");
+        }
+        let line = crate::credentials::scrub(&args.join(" "));
+        return Err(BoundedOutputError::Failed(
+            anyhow::Error::new(CommandFailure::failed(scrubbed.clone(), said))
+                .context(format!("{program} {line} failed in {cwd}: {scrubbed}")),
+        ));
+    }
+    Ok(stdout)
+}
+
+async fn spawn_run_command<'a>(
+    operation: &'a Operation,
+    program: &str,
+    cwd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    has_stdin: bool,
+) -> Result<(
+    crate::credentials::Before<'a>,
+    river_pilot_harness::environment::GroupChild,
+)> {
     // The configuration is read before the command starts, once for the
     // operation: what its words are checked against if it fails
     // (`crate::credentials::Operation`).
@@ -6543,7 +6674,7 @@ async fn run_raw_with_stdin(
         .args(args)
         .envs(envs.iter().copied())
         .current_dir(&cwd_dir)
-        .stdin(if stdin.is_some() {
+        .stdin(if has_stdin {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -6567,7 +6698,7 @@ async fn run_raw_with_stdin(
         river_pilot_harness::ops::mark_tool(command.as_std_mut(), &owner.thread, &owner.dir)?;
     }
     let mut spawn = || command.spawn(river_pilot_harness::environment::Leftovers::Keep);
-    let mut child = match &owner {
+    let child = match &owner {
         Some(owner) => owner.spawns.spawn(spawn),
         None => spawn(),
     }
@@ -6585,6 +6716,26 @@ async fn run_raw_with_stdin(
             anyhow::Error::new(error).context(format!("starting {program} in {cwd}"))
         }
     })?;
+    Ok((before, child))
+}
+
+async fn run_raw_with_stdin(
+    operation: &Operation,
+    limit: Duration,
+    program: &str,
+    cwd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: Option<&[u8]>,
+) -> Result<String> {
+    #[cfg(test)]
+    STARTED.with(|started| {
+        started
+            .borrow_mut()
+            .push((format!("{program} {}", args.join(" ")), limit));
+    });
+    let (before, mut child) =
+        spawn_run_command(operation, program, cwd, args, envs, stdin.is_some()).await?;
     let stdin_pipe = child.take_stdin();
     let mut output = match timeout(limit, async {
         let write_stdin = async move {

@@ -1,4 +1,15 @@
-import { useContext, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useContext,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { DestinationHeader } from './DestinationHeader';
 import { inboxSummary } from './destinations';
 import { Actions, Recommendation, recommendedOptions } from './hooks';
@@ -9,6 +20,7 @@ import { ThreadFiles } from './Markdown';
 import { workspacePath } from './workspace';
 import {
   NeedCard,
+  cachedShownNeed,
   needContext,
   needKey,
   useDismissAll,
@@ -18,7 +30,7 @@ import {
   type HumanNeed,
   DeclarerRepositories,
 } from './NeedsYou';
-import { shownNeed, withoutCitationMarkers } from './citationMarkers';
+import { withoutCitationMarkers } from './citationMarkers';
 import { TitleWarp } from './ThreadLabel';
 import { QuestionCard } from './QuestionCard';
 import { SectionHeading } from './SectionHeading';
@@ -85,7 +97,7 @@ const sameKeys = (a: readonly string[], b: readonly string[]) =>
  * thread. `items` are the open items this window holds; a question or an
  * approval among them is answered in place.
  */
-export function Inbox({
+export const Inbox = memo(function Inbox({
   needs,
   items,
   threads,
@@ -146,6 +158,8 @@ export function Inbox({
     : current?.ownerHost && current.ownerHost !== self
       ? { host: current.ownerHost, threadId: current.threadId }
       : undefined;
+  const shownCurrent = current ? cachedShownNeed(current) : undefined;
+  const currentRecommended = shownCurrent ? recommendedOptions(shownCurrent) : undefined;
   const item =
     current &&
     (current.kind === 'question' || current.kind === 'approval') &&
@@ -161,9 +175,14 @@ export function Inbox({
   );
   const working = threads.filter((thread) => !thread.deleted && isRunning(thread.status)).length;
 
-  const pick = (to: number) => {
-    if (to >= 0 && to < keys.length) setPicked({ key: keys[to], order: keys });
-  };
+  const keysRef = useRef(keys);
+  useLayoutEffect(() => {
+    keysRef.current = keys;
+  });
+  const pick = useCallback((to: number) => {
+    const currentKeys = keysRef.current;
+    if (to >= 0 && to < currentKeys.length) setPicked({ key: currentKeys[to], order: currentKeys });
+  }, []);
   const openCurrent = () => {
     if (current) openThread(current.threadId, current.question?.id ?? current.itemId, current.id);
   };
@@ -273,14 +292,17 @@ export function Inbox({
                   </div>
                   {group.map((need) => {
                     const place = rows.indexOf(need);
+                    const context = needContext(need, threads, warps);
                     return (
                       <Row
                         key={needKey(need)}
                         id={`${rowId}-${place}`}
                         need={need}
-                        context={needContext(need, threads, warps)}
+                        warp={context.warp}
+                        threadTitle={context.subject?.title ?? need.threadTitle}
                         selected={place === index}
-                        select={() => pick(place)}
+                        place={place}
+                        onSelect={pick}
                       />
                     );
                   })}
@@ -297,14 +319,17 @@ export function Inbox({
                   {showDismissed &&
                     dismissed.map((need) => {
                       const place = rows.indexOf(need);
+                      const context = needContext(need, threads, warps);
                       return (
                         <Row
                           key={needKey(need)}
                           id={`${rowId}-${place}`}
                           need={need}
-                          context={needContext(need, threads, warps)}
+                          warp={context.warp}
+                          threadTitle={context.subject?.title ?? need.threadTitle}
                           selected={place === index}
-                          select={() => pick(place)}
+                          place={place}
+                          onSelect={pick}
                         />
                       );
                     })}
@@ -340,7 +365,7 @@ export function Inbox({
                 <ul>
                   <NeedCard
                     key={needKey(current)}
-                    need={shownNeed(current)}
+                    need={shownCurrent!}
                     threads={threads}
                     warps={warps}
                     selected={false}
@@ -356,7 +381,7 @@ export function Inbox({
             {item && item.kind === 'question' && (
               <DeclarerRepositories threadId={item.threadId}>
                 <ThreadFiles thread={threads.find((thread) => thread.id === item.threadId)}>
-                  <Recommendation value={recommendedOptions(shownNeed(current))}>
+                  <Recommendation value={currentRecommended}>
                     <QuestionCard key={item.id} item={item} fail={fail} />
                   </Recommendation>
                 </ThreadFiles>
@@ -370,24 +395,32 @@ export function Inbox({
       </div>
     </>
   );
-}
+});
 
-function Row({
+const Row = memo(function Row({
   id,
   need,
-  context,
+  warp,
+  threadTitle,
   selected,
-  select,
+  place,
+  onSelect,
 }: {
   id: string;
   need: HumanNeed;
-  /** The thread the need is about and its warp, as its card names them. */
-  context: ReturnType<typeof needContext>;
+  warp: Warp | undefined;
+  threadTitle: string;
   selected: boolean;
-  select(): void;
+  place: number;
+  onSelect(place: number): void;
 }) {
   const kind = kindOf(need);
   const today = new Date(need.since).toDateString() === new Date().toDateString();
+  const title = useMemo(() => withoutCitationMarkers(need.title), [need.title]);
+  const preview = useMemo(
+    () => (need.context ? markdownText(withoutCitationMarkers(need.context)) : undefined),
+    [need.context],
+  );
   return (
     <div
       id={id}
@@ -396,13 +429,13 @@ function Row({
       aria-selected={selected}
       data-inbox-row={need.id}
       data-kind={kind}
-      onClick={select}
+      onClick={() => onSelect(place)}
     >
       <span className="inbox-row-top">
         <span className="inbox-row-kind">{KINDS.find((each) => each.id === kind)!.one}</span>
         <span className="inbox-row-thread">
-          <TitleWarp warp={context.warp} />
-          {context.subject?.title ?? need.threadTitle}
+          <TitleWarp warp={warp} />
+          {threadTitle}
         </span>
         {need.priority && (
           <span className="inbox-row-priority" data-priority={need.priority}>
@@ -411,15 +444,11 @@ function Row({
         )}
         <Timestamp at={need.since} format={today ? 'time' : 'date'} />
       </span>
-      <span className="inbox-row-title">{withoutCitationMarkers(need.title)}</span>
-      {need.context && (
-        <span className="inbox-row-context">
-          {markdownText(withoutCitationMarkers(need.context))}
-        </span>
-      )}
+      <span className="inbox-row-title">{title}</span>
+      {preview && <span className="inbox-row-context">{preview}</span>}
     </div>
   );
-}
+});
 
 /**
  * Allows or declines a pending approval. The choice shows as sent on the

@@ -1085,6 +1085,29 @@ const server = createServer((req, res) => {
       res.end();
       return;
     }
+    // A turn a peer event starts that thinks and ends with a reply that says
+    // nothing, as a quiet coordinator's does. Peer events arrive as a developer message.
+    const answered = input.findLastIndex((item) => item.role === 'assistant' || item.call_id);
+    if (
+      input
+        .slice(answered + 1)
+        .some(
+          (item) =>
+            item.type === 'message' &&
+            item.role === 'developer' &&
+            userText(item).includes('quiet turn fixture'),
+        )
+    ) {
+      const events = textEvents('');
+      const thought = events.findIndex((event) => event.type === 'response.output_item.done');
+      sse(res, events.slice(0, thought));
+      // Thinking takes a moment, so the work has a length to show.
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (res.destroyed) return;
+      sse(res, [...events.slice(thought), completed()]);
+      res.end();
+      return;
+    }
     if (prompt.includes('thought grouping fixture')) {
       sse(res, textEvents(''));
       const events = textEvents('Visible boundary.');

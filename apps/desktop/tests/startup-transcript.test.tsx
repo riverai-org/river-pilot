@@ -285,6 +285,7 @@ function emit(event: RuntimeEvent) {
         })
       : rowEntry('events', String(seq), event.threadId, { body: event });
   listener!({ payload: { entries: [entry], through: seq } });
+  return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
 
 beforeEach(() => {
@@ -1459,7 +1460,7 @@ it('retargets the right-clicked thread and follows its live busy state', async (
   await act(async () => pending.complete());
   const target = { ...thread('other'), warp: 'warp' };
   await act(async () => {
-    emit({ kind: 'thread', threadId: target.id, thread: target });
+    await emit({ kind: 'thread', threadId: target.id, thread: target });
   });
   const openMenu = async () => {
     await act(async () => {
@@ -1491,7 +1492,7 @@ it('retargets the right-clicked thread and follows its live busy state', async (
       '/workspace/project',
     );
     workspace.dispatchEvent(new Event('input', { bubbles: true }));
-    emit({ kind: 'thread', threadId: target.id, thread: { ...target, status: 'running' } });
+    await emit({ kind: 'thread', threadId: target.id, thread: { ...target, status: 'running' } });
   });
   expect(dialog.querySelector<HTMLButtonElement>('[type="submit"]')!.disabled).toBe(true);
   await act(async () => emit({ kind: 'thread', threadId: target.id, thread: target }));
@@ -3140,6 +3141,7 @@ async function startWithModel(
     await act(async () => {
       pressChief();
     });
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
   }
   expect(createsOf()).toHaveLength(1);
   const id = createsOf()[0][0];
@@ -3410,12 +3412,9 @@ it('allows a held first message after the model palette confirms a replacement',
   const option = [...container.querySelectorAll<HTMLElement>('.palette [role="option"]')].find(
     (row) => row.textContent?.includes('replacement'),
   );
-  await act(async () => option!.click());
   const selection = deferred<void>();
   vi.mocked(appAction).mockReturnValueOnce(selection.promise);
-  await act(async () =>
-    container.querySelector<HTMLButtonElement>('.palette-actions button:last-child')!.click(),
-  );
+  await act(async () => option!.click());
   expect(appAction).toHaveBeenCalledWith(
     expect.objectContaining({ action: 'set_model', id, model: 'openai/replacement' }),
   );

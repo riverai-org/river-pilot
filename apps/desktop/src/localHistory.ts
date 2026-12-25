@@ -90,6 +90,7 @@ export const HISTORY_STORAGE = [
   'river-pilot-subthreads-collapsed',
   'river-pilot-search-query',
   'river-pilot-model-routes',
+  'river-pilot-recent-models',
   'river-pilot-daily-unsaved',
   'river-pilot-compose-migrated-failed-sends',
   'river-pilot-chief-listed',

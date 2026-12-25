@@ -34,6 +34,7 @@ fn replay_safe_before(request: &Request) -> bool {
         | Request::Views
         | Request::TranscriptPage { .. }
         | Request::ListWorkspaceFiles { .. }
+        | Request::ResolveWorkspaceBasenames { .. }
         | Request::ClassifyPath { .. }
         | Request::FileRemoteUrl { .. }
         | Request::PathHash { .. }
@@ -287,6 +288,11 @@ fn requests() -> Vec<Request> {
         Request::ListWorkspaceFiles {
             known: None,
             cwd: cwd.clone(),
+            host: host.clone(),
+        },
+        Request::ResolveWorkspaceBasenames {
+            cwd: cwd.clone(),
+            names: vec!["Markdown.tsx".into()],
             host: host.clone(),
         },
         Request::ClassifyPath {

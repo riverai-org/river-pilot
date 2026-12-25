@@ -1017,6 +1017,7 @@ where
             workflow,
             backend,
             list_workspace_files,
+            resolve_workspace_basenames,
             read_document,
             read_image,
             read_attachment_preview,
@@ -2726,6 +2727,20 @@ async fn list_workspace_files(
     known: Option<String>,
 ) -> Result<Value, String> {
     handle(&hub, Request::ListWorkspaceFiles { cwd, host, known }).await
+}
+
+#[tauri::command]
+async fn resolve_workspace_basenames(
+    hub: tauri::State<'_, Hub>,
+    cwd: String,
+    names: Vec<String>,
+    host: Option<String>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::ResolveWorkspaceBasenames { cwd, names, host },
+    )
+    .await
 }
 
 // First launch only creates a fixed child of the local home, never a caller-supplied path.

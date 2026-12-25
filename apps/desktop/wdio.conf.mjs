@@ -129,6 +129,7 @@ export const config = {
         './tests/finished-tool-output.e2e.mjs',
         './tests/peer-prs.e2e.mjs',
         './tests/peer-image.e2e.mjs',
+        './tests/quiet-turn.e2e.mjs',
         './tests/retire-flicker.e2e.mjs',
         './tests/sidebar-order.e2e.mjs',
         './tests/lost-create.e2e.mjs',

@@ -240,7 +240,7 @@ it('lists again when ChatGPT signs in', async () => {
       unavailable: [],
     }),
   );
-  expect(options()).toEqual(['gpt-5.5']);
+  expect(options()).toEqual(['GPT-5.5']);
 });
 
 it('lists again without claiming models load while a sign-in has only started', async () => {
@@ -427,6 +427,8 @@ async function openWith(
     choose?: Parameters<typeof Palette>[0]['choose'];
     host?: string;
     hostName?: string;
+    recent?: string[];
+    anchor?: DOMRect;
   },
   /** What the daemon says of the thread's own model (`model_availability`). */
   available: boolean | null = false,
@@ -457,7 +459,7 @@ const connect = () =>
     (button) => button.textContent === 'Connect your own provider',
   );
 const addProviderButton = () =>
-  [...container.querySelectorAll<HTMLButtonElement>('.palette-actions button')].find(
+  [...container.querySelectorAll<HTMLButtonElement>('.palette-search button')].find(
     (button) => button.textContent === 'Add provider',
   );
 
@@ -532,18 +534,43 @@ it('keeps the thread’s own model, and offers no provider, while a listing fail
   expect(notes()).toContain('connection refused');
 });
 
-it('keeps the thread’s own model beside the offer while a provider waits for its sign-in', async () => {
-  await openWith(signedOut, { openProviders: vi.fn(), close: vi.fn() });
-  // Signing in may yet run it: the model and its settings stay.
-  expect(options()).toContain('hosted/model-a');
-  expect(container.querySelector('.palette-footer')).not.toBeNull();
+it('offers sign-in instead of letting a recent model be applied before sign-in', async () => {
+  await openWith(signedOut, { openProviders: vi.fn(), close: vi.fn(), recent: ['hosted/model-a'] });
+  expect(options()).toEqual([]);
+  expect(container.querySelector('[role="combobox"]')).not.toBeNull();
+  expect(container.querySelector('.palette-footer')).toBeNull();
+  expect(
+    [...container.querySelectorAll('button')].find((button) => button.textContent === 'Apply')
+      ?.disabled,
+  ).toBe(true);
   // Nothing is listed meanwhile, so the user's own provider is offered too, and the
   // sign-in is named below.
   expect(connect()).toBeDefined();
   expect(notes()).toBe('Hosted: Sign in');
 });
 
-it('shows Add provider in the footer when models are listed and opens it on click', async () => {
+it.each([signedOut, { models: [], errors: [], unavailable: [] }])(
+  'opens Add provider directly from the empty composer popover',
+  async (list) => {
+    const more = {
+      openProviders: vi.fn(),
+      addProvider: vi.fn(),
+      close: vi.fn(),
+      anchor: new DOMRect(),
+    };
+    await openWith(list, more);
+    const row = container.querySelector<HTMLButtonElement>('.quick-model .quick-add-provider')!;
+    expect(row.textContent).toContain('No models available');
+    expect(document.activeElement).toBe(row);
+    expect(container.querySelector('.quick-summary, .effort-slider, [role="combobox"]')).toBeNull();
+    await act(async () => row.click());
+    expect(more.close).toHaveBeenCalledOnce();
+    expect(more.addProvider).toHaveBeenCalledOnce();
+    expect(more.openProviders).not.toHaveBeenCalled();
+  },
+);
+
+it('shows Add provider beside the search when models are listed and opens it on click', async () => {
   const composer = document.createElement('div');
   composer.className = 'thread-pane';
   composer.dataset.focused = '';
@@ -598,7 +625,7 @@ it('keeps Add provider reachable when searching yields no matches or a listing f
   expect(failed.openProviders).toHaveBeenCalledTimes(1);
 });
 
-it('omits the footer Add provider button when the empty-state card is shown or on a linked host', async () => {
+it('omits the Add provider button when the empty-state card is shown or on a linked host', async () => {
   const more = { openProviders: vi.fn(), addProvider: vi.fn(), close: vi.fn() };
   await openWith({ models: [], errors: [], unavailable: [] }, more);
   expect(addProviderButton()).toBeUndefined();

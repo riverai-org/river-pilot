@@ -31,6 +31,16 @@
 .composer-controls .model-button-content > small {
   flex-shrink: 0;
 }
+.composer-controls .model-button-effort,
+.composer-controls .model-button-window {
+  font-size: inherit;
+  color: color-mix(in srgb, var(--muted) 85%, transparent);
+  text-transform: capitalize;
+}
+.composer-controls .model-button-window {
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+}
 .composer-controls .host-menu-anchor {
   flex: 0 0 auto;
   min-width: 0;
@@ -186,10 +196,6 @@
   .composer-controls .model-offer-try {
     display: none;
   }
-  .composer-controls:has(.host-menu-anchor, .route-privacy-pill, .composer-offer)
-    .model-button-window {
-    display: none;
-  }
 }
 @container composer (max-width: 460px) {
   .composer-controls .host-menu-anchor {
@@ -213,7 +219,7 @@
     color: var(--accent);
   }
   .composer-controls:has(.host-menu-anchor, .route-privacy-pill, .composer-offer)
-    .model-button-effort {
+    :is(.model-button-effort, .model-button-window) {
     display: none;
   }
 }
@@ -224,8 +230,8 @@
   }
 }
 @container composer (max-width: 300px) {
-  .composer-controls .model-button-window,
   .composer-controls .model-button-effort,
+  .composer-controls .model-button-window,
   .composer-controls .model-unavailable {
     display: none;
   }

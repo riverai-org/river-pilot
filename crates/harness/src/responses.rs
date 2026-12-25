@@ -712,6 +712,10 @@ pub enum StreamEvent {
     },
     Failed(String),
     Raw(Value),
+    /// The images, by `images::image_key`, that the request about to be sent
+    /// carries as notes because they cannot be read. The coordinator tells the
+    /// user of them once the request is answered.
+    ImagesLeftOut(Vec<u64>),
 }
 
 pub type EventSink = mpsc::Sender<StreamEvent>;
@@ -3181,7 +3185,11 @@ impl ResponsesClient for HttpClient {
         Box::pin(async move {
             let resends = AtomicU32::new(0);
             loop {
-                let mut body = crate::images::fit(request.body_for(&self.dialect)).await?;
+                let (mut body, left_out) =
+                    crate::images::fit(request.body_for(&self.dialect)).await?;
+                if !left_out.is_empty() {
+                    let _ = sink.send(StreamEvent::ImagesLeftOut(left_out)).await;
+                }
                 if self.breakpoints_rejected.load(Ordering::Relaxed)
                     && let Some(input) = body["input"].as_array_mut()
                 {

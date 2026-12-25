@@ -35,7 +35,7 @@ it('is a choice of one level, filled up to the one chosen, with the stops ahead 
   await show('medium');
   const group = container.querySelector('[role="radiogroup"]')!;
   expect(group.getAttribute('aria-label')).toBe('Reasoning effort');
-  expect(stops().map((stop) => stop.textContent)).toEqual(levels);
+  expect(stops().map((stop) => stop.textContent)).toEqual(['low', 'medium', 'high', 'Extra High']);
   expect(stops().map((stop) => stop.getAttribute('aria-checked'))).toEqual([
     'false',
     'true',
@@ -69,6 +69,32 @@ it('takes a click on a stop, and the arrows step one level, no further than the 
   await show('low');
   await key('ArrowLeft');
   expect(choose).not.toHaveBeenCalled();
+});
+
+it('previews a drag without committing intermediate levels', async () => {
+  const preview = vi.fn();
+  await act(async () =>
+    root.render(
+      <EffortSlider
+        levels={levels}
+        value="high"
+        disabled={false}
+        choose={choose}
+        preview={preview}
+      />,
+    ),
+  );
+  const track = container.querySelector<HTMLElement>('[role="radiogroup"]')!;
+  track.getBoundingClientRect = () => new DOMRect(0, 0, 320, 20);
+  track.hasPointerCapture = () => true;
+  const move = (type: string, clientX: number) =>
+    track.dispatchEvent(new MouseEvent(type, { bubbles: true, buttons: 1, clientX }));
+  move('pointerdown', 10);
+  move('pointermove', 110);
+  expect(preview).toHaveBeenLastCalledWith('medium');
+  expect(choose).not.toHaveBeenCalled();
+  move('pointerup', 310);
+  expect(choose).toHaveBeenCalledExactlyOnceWith('xhigh');
 });
 
 it('chooses nothing while disabled, or the level already chosen', async () => {

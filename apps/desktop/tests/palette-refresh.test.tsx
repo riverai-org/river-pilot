@@ -113,7 +113,7 @@ it('lists the providers again, past the cache, and shows a new model with the se
     }),
   );
   expect(options().some((text) => text.includes('fable-5.2'))).toBe(true);
-  expect(selected()).toContain('claude-opus-5');
+  expect(selected()).toContain('Claude Opus 5');
   expect(container.querySelector('[role="dialog"]')).not.toBeNull();
   expect(button.getAttribute('aria-busy')).toBe('false');
   expect(box()).toEqual(idle);
@@ -126,7 +126,7 @@ it('shows a failed refresh as an alert in the dialog, keeping the list', async (
   await act(async () => refresh().click());
   const alert = container.querySelector('.palette-errors [role="alert"]');
   expect(alert?.textContent).toContain('gateway unreachable');
-  expect(options().some((text) => text.includes('claude-opus-5'))).toBe(true);
+  expect(options().some((text) => text.includes('Claude Opus 5'))).toBe(true);
   expect(refresh().disabled).toBe(false);
 });
 
@@ -146,7 +146,7 @@ const byProvider: ModelList = {
   ],
   errors: [],
 };
-const shows = (id: string) => options().some((text) => text.includes(id));
+const shows = (id: string) => !!container.querySelector(`[role="option"] strong[title="${id}"]`);
 
 const failures: [string, ModelList, string[]][] = [
   [
@@ -181,6 +181,8 @@ it.each(failures)(
     for (const model of byProvider.models) expect(shows(model.id)).toBe(true);
     vi.mocked(backend).mockResolvedValueOnce(answer);
     await act(async () => refresh().click());
+    const older = container.querySelector<HTMLButtonElement>('.older-models');
+    if (older) await act(async () => older.click());
     for (const model of byProvider.models) expect(shows(model.id)).toBe(true);
     expect(shows('gemini-3.5')).toBe(answer.models.length > 0);
     const shown = [...container.querySelectorAll('.palette-errors [role="alert"]')].map(

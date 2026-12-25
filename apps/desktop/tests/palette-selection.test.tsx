@@ -3,6 +3,12 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
+import {
+  holdEffortPreview,
+  releaseEffortPreview,
+  setEffortPreview,
+  useEffortPreview,
+} from '../src/effortPreview';
 import { DaemonCapabilities } from '../src/hooks';
 import { Palette } from '../src/Palette';
 import { defaultConfig } from '../src/types';
@@ -25,6 +31,7 @@ beforeEach(async () => {
     models: [
       { id: 'gpt-5.5', provider: 'openai', api: 'responses' },
       { id: 'claude-opus-5', provider: 'anthropic', api: 'messages' },
+      { id: 'claude-opus-4-5-20251101', provider: 'anthropic', api: 'messages' },
       {
         id: 'openrouter/vendor/model:free',
         model: 'vendor/model:free',
@@ -93,8 +100,9 @@ function defaultWindow() {
   )!;
 }
 function option(model: string) {
-  return [...container.querySelectorAll<HTMLElement>('[role="option"]')].find((option) =>
-    option.textContent?.includes(model),
+  return [...container.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (option) =>
+      option.querySelector('strong')?.title.includes(model) || option.textContent?.includes(model),
   )!;
 }
 async function search(value: string) {
@@ -105,6 +113,363 @@ async function search(value: string) {
   });
 }
 
+it('collapses superseded versions and finds them directly in search', async () => {
+  expect(option('claude-opus-5')).toBeDefined();
+  expect(option('20251101')).toBeUndefined();
+  await act(async () => button('Older models (1)').click());
+  expect(option('20251101')).toBeDefined();
+  await act(async () => button('Hide older models').click());
+  expect(option('20251101')).toBeUndefined();
+  await search('20251101');
+  expect(option('claude-opus-4-5-20251101')).toBeDefined();
+});
+
+it('lists recently used models first, checks the current one and switches with one click', async () => {
+  await act(async () =>
+    root.render(
+      <Palette
+        key="quick"
+        config={{ ...defaultConfig, defaultModel: 'gpt-5.5' }}
+        current="gpt-5.5"
+        currentEffort="xhigh"
+        currentWindow={400_000}
+        recent={['gpt-5.5']}
+        anchor={new DOMRect()}
+        used={['claude-opus-5', 'gpt-5.5', 'claude-opus-5']}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  // The footer is the effort slider alone.
+  expect(container.querySelector('.quick-summary')?.textContent).toBe('lowmediumhighExtra High');
+  expect(container.querySelector('.palette-search .quick-all')?.textContent).toBe('All');
+  // A provider is named only to tell two rows apart.
+  expect(container.querySelector('.quick-model [role="option"] small')).toBeNull();
+  expect(container.querySelectorAll('.quick-model [role="option"]').length).toBeLessThanOrEqual(5);
+  expect(container.querySelector('.quick-model .active')).toBeNull();
+  expect(option('gpt-5.5').querySelector('.quick-check')).not.toBeNull();
+  expect(container.querySelectorAll('.quick-check')).toHaveLength(1);
+  expect(container.querySelector('[role="listbox"]')).not.toBeNull();
+  expect(document.activeElement).toBe(container.querySelector('input'));
+  // The thread's own model leads, then the other threads' by recency; the latest fill the rest.
+  const names = () =>
+    [...container.querySelectorAll('.quick-model [role="option"] strong')].map((row) =>
+      row.getAttribute('title'),
+    );
+  expect(names().slice(0, 2)).toEqual(['gpt-5.5', 'claude-opus-5']);
+  expect(names()).toHaveLength(5);
+  expect(option('20251101')).toBeUndefined();
+  expect(option('claude-opus-5').querySelector('button')).toBeNull();
+  await act(async () => option('claude-opus-5').click());
+  expect(choose.mock.calls[0][0]).toBe('claude-opus-5');
+  // The list stays open after a choice, for the effort to follow, with the keys in its search.
+  expect(close).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(container.querySelector('input'));
+  // It closes as a press lands outside it, or the window gives up the keys.
+  await act(async () => {
+    container
+      .querySelector('.quick-model')!
+      .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+  });
+  expect(close).not.toHaveBeenCalled();
+  await act(async () => {
+    container
+      .querySelector('.quick-model-backdrop')!
+      .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+  });
+  expect(close).toHaveBeenCalledTimes(1);
+  // Not on a blur the window answers with its focus at once, only once it has given the keys up.
+  const focused = vi.spyOn(document, 'hasFocus');
+  focused.mockReturnValue(true);
+  await act(async () => {
+    window.dispatchEvent(new Event('blur'));
+    await new Promise((resolve) => setTimeout(resolve));
+  });
+  expect(close).toHaveBeenCalledTimes(1);
+  focused.mockReturnValue(false);
+  await act(async () => {
+    window.dispatchEvent(new Event('blur'));
+    await new Promise((resolve) => setTimeout(resolve));
+  });
+  focused.mockRestore();
+  expect(close).toHaveBeenCalledTimes(2);
+  // Focus that returns to the thread closes nothing; another dialog taking the keys does, as
+  // Settings opened from the menu bar.
+  const composer = document.createElement('textarea');
+  const dialog = document.createElement('div');
+  dialog.setAttribute('role', 'dialog');
+  const field = document.createElement('input');
+  dialog.append(field);
+  document.body.append(composer, dialog);
+  await act(async () => composer.focus());
+  expect(close).toHaveBeenCalledTimes(2);
+  await act(async () => field.focus());
+  composer.remove();
+  dialog.remove();
+  expect(close).toHaveBeenCalledTimes(3);
+  // The model left is remembered: reopened on the new one, it is still offered, second.
+  await act(async () =>
+    root.render(
+      <Palette
+        key="reopened"
+        config={defaultConfig}
+        current="claude-opus-5"
+        currentEffort="high"
+        currentWindow={null}
+        recent={['claude-opus-5']}
+        anchor={new DOMRect()}
+        used={['claude-opus-5']}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  expect(names().slice(0, 2)).toEqual(['claude-opus-5', 'gpt-5.5']);
+});
+
+it('offers an older model used last, and none before it is used', async () => {
+  const open = (key: string) =>
+    act(async () =>
+      root.render(
+        <Palette
+          key={key}
+          config={defaultConfig}
+          current="gpt-5.5"
+          currentEffort="high"
+          currentWindow={null}
+          recent={['gpt-5.5']}
+          anchor={new DOMRect()}
+          choose={choose}
+          close={close}
+        />,
+      ),
+    );
+  await open('fresh');
+  expect(option('20251101')).toBeUndefined();
+  localStorage.setItem('river-pilot-recent-models', JSON.stringify(['claude-opus-4-5-20251101']));
+  await open('used');
+  expect(
+    [...container.querySelectorAll('.quick-model [role="option"] strong')].map((row) =>
+      row.getAttribute('title'),
+    )[1],
+  ).toBe('claude-opus-4-5-20251101');
+});
+
+it('shows the effort a drag of the slider is over in the composer, not beside the slider', async () => {
+  const Chip = () => <output>{useEffortPreview('thread-1') ?? 'saved'}</output>;
+  await act(async () =>
+    root.render(
+      <>
+        <Chip />
+        <Palette
+          key="preview"
+          config={defaultConfig}
+          current="gpt-5.5"
+          currentEffort="high"
+          currentWindow={400_000}
+          recent={['gpt-5.5']}
+          anchor={new DOMRect()}
+          onPreviewEffort={(level, chosen) => {
+            if (!chosen) setEffortPreview('thread-1', level);
+            else if (level) holdEffortPreview('thread-1', level);
+            else releaseEffortPreview('thread-1');
+          }}
+          choose={choose}
+          close={close}
+        />
+      </>,
+    ),
+  );
+  const chip = () => container.querySelector('output')!.textContent;
+  expect(chip()).toBe('saved');
+  const track = container.querySelector<HTMLElement>('.quick-summary [role="radiogroup"]')!;
+  track.getBoundingClientRect = () => new DOMRect(0, 0, 320, 20);
+  track.hasPointerCapture = () => true;
+  const move = (type: string, clientX: number) =>
+    act(async () => {
+      track.dispatchEvent(new MouseEvent(type, { bubbles: true, buttons: 1, clientX }));
+    });
+  await move('pointerdown', 310);
+  await move('pointermove', 10);
+  expect(chip()).toBe('low');
+  expect(choose).not.toHaveBeenCalled();
+  // Released, the composer keeps the new level while it saves, never the old one again,
+  // even once the picker has closed; the thread's own effort then takes over.
+  await move('pointerup', 10);
+  expect(choose.mock.calls[0][1]).toBe('low');
+  expect(chip()).toBe('low');
+  await act(async () => root.render(<Chip />));
+  expect(chip()).toBe('low');
+  await act(async () => releaseEffortPreview('thread-1'));
+  expect(chip()).toBe('saved');
+});
+
+it('ignores a second effort while the first saves, and never shows one it did not send', async () => {
+  let saved!: () => void;
+  choose.mockReturnValueOnce(new Promise<void>((resolve) => (saved = resolve)));
+  await act(async () =>
+    root.render(
+      <Palette
+        key="pending"
+        config={defaultConfig}
+        current="gpt-5.5"
+        currentEffort="high"
+        currentWindow={null}
+        recent={['gpt-5.5']}
+        anchor={new DOMRect()}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  const checked = () =>
+    container.querySelector('.quick-summary [aria-checked="true"]')?.textContent;
+  await act(async () => button('low').click());
+  expect(checked()).toBe('low');
+  await act(async () => button('medium').click());
+  expect(checked()).toBe('low');
+  expect(choose).toHaveBeenCalledTimes(1);
+  expect(choose.mock.calls[0][1]).toBe('low');
+  await act(async () => saved());
+  expect(checked()).toBe('low');
+});
+
+it('closes behind a dialog that took the keys while a choice saved, and leaves them there', async () => {
+  let saved!: () => void;
+  choose.mockReturnValueOnce(new Promise<void>((resolve) => (saved = resolve)));
+  await act(async () =>
+    root.render(
+      <Palette
+        key="handoff"
+        config={defaultConfig}
+        current="gpt-5.5"
+        currentEffort="high"
+        currentWindow={null}
+        recent={['gpt-5.5']}
+        anchor={new DOMRect()}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  await act(async () => button('low').click());
+  const dialog = document.createElement('div');
+  dialog.setAttribute('role', 'dialog');
+  const field = document.createElement('input');
+  dialog.append(field);
+  document.body.append(dialog);
+  await act(async () => field.focus());
+  // Still saving: it stays until the choice has gone.
+  expect(close).not.toHaveBeenCalled();
+  await act(async () => saved());
+  expect(close).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(field);
+  dialog.remove();
+});
+
+it('closes behind a dialog that took the keys even when the choice then fails', async () => {
+  let failed!: (error: Error) => void;
+  choose.mockReturnValueOnce(new Promise<void>((_, reject) => (failed = reject)));
+  await act(async () =>
+    root.render(
+      <Palette
+        key="handoff-failed"
+        config={defaultConfig}
+        current="gpt-5.5"
+        currentEffort="high"
+        currentWindow={null}
+        recent={['gpt-5.5']}
+        anchor={new DOMRect()}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  await act(async () => button('low').click());
+  const dialog = document.createElement('div');
+  dialog.setAttribute('role', 'dialog');
+  const field = document.createElement('input');
+  dialog.append(field);
+  document.body.append(dialog);
+  await act(async () => field.focus());
+  expect(close).not.toHaveBeenCalled();
+  await act(async () => failed(new Error('refused')));
+  expect(close).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(field);
+  dialog.remove();
+});
+
+async function openQuickWithWindow() {
+  await act(async () =>
+    root.render(
+      <Palette
+        key="quick-window"
+        config={defaultConfig}
+        current="gpt-5.5"
+        currentEffort="high"
+        currentWindow={1_000_000}
+        recent={[]}
+        anchor={new DOMRect()}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  await search(':free');
+}
+
+it('targets the acknowledged model and window before updated thread props arrive', async () => {
+  await openQuickWithWindow();
+  await act(async () => option('vendor/model:free').click());
+  await act(async () => button('low').click());
+  expect(choose).toHaveBeenLastCalledWith(
+    'openrouter/vendor/model:free',
+    'low',
+    null,
+    expect.anything(),
+  );
+});
+
+it('keeps the saved window when browsing the quick list before opening All', async () => {
+  await openQuickWithWindow();
+  await search('');
+  await act(async () => button('All').click());
+  await act(async () => button('low').click());
+  await act(async () => button('Apply').click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith('gpt-5.5', 'low', 1_000_000, expect.anything());
+});
+
+it('the slider stays on the current model while searching', async () => {
+  await act(async () =>
+    root.render(
+      <Palette
+        config={defaultConfig}
+        current="openrouter/vendor/model:free"
+        currentEffort="high"
+        currentWindow={32768}
+        recent={[]}
+        anchor={new DOMRect()}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  const slider = button('low');
+  await search('gemini');
+  expect(button('low')).toBe(slider);
+  expect(button('medium')).toBeUndefined();
+  expect(button('high').getAttribute('aria-checked')).toBe('true');
+  await act(async () => button('low').click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith(
+    'openrouter/vendor/model:free',
+    'low',
+    32768,
+    expect.anything(),
+  );
+  expect(close).not.toHaveBeenCalled();
+});
+
 it('searches slashed ids and applies a listed default without saving it as a fixed tier', async () => {
   await search(':free');
   await act(async () => option('vendor/model:free').click());
@@ -113,7 +478,7 @@ it('searches slashed ids and applies a listed default without saving it as a fix
   );
   expect(defaultWindow().textContent).toContain('33K');
   expect(button('1M')).toBeUndefined();
-  expect(button('xhigh')).toBeUndefined();
+  expect(button('Extra High')).toBeUndefined();
   await act(async () => button('low').click());
   await act(async () => button('Apply').click());
   expect(choose).toHaveBeenCalledExactlyOnceWith(
@@ -176,7 +541,7 @@ it('toggles favorites immediately without selecting, applying, or closing the mo
   await act(async () => star.click());
   expect(star.getAttribute('aria-pressed')).toBe('true');
   expect(container.querySelector('.palette-group')?.textContent).toBe('Favorites');
-  expect(container.querySelector('[role="option"] strong')?.textContent).toBe('claude-opus-5');
+  expect(container.querySelector('[role="option"] strong')?.textContent).toBe('Claude Opus 5');
   expect(option('gpt-5.5').getAttribute('aria-selected')).toBe('true');
   expect(choose).not.toHaveBeenCalled();
   expect(close).not.toHaveBeenCalled();
@@ -207,7 +572,7 @@ it('offers the listed model only once when searching by its full served ID', asy
   await search('vendor/model:free');
   expect(container.querySelectorAll('[role="option"]')).toHaveLength(1);
   expect(defaultWindow().textContent).toBe('Default · 33K');
-  expect(button('xhigh')).toBeUndefined();
+  expect(button('Extra High')).toBeUndefined();
   await act(async () => button('Apply').click());
   expect(choose).toHaveBeenCalledExactlyOnceWith(
     'openrouter/vendor/model:free',
@@ -404,14 +769,14 @@ function efforts() {
 
 it('offers xhigh only on the Gemini models that take it', async () => {
   await act(async () => option('gemini-4-neon').click());
-  expect(efforts()).toEqual(['low', 'medium', 'high', 'xhigh']);
-  await act(async () => button('xhigh').click());
+  expect(efforts()).toEqual(['low', 'medium', 'high', 'Extra High']);
+  await act(async () => button('Extra High').click());
   await act(async () => option('gemini-4-carbon').click());
   expect(efforts()).toEqual(['low', 'medium', 'high']);
   expect(button('high').getAttribute('aria-checked')).toBe('true');
   // The choice holds for a model that takes it.
   await act(async () => option('gemini-4-neon').click());
-  expect(button('xhigh').getAttribute('aria-checked')).toBe('true');
+  expect(button('Extra High').getAttribute('aria-checked')).toBe('true');
   await act(async () => button('Apply').click());
   expect(choose).toHaveBeenCalledExactlyOnceWith('gemini-4-neon', 'xhigh', null, expect.anything());
 });

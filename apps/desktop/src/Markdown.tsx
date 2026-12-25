@@ -46,12 +46,13 @@ import { PrLink } from './PrLink';
 import { pullRequestUrl } from './prPreviews';
 import { useCommit } from './githubCommits';
 import { localTimeTooltip, remarkLocalTimes, writtenInstant } from './localTimes';
-import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown';
+import type { Components, ExtraProps } from 'react-markdown';
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime';
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime';
 import type { Element, ElementContent, Root } from 'hast';
 import type { PluggableList } from 'unified';
-import { markdownPlugins, markdownUrl } from './markdownTree';
+import { markdownPlugins } from './markdownTree';
+import { mayContainGitHubReference, parseChatMarkdown, referenceSignature } from './markdownCache';
 import {
   bareFileCandidate,
   fileReference,
@@ -75,7 +76,7 @@ import { PlanReference, remarkPlanIds } from './PlanReference';
 import { LiveTasks, useSpinner } from './threadSpinner';
 import { ThreadReference } from './ThreadReference';
 import { useLinkOpeners } from './useLinkOpeners';
-import { useWorkspaceBasenameIndex } from './workspaceFiles';
+import { RESOLVE_WORKSPACE_BASENAMES, useWorkspaceBasename } from './workspaceFiles';
 import remarkBreaks from 'remark-breaks';
 import { openLink } from './openLink';
 import {
@@ -91,6 +92,7 @@ function renderTree(tree: Root, componentMap: Components = components) {
     jsx,
     jsxs,
     components: componentMap,
+    ignoreInvalidStyle: true,
     passKeys: true,
     passNode: true,
   });
@@ -127,21 +129,7 @@ const MarkdownContext = createContext<{
 
 const ignoreDocument = () => {};
 
-export const Markdown = memo(function Markdown({
-  text,
-  tree,
-  breaks,
-  cwd,
-  host,
-  threadId,
-  repoUrl,
-  repositories,
-  prs,
-  listed,
-  at,
-  streaming = false,
-  openDocument = ignoreDocument,
-}: {
+interface MarkdownProps {
   text: string;
   /** A tree parsed with standard Markdown; documents only, so `breaks` does not apply. */
   tree?: Root;
@@ -164,7 +152,50 @@ export const Markdown = memo(function Markdown({
   /** Whether the message is still streaming. */
   streaming?: boolean;
   openDocument?(path: string): void;
-}) {
+}
+
+function areMarkdownPropsEqual(prev: MarkdownProps, next: MarkdownProps): boolean {
+  if (
+    prev.text !== next.text ||
+    prev.tree !== next.tree ||
+    Boolean(prev.breaks) !== Boolean(next.breaks) ||
+    prev.cwd !== next.cwd ||
+    prev.host !== next.host ||
+    prev.threadId !== next.threadId ||
+    prev.at !== next.at ||
+    Boolean(prev.streaming) !== Boolean(next.streaming) ||
+    prev.openDocument !== next.openDocument
+  ) {
+    return false;
+  }
+  if (!prev.repoUrl && !next.repoUrl) return true;
+  if (!mayContainGitHubReference(next.text)) return true;
+  if (
+    prev.repoUrl === next.repoUrl &&
+    prev.repositories === next.repositories &&
+    prev.prs === next.prs &&
+    prev.listed === next.listed
+  ) {
+    return true;
+  }
+  return referenceSignature(prev) === referenceSignature(next);
+}
+
+export const Markdown = memo(function Markdown({
+  text,
+  tree,
+  breaks,
+  cwd,
+  host,
+  threadId,
+  repoUrl,
+  repositories,
+  prs,
+  listed,
+  at,
+  streaming = false,
+  openDocument = ignoreDocument,
+}: MarkdownProps) {
   const surfaceHost = useContext(FileHost);
   const surfaceThread = useContext(FileThread);
   const chat = useContext(ChatMarkdown);
@@ -174,29 +205,66 @@ export const Markdown = memo(function Markdown({
   const activeComponents = direction === 'auto' ? autoComponents : components;
   const bidi = direction !== 'ltr';
 
+  const hasReferences = Boolean(repoUrl && mayContainGitHubReference(text));
+  const activeRepoUrl = hasReferences ? repoUrl : undefined;
+  const activeRepositories = hasReferences ? repositories : undefined;
+  const activePrs = hasReferences ? prs : undefined;
+  const activeListed = hasReferences ? listed : undefined;
+
   // Keep the same renderer through completion, including the last selected text.
   const [incremental] = useState(streaming);
-  const render = useMemo(() => {
+  const streamRender = useMemo(() => {
+    if (!incremental) return undefined;
     const plugins: PluggableList = [...markdownPlugins];
     if (breaks) plugins.push(remarkBreaks);
-    if (repoUrl) plugins.push([remarkPrLinks, { repoUrl, repositories, prs, listed }]);
+    if (activeRepoUrl)
+      plugins.push([
+        remarkPrLinks,
+        {
+          repoUrl: activeRepoUrl,
+          repositories: activeRepositories,
+          prs: activePrs,
+          listed: activeListed,
+        },
+      ]);
     // Local times split text nodes, so they follow the plugins that read source positions.
     plugins.push(remarkPlanIds, remarkLocalTimes);
-    if (incremental)
-      return streamingMarkdown(plugins, !!repoUrl, (root) => renderTree(root, activeComponents));
-    return (source: string) => (
-      <ReactMarkdown
-        remarkPlugins={plugins}
-        urlTransform={markdownUrl}
-        components={activeComponents}
-      >
-        {source}
-      </ReactMarkdown>
+    return streamingMarkdown(plugins, !!activeRepoUrl, (root) =>
+      renderTree(root, activeComponents),
     );
-  }, [incremental, breaks, repoUrl, repositories, prs, listed, activeComponents]);
+  }, [
+    incremental,
+    breaks,
+    activeRepoUrl,
+    activeRepositories,
+    activePrs,
+    activeListed,
+    activeComponents,
+  ]);
+  const hast = useMemo(() => {
+    if (incremental) return undefined;
+    if (tree && !hasReferences) return tree;
+    return parseChatMarkdown(text, {
+      breaks: !!breaks,
+      repoUrl: activeRepoUrl,
+      repositories: activeRepositories,
+      prs: activePrs,
+      listed: activeListed,
+    });
+  }, [
+    incremental,
+    tree,
+    hasReferences,
+    text,
+    breaks,
+    activeRepoUrl,
+    activeRepositories,
+    activePrs,
+    activeListed,
+  ]);
   const content = useMemo(
-    () => (tree && !repoUrl ? renderTree(tree, activeComponents) : render(text)),
-    [text, tree, repoUrl, render, activeComponents],
+    () => (streamRender ? streamRender(text) : renderTree(hast!, activeComponents)),
+    [streamRender, hast, text, activeComponents],
   );
   const [shown] = useState(Date.now);
   const writtenAt = Date.parse(at ?? '');
@@ -224,11 +292,12 @@ export const Markdown = memo(function Markdown({
       <FileThread value={activeThread}>{content}</FileThread>
     </MarkdownContext.Provider>
   );
-});
+}, areMarkdownPropsEqual);
 
 function MarkdownCode({ children, className, node }: ComponentProps<'code'> & ExtraProps) {
   const insideLink = useContext(InsideLink);
   const { cwd, host, bidi } = useContext(MarkdownContext);
+  const capabilities = useContext(DaemonCapabilities);
   const ltr = bidi ? 'ltr' : undefined;
   const text = String(children);
   const inline =
@@ -237,12 +306,15 @@ function MarkdownCode({ children, className, node }: ComponentProps<'code'> & Ex
   const explicit = !insideLink && inline && inlineFileReference(text);
   const explicitRef = explicit ? fileReference(text) : undefined;
   const bare = !insideLink && inline && !explicit && bareFileCandidate(text);
-  const needsIndex =
-    bare ||
-    (!!explicitRef?.location &&
-      !explicitRef.path.includes('/') &&
-      !explicitRef.path.includes('\\'));
-  const basenames = useWorkspaceBasenameIndex(cwd, host, needsIndex);
+  const candidateName = bare
+    ? text
+    : explicitRef?.location && !explicitRef.path.includes('/') && !explicitRef.path.includes('\\')
+      ? explicitRef.path
+      : undefined;
+  const canResolveBasenames = candidateName
+    ? ownerRuns(host ?? undefined, RESOLVE_WORKSPACE_BASENAMES, capabilities)
+    : undefined;
+  const resolvedPath = useWorkspaceBasename(cwd, host, candidateName, canResolveBasenames);
 
   if (language === 'math')
     return <Tex tex={text} display={/\bmath-display\b/.test(className ?? '')} />;
@@ -254,6 +326,10 @@ function MarkdownCode({ children, className, node }: ComponentProps<'code'> & Ex
       </code>
     );
 
+  const basenames =
+    candidateName && resolvedPath !== undefined
+      ? new Map<string, string | null>([[candidateName, resolvedPath]])
+      : undefined;
   const matched = resolveInlineFileReference(text, basenames);
   return matched ? (
     <PathChip href={matched.href} visibleText={text}>

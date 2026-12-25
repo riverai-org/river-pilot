@@ -1,22 +1,37 @@
-import { type ReactNode, useState } from 'react';
+import { memo, type ReactNode, useCallback, useState } from 'react';
+import { type SidebarSelectionStore, useActivitySafeStore } from './sidebarSelectors';
 import { branchContains, type retiredThreadGroups, type threadSegments } from './threadTree';
 
 const PAGE_SIZE = 10;
+const noopStore = { subscribe: () => () => {} };
 
-export function RetiredThreads({
+export const RetiredThreads = memo(function RetiredThreads({
   groups,
   selected,
+  selectionStore,
   children,
 }: {
   groups: ReturnType<typeof retiredThreadGroups>;
-  selected: string | null;
+  selected?: string | null;
+  selectionStore?: SidebarSelectionStore;
   children(segments: ReturnType<typeof threadSegments>): ReactNode;
 }) {
   const [limits, setLimits] = useState<Record<string, number>>({});
+  const getRetiredSelected = useCallback(() => {
+    const current = selectionStore ? selectionStore.get().selected : (selected ?? '');
+    if (!current) return '';
+    for (const group of groups) {
+      for (const segment of group.segments) {
+        if (segment.branches.some((branch) => branchContains(branch, current))) return current;
+      }
+    }
+    return '';
+  }, [selectionStore, selected, groups]);
+  const retiredSelected = useActivitySafeStore(selectionStore ?? noopStore, getRetiredSelected);
   return groups.map((group) => {
-    const selectedIndex = selected
+    const selectedIndex = retiredSelected
       ? group.segments.findIndex((segment) =>
-          segment.branches.some((branch) => branchContains(branch, selected)),
+          segment.branches.some((branch) => branchContains(branch, retiredSelected)),
         )
       : -1;
     const limit = Math.max(limits[group.key] ?? PAGE_SIZE, selectedIndex + 1);
@@ -39,4 +54,4 @@ export function RetiredThreads({
       </section>
     );
   });
-}
+});

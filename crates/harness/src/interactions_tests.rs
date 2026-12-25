@@ -2961,7 +2961,7 @@ fn oversized_decoded_dimensions_hit_memory_limit_and_become_a_note() {
         crate::messages::resize_image_base64(&encoded).unwrap_err()
     );
     assert!(
-        err.contains("decoding oversized image") && err.contains("Memory limit exceeded"),
+        err.contains("decoding the image") && err.contains("Memory limit exceeded"),
         "expected decode memory limit error, got: {err}"
     );
 
@@ -3505,4 +3505,25 @@ async fn live_native_tool_loop_and_prompt_cache() {
     assert!(compacted.items.iter().any(|item| item.assistant_text().is_some()));
     assert!(!compacted.items.iter().any(|item| matches!(item, Item::FunctionCall(_))));
     }).await.expect("Live Gemini tool loop timed out after 180 seconds");
+}
+
+/// A HEIC Gemini takes as it is is not reported left out, though the
+/// `image` crate cannot read it; an unreadable image is.
+#[test]
+fn gemini_reports_only_the_images_it_leaves_out() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let heic = format!(
+        "data:image/heic;base64,{}",
+        STANDARD.encode(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif2heic")
+    );
+    let garbage = format!("data:image/png;base64,{}", STANDARD.encode(b"not an image"));
+    let mut req = request();
+    req.input = vec![Item::user(vec![
+        Content::InputImage { image_url: heic },
+        Content::InputImage {
+            image_url: garbage.clone(),
+        },
+    ])];
+    let (_, left_out) = crate::interactions::body_and_left_out(&req, 0).unwrap();
+    assert_eq!(left_out, [crate::images::image_key(&garbage)]);
 }

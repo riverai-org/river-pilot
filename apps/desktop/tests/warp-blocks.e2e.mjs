@@ -70,14 +70,27 @@ async function assertUniqueBlocks() {
   return blocks;
 }
 
+// The window draws a batch of rows on the next frame, so the sidebar may trail
+// the host by one: wait for each thread to reach its warp, then check that no
+// block or row is drawn twice.
 async function assertOneBlockPerWarp(ids) {
   const snapshot = await invoke('snapshot');
-  const blocks = await assertUniqueBlocks();
-  for (const id of ids) {
-    const thread = snapshot.threads.find((t) => t.id === id);
-    const block = blocks.find((block) => block.rows.includes(id));
-    assert.equal(block?.warp, thread.warp ?? undefined, `${thread.title} drawn in the wrong warp`);
-  }
+  const wrong = (blocks) =>
+    ids
+      .map((id) => snapshot.threads.find((t) => t.id === id))
+      .find(
+        (thread) =>
+          blocks.find((block) => block.rows.includes(thread.id))?.warp !==
+          (thread.warp ?? undefined),
+      );
+  let blocks;
+  await browser
+    .waitUntil(async () => !wrong((blocks = await sidebar())))
+    .catch((error) => {
+      if (!blocks) throw error;
+      assert.fail(`${wrong(blocks)?.title} drawn in the wrong warp: ${JSON.stringify(blocks)}`);
+    });
+  await assertUniqueBlocks();
 }
 
 const chief = randomUUID();

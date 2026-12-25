@@ -108,7 +108,8 @@ export const DecisionDock = memo(function DecisionDock({
     const fit = () => {
       const next = element.children[ROWS_BEFORE_SCROLL];
       const rows = offsetTop(next) - offsetTop(element.children[0]);
-      element.style.maxHeight = next ? `${Math.max(rows, row?.offsetHeight ?? 0)}px` : '';
+      const maxHeight = next ? `${Math.max(rows, row?.offsetHeight ?? 0)}px` : '';
+      if (element.style.maxHeight !== maxHeight) element.style.maxHeight = maxHeight;
       updateOverflow();
     };
     fit();
@@ -345,7 +346,7 @@ function scrollDockDown(element: HTMLUListElement, opened: string | undefined) {
   else element.scrollTop = target;
 }
 
-function DockContext({
+const DockContext = memo(function DockContext({
   text,
   dir,
   cwd,
@@ -392,7 +393,7 @@ function DockContext({
       <Markdown text={text} cwd={cwd} {...references} openDocument={openDocument} />
     </div>
   );
-}
+});
 
 function rowOf(list: Element, decision: string | undefined): HTMLElement | null {
   if (!decision) return null;

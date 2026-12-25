@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { formatGap } from './HostChip';
 import { hostMigration, useHosts } from './hosts';
 import type { Thread } from './types';
@@ -7,7 +7,7 @@ import type { Thread } from './types';
  * One line at the top of the thread list for each host that is down, only
  * while it lasts: its threads below stay readable from the replica.
  */
-export function OfflineHosts({ threads }: { threads: Thread[] }) {
+export const OfflineHosts = memo(function OfflineHosts({ threads }: { threads: Thread[] }) {
   const hosts = useHosts();
   const [now, setNow] = useState(() => Date.now());
   const down = hosts.hosts.filter(
@@ -36,4 +36,4 @@ export function OfflineHosts({ threads }: { threads: Thread[] }) {
       })}
     </>
   );
-}
+});

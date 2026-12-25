@@ -1,4 +1,5 @@
 import type { CSSProperties, PointerEvent } from 'react';
+import { effortLabel } from './models';
 
 /**
  * A model's reasoning efforts as a slider: one stop per level, lowest first,
@@ -11,11 +12,14 @@ export function EffortSlider({
   value,
   disabled,
   choose,
+  preview,
 }: {
   levels: readonly string[];
   value: string;
   disabled: boolean;
   choose(level: string): void;
+  /** When supplied, preview a drag and commit only on release. */
+  preview?(level?: string): void;
 }) {
   const at = Math.max(0, levels.indexOf(value));
   const span = Math.max(1, levels.length - 1);
@@ -39,11 +43,18 @@ export function EffortSlider({
       onPointerDown={(event) => {
         if (disabled) return;
         event.currentTarget.setPointerCapture?.(event.pointerId);
-        pick(nearest(event));
+        (preview ?? pick)(nearest(event));
       }}
       onPointerMove={(event) => {
-        if (event.buttons === 1) pick(nearest(event));
+        if (event.buttons === 1 && !disabled) (preview ?? pick)(nearest(event));
       }}
+      onPointerUp={(event) => {
+        if (!preview || disabled || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+        const level = nearest(event);
+        preview();
+        if (level) choose(level);
+      }}
+      onPointerCancel={() => preview?.()}
       onKeyDown={(event) => {
         const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[event.key];
         if (!step) return;
@@ -69,7 +80,7 @@ export function EffortSlider({
           disabled={disabled}
           onClick={() => pick(level)}
         >
-          <span className="effort-name">{level}</span>
+          <span className="effort-name">{effortLabel(level)}</span>
         </button>
       ))}
       <span className="effort-thumb" aria-hidden="true" />

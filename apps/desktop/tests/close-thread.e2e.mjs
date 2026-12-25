@@ -559,6 +559,9 @@ describe('Close unused threads', () => {
     await browser.waitUntil(
       async () => !(await invoke('snapshot')).threads.some((thread) => thread.id === id),
     );
+    // The window draws the deletion a frame after the host has it; until then
+    // the pane is the deleted thread's, and Show right pane would act on it.
+    await $(`.thread-row[data-thread="${id}"]`).waitForExist({ reverse: true });
     await openView('Status board');
     const card = $(`.orphan-draft[data-kind="instructions"][data-thread-id="${id}"]`);
     await card.waitForDisplayed();
@@ -596,6 +599,7 @@ describe('Close unused threads', () => {
       null,
     );
     await deletedOnHost(id);
+    await $(`.thread-row[data-thread="${id}"]`).waitForExist({ reverse: true });
     await openView('Status board');
     const card = $(`.orphan-draft[data-kind="plan"][data-thread-id="${id}"]`);
     await card.waitForDisplayed();
@@ -641,6 +645,7 @@ describe('Close unused threads', () => {
     await browser.waitUntil(
       async () => !(await invoke('snapshot')).threads.some((thread) => thread.id === id),
     );
+    await $(`.thread-row[data-thread="${id}"]`).waitForExist({ reverse: true });
     await openView('Status board');
     const card = $(`.orphan-draft[data-kind="draft"][data-thread-id="${id}"]`);
     await card.waitForDisplayed();

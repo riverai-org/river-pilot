@@ -81,7 +81,6 @@ const measureToolbar = (paneSelector = '.thread-pane') =>
     const hostName = controls.querySelector('.host-button-name');
     const hostGlyph = controls.querySelector('.host-button-glyph');
     const effort = controls.querySelector('.model-button-effort');
-    const contextWin = controls.querySelector('.model-button-window');
     let overlaps = false;
     for (let index = 1; index < visible.length; index++) {
       if (visible[index].left < visible[index - 1].right - 0.5) overlaps = true;
@@ -101,7 +100,6 @@ const measureToolbar = (paneSelector = '.thread-pane') =>
       hostNameVisible: !!hostName && window.getComputedStyle(hostName).display !== 'none',
       hostGlyphVisible: !!hostGlyph && window.getComputedStyle(hostGlyph).display !== 'none',
       effortVisible: !!effort && window.getComputedStyle(effort).display !== 'none',
-      windowVisible: !!contextWin && window.getComputedStyle(contextWin).display !== 'none',
     };
   }, paneSelector);
 
@@ -196,11 +194,6 @@ describe('Composer top toolbar at narrow widths', () => {
       );
       assert.equal(narrow.modelStyle, 'ellipsis');
       assert.equal(narrow.effortVisible, false, 'effort metadata should collapse at narrow width');
-      assert.equal(
-        narrow.windowVisible,
-        false,
-        'context window metadata should collapse at narrow width',
-      );
 
       if (process.env.RIVER_PILOT_TEST_RESULTS) {
         for (const theme of ['dark', 'light']) {

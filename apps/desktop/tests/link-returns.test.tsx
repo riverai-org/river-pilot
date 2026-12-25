@@ -409,12 +409,17 @@ it('keeps Undo with the composer when keyboard navigation focuses the Edit menu'
   expect(acts('undo_placement', 'other')).toBe(1);
 });
 
+const nextFrame = () =>
+  vi.isFakeTimers()
+    ? Promise.resolve(vi.advanceTimersToNextFrame())
+    : new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 const publishRows = (seq: number, ...threads: Thread[]) =>
-  act(async () =>
+  act(async () => {
     native.listeners.get('river-pilot-rows')!({
       payload: { entries: threads.map((t) => rowEntry(t, seq)), through: seq },
-    }),
-  );
+    });
+    await nextFrame();
+  });
 const selected = () => localStorage.getItem('river-pilot-selected');
 const pills = () => container.querySelectorAll('.split-pill').length;
 const click = (selector: string) =>
@@ -770,11 +775,12 @@ it('resends the same reversible close and Undo commands on link return, recoveri
   // Neither repeated receipt includes a thread row. Wait for the owner's
   // restored row rather than selecting the optimistic retirement.
   expect(localStorage.getItem('river-pilot-selected')).toBe('');
-  await act(async () =>
+  await act(async () => {
     native.listeners.get('river-pilot-rows')!({
       payload: { entries: [rowEntry(thread('selected', { rev: 3 }), 3)], through: 3 },
-    }),
-  );
+    });
+    await nextFrame();
+  });
   expect(localStorage.getItem('river-pilot-selected')).toBe('selected');
   expect(document.activeElement?.tagName).not.toBe('TEXTAREA');
   const commands = native.invoke.mock.calls
@@ -945,11 +951,12 @@ it('settles a move waiting on a hubRev when the link comes back in one render to
   // The link drops and comes back, in one render, to a build before hub
   // revisions, whose rows never name one: the move's row never comes.
   await bounce(2, []);
-  await act(async () =>
+  await act(async () => {
     native.listeners.get('river-pilot-rows')!({
       payload: { entries: [rowEntry(thread('selected', { position: 1, rev: 2 }), 2)], through: 2 },
-    }),
-  );
+    });
+    await nextFrame();
+  });
   await settle();
   // Past the wait after which an edit not settled reads as unconfirmed.
   vi.setSystemTime(Date.now() + 31_000);
@@ -995,11 +1002,12 @@ it('settles with the capabilities of the render that saw a return arriving betwe
   await returned;
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   await settle();
-  await act(async () =>
+  await act(async () => {
     native.listeners.get('river-pilot-rows')!({
       payload: { entries: [rowEntry(thread('selected', { position: 1, rev: 2 }), 2)], through: 2 },
-    }),
-  );
+    });
+    await nextFrame();
+  });
   vi.setSystemTime(Date.now() + 31_000);
   await link(connected(4, []));
   expect(linkReturns()).toBe(before + 1);
@@ -1119,7 +1127,7 @@ it('lets a delegate thread reorder within its warp while keeping its warp pinned
     position: 2,
     warp: 'staff',
   });
-  await act(async () =>
+  await act(async () => {
     native.listeners.get('river-pilot-rows')!({
       payload: {
         entries: [
@@ -1131,8 +1139,9 @@ it('lets a delegate thread reorder within its warp while keeping its warp pinned
         ],
         through: 2,
       },
-    }),
-  );
+    });
+    await nextFrame();
+  });
   await act(async () => {
     window.dispatchEvent(
       new KeyboardEvent('keydown', {
@@ -1285,9 +1294,11 @@ it.each([
       if (scenario === 'older hub, another split')
         await act(async () => native.drag!.split(between));
       else await act(async () => native.drag!.drop({ after: between, ahead: partner, warp: null }));
+      const startedAt = Date.now();
       if (scenario === 'older hub, rows received') await publishRows(2, shifted, dragged);
       if (peer) await publishRows(2, dragged);
-      await act(async () => vi.advanceTimersByTimeAsync(99));
+      const remaining = Math.max(1, 100 - (Date.now() - startedAt));
+      await act(async () => vi.advanceTimersByTimeAsync(remaining - 1));
       expect(acts('move_thread', partner)).toBe(0);
       expect(loadDeferred(localStorage, 'hub').some((edit) => edit.follow)).toBe(false);
       await act(async () => vi.advanceTimersByTimeAsync(1));

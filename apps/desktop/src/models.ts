@@ -67,6 +67,10 @@ export function modelEffort(model: string, effort: string, host?: string): strin
   return efforts.includes('high') ? 'high' : efforts[efforts.length - 1];
 }
 
+export function effortLabel(level: string): string {
+  return level === 'xhigh' ? 'Extra High' : level;
+}
+
 function score(query: string, text: string): number {
   if (!query) return 1;
   const haystack = text.toLowerCase();
@@ -101,6 +105,42 @@ export function newestFirst(a: string, b: string): number {
   }
   if (!left.variant !== !right.variant) return left.variant ? 1 : -1;
   return left.variant.localeCompare(right.variant);
+}
+
+/** Compare only siblings from the same provider, keeping size and capability variants separate. */
+export function olderModels(models: ModelOption[]) {
+  const older = new Set<string>();
+  const latest = new Map<string, { id: string; name: string; date: string }>();
+  for (const model of models) {
+    const raw = model.model ?? model.id;
+    const date = raw.match(/-(20\d\d-?\d\d-?\d\d)$/)?.[1] ?? '';
+    const name = date ? raw.slice(0, -date.length - 1) : raw;
+    // A parameter count (`8B`, `70b`, `1.5m`) is a size of the model, not a version of it:
+    // it stays in the family, so a smaller model is never folded under a larger one.
+    const sizes: string[] = [];
+    const sized = name.replace(/(^|[-_ ])(\d+(?:\.\d+)?[bm])(?=$|[-_ :])/gi, (_, lead, size) => {
+      sizes.push(String(size).toLowerCase());
+      return `${lead}#`;
+    });
+    const parts = sized.match(/^(\D+?)(\d+(?:[.-]\d+)*)(.*)$/);
+    const family = `${parts ? `${parts[1]}#${parts[3]}` : sized}#${sizes.join(',')}`;
+    const key = `${providerOf(model)}\n${family}`;
+    const previous = latest.get(key);
+    const candidate = { id: model.id, name, date: date.replaceAll('-', '') };
+    if (previous) {
+      const order = newestFirst(name, previous.name);
+      if (
+        order > 0 ||
+        (order === 0 && (!previous.date || (date && previous.date >= candidate.date)))
+      ) {
+        older.add(model.id);
+        continue;
+      }
+      older.add(previous.id);
+    }
+    latest.set(key, candidate);
+  }
+  return older;
 }
 
 export type ModelRow = {
@@ -203,6 +243,22 @@ export function modelParts(
     : split;
 }
 
+/** Format known versioned catalog names, leaving custom references intact. */
+export function modelName(id: string): string {
+  const name = id.replace(/^(?:deepseek-ai|zai-org|moonshotai|meta-llama|Qwen)\//i, '');
+  const match = name.match(
+    /^(claude|gpt|gemini|glm|deepseek|kimi|llama|qwen|grok|mistral|muse)[- ]?((?:[a-z]+-)*v?\d[\w.:-]*)$/i,
+  );
+  if (!match) return id;
+  const family = match[1].toLowerCase();
+  const brand =
+    ({ gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' } as Record<string, string>)[family] ??
+    family[0].toUpperCase() + family.slice(1);
+  const parts = match[2].replace(/(\d)-(\d)(?=-|$)/, '$1.$2').split('-');
+  const version = parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
+  return brand + (family === 'gpt' ? '-' : ' ') + version;
+}
+
 export function modelLabel(list: ModelList | undefined, id: string): string {
   const model = list?.models.find((entry) => entry.id === id);
   if (!model?.model) return id;
@@ -292,7 +348,11 @@ export function rankModels(
         // exact match for `openai/gpt-5.5`.
         .map((model) => ({
           model,
-          score: Math.max(score(query, model.id), model.model ? score(query, model.model) : 0),
+          score: Math.max(
+            score(query, model.id),
+            model.model ? score(query, model.model) : 0,
+            score(query, modelName(model.model ?? model.id)),
+          ),
         }))
         .filter((entry) => entry.score > 0)
         .sort(

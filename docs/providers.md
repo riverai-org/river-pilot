@@ -185,6 +185,18 @@ are never written into `config.toml`, so an older build still loads it; a
 provider set to take no effort still takes none, and a provider no preset
 made takes its own `efforts` for every model.
 
+## Choosing a model in the composer
+
+The composer names the thread's model and reasoning effort; the context
+window follows only when you chose one other than the model's default.
+Click it for a short list: the five models you used last, the thread's own
+first and checked, or the latest models while you have used none. Clicking
+one switches the thread at once, and dragging the slider under them sets
+the effort. The list stays open so you can set both, and closes on Escape
+or a click outside it. **All** opens the full model picker (`⌘/`), where
+dated snapshots and superseded versions of a provider's models are folded
+under **Older models**; search finds them either way.
+
 ## Favorite models
 
 In the model picker (`⌘/`), hover over a model to reveal its star button.

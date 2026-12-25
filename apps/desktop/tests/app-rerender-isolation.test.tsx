@@ -143,6 +143,8 @@ function emitEvent(name: string, payload: unknown) {
   for (const listener of native.listeners.get(name) ?? []) listener({ payload });
 }
 
+const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
 describe('App re-render isolation for background row updates and details refreshes', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -277,6 +279,7 @@ describe('App re-render isolation for background row updates and details refresh
         ],
         through: seq,
       });
+      await nextFrame();
     });
 
     // Sidebar and StatusBar reflect the background thread becoming active.
@@ -331,6 +334,7 @@ describe('App re-render isolation for background row updates and details refresh
         ],
         through: seq,
       });
+      await nextFrame();
     });
 
     expect(container.querySelector('[data-thread="bg-b"]')?.getAttribute('data-status')).toBe(
@@ -354,6 +358,7 @@ describe('App re-render isolation for background row updates and details refresh
         ],
         through: seq,
       });
+      await nextFrame();
     });
     expect(native.chatRenders.at(-1)?.status).toBe('running');
   });
@@ -448,6 +453,7 @@ describe('App re-render isolation for background row updates and details refresh
         ],
         through: 300,
       });
+      await nextFrame();
     });
 
     expect(native.paneRenders.length).toBeGreaterThan(paneBefore);
@@ -478,6 +484,7 @@ describe('App re-render isolation for background row updates and details refresh
         ],
         through: 400,
       });
+      await nextFrame();
     });
     expect(native.paneRenders.length).toBeGreaterThan(beforeReport);
     expect(native.paneRenders.at(-1)?.threads?.find((t) => t.id === 'worker-b')?.reportsTo).toBe(
@@ -502,6 +509,7 @@ describe('App re-render isolation for background row updates and details refresh
         ],
         through: 401,
       });
+      await nextFrame();
     });
     expect(native.paneRenders.length).toBeGreaterThan(beforePersistent);
     expect(
@@ -525,6 +533,7 @@ describe('App re-render isolation for background row updates and details refresh
         ],
         through: 402,
       });
+      await nextFrame();
     });
     expect(native.paneRenders.length).toBe(beforeQuietTick);
   });

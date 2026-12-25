@@ -454,6 +454,12 @@ pub fn body(request: &Request) -> Result<Value> {
 /// model or endpoint go as text (`as_text`), and so do all of them while the
 /// request searches with River Pilot's own tool instead.
 pub fn body_at(request: &Request, base_url: &str) -> Result<Value> {
+    body_and_left_out(request, base_url).map(|(body, _)| body)
+}
+
+/// `body_at`, and the images it carries as notes (`images::image_key`).
+fn body_and_left_out(request: &Request, base_url: &str) -> Result<(Value, Vec<u64>)> {
+    let mut left_out = Vec::new();
     let origin = Origin {
         model: request.model.clone(),
         base_url: base_url.to_owned(),
@@ -493,6 +499,9 @@ pub fn body_at(request: &Request, base_url: &str) -> Result<Value> {
             if block["type"] == "image"
                 && let Err(error) = resize_image_source(&mut block["source"])
             {
+                if let Some(data) = block["source"]["data"].as_str() {
+                    left_out.push(crate::images::key(data));
+                }
                 warn!(
                     message = message_index,
                     block = block_index,
@@ -556,19 +565,7 @@ pub fn body_at(request: &Request, base_url: &str) -> Result<Value> {
     {
         body["tool_choice"] = json!({"type": "none"});
     }
-    Ok(body)
-}
-
-/// The media type the Messages API accepts for `bytes`, read from the
-/// bytes themselves: a file name or header can say JPEG over PNG data.
-pub fn sniffed_media_type(bytes: &[u8]) -> Result<&'static str> {
-    match image::guess_format(bytes).context("reading the image format from its bytes")? {
-        ImageFormat::Png => Ok("image/png"),
-        ImageFormat::Jpeg => Ok("image/jpeg"),
-        ImageFormat::Gif => Ok("image/gif"),
-        ImageFormat::WebP => Ok("image/webp"),
-        other => bail!("unsupported image format {other:?}"),
-    }
+    Ok((body, left_out))
 }
 
 pub(crate) const IMAGE_MAX_DIMENSION: u32 = 2_000;
@@ -576,40 +573,73 @@ pub(crate) const IMAGE_MAX_BYTES: usize = 5_000_000;
 
 pub(crate) fn resize_image_base64(data: &str) -> Result<(&'static str, Option<String>)> {
     let bytes = STANDARD.decode(data).context("decoding image base64")?;
-    resize_image_bytes(&bytes)
+    let (media_type, resized) = resize_image_bytes(&bytes)?;
+    Ok((media_type, resized.map(|bytes| STANDARD.encode(bytes))))
 }
 
-pub(crate) fn resize_image_bytes(bytes: &[u8]) -> Result<(&'static str, Option<String>)> {
+/// `bytes` decoded in full, and sent as they are when they are a PNG, JPEG,
+/// GIF or WebP within the limits that every server takes. Otherwise they are
+/// encoded again: as a PNG when only the format (BMP or TIFF, which neither
+/// Anthropic nor OpenAI takes) or the shape changes, else as below. The
+/// media type comes from the bytes themselves: a file name or header can say
+/// JPEG over PNG data. An image that does not decode is an error: servers
+/// refuse the whole request over it. A server that decodes with this crate
+/// and its default allocation limit decodes what decodes here.
+pub(crate) fn resize_image_bytes(bytes: &[u8]) -> Result<(&'static str, Option<Vec<u8>>)> {
     /// A resized image with nothing see-through is re-encoded as a JPEG at
     /// this quality, where a PNG of a photograph was several times its file's
     /// size. Confirmed by the maintainer, 2026-11-30.
     const JPEG_QUALITY: u8 = 85;
+    /// Hugging Face's `smart_resize`, which vision models' servers run,
+    /// refuses an image one side of which is more than this many times the
+    /// other. Such an image is padded with white to this shape rather than
+    /// left out, and scaling keeps the shape.
+    const MAX_ASPECT_RATIO: u32 = 200;
+    use image::{ImageDecoder as _, metadata::Orientation};
 
-    let media_type = sniffed_media_type(bytes)?;
+    let format = image::guess_format(bytes).context("reading the image format from its bytes")?;
+    let kept = match format {
+        ImageFormat::Png => Some("image/png"),
+        ImageFormat::Jpeg => Some("image/jpeg"),
+        ImageFormat::Gif => Some("image/gif"),
+        ImageFormat::WebP => Some("image/webp"),
+        ImageFormat::Bmp | ImageFormat::Tiff => None,
+        other => bail!("unsupported image format {other:?}"),
+    };
     let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
-    let (width, height) = reader()?
-        .into_dimensions()
-        .context("reading image dimensions")?;
-    if width <= IMAGE_MAX_DIMENSION
+    // Keep `ImageReader::decode` so `image`'s default decoded-allocation limit
+    // still bounds decompressed pixel buffers before decoding.
+    let mut image = reader()?.decode().context("decoding the image")?;
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        bail!("the image has no pixels");
+    }
+    let sliver = width.max(height) > MAX_ASPECT_RATIO * width.min(height);
+    let within = width <= IMAGE_MAX_DIMENSION
         && height <= IMAGE_MAX_DIMENSION
-        && bytes.len() <= IMAGE_MAX_BYTES
+        && bytes.len() <= IMAGE_MAX_BYTES;
+    if within
+        && !sliver
+        && let Some(media_type) = kept
     {
         return Ok((media_type, None));
     }
-    use image::{ImageDecoder as _, metadata::Orientation};
-
     let orientation = reader()?
         .into_decoder()
         .and_then(|mut decoder| decoder.orientation())
         .unwrap_or(Orientation::NoTransforms);
-    // Keep `ImageReader::decode` so `image`'s default decoded-allocation limit
-    // still bounds decompressed pixel buffers before decoding.
-    let mut image = reader()?.decode().context("decoding oversized image")?;
     image.apply_orientation(orientation);
+    // A float TIFF: PNG and JPEG take 8 bits a channel.
+    match image {
+        image::DynamicImage::ImageRgb32F(_) => image = image.to_rgb8().into(),
+        image::DynamicImage::ImageRgba32F(_) => image = image.to_rgba8().into(),
+        _ => {}
+    }
     // A picture with nothing see-through goes as JPEG. PNG keeps every pixel,
     // which makes a photograph several times the size of the JPEG it came from.
     let opaque =
         !image.color().has_alpha() || image.to_rgba8().pixels().all(|pixel| pixel.0[3] == u8::MAX);
+    let mut png = within || !opaque;
     // `resize` scales to the largest size within its bounds, so an image over
     // the byte limit alone keeps its own size.
     let mut resized = if image.width() > IMAGE_MAX_DIMENSION || image.height() > IMAGE_MAX_DIMENSION
@@ -622,21 +652,40 @@ pub(crate) fn resize_image_bytes(bytes: &[u8]) -> Result<(&'static str, Option<S
     } else {
         image
     };
+    // Padded after scaling, so the canvas is never larger than what is sent.
+    let (long, short) = (
+        resized.width().max(resized.height()),
+        resized.width().min(resized.height()),
+    );
+    if long > MAX_ASPECT_RATIO * short {
+        let thickness = long.div_ceil(MAX_ASPECT_RATIO);
+        let mut padded = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            resized.width().max(thickness),
+            resized.height().max(thickness),
+            image::Rgba([u8::MAX; 4]),
+        ));
+        image::imageops::overlay(&mut padded, &resized, 0, 0);
+        resized = padded;
+    }
     loop {
         let mut encoded = Cursor::new(Vec::new());
-        let media_type = if opaque {
-            JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY)
-                .encode_image(&resized.to_rgb8())
-                .context("encoding resized image as JPEG")?;
-            "image/jpeg"
-        } else {
+        let media_type = if png {
             resized
                 .write_to(&mut encoded, ImageFormat::Png)
                 .context("encoding resized image as PNG")?;
             "image/png"
+        } else {
+            JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY)
+                .encode_image(&resized.to_rgb8())
+                .context("encoding resized image as JPEG")?;
+            "image/jpeg"
         };
         if encoded.get_ref().len() <= IMAGE_MAX_BYTES {
-            return Ok((media_type, Some(STANDARD.encode(encoded.into_inner()))));
+            return Ok((media_type, Some(encoded.into_inner())));
+        }
+        if png && opaque {
+            png = false;
+            continue;
         }
         resized = resized.resize(
             (resized.width() / 2).max(1),
@@ -650,9 +699,9 @@ fn resize_image_source(source: &mut Value) -> Result<()> {
     let data = source["data"]
         .as_str()
         .context("image source has no base64 data")?;
-    let (media_type, resized) = resize_image_base64(data)?;
+    let (media_type, resized) = crate::images::checked(data)?;
     match resized {
-        Some(data) => *source = json!({"type":"base64","media_type":media_type,"data":data}),
+        Some(data) => *source = json!({"type":"base64","media_type":media_type,"data":&*data}),
         None => source["media_type"] = json!(media_type),
     }
     Ok(())
@@ -1819,7 +1868,7 @@ impl ResponsesClient for MessagesClient {
             // history cannot carry is left out from the start.
             let known = *self.left_out.lock();
             let base_url = &self.endpoint().base_url;
-            let (body, confirmed) = {
+            let (body, left_out, confirmed) = {
                 let (request, base_url) = (request.clone(), base_url.clone());
                 tokio::task::spawn_blocking(move || {
                     let confirmed = known.filter(|known| {
@@ -1827,14 +1876,19 @@ impl ResponsesClient for MessagesClient {
                             && known.fingerprint == fingerprint(&request.input[..known.through])
                     });
                     let body = match confirmed {
-                        Some(known) => body_at(&without_images(&request, known.through), &base_url),
-                        None => body_at(&request, &base_url),
+                        Some(known) => {
+                            body_and_left_out(&without_images(&request, known.through), &base_url)
+                        }
+                        None => body_and_left_out(&request, &base_url),
                     };
-                    body.map(|body| (body, confirmed))
+                    body.map(|(body, left_out)| (body, left_out, confirmed))
                 })
                 .await
                 .context("preparing Messages API request")??
             };
+            if !left_out.is_empty() {
+                let _ = sink.send(StreamEvent::ImagesLeftOut(left_out)).await;
+            }
             self.dialect.check_size(&body)?;
             // A request too large to send in time is sent again without its
             // images: their text stays, and each image becomes a note.
@@ -2697,6 +2751,49 @@ mod tests {
     }
 
     #[test]
+    fn a_sliver_keeps_its_pixels_and_is_padded_with_white() {
+        let sliver = image::RgbImage::from_pixel(9, 2000, image::Rgb([10, 20, 30]));
+        let mut png = Cursor::new(Vec::new());
+        sliver.write_to(&mut png, ImageFormat::Png).unwrap();
+        let (media_type, sent) = resize_image_bytes(png.get_ref()).unwrap();
+        assert_eq!(media_type, "image/png");
+        let sent = image::load_from_memory(&sent.unwrap()).unwrap().to_rgb8();
+        assert_eq!(sent.dimensions(), (10, 2000));
+        assert_eq!(sent.get_pixel(8, 1999).0, [10, 20, 30]);
+        assert_eq!(sent.get_pixel(9, 0).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn a_float_tiff_goes_as_an_eight_bit_png() {
+        let float = image::DynamicImage::ImageRgb32F(image::Rgb32FImage::from_pixel(
+            8,
+            6,
+            image::Rgb([1.0, 0.5, 0.0]),
+        ));
+        let mut tiff = Cursor::new(Vec::new());
+        float.write_to(&mut tiff, ImageFormat::Tiff).unwrap();
+        let (media_type, sent) = resize_image_bytes(tiff.get_ref()).unwrap();
+        assert_eq!(media_type, "image/png");
+        let sent = image::load_from_memory(&sent.unwrap()).unwrap();
+        assert_eq!(sent.color(), image::ColorType::Rgb8);
+        assert_eq!(sent.to_rgb8().get_pixel(0, 0).0[0], 255);
+    }
+
+    /// Scaled before it is padded: padding a million pixels long would take
+    /// gigabytes.
+    #[test]
+    fn a_very_long_sliver_is_scaled_then_padded() {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(1_000_000, 1)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let (media_type, sent) = resize_image_bytes(png.get_ref()).unwrap();
+        assert_eq!(media_type, "image/jpeg");
+        let sent = image::load_from_memory(&sent.unwrap()).unwrap();
+        assert_eq!((sent.width(), sent.height()), (2000, 10));
+    }
+
+    #[test]
     fn detailed_images_stay_within_dimension_and_byte_limits() {
         let mut seed = 42_u32;
         let image = image::RgbImage::from_fn(2001, 2000, |_, _| {
@@ -2766,14 +2863,23 @@ mod tests {
 
     #[test]
     fn an_image_that_cannot_be_read_becomes_a_note_and_the_request_still_builds() {
+        let Content::InputImage { image_url: whole } = image_content(64, 64, ImageFormat::Png)
+        else {
+            unreachable!()
+        };
+        // Its header reads; its pixels are cut off.
+        let (head, data) = whole.split_at("data:image/png;base64,".len());
+        let truncated = format!("{head}{}", &data[..data.len() / 8 * 4]);
         for image_url in [
+            truncated,
             "data:image/png;base64,AAAA".to_owned(),
             format!(
                 "data:image/png;base64,{}",
                 STANDARD.encode(b"BM not a supported image")
             ),
         ] {
-            let built = body(&image_request(image_url)).unwrap();
+            let (built, left_out) =
+                body_and_left_out(&image_request(image_url.clone()), "").unwrap();
             let block = &built["messages"][0]["content"][1];
             assert_eq!(block["type"], "text", "{block}");
             assert!(
@@ -2782,7 +2888,13 @@ mod tests {
                     .unwrap()
                     .contains("could not be sent")
             );
+            assert_eq!(left_out, [crate::images::image_key(&image_url)]);
         }
+        let Content::InputImage { image_url } = image_content(64, 64, ImageFormat::Png) else {
+            unreachable!()
+        };
+        let (_, left_out) = body_and_left_out(&image_request(image_url), "").unwrap();
+        assert!(left_out.is_empty(), "an image that is sent is not reported");
     }
 
     /// A picture no encoder can make smaller.

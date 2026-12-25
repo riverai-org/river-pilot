@@ -547,14 +547,15 @@ it('goes back where a lost create was opened from on Discard, and never selects 
   expect(selectedRow()).toBe('selected');
 
   // The host had it after all: its row is an ordinary row, and stays unselected.
-  await act(async () =>
+  await act(async () => {
     native.listeners.get('river-pilot-rows')!({
       payload: {
         entries: [rowEntry(thread(id, { title: 'New thread', untitled: true }), 2)],
         through: 2,
       },
-    }),
-  );
+    });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
   await act(async () => {});
   expect(container.querySelector(`.thread-row[data-thread="${id}"]`)).not.toBeNull();
   expect(selectedRow()).toBe('selected');
@@ -583,14 +584,15 @@ it('keeps a thread whose host failed partway through creating it, unconfirmed, r
   expect(row, 'the thread was deleted as one its host refused').not.toBeNull();
   expect(row?.dataset.unconfirmed).toBe('true');
   // Its host's row, when it comes, is the thread.
-  await act(async () =>
+  await act(async () => {
     native.listeners.get('river-pilot-rows')!({
       payload: {
         entries: [rowEntry(thread(id, { title: 'New thread', untitled: true }), 2)],
         through: 2,
       },
-    }),
-  );
+    });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
   await act(async () => {});
   expect(container.querySelector(`.thread-row[data-thread="${id}"]`)).not.toBeNull();
 });
@@ -903,6 +905,7 @@ async function applyPendingModel() {
   await act(async () =>
     container.querySelector<HTMLButtonElement>('button[aria-label="Model"]')!.click(),
   );
+  await act(async () => paletteButton('All')!.click());
   const input = container.querySelector<HTMLInputElement>(
     '.palette input[aria-label="Model search"]',
   )!;

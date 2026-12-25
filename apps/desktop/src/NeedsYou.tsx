@@ -113,6 +113,27 @@ export function openNeeds(needs: readonly NeedsHuman[]): HumanNeed[] {
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
+const shownNeedCache = new WeakMap<HumanNeed, HumanNeed>();
+export function cachedShownNeed(need: HumanNeed): HumanNeed {
+  const cached = shownNeedCache.get(need);
+  if (cached) return cached;
+  const result = shownNeed(need);
+  shownNeedCache.set(need, result);
+  return result;
+}
+
+const renderNeedCardFilesEqual = (
+  a: Partial<LinkFiles> | undefined,
+  b: Partial<LinkFiles> | undefined,
+) =>
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.cwd === b.cwd &&
+    a.openDocument === b.openDocument &&
+    a.host === b.host &&
+    a.threadId === b.threadId);
+
 export function needControlKey(need: HumanNeed): string | undefined {
   if (need.kind === 'question' && need.itemId) return `${need.threadId}\0question:${need.itemId}`;
   if (need.kind === 'approval' && need.itemId) return `${need.threadId}\0approval:${need.itemId}`;
@@ -304,7 +325,7 @@ export const NeedsYou = memo(function NeedsYou({
   const renderNeed = (need: HumanNeed) => (
     <NeedCard
       key={needKey(need)}
-      need={shownNeed(need)}
+      need={cachedShownNeed(need)}
       threads={threads}
       warps={warps}
       selected={need.threadId === selectedThreadId}
@@ -429,21 +450,7 @@ export function needContext(need: HumanNeed, threads: Thread[], warps: Warp[]) {
   };
 }
 
-/**
- * One need as its card: the warp and thread it is about, what it is, and its
- * own controls. A decision that asks a question carries the question's card.
- */
-export function NeedCard({
-  need,
-  threads,
-  warps,
-  selected,
-  proposal,
-  questionOpen = false,
-  openThread,
-  files,
-  fail,
-}: {
+interface NeedCardProps {
   need: HumanNeed;
   /** The threads this window holds; the declaring thread among them shows as a chip. */
   threads: Thread[];
@@ -457,7 +464,55 @@ export function NeedCard({
   /** Where the files the card links to resolve and open: its declaring thread's, as in that thread's chat. */
   files?: Partial<LinkFiles>;
   fail(error: unknown): void;
-}) {
+}
+
+function sameNeedCardProps(previous: NeedCardProps, next: NeedCardProps): boolean {
+  if (
+    previous.need !== next.need ||
+    previous.selected !== next.selected ||
+    previous.proposal !== next.proposal ||
+    previous.questionOpen !== next.questionOpen ||
+    previous.openThread !== next.openThread ||
+    previous.fail !== next.fail ||
+    !renderNeedCardFilesEqual(previous.files, next.files)
+  )
+    return false;
+  if (previous.threads === next.threads && previous.warps === next.warps) return true;
+  const prevCtx = needContext(previous.need, previous.threads, previous.warps);
+  const nextCtx = needContext(next.need, next.threads, next.warps);
+  if (
+    prevCtx.declarer !== nextCtx.declarer ||
+    prevCtx.subject !== nextCtx.subject ||
+    prevCtx.warp !== nextCtx.warp
+  )
+    return false;
+  const prevDeclarerWarp = previous.warps.find((warp) => warp.id === prevCtx.declarer?.warp);
+  const nextDeclarerWarp = next.warps.find((warp) => warp.id === nextCtx.declarer?.warp);
+  if (prevDeclarerWarp !== nextDeclarerWarp) return false;
+  const questionThreadId = next.need.question?.threadId;
+  if (questionThreadId) {
+    const prevAsker = previous.threads.find((thread) => thread.id === questionThreadId);
+    const nextAsker = next.threads.find((thread) => thread.id === questionThreadId);
+    if (prevAsker !== nextAsker) return false;
+  }
+  return true;
+}
+
+/**
+ * One need as its card: the warp and thread it is about, what it is, and its
+ * own controls. A decision that asks a question carries the question's card.
+ */
+export const NeedCard = memo(function NeedCard({
+  need,
+  threads,
+  warps,
+  selected,
+  proposal,
+  questionOpen = false,
+  openThread,
+  files,
+  fail,
+}: NeedCardProps) {
   const context = needContext(need, threads, warps);
   const references = useThreadReferences(need.threadId);
   const chip = (thread: Thread | undefined, label: string): ActivityPart | undefined =>
@@ -578,7 +633,7 @@ export function NeedCard({
       </li>
     );
   }
-}
+}, sameNeedCardProps);
 
 const U64_MAX = BigInt('18446744073709551615');
 const NEED_EXPANDED_KEY = 'river-pilot-need-expanded:';

@@ -144,6 +144,11 @@ const subscribePresence = (listener: () => void) => {
   };
 };
 
+/** Subscribes to draft-presence changes (`hasComposerDraft`) for per-row sidebar selectors. */
+export const draftPresenceStore = {
+  subscribe: subscribePresence,
+};
+
 /** Changes only when a thread gains or loses unsent text, so the sidebar ignores keystrokes. */
 export function useDraftPresence() {
   return useSyncExternalStore(subscribePresence, () => presenceVersion);

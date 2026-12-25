@@ -185,7 +185,26 @@ import {
   type SplitSide,
 } from './splitView';
 import { ThreadPanes } from './ThreadPanes';
-import { ThreadFamily } from './ThreadFamily';
+import { ThreadFamily, type SubthreadState } from './ThreadFamily';
+import {
+  createChiefInfoSelector,
+  createDirectorySelector,
+  createHadChiefSelector,
+  createSidebarSelectionStore,
+  createThreadIdsSelector,
+  createThreadTreeCache,
+  createTitlesSelector,
+  createValueStore,
+  createWarpActivityCache,
+  hasFinishedDescendant,
+  sameControlItems,
+  sameVisibleSidebarThreads,
+  selectSidebarControlItems,
+  type SidebarSelectionStore,
+  useActivitySafeStore,
+  useRowSelection,
+  type ValueStore,
+} from './sidebarSelectors';
 import { SetupAppearance, SetupBack } from './FirstRun';
 import { SetupPresets } from './HowItWorks';
 import { ImportDialog } from './ImportRecent';
@@ -249,7 +268,6 @@ import {
   threadSegments,
   threadTree,
   type ThreadBranch,
-  warpActivity,
   workspaceSource,
 } from './threadTree';
 import { act, saveThread, type ThreadPatch } from './api';
@@ -296,12 +314,12 @@ import {
 import {
   cachedComposerDraft,
   type ComposerDraft,
+  draftPresenceStore,
   hasComposerDraft,
   clearFirstRoute,
   confirmFirstRoute,
   seedComposerDraft,
   updateComposerDraft,
-  useDraftPresence,
 } from './composerDrafts';
 import {
   REQUEST_OUTCOMES,
@@ -467,6 +485,7 @@ import { threadStyleProperties, warpStyleProperties } from './warpStyle';
 import { modelWindow, Palette, retainedWindow, windowChoices, windowProviders } from './Palette';
 import { CommandPalette } from './CommandPalette';
 import { modelEffort, modelEfforts, threadContextWindow } from './models';
+import { holdEffortPreview, releaseEffortPreview, setEffortPreview } from './effortPreview';
 import { ContextMenu } from './ContextMenu';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { movable, ThreadMenus } from './threadMenu';
@@ -488,7 +507,6 @@ import {
 import { FIND_IN_CHAT, findFieldFocused } from './ChatFind';
 import { OfflineHosts } from './OfflineHosts';
 import { RepoUrls } from './githubRepositories';
-import type { MentionCandidate } from './threadMentions';
 import {
   defaultConfig,
   type Action,
@@ -672,7 +690,6 @@ const WORKSPACE_MIN = 240;
 const PANE_COLLAPSE_DISTANCE = 100;
 
 export function App() {
-  useDraftPresence();
   const editorFont = useEditorFont();
   const updates = useUpdates();
   // The dev-only Debug surfaces (the inspector, its palette commands and the
@@ -893,20 +910,101 @@ export function App() {
       captureNavigationView,
     ),
   );
-  const navigationState = useSyncExternalStore(navigation.subscribe, navigation.getState);
+  const [splitStore] = useState(() => createSplitStore(localStorage));
+  const [paneNav, setPaneNav] = useState(() => ({
+    navigation: navigation.getState(),
+    split: splitStore.get(),
+  }));
+  const navigationState = paneNav.navigation;
+  const storedSplit = paneNav.split;
   const entry = navigationState.current;
   const navigationContext = useMemo(() => ({ history: navigation, entry }), [navigation, entry]);
   const location = navigationState.current.location;
   const selected = location.thread ?? '';
   const selectedRef = useRef(selected);
+  const windowFocusedRef = useRef(document.hasFocus());
+  const [selectionStore] = useState(() =>
+    createSidebarSelectionStore({
+      selected: navigation.getState().current.location.thread ?? '',
+      activity: !!navigation.getState().current.location.destination,
+      viewedId: undefined,
+      markedUnread: undefined,
+    }),
+  );
+  const atomicSplitNav = useRef(0);
+  const withAtomicSplitNavigation = useCallback(
+    (run: () => void) => {
+      atomicSplitNav.current += 1;
+      try {
+        run();
+      } finally {
+        atomicSplitNav.current -= 1;
+        if (atomicSplitNav.current === 0) {
+          const nextNavigation = navigation.getState();
+          const nextSplit = splitStore.get();
+          setPaneNav((current) =>
+            current.navigation === nextNavigation && current.split === nextSplit
+              ? current
+              : { navigation: nextNavigation, split: nextSplit },
+          );
+        }
+      }
+    },
+    [navigation, splitStore],
+  );
+  useEffect(() => {
+    return splitStore.subscribe(() => {
+      if (atomicSplitNav.current > 0) return;
+      const nextSplit = splitStore.get();
+      setPaneNav((current) =>
+        current.split === nextSplit ? current : { ...current, split: nextSplit },
+      );
+    });
+  }, [splitStore]);
+  // The clicked sidebar row (2 rows re-render), the split's focus, and the
+  // panes move in one update: from the frame that highlights a thread, its
+  // composer, Stop, and the Thread menu are on screen and take what is
+  // typed, pasted, or pressed. A deferred pane would leave the previous
+  // thread's composer there, focused, under the new highlight.
   useEffect(() => {
     const sync = () => {
-      selectedRef.current = navigation.getState().current.location.thread ?? '';
-      localStorage.setItem('river-pilot-selected', selectedRef.current);
+      const next = navigation.getState();
+      const loc = next.current.location;
+      const nextSelected = loc.thread ?? '';
+      const nextActivity = !!loc.destination;
+      selectedRef.current = nextSelected;
+      localStorage.setItem('river-pilot-selected', nextSelected);
+      const nextThread = nextSelected
+        ? snapshotStore.threadById(stateRef.current).get(nextSelected)
+        : undefined;
+      const prevSelection = selectionStore.get();
+      const nextViewedId =
+        windowFocusedRef.current && !nextActivity && nextThread ? nextSelected : undefined;
+      selectionStore.set({
+        selected: nextSelected,
+        activity: nextActivity,
+        viewedId: nextViewedId,
+        markedUnread:
+          nextViewedId === prevSelection.viewedId ? prevSelection.markedUnread : undefined,
+      });
+      const retired = nextThread?.placement === 'retired';
+      atomicSplitNav.current += 1;
+      try {
+        splitStore.set(followSelection(splitStore.get(), nextSelected, retired));
+      } finally {
+        atomicSplitNav.current -= 1;
+      }
+      if (atomicSplitNav.current > 0) return;
+      const nextSplit = splitStore.get();
+      setPaneNav((current) =>
+        current.navigation === next && current.split === nextSplit
+          ? current
+          : { navigation: next, split: nextSplit },
+      );
     };
     sync();
     return navigation.subscribe(sync);
-  }, [navigation]);
+  }, [navigation, selectionStore, snapshotStore, splitStore, stateRef]);
   useEffect(() => navigation.bind(window), [navigation]);
   // Usage analytics: which page, never whose (`usage.ts`).
   useEffect(() => trackViews(navigation), [navigation]);
@@ -915,20 +1013,6 @@ export function App() {
     () => onPreviewHistory((delta, key) => navigation.onSubframeTraversal(delta, key)),
     [navigation],
   );
-  const [splitStore] = useState(() => createSplitStore(localStorage));
-  const storedSplit = useSyncExternalStore(splitStore.subscribe, splitStore.get);
-  // The focused pane always holds the selection: selecting a thread in a
-  // pane focuses that pane, and any other thread replaces the focused one.
-  useEffect(() => {
-    const follow = () => {
-      const id = navigation.getState().current.location.thread ?? '';
-      const retired =
-        stateRef.current.threads.find((entry) => entry.id === id)?.placement === 'retired';
-      splitStore.set(followSelection(splitStore.get(), id, retired));
-    };
-    follow();
-    return navigation.subscribe(follow);
-  }, [navigation, splitStore, stateRef]);
   // While the setup wizard has the window, Back goes back through its steps: each step offers
   // its way back (`SetupBack`), and there is nothing to go forward to.
   const settingUpNow = useRef(false);
@@ -1049,6 +1133,7 @@ export function App() {
   const [palette, setPalette] = useState(false);
   /** The model the model menu opens on, when its opener named one. */
   const [paletteSelect, setPaletteSelect] = useState<string>();
+  const [modelAnchor, setModelAnchor] = useState<DOMRect>();
   const [commandPalette, setCommandPalette] = useState(false);
   const [paletteSeed, setPaletteSeed] = useState<{
     query: string;
@@ -1345,7 +1430,8 @@ export function App() {
   const repoUrls = useSnapshot(snapshotStore, selectRepoUrls);
   const activeNeeds = openNeeds(needsHuman ?? []).length;
   // The thread that acts for the user: the sidebar's first icon opens it.
-  const chief = useSnapshot(snapshotStore, selectChiefInfo, sameChiefInfo);
+  const [selectChiefInfoFn] = useState(createChiefInfoSelector);
+  const chief = useSnapshot(snapshotStore, selectChiefInfoFn);
   const briefs = useMemo(
     () =>
       new Map(
@@ -2153,8 +2239,14 @@ export function App() {
   }, [initialized, projectSlots]);
   const [windowFocused, setWindowFocused] = useState(() => document.hasFocus());
   useEffect(() => {
-    const focus = () => setWindowFocused(true);
-    const blur = () => setWindowFocused(false);
+    const focus = () => {
+      windowFocusedRef.current = true;
+      setWindowFocused(true);
+    };
+    const blur = () => {
+      windowFocusedRef.current = false;
+      setWindowFocused(false);
+    };
     window.addEventListener('focus', focus);
     window.addEventListener('blur', blur);
     return () => {
@@ -2171,6 +2263,12 @@ export function App() {
   const [marked, setMarked] = useState<{ viewing?: string; id?: string }>({});
   if (marked.viewing !== viewedId) setMarked({ viewing: viewedId });
   const markedUnread = marked.viewing === viewedId ? marked.id : undefined;
+  useLayoutEffect(() => {
+    windowFocusedRef.current = windowFocused;
+    const currentLoc = navigation.getState().current.location;
+    if ((currentLoc.thread ?? '') !== selected || !!currentLoc.destination !== activity) return;
+    selectionStore.set({ selected, activity, viewedId, markedUnread });
+  }, [navigation, selectionStore, windowFocused, selected, activity, viewedId, markedUnread]);
   const toggleUnread = useCallback(
     (target: Thread) => {
       const unread = !shownUnread(target, viewedId, markedUnread);
@@ -2427,14 +2525,16 @@ export function App() {
       const view = placementView.current;
       view.automatic = true;
       try {
-        splitStore.set(split);
-        navigation.navigate(location, { replace: true });
+        withAtomicSplitNavigation(() => {
+          splitStore.set(split);
+          navigation.navigate(location, { replace: true });
+        });
         setAutomaticSelection(navigation.getMove());
       } finally {
         view.automatic = false;
       }
     },
-    [navigation, splitStore],
+    [navigation, splitStore, withAtomicSplitNavigation],
   );
   // More than one Undo receipt can beat its rows. Reopening a split while
   // one side still looks retired would immediately prune it again.
@@ -2634,10 +2734,12 @@ export function App() {
       if (retired(id) || retired(target)) return;
       const next = openBeside(splitStore.get(), target, id);
       if (!next || next === splitStore.get()) return;
-      splitStore.set(next);
-      select(id);
+      withAtomicSplitNavigation(() => {
+        splitStore.set(next);
+        select(id);
+      });
     },
-    [splitStore, select, stateRef],
+    [splitStore, select, stateRef, withAtomicSplitNavigation],
   );
   /** Focuses the pane holding `id` without adding a history entry. */
   const focusPane = useCallback((id: string) => select(id, { replace: true }), [select]);
@@ -2722,10 +2824,12 @@ export function App() {
       const current = splitStore.get();
       if (!current) return;
       const keep = current[otherSide(side)];
-      splitStore.set(undefined);
-      select(keep, { replace: true });
+      withAtomicSplitNavigation(() => {
+        splitStore.set(undefined);
+        select(keep, { replace: true });
+      });
     },
-    [splitStore, select],
+    [splitStore, select, withAtomicSplitNavigation],
   );
   const swapPanes = useCallback(() => {
     const current = splitStore.get();
@@ -2757,8 +2861,10 @@ export function App() {
     if (!initialized) return;
     const pruned = pruneSplit(splitStore.get(), threads);
     if (pruned.split === splitStore.get()) return;
-    splitStore.set(pruned.split);
-    if (pruned.select) select(pruned.select, { replace: true });
+    withAtomicSplitNavigation(() => {
+      splitStore.set(pruned.split);
+      if (pruned.select) select(pruned.select, { replace: true });
+    });
   });
   useEffect(() => {
     pruneSplitForThreads(stateRef.current.threads);
@@ -3588,7 +3694,8 @@ export function App() {
     setChiefHint(false);
   }, []);
   // A retired one counts: its user knows what it is.
-  const hadChief = useSnapshot(snapshotStore, selectHadChief);
+  const [selectHadChiefFn] = useState(createHadChiefSelector);
+  const hadChief = useSnapshot(snapshotStore, selectHadChiefFn);
   if (hadChief && chiefHint) setChiefHint(false);
   useEffect(() => {
     if (hadChief) localStorage.setItem(CHIEF_HINT_KEY, 'seen');
@@ -3702,7 +3809,8 @@ export function App() {
     () => leftPane && !!searchBox.current && document.activeElement === searchBox.current,
   );
   /** Forgets a create whose answer was lost, here only; a host row that arrives later is an ordinary row. */
-  const threadIds = useSnapshot(snapshotStore, selectThreadIds, sameStringSet);
+  const [selectThreadIdsFn] = useState(createThreadIdsSelector);
+  const threadIds = useSnapshot(snapshotStore, selectThreadIdsFn);
   const draftRecovery = useMemo(
     () => ({
       threadIds,
@@ -3965,6 +4073,7 @@ export function App() {
   }, []);
   useEscape(palette, () => {
     setPalette(false);
+    setModelAnchor(undefined);
     setPaletteSelect(undefined);
   });
   useEscape(Boolean(menu), () => setMenu(undefined));
@@ -4044,8 +4153,16 @@ export function App() {
         rows.items !== previous.items ||
         rows.queued !== previous.queued ||
         rows.inbox !== previous.inbox
-      )
-        showRows(rows, changes.items);
+      ) {
+        if (changes.items.length) pendingResolvedItems.push(...changes.items);
+        // The transcript took this batch's items above. A thread on screen
+        // shows the rest of the batch, its status included, in the same
+        // render: its running call beside it still idle stays wrong after.
+        const onScreen = new Set(shownThreads(splitStore.get(), selectedRef.current));
+        if ([...changes.items, ...changes.deletedItems].some((item) => onScreen.has(item.threadId)))
+          showRows(rows);
+        else showFrame.request();
+      }
       if (changes.touched.has('warps')) setWarps(warpsOf(rows));
       if (changes.events.some(({ body }) => body.kind === 'usage' && body.estimated === false))
         setWelcome((value) => (value && !value.dismissed ? { ...value, dismissed: true } : value));
@@ -4071,7 +4188,7 @@ export function App() {
       rowsStore.peer({ threadId: event.threadId, event });
       // Streamed text and other events the shown threads do not hold
       // change nothing here; the rest render once per frame.
-      if (changed) showPeers.request();
+      if (changed) showFrame.request();
       if (event.kind === 'usage' && event.estimated === false)
         setWelcome((value) => (value && !value.dismissed ? { ...value, dismissed: true } : value));
       if (event.kind === 'item' && event.item) {
@@ -4080,15 +4197,27 @@ export function App() {
       }
       if (loaded && pigeons.current && event.kind === 'item' && event.item) pigeonPost(event.item);
     };
-    // A linked host's events arrive in bursts, one per streamed chunk of
-    // every thread it runs: they render the window once per frame.
-    const showPeers = coalesceToFrame(() => {
-      if (!disposed) showRows(rowsStore.get());
+    const pendingResolvedItems: Item[] = [];
+    // Local row batches and linked-host events arrive in bursts: coalesce both
+    // into at most one window snapshot update per animation frame.
+    const showFrame = coalesceToFrame(() => {
+      if (disposed) {
+        pendingResolvedItems.length = 0;
+        return;
+      }
+      showRows(rowsStore.get());
     });
     const showRows = (rows: Rows, resolvedItems: readonly Item[] = []) => {
+      showFrame.cancel();
+      const allResolved =
+        pendingResolvedItems.length === 0
+          ? resolvedItems
+          : resolvedItems.length === 0
+            ? pendingResolvedItems.splice(0)
+            : [...pendingResolvedItems.splice(0), ...resolvedItems];
       markUnconfirmed.current();
       const derived = shownOf(rows, peers, localActivity);
-      pruneDismissedAlerts(dismissedAlerts.current, derived.items, resolvedItems);
+      pruneDismissedAlerts(dismissedAlerts.current, derived.items, allResolved);
       setState(
         applyDerivedOverlay(derived, {
           awaiting: awaitingRow.current,
@@ -4145,6 +4274,8 @@ export function App() {
         }),
         await listen('river-pilot-rebase', () => {
           // Another store: every cached page and row is from the old one.
+          showFrame.cancel();
+          pendingResolvedItems.length = 0;
           everForked.clear();
           transcripts.reset();
           clearDocumentCache();
@@ -4166,7 +4297,7 @@ export function App() {
         }),
         await listen<Record<string, ThreadActivity>>('river-pilot-activity', ({ payload }) => {
           localActivity = payload;
-          if (ready) showPeers.request();
+          if (ready) showFrame.request();
         }),
       );
       stops.push(
@@ -4460,6 +4591,8 @@ export function App() {
         hostThreads.current = new Map();
         for (const thread of derived.threads) confirm(thread);
         reading.current.clear();
+        showFrame.cancel();
+        pendingResolvedItems.length = 0;
         pruneDismissedAlerts(dismissedAlerts.current, derived.items, [], true);
         setState(
           applyDerivedOverlay(
@@ -4567,7 +4700,8 @@ export function App() {
     });
     return () => {
       disposed = true;
-      showPeers.cancel();
+      showFrame.cancel();
+      pendingResolvedItems.length = 0;
       stops.forEach((stop) => stop());
     };
   }, [
@@ -4587,6 +4721,7 @@ export function App() {
     resumeAll,
     forgetCreated,
     selectCreated,
+    splitStore,
   ]);
   const readRoots = useCallback(
     () =>
@@ -4720,7 +4855,8 @@ export function App() {
     },
     [readRoots, stateRef, commit, dropShown],
   );
-  const titles = useSnapshot(snapshotStore, selectTitles, sameStringRecord);
+  const [selectTitlesFn] = useState(createTitlesSelector);
+  const titles = useSnapshot(snapshotStore, selectTitlesFn);
   const triggerRiverPilotLink = useCallback((raw: string) => {
     openedLink.current = raw;
     setOpenedLinks((count) => count + 1);
@@ -4745,7 +4881,8 @@ export function App() {
     window.addEventListener(OPEN_FILE_FINDER, onFindFile);
     return () => window.removeEventListener(OPEN_FILE_FINDER, onFindFile);
   }, []);
-  const directory = useSnapshot(snapshotStore, selectDirectory, sameDirectory);
+  const [selectDirectoryFn] = useState(createDirectorySelector);
+  const directory = useSnapshot(snapshotStore, selectDirectoryFn);
   const kill = useCallback(
     (id: string, { tools }: KillChoice) => {
       setKilling(undefined);
@@ -5148,6 +5285,7 @@ export function App() {
         case 'model_palette':
           if (local) {
             take();
+            setModelAnchor(undefined);
             setPaletteSelect(undefined);
             setPalette((open) => !open);
           }
@@ -5726,11 +5864,14 @@ export function App() {
   }
   // A thread's context menu, hover actions, and rename field, shared by its
   // sidebar row and its rows in search results.
-  function openThreadMenu(id: string, x: number, y: number, row?: Element) {
-    menuRow.current = row;
-    setMenu({ id, x, y });
-    void loadViews();
-  }
+  const openThreadMenu = useCallback(
+    (id: string, x: number, y: number, row?: Element) => {
+      menuRow.current = row;
+      setMenu({ id, x, y });
+      void loadViews();
+    },
+    [loadViews],
+  );
   /**
    * Moves `t` to `placement`; a subthread becomes independent first, as the
    * host requires, and only once the move is confirmed when it asks. `from`
@@ -5765,37 +5906,41 @@ export function App() {
   useLayoutEffect(() => {
     rowHandlers.current = handlers;
   });
-  function threadActions(t: Thread) {
-    return <ThreadActions t={t} closes={offersClose(t, closable)} handlers={rowHandlers} />;
-  }
-  function renameField(t: Thread) {
-    if (renaming?.id !== t.id) return undefined;
-    return (
-      <input
-        className="rename"
-        aria-label="Thread name"
-        autoFocus
-        onFocus={(e) => e.currentTarget.select()}
-        value={renaming.value}
-        onChange={(e) => setRenaming({ ...renaming, value: e.target.value })}
-        onClick={(e) => e.stopPropagation()}
-        onBlur={() => setRenaming(undefined)}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (imeKey(e.nativeEvent)) return;
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            const title = renaming.value.trim();
-            setRenaming(undefined);
-            if (title && title !== t.title) commit({ action: 'set_title', id: t.id, title });
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            setRenaming(undefined);
-          }
-        }}
-      />
-    );
-  }
+  const threadActions = useCallback(
+    (t: Thread) => <ThreadActions t={t} closes={offersClose(t, closable)} handlers={rowHandlers} />,
+    [closable],
+  );
+  const renameField = useCallback(
+    (t: Thread) => {
+      if (renaming?.id !== t.id) return undefined;
+      return (
+        <input
+          className="rename"
+          aria-label="Thread name"
+          autoFocus
+          onFocus={(e) => e.currentTarget.select()}
+          value={renaming.value}
+          onChange={(e) => setRenaming({ ...renaming, value: e.target.value })}
+          onClick={(e) => e.stopPropagation()}
+          onBlur={() => setRenaming(undefined)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (imeKey(e.nativeEvent)) return;
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              const title = renaming.value.trim();
+              setRenaming(undefined);
+              if (title && title !== t.title) commit({ action: 'set_title', id: t.id, title });
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              setRenaming(undefined);
+            }
+          }}
+        />
+      );
+    },
+    [renaming, commit],
+  );
   const selectMenuThread = useCallback(
     (s: Snapshot) =>
       menu && !menu.warp && !menu.pair ? snapshotStore.threadById(s).get(menu.id) : undefined,
@@ -5804,8 +5949,9 @@ export function App() {
   const menuThread = useSnapshot(snapshotStore, selectMenuThread);
   const menuWarp = menu?.warp ? warps.find((w) => w.id === menu.id) : undefined;
   const openPanePalette = useCallback(
-    (threadId: string, focused: boolean, selectModel?: string) => {
+    (threadId: string, focused: boolean, selectModel?: string, anchor?: DOMRect) => {
       if (!focused) focusPane(threadId);
+      setModelAnchor(anchor);
       setPaletteSelect(selectModel);
       setPalette(true);
     },
@@ -5835,6 +5981,7 @@ export function App() {
     [revealWorkspace],
   );
   const openRecordPalette = useCallback(() => {
+    setModelAnchor(undefined);
     setPaletteSelect(undefined);
     setPalette(true);
   }, []);
@@ -6242,6 +6389,7 @@ export function App() {
           </div>
           <SidebarThreads
             store={snapshotStore}
+            selectionStore={selectionStore}
             searching={searching}
             searchPane={searchPane}
             searchBox={searchBox}
@@ -6250,10 +6398,7 @@ export function App() {
             warps={warps}
             warpFilter={warpFilter}
             config={config}
-            selected={selected}
-            activity={activity}
-            split={split}
-            sideThread={sideThread}
+            pairShown={split && !activity && sideThread ? split : undefined}
             focus={focus}
             setFocus={setFocus}
             needsTab={needsTab}
@@ -6271,8 +6416,6 @@ export function App() {
             foldClock={foldClock}
             foldIdle={foldIdle}
             draggedOut={draggedOut}
-            viewedId={viewedId}
-            markedUnread={markedUnread}
             pendingFlags={pendingFlags}
             confirmingMoveId={confirmingMove?.thread.id}
             unconfirmed={unconfirmed}
@@ -6283,6 +6426,7 @@ export function App() {
             allHeldAnswers={allHeldAnswers}
             resolvedControls={resolvedControls}
             agentSimulatorCalls={agentSimulatorCalls}
+            renaming={renaming}
             renamingWarp={renamingWarp}
             setRenamingWarp={setRenamingWarp}
             rowHandlers={rowHandlers}
@@ -6821,7 +6965,24 @@ export function App() {
                   ),
                 ),
               ]}
+              key={thread.id}
+              anchor={modelAnchor}
+              used={
+                modelAnchor
+                  ? snap.threads
+                      .filter((t) => !t.parent && !t.deleted && fileHost(t) === fileHost(thread))
+                      .map((t) => ({ model: t.model, at: t.userModelAt ?? t.lastUsedAt ?? '' }))
+                      .sort((a, b) => b.at.localeCompare(a.at))
+                      .map((t) => t.model)
+                      .filter(Boolean)
+                  : undefined
+              }
               select={paletteSelect}
+              onPreviewEffort={(level, chosen) => {
+                if (!chosen) setEffortPreview(thread.id, level);
+                else if (level) holdEffortPreview(thread.id, level);
+                else releaseEffortPreview(thread.id);
+              }}
               openProviders={sharedClient ? undefined : () => setSettings('endpoints')}
               addProvider={
                 sharedClient
@@ -6830,6 +6991,7 @@ export function App() {
               }
               close={() => {
                 setPalette(false);
+                setModelAnchor(undefined);
                 setPaletteSelect(undefined);
               }}
               choose={(model, effort, contextWindow, choice) => {
@@ -7402,40 +7564,51 @@ function branchNeeds(
   return total;
 }
 
-function WarpHeader({
+const WarpHeader = memo(function WarpHeader({
   warp,
+  placement,
   activity,
   needs = 0,
   expanded = true,
-  toggle,
-  onPointerDown,
-  create,
+  populated = false,
+  onToggle,
+  onBeginSort,
+  onCreate,
   renaming,
-  setRenaming,
-  openMenu,
+  onRename,
+  onOpenMenu,
   fail,
 }: {
   warp: Warp;
+  placement?: Thread['placement'];
   activity?: { running: number; idle: number; waiting: number };
   needs?: number;
   expanded?: boolean;
-  toggle?(): void;
-  onPointerDown?(event: React.PointerEvent<HTMLDivElement>): void;
-  create(): Promise<void>;
+  populated?: boolean;
+  onToggle(warpId: string, collapsed: boolean): void;
+  onBeginSort?(
+    event: React.PointerEvent<HTMLDivElement>,
+    warp: Warp,
+    placement: Thread['placement'],
+  ): void;
+  onCreate(warpId: string): Promise<void>;
   renaming: string | undefined;
-  setRenaming(value: string | undefined): void;
-  openMenu(x: number, y: number): void;
+  onRename(warpId: string, value: string | undefined): void;
+  onOpenMenu(warpId: string, x: number, y: number): void;
   fail(error: unknown): void;
 }) {
   const [adding, setAdding] = useState(false);
+  const toggle = populated ? () => onToggle(warp.id, expanded) : undefined;
   return (
     <div
-      className={`warp-header ${onPointerDown ? 'draggable' : ''}`}
-      onPointerDown={onPointerDown}
-      onDoubleClick={() => setRenaming(warp.name)}
+      className={`warp-header ${onBeginSort && placement ? 'draggable' : ''}`}
+      onPointerDown={
+        onBeginSort && placement ? (event) => onBeginSort(event, warp, placement) : undefined
+      }
+      onDoubleClick={() => onRename(warp.id, warp.name)}
       onContextMenu={(e) => {
         e.preventDefault();
-        openMenu(e.clientX, e.clientY);
+        onOpenMenu(warp.id, e.clientX, e.clientY);
       }}
     >
       {toggle && (
@@ -7481,20 +7654,20 @@ function WarpHeader({
           onFocus={(e) => e.currentTarget.select()}
           onDoubleClick={(e) => e.stopPropagation()}
           value={renaming}
-          onChange={(e) => setRenaming(e.target.value)}
-          onBlur={() => setRenaming(undefined)}
+          onChange={(e) => onRename(warp.id, e.target.value)}
+          onBlur={() => onRename(warp.id, undefined)}
           onKeyDown={(e) => {
             e.stopPropagation();
             if (imeKey(e.nativeEvent)) return;
             if (e.key === 'Enter') {
               e.preventDefault();
               const name = renaming.trim();
-              setRenaming(undefined);
+              onRename(warp.id, undefined);
               if (name && name !== warp.name)
                 void act({ action: 'update_warp', warp: warp.id, name }).catch(fail);
             } else if (e.key === 'Escape') {
               e.preventDefault();
-              setRenaming(undefined);
+              onRename(warp.id, undefined);
             }
           }}
         />
@@ -7514,7 +7687,7 @@ function WarpHeader({
         onDoubleClick={(e) => e.stopPropagation()}
         onClick={() => {
           setAdding(true);
-          void create()
+          void onCreate(warp.id)
             .catch(fail)
             .finally(() => setAdding(false));
         }}
@@ -7531,7 +7704,7 @@ function WarpHeader({
       </button>
     </div>
   );
-}
+});
 
 interface SnapshotStore {
   get(): Snapshot;
@@ -7597,35 +7770,8 @@ function useSnapshot<T>(
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 const selectHasThreads = (s: Snapshot) => s.threads.length > 0;
-const selectHadChief = (s: Snapshot) => s.threads.some((each) => each.delegate);
 const selectNeedsHuman = (s: Snapshot) => s.needsHuman;
 const selectRepoUrls = (s: Snapshot) => s.repoUrls;
-
-type ChiefInfo = { id: string; title: string };
-const selectChiefInfo = (s: Snapshot): ChiefInfo | undefined => {
-  const found = s.threads.find(
-    (each) => each.delegate && !each.deleted && each.placement !== 'retired',
-  );
-  return found ? { id: found.id, title: found.title } : undefined;
-};
-const sameChiefInfo = (a: ChiefInfo | undefined, b: ChiefInfo | undefined) =>
-  a === b || (!!a && !!b && a.id === b.id && a.title === b.title);
-
-const selectTitles = (s: Snapshot): Record<string, string> =>
-  Object.fromEntries(
-    s.threads.map((t) => [t.id, t.delegate ? `${t.title} (acts for you)` : t.title]),
-  );
-
-function sameStringRecord(a: Record<string, string>, b: Record<string, string>): boolean {
-  if (a === b) return true;
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) if (a[key] !== b[key]) return false;
-  return true;
-}
-
-const selectThreadIds = (s: Snapshot): ReadonlySet<string> => new Set(s.threads.map((t) => t.id));
 
 function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a === b) return true;
@@ -7638,42 +7784,6 @@ function sameArrayByRef<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-const selectDirectory = (s: Snapshot): MentionCandidate[] =>
-  s.threads.map(
-    ({ id, title, lastUsedAt, placement, host, cwd, remote, status, requestId, peerOnly }) => ({
-      id,
-      title,
-      lastUsedAt,
-      placement,
-      host,
-      cwd,
-      remote,
-      status,
-      requestId,
-      peerOnly,
-    }),
-  );
-
-function sameDirectory(a: readonly MentionCandidate[], b: readonly MentionCandidate[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (
-      x.id !== y.id ||
-      x.title !== y.title ||
-      x.placement !== y.placement ||
-      x.host !== y.host ||
-      x.cwd !== y.cwd ||
-      x.remote !== y.remote ||
-      x.peerOnly !== y.peerOnly
-    )
-      return false;
-  }
   return true;
 }
 
@@ -7845,7 +7955,7 @@ type ThreadChatSlotProps = Omit<
   | 'openNextMessageDebug'
 > & {
   store: SnapshotStore;
-  onOpenPalette(threadId: string, focused: boolean, select?: string): void;
+  onOpenPalette(threadId: string, focused: boolean, select?: string, anchor?: DOMRect): void;
   onOpenNextMessageDebug?(threadId: string, focused: boolean): void;
 };
 
@@ -7919,7 +8029,7 @@ const ThreadChatSlot = memo(function ThreadChatSlot({
   const selectRepoUrl = useCallback((s: Snapshot) => s.repoUrls?.[id], [id]);
   const repoUrl = useSnapshot(store, selectRepoUrl);
   const openPalette = useCallback(
-    (selectModel?: string) => onOpenPalette(id, focused, selectModel),
+    (selectModel?: string, anchor?: DOMRect) => onOpenPalette(id, focused, selectModel, anchor),
     [onOpenPalette, id, focused],
   );
   const openNextMessageDebug = useMemo(
@@ -7973,8 +8083,370 @@ const StatusBarSlot = memo(function StatusBarSlot({
   return <StatusBar {...props} threads={threads} details={stableDetails} />;
 });
 
+interface SidebarSnapshotSlice {
+  threads: Thread[];
+  alerts: Record<string, number>;
+  inboxPending: Record<string, number>;
+  activity: Record<string, ThreadActivity>;
+  needsHuman: NeedsHuman[];
+  controlItems: readonly Item[];
+  outstandingRequests: OutstandingRequest[];
+}
+
+const EMPTY_RECORD_NUM: Record<string, number> = {};
+const EMPTY_NEEDS: NeedsHuman[] = [];
+
+function useSidebarSnapshot(store: SnapshotStore, includeRetired: boolean): SidebarSnapshotSlice {
+  const select = useCallback(
+    (s: Snapshot): SidebarSnapshotSlice => ({
+      threads: s.threads,
+      alerts: s.alerts,
+      inboxPending: s.inboxPending ?? EMPTY_RECORD_NUM,
+      activity: s.activity,
+      needsHuman: s.needsHuman ?? EMPTY_NEEDS,
+      controlItems: selectSidebarControlItems(s.items),
+      outstandingRequests: s.outstandingRequests ?? EMPTY_REQUESTS,
+    }),
+    [],
+  );
+  const equals = useCallback(
+    (a: SidebarSnapshotSlice, b: SidebarSnapshotSlice): boolean =>
+      a === b ||
+      (a.alerts === b.alerts &&
+        a.inboxPending === b.inboxPending &&
+        a.activity === b.activity &&
+        a.needsHuman === b.needsHuman &&
+        a.outstandingRequests === b.outstandingRequests &&
+        sameControlItems(a.controlItems, b.controlItems) &&
+        sameVisibleSidebarThreads(a.threads, b.threads, includeRetired)),
+    [includeRetired],
+  );
+  return useSnapshot(store, select, equals);
+}
+
+interface SidebarRowEnv {
+  byId: ReadonlyMap<string, Thread>;
+  warps: readonly Warp[];
+  titles: Readonly<Record<string, string>>;
+  pairShown?: SplitView;
+  pairHost?: string;
+  alerts: Record<string, number>;
+  inboxPending: Record<string, number>;
+  activity: Record<string, ThreadActivity>;
+  threadBadgeNeeds: ReadonlyMap<string, number>;
+  outstandingByCaller: ReadonlyMap<string, OutstandingRequest[]>;
+  pendingFlags: ReadonlyMap<string, ReadonlySet<string>>;
+  confirmingMoveId?: string;
+  unconfirmed: ReadonlySet<string>;
+  unanswered: ReadonlySet<string>;
+  lostCreates: ReadonlySet<string>;
+  closable: ReadonlySet<string>;
+  searching: boolean;
+  renaming?: { id: string; value: string };
+  renameField(thread: Thread): ReactNode;
+  rowHandlers: RefObject<SidebarHandlers>;
+  setMenu(value: Menu | undefined): void;
+  beginPillDrag(event: React.PointerEvent<HTMLDivElement>, thread: Thread): void;
+  swallowSortedClick(event: React.MouseEvent): void;
+  focusPane(id: string): void;
+  closeSideClicked(side: SplitSide): void;
+  unsplitClicked(): void;
+}
+
+interface SidebarRowSlice {
+  pairMode: 'none' | 'away' | 'host';
+  pairShown?: SplitView;
+  pairHost?: string;
+  pairLeft?: Thread;
+  pairRight?: Thread;
+  rowWarp?: Warp;
+  waitingOn?: string;
+  inboxPending: number;
+  alerts: number;
+  parent?: string;
+  edits?: ThreadActivity;
+  needs: number;
+  hiddenSubthreadNeeds: number;
+  pendingFlags?: ReadonlySet<string>;
+  confirming: boolean;
+  pending?: string;
+  renameValue?: string;
+  closes: boolean;
+}
+
+function sameSidebarRowSlice(a: SidebarRowSlice, b: SidebarRowSlice): boolean {
+  return (
+    a === b ||
+    (a.pairMode === b.pairMode &&
+      a.pairShown === b.pairShown &&
+      a.pairHost === b.pairHost &&
+      a.pairLeft === b.pairLeft &&
+      a.pairRight === b.pairRight &&
+      a.rowWarp === b.rowWarp &&
+      a.waitingOn === b.waitingOn &&
+      a.inboxPending === b.inboxPending &&
+      a.alerts === b.alerts &&
+      a.parent === b.parent &&
+      a.edits === b.edits &&
+      a.needs === b.needs &&
+      a.hiddenSubthreadNeeds === b.hiddenSubthreadNeeds &&
+      a.pendingFlags === b.pendingFlags &&
+      a.confirming === b.confirming &&
+      a.pending === b.pending &&
+      a.renameValue === b.renameValue &&
+      a.closes === b.closes)
+  );
+}
+
+const SplitPairRow = memo(function SplitPairRow({
+  pairHost,
+  left,
+  right,
+  compact,
+  selectionStore,
+  envStore,
+}: {
+  pairHost: string;
+  left?: Thread;
+  right?: Thread;
+  compact: boolean;
+  selectionStore: SidebarSelectionStore;
+  envStore: ValueStore<SidebarRowEnv>;
+}) {
+  const leftSel = useRowSelection(selectionStore, left?.id ?? '', Boolean(left?.unread));
+  const rightSel = useRowSelection(selectionStore, right?.id ?? '', Boolean(right?.unread));
+  const sides = [['left', left, leftSel] as const, ['right', right, rightSel] as const];
+  return (
+    <div
+      data-thread={pairHost}
+      data-split-pair=""
+      className={`thread-row split-pair ${compact ? 'compact' : ''}`}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        envStore.get().setMenu({ id: pairHost, x: e.clientX, y: e.clientY, pair: true });
+      }}
+    >
+      <div className="split-pills" role="group" aria-label="Side by side">
+        {sides.map(([side, t, sel]) =>
+          t ? (
+            <div
+              key={t.id}
+              className="split-pill"
+              data-pill-thread={t.id}
+              data-side={side}
+              data-focused={sel.current || undefined}
+              data-unread={sel.unread || undefined}
+              style={threadStyleProperties(t, undefined)}
+              onPointerDown={(e) => envStore.get().beginPillDrag(e, t)}
+              onClickCapture={(e) => envStore.get().swallowSortedClick(e)}
+            >
+              <button
+                className="thread-select"
+                aria-current={sel.current ? 'page' : undefined}
+                onClick={() => {
+                  envStore.get().focusPane(t.id);
+                }}
+              >
+                <ThreadLabel thread={t} />
+              </button>
+              <button
+                className="split-pill-close"
+                aria-label={`Close ${t.title} in split view`}
+                title="Close this side; the other thread stays open"
+                onClick={() => envStore.get().closeSideClicked(side)}
+              >
+                <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true">
+                  <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.4" />
+                </svg>
+              </button>
+            </div>
+          ) : null,
+        )}
+      </div>
+      <button
+        className="split-unsplit"
+        aria-label="Unsplit"
+        title="Unsplit: keep both threads, show the focused one"
+        onClick={() => envStore.get().unsplitClicked()}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+          <path
+            d="M2.5 3.5h4v9h-4zM9.5 3.5h4v9h-4z"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+          />
+          <path d="m3 13 10-10" stroke="currentColor" strokeWidth="1.2" />
+        </svg>
+      </button>
+    </div>
+  );
+});
+
+const SidebarRowSlot = memo(function SidebarRowSlot({
+  node,
+  depth,
+  working,
+  ready,
+  blocked,
+  hasSubthreads,
+  subthreadsCollapsed,
+  hiddenSubthreadCount,
+  effectiveSelected,
+  compact,
+  sorting,
+  selectionStore,
+  envStore,
+}: {
+  node: ThreadBranch;
+  depth: number;
+  working: number;
+  ready: number;
+  blocked: number;
+  hasSubthreads: boolean;
+  subthreadsCollapsed: boolean;
+  hiddenSubthreadCount: number;
+  effectiveSelected: string;
+  compact: boolean;
+  sorting: boolean;
+  selectionStore: SidebarSelectionStore;
+  envStore: ValueStore<SidebarRowEnv>;
+}) {
+  const t = node.thread;
+  const { current, rowSelected, unread } = useRowSelection(selectionStore, t.id, t.unread);
+  const getDraft = useCallback(() => hasComposerDraft(t), [t]);
+  const draft = useActivitySafeStore(draftPresenceStore, getDraft);
+  const getSlice = useMemo(() => {
+    const select = (env: SidebarRowEnv): SidebarRowSlice => {
+      const pair = env.pairShown;
+      const inPair = Boolean(pair && (t.id === pair.left || t.id === pair.right));
+      if (inPair && pair) {
+        if (t.id !== env.pairHost) {
+          return {
+            pairMode: 'away',
+            inboxPending: 0,
+            alerts: 0,
+            needs: 0,
+            hiddenSubthreadNeeds: 0,
+            confirming: false,
+            closes: false,
+          };
+        }
+        return {
+          pairMode: 'host',
+          pairShown: pair,
+          pairHost: env.pairHost,
+          pairLeft: env.byId.get(pair.left),
+          pairRight: env.byId.get(pair.right),
+          inboxPending: 0,
+          alerts: 0,
+          needs: 0,
+          hiddenSubthreadNeeds: 0,
+          confirming: false,
+          closes: false,
+        };
+      }
+      const rowWarp = compact ? env.warps.find((warp) => warp.id === t.warp) : undefined;
+      const requests = env.outstandingByCaller.get(t.id);
+      const hiddenSubthreadNeeds = subthreadsCollapsed
+        ? branchNeeds(
+            shownChildren(node, effectiveSelected),
+            env.threadBadgeNeeds,
+            effectiveSelected,
+          )
+        : 0;
+      return {
+        pairMode: 'none',
+        rowWarp,
+        waitingOn:
+          t.status !== 'idle' && requests?.length
+            ? threadWaitLabel(requests, env.titles)
+            : waitingForLabel(t, env.titles),
+        inboxPending: env.inboxPending[t.id] ?? 0,
+        alerts: env.alerts[t.id] ?? 0,
+        parent: t.parent
+          ? (env.titles[t.parent] ?? 'Unavailable thread')
+          : t.role?.kind === 'reviewer'
+            ? env.titles[t.role.author]
+            : undefined,
+        edits: env.activity[t.id],
+        needs: env.threadBadgeNeeds.get(t.id) ?? 0,
+        hiddenSubthreadNeeds,
+        pendingFlags: env.pendingFlags.get(t.id),
+        confirming: env.confirmingMoveId === t.id,
+        pending: env.unconfirmed.has(t.id)
+          ? `${hostName(t)} ${env.unanswered.has(t.id) || env.lostCreates.has(t.id) ? 'has not answered' : 'accepted it; waiting for its updated row'}`
+          : undefined,
+        renameValue: !env.searching && env.renaming?.id === t.id ? env.renaming.value : undefined,
+        closes: offersClose(t, env.closable),
+      };
+    };
+    const memoized = memoSelector(select, sameSidebarRowSlice);
+    return () => memoized(envStore.get());
+  }, [envStore, node, t, compact, subthreadsCollapsed, effectiveSelected]);
+  const slice = useActivitySafeStore(envStore, getSlice);
+
+  if (slice.pairMode === 'away') {
+    return <div className="thread-row split-away" data-thread={t.id} aria-hidden="true" />;
+  }
+  if (slice.pairMode === 'host' && slice.pairHost) {
+    return (
+      <SplitPairRow
+        pairHost={slice.pairHost}
+        left={slice.pairLeft}
+        right={slice.pairRight}
+        compact={compact}
+        selectionStore={selectionStore}
+        envStore={envStore}
+      />
+    );
+  }
+  const env = envStore.get();
+  const quiet =
+    sorting &&
+    attention(t, {
+      alerts: slice.alerts ? { [t.id]: slice.alerts } : EMPTY_RECORD_NUM,
+      needs: slice.needs ? new Map([[t.id, slice.needs]]) : undefined,
+      unread: () => unread,
+    }) === Attention.Quiet;
+
+  return (
+    <SidebarThread
+      t={t}
+      rowWarp={slice.rowWarp}
+      compact={compact}
+      nested={depth > 0}
+      working={working}
+      ready={ready}
+      blocked={blocked}
+      waitingOn={slice.waitingOn}
+      inboxPending={slice.inboxPending}
+      alerts={slice.alerts}
+      unread={unread}
+      draft={draft}
+      parent={slice.parent}
+      edits={slice.edits}
+      needs={slice.needs}
+      hasSubthreads={hasSubthreads}
+      subthreadsCollapsed={subthreadsCollapsed}
+      hiddenSubthreadCount={hiddenSubthreadCount}
+      hiddenSubthreadNeeds={slice.hiddenSubthreadNeeds}
+      current={current}
+      rowSelected={rowSelected}
+      pendingFlags={slice.pendingFlags}
+      confirming={slice.confirming}
+      pending={slice.pending}
+      quiet={quiet}
+      rename={slice.renameValue !== undefined ? env.renameField(t) : undefined}
+      closes={slice.closes}
+      handlers={env.rowHandlers}
+    />
+  );
+});
+
 const SidebarThreads = memo(function SidebarThreads({
   store,
+  selectionStore,
   searching,
   searchPane,
   searchBox,
@@ -7983,10 +8455,7 @@ const SidebarThreads = memo(function SidebarThreads({
   warps,
   warpFilter,
   config,
-  selected,
-  activity,
-  split,
-  sideThread,
+  pairShown,
   focus,
   setFocus,
   needsTab,
@@ -8004,8 +8473,6 @@ const SidebarThreads = memo(function SidebarThreads({
   foldClock,
   foldIdle,
   draggedOut,
-  viewedId,
-  markedUnread,
   pendingFlags,
   confirmingMoveId,
   unconfirmed,
@@ -8016,6 +8483,7 @@ const SidebarThreads = memo(function SidebarThreads({
   allHeldAnswers,
   resolvedControls,
   agentSimulatorCalls,
+  renaming,
   renamingWarp,
   setRenamingWarp,
   rowHandlers,
@@ -8037,6 +8505,7 @@ const SidebarThreads = memo(function SidebarThreads({
   fail,
 }: {
   store: SnapshotStore;
+  selectionStore: SidebarSelectionStore;
   searching: boolean;
   searchPane: RefObject<SearchPaneHandle | null>;
   searchBox: RefObject<HTMLInputElement | null>;
@@ -8045,10 +8514,7 @@ const SidebarThreads = memo(function SidebarThreads({
   warps: Warp[];
   warpFilter?: string;
   config: Config;
-  selected: string;
-  activity: boolean;
-  split?: SplitView;
-  sideThread?: Thread;
+  pairShown?: SplitView;
   focus: SidebarFocus;
   setFocus(value: SidebarFocus): void;
   needsTab: boolean;
@@ -8066,8 +8532,6 @@ const SidebarThreads = memo(function SidebarThreads({
   foldClock: number;
   foldIdle: boolean;
   draggedOut?: string;
-  viewedId: string | undefined;
-  markedUnread: string | undefined;
   pendingFlags: ReadonlyMap<string, ReadonlySet<string>>;
   confirmingMoveId?: string;
   unconfirmed: ReadonlySet<string>;
@@ -8078,6 +8542,7 @@ const SidebarThreads = memo(function SidebarThreads({
   allHeldAnswers: ReadonlyMap<string, ReadonlySet<string>>;
   resolvedControls: ReadonlySet<string>;
   agentSimulatorCalls: string;
+  renaming?: { id: string; value: string };
   renamingWarp?: { id: string; value: string };
   setRenamingWarp(value: { id: string; value: string } | undefined): void;
   rowHandlers: RefObject<SidebarHandlers>;
@@ -8109,33 +8574,37 @@ const SidebarThreads = memo(function SidebarThreads({
   navigate(location: Location, options?: NavigateOptions): void;
   fail(error: unknown): void;
 }) {
-  const state = useSyncExternalStore(store.subscribe, store.get, store.get);
-  const byId = store.threadById(state);
-  const roots = useMemo(
-    () =>
-      threadTree(
-        state.threads.filter(
-          (entry) => !entry.deleted && (!warpFilter || entry.warp === warpFilter),
-        ),
-      ),
-    [state.threads, warpFilter],
+  const state = useSidebarSnapshot(store, retired || searching);
+  const byId = useMemo(
+    () => new Map(state.threads.map((entry) => [entry.id, entry])),
+    [state.threads],
   );
-  const warpActivities = useMemo(() => warpActivity(state.threads), [state.threads]);
+  const [treeCache] = useState(createThreadTreeCache);
+  const [activityCache] = useState(createWarpActivityCache);
+  const treeView = useMemo(
+    () => treeCache.get(state.threads, warpFilter, retired),
+    [treeCache, state.threads, warpFilter, retired],
+  );
+  const { roots, activeRoots, backlogRoots, retiredRoots, retiredRootCount, activeThreads } =
+    treeView;
+  const warpActivities = useMemo(
+    () => activityCache.get(state.threads),
+    [activityCache, state.threads],
+  );
   const threadBadgeNeeds = useMemo(
-    () => threadNeedCounts(state.needsHuman ?? [], state.items, allHeldAnswers, resolvedControls),
-    [state.needsHuman, state.items, allHeldAnswers, resolvedControls],
+    () => threadNeedCounts(state.needsHuman, state.controlItems, allHeldAnswers, resolvedControls),
+    [state.needsHuman, state.controlItems, allHeldAnswers, resolvedControls],
   );
   const outstandingByCaller = useMemo(() => {
     const grouped = new Map<string, OutstandingRequest[]>();
-    for (const request of state.outstandingRequests ?? EMPTY_REQUESTS) {
+    for (const request of state.outstandingRequests) {
       const list = grouped.get(request.callerId);
       if (list) list.push(request);
       else grouped.set(request.callerId, [request]);
     }
     return grouped;
   }, [state.outstandingRequests]);
-  const pairShown = split && !activity && sideThread ? split : undefined;
-  // Split participants render as `pairRow` / `.split-away` without a disclosure
+  // Split participants render as `SplitPairRow` / `.split-away` without a disclosure
   // toggle or rolled-up Needs-you badge, so reveal their descendants while split.
   const splitParticipantIds = useMemo(
     () => (pairShown ? new Set([pairShown.left, pairShown.right]) : undefined),
@@ -8155,105 +8624,270 @@ const SidebarThreads = memo(function SidebarThreads({
     for (const id of splitParticipantIds) next.delete(id);
     return next;
   }, [collapsedSubthreads, splitParticipantIds]);
-  const listsRow = (id: string) => roots.some((branch) => branchContains(branch, id));
-  const pairHost = pairShown
-    ? listsRow(pairShown.left)
-      ? pairShown.left
-      : pairShown.right
-    : undefined;
+  const [collapsedSubthreadsStore] = useState(() => createValueStore(effectiveCollapsedSubthreads));
+  useLayoutEffect(() => {
+    collapsedSubthreadsStore.set(effectiveCollapsedSubthreads);
+  }, [collapsedSubthreadsStore, effectiveCollapsedSubthreads]);
+
+  const pairHost = useMemo(() => {
+    if (!pairShown) return undefined;
+    const listsLeft = roots.some((branch) => branchContains(branch, pairShown.left));
+    return listsLeft ? pairShown.left : pairShown.right;
+  }, [pairShown, roots]);
   const pairAway = pairShown && (pairHost === pairShown.left ? pairShown.right : pairShown.left);
-  function pairRow(pair: SplitView, compact: boolean) {
-    const sides = [
-      ['left', byId.get(pair.left)],
-      ['right', byId.get(pair.right)],
-    ] as const;
-    return (
-      <div
-        key={pairHost}
-        data-thread={pairHost}
-        data-split-pair=""
-        className={`thread-row split-pair ${compact ? 'compact' : ''}`}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setMenu({ id: pairHost!, x: e.clientX, y: e.clientY, pair: true });
-        }}
-      >
-        <div className="split-pills" role="group" aria-label="Side by side">
-          {sides.map(([side, t]) =>
-            t ? (
-              <div
-                key={t.id}
-                className="split-pill"
-                data-pill-thread={t.id}
-                data-side={side}
-                data-focused={t.id === selected || undefined}
-                data-unread={shownUnread(t, viewedId, markedUnread) || undefined}
-                style={threadStyleProperties(t, undefined)}
-                onPointerDown={(e) => beginPillDrag(e, t)}
-                onClickCapture={swallowSortedClick}
-              >
-                <button
-                  className="thread-select"
-                  aria-current={t.id === selected ? 'page' : undefined}
-                  onClick={() => {
-                    focusPane(t.id);
-                  }}
-                >
-                  <ThreadLabel thread={t} />
-                </button>
-                <button
-                  className="split-pill-close"
-                  aria-label={`Close ${t.title} in split view`}
-                  title="Close this side; the other thread stays open"
-                  onClick={() => closeSideClicked(side)}
-                >
-                  <svg viewBox="0 0 16 16" width="10" height="10" aria-hidden="true">
-                    <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.4" />
-                  </svg>
-                </button>
-              </div>
-            ) : null,
-          )}
-        </div>
-        <button
-          className="split-unsplit"
-          aria-label="Unsplit"
-          title="Unsplit: keep both threads, show the focused one"
-          onClick={unsplitClicked}
-        >
-          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-            <path
-              d="M2.5 3.5h4v9h-4zM9.5 3.5h4v9h-4z"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.2"
-            />
-            <path d="m3 13 10-10" stroke="currentColor" strokeWidth="1.2" />
-          </svg>
-        </button>
-      </div>
+
+  const rowEnv = useMemo<SidebarRowEnv>(
+    () => ({
+      byId,
+      warps,
+      titles,
+      pairShown,
+      pairHost,
+      alerts: state.alerts,
+      inboxPending: state.inboxPending,
+      activity: state.activity,
+      threadBadgeNeeds,
+      outstandingByCaller,
+      pendingFlags,
+      confirmingMoveId,
+      unconfirmed,
+      unanswered,
+      lostCreates,
+      closable,
+      searching,
+      renaming,
+      renameField,
+      rowHandlers,
+      setMenu,
+      beginPillDrag,
+      swallowSortedClick,
+      focusPane,
+      closeSideClicked,
+      unsplitClicked,
+    }),
+    [
+      byId,
+      warps,
+      titles,
+      pairShown,
+      pairHost,
+      state.alerts,
+      state.inboxPending,
+      state.activity,
+      threadBadgeNeeds,
+      outstandingByCaller,
+      pendingFlags,
+      confirmingMoveId,
+      unconfirmed,
+      unanswered,
+      lostCreates,
+      closable,
+      searching,
+      renaming,
+      renameField,
+      rowHandlers,
+      setMenu,
+      beginPillDrag,
+      swallowSortedClick,
+      focusPane,
+      closeSideClicked,
+      unsplitClicked,
+    ],
+  );
+  const [envStore] = useState(() => createValueStore(rowEnv));
+  useLayoutEffect(() => {
+    envStore.set(rowEnv);
+  }, [envStore, rowEnv]);
+
+  const populatedWarpIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const t of state.threads) if (t.warp) ids.add(t.warp);
+    return ids;
+  }, [state.threads]);
+
+  // Narrow selection subscription for list-level folding / Needs-you filtering only:
+  // clicking between normal active threads under focus='all' returns '' before and
+  // after, so SidebarThreads and all 205 ThreadFamily subtrees skip re-rendering
+  // and only the 2 rows whose per-row selection bitmask flips re-render.
+  const activeSegments = useMemo(
+    () => threadSegments(activeRoots, warps, 'active'),
+    [activeRoots, warps],
+  );
+  const listSelectionDeps = useMemo(() => {
+    const unreadActiveIds = new Set<string>();
+    for (const t of activeThreads) if (t.unread) unreadActiveIds.add(t.id);
+    const hasCollapsedFinished = activeSegments.some(
+      (segment) =>
+        segment.warp &&
+        collapsedWarps.has(segment.warp.id) &&
+        segment.branches.some((branch) => hasFinishedDescendant(branch)),
     );
-  }
+    const foldableBranches: ThreadBranch[] = [];
+    if (focus === 'all' && foldIdle) {
+      const settledBefore = foldClock - FOLD_IDLE_MS;
+      const baseContext = {
+        alerts: state.alerts,
+        needs: threadBadgeNeeds,
+        unread: (t: Thread) => t.unread,
+        settledBefore,
+      };
+      for (const segment of joinLoose(activeSegments)) {
+        const group = segment.warp?.id ?? '';
+        if (unfolded.has(group) || segment.branches.length <= 5) continue;
+        const probe = arrange(segment.branches, baseContext, 'all', false, null, true);
+        if (probe.folded) {
+          const shownSet = new Set(probe.shown);
+          for (const branch of segment.branches) {
+            if (!shownSet.has(branch)) foldableBranches.push(branch);
+          }
+        }
+      }
+    }
+    return { unreadActiveIds, hasCollapsedFinished, foldableBranches };
+  }, [
+    activeThreads,
+    activeSegments,
+    collapsedWarps,
+    focus,
+    foldIdle,
+    foldClock,
+    state.alerts,
+    threadBadgeNeeds,
+    unfolded,
+  ]);
+  const getListSelectionKey = useCallback(() => {
+    const sel = selectionStore.get();
+    if (focus === 'needs') {
+      return `n:${sel.selected}:${sel.viewedId ?? ''}:${sel.markedUnread ?? ''}`;
+    }
+    let key = '';
+    if (
+      listSelectionDeps.hasCollapsedFinished ||
+      listSelectionDeps.foldableBranches.some((branch) => branchContains(branch, sel.selected))
+    ) {
+      key += `s:${sel.selected}`;
+    }
+    if (
+      foldIdle &&
+      ((sel.viewedId && listSelectionDeps.unreadActiveIds.has(sel.viewedId)) ||
+        (sel.markedUnread && listSelectionDeps.unreadActiveIds.has(sel.markedUnread)))
+    ) {
+      key += `|u:${sel.viewedId ?? ''}:${sel.markedUnread ?? ''}`;
+    }
+    return key;
+  }, [selectionStore, focus, foldIdle, listSelectionDeps]);
+  const listSelectionKey = useSyncExternalStore(
+    selectionStore.subscribe,
+    getListSelectionKey,
+    getListSelectionKey,
+  );
+  const listSelection = listSelectionKey
+    ? selectionStore.get()
+    : { selected: '', activity: false, viewedId: undefined, markedUnread: undefined };
+
+  const renderActiveRow = useCallback(
+    (
+      node: ThreadBranch,
+      depth: number,
+      counts: { working: number; ready: number; blocked: number },
+      subthreads: SubthreadState,
+    ) => (
+      <SidebarRowSlot
+        node={node}
+        depth={depth}
+        working={counts.working}
+        ready={counts.ready}
+        blocked={counts.blocked}
+        hasSubthreads={subthreads.hasChildren}
+        subthreadsCollapsed={subthreads.collapsed}
+        hiddenSubthreadCount={subthreads.hiddenCount}
+        effectiveSelected={subthreads.effectiveSelected ?? ''}
+        compact={false}
+        sorting={true}
+        selectionStore={selectionStore}
+        envStore={envStore}
+      />
+    ),
+    [selectionStore, envStore],
+  );
+
+  const renderCompactRow = useCallback(
+    (
+      node: ThreadBranch,
+      depth: number,
+      counts: { working: number; ready: number; blocked: number },
+      subthreads: SubthreadState,
+    ) => (
+      <SidebarRowSlot
+        node={node}
+        depth={depth}
+        working={counts.working}
+        ready={counts.ready}
+        blocked={counts.blocked}
+        hasSubthreads={subthreads.hasChildren}
+        subthreadsCollapsed={subthreads.collapsed}
+        hiddenSubthreadCount={subthreads.hiddenCount}
+        effectiveSelected={subthreads.effectiveSelected ?? ''}
+        compact={true}
+        sorting={false}
+        selectionStore={selectionStore}
+        envStore={envStore}
+      />
+    ),
+    [selectionStore, envStore],
+  );
+
+  const handleWarpToggle = useCallback(
+    (warpId: string, expanded: boolean) => {
+      setWarpCollapsed(warpId, expanded);
+    },
+    [setWarpCollapsed],
+  );
+  const handleWarpCreate = useCallback(
+    async (warpId: string) => {
+      setWarpCollapsed(warpId, false);
+      await createQuick(warpId, undefined, false, undefined, true);
+    },
+    [setWarpCollapsed, createQuick],
+  );
+  const handleWarpRename = useCallback(
+    (warpId: string, value: string | undefined) => {
+      setRenamingWarp(value === undefined ? undefined : { id: warpId, value });
+    },
+    [setRenamingWarp],
+  );
+  const handleWarpOpenMenu = useCallback(
+    (warpId: string, x: number, y: number) => {
+      setMenu({ id: warpId, x, y, warp: true });
+    },
+    [setMenu],
+  );
+
+  const retiredGroups = useMemo(
+    () => (retired ? retiredThreadGroups(retiredRoots, warps) : []),
+    [retired, retiredRoots, warps],
+  );
+
   function list(
     placement: Thread['placement'],
-    segments = threadSegments(roots, warps, placement),
+    segments = placement === 'active'
+      ? activeSegments
+      : threadSegments(placement === 'backlog' ? backlogRoots : retiredRoots, warps, placement),
   ) {
     const compact = placement !== 'active';
     const empty =
       placement === 'active'
-        ? warps.filter(
-            (w) =>
-              (!warpFilter || w.id === warpFilter) && !state.threads.some((t) => t.warp === w.id),
-          )
+        ? warps.filter((w) => (!warpFilter || w.id === warpFilter) && !populatedWarpIds.has(w.id))
         : [];
     const sorting = placement === 'active';
     const needsOnly = focus === 'needs';
     const context = {
       alerts: state.alerts,
       needs: threadBadgeNeeds,
-      unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
+      unread: (t: Thread) => shownUnread(t, listSelection.viewedId, listSelection.markedUnread),
       settledBefore: foldClock - FOLD_IDLE_MS,
     };
+    const renderRow = compact ? renderCompactRow : renderActiveRow;
     return (
       <div
         className="thread-list"
@@ -8275,7 +8909,7 @@ const SidebarThreads = memo(function SidebarThreads({
                 context,
                 focus,
                 unfolded.has(group),
-                needsOnly ? [selected, pairHost, draggedOut] : selected,
+                needsOnly ? [listSelection.selected, pairHost, draggedOut] : listSelection.selected,
                 foldIdle,
               )
             : undefined;
@@ -8283,7 +8917,8 @@ const SidebarThreads = memo(function SidebarThreads({
             arranged && needsOnly
               ? arranged.shown.filter(
                   (branch) =>
-                    branch.thread.id !== pairAway || shownChildren(branch, selected).length > 0,
+                    branch.thread.id !== pairAway ||
+                    shownChildren(branch, listSelection.selected).length > 0,
                 )
               : arranged?.shown;
           if (arranged && needsOnly && !shown?.length) return null;
@@ -8331,78 +8966,15 @@ const SidebarThreads = memo(function SidebarThreads({
               key={branch.thread.id}
               branch={branch}
               foldedBefore={foldedBefore.get(branch)}
-              selected={selected}
-              collapsedSubthreads={effectiveCollapsedSubthreads}
+              selectionStore={selectionStore}
+              collapsedSubthreadsStore={collapsedSubthreadsStore}
               draggedOut={draggedOut}
-              renderRow={(node, depth, counts, subthreads) => {
-                const t = node.thread;
-                if (pairShown && (t.id === pairShown.left || t.id === pairShown.right)) {
-                  if (t.id !== pairHost)
-                    return (
-                      <div
-                        key={t.id}
-                        className="thread-row split-away"
-                        data-thread={t.id}
-                        aria-hidden="true"
-                      />
-                    );
-                  return pairRow(pairShown, compact);
-                }
-                const rowWarp = compact ? warps.find((warp) => warp.id === t.warp) : undefined;
-                const requests = outstandingByCaller.get(t.id);
-                const hiddenSubthreadNeeds = subthreads.collapsed
-                  ? branchNeeds(shownChildren(node, selected), threadBadgeNeeds, selected)
-                  : 0;
-                return (
-                  <SidebarThread
-                    t={t}
-                    rowWarp={rowWarp}
-                    compact={compact}
-                    nested={depth > 0}
-                    working={counts.working}
-                    ready={counts.ready}
-                    blocked={counts.blocked}
-                    waitingOn={
-                      t.status !== 'idle' && requests?.length
-                        ? threadWaitLabel(requests, titles)
-                        : waitingForLabel(t, titles)
-                    }
-                    inboxPending={state.inboxPending?.[t.id] ?? 0}
-                    alerts={state.alerts[t.id] ?? 0}
-                    unread={shownUnread(t, viewedId, markedUnread)}
-                    draft={hasComposerDraft(t)}
-                    parent={
-                      t.parent
-                        ? (titles[t.parent] ?? 'Unavailable thread')
-                        : t.role?.kind === 'reviewer'
-                          ? titles[t.role.author]
-                          : undefined
-                    }
-                    edits={state.activity[t.id]}
-                    needs={threadBadgeNeeds.get(t.id) ?? 0}
-                    hasSubthreads={subthreads.hasChildren}
-                    subthreadsCollapsed={subthreads.collapsed}
-                    hiddenSubthreadCount={subthreads.hiddenCount}
-                    hiddenSubthreadNeeds={hiddenSubthreadNeeds}
-                    current={selected === t.id}
-                    rowSelected={selected === t.id && !activity}
-                    pendingFlags={pendingFlags.get(t.id)}
-                    confirming={confirmingMoveId === t.id}
-                    pending={
-                      unconfirmed.has(t.id)
-                        ? `${hostName(t)} ${unanswered.has(t.id) || lostCreates.has(t.id) ? 'has not answered' : 'accepted it; waiting for its updated row'}`
-                        : undefined
-                    }
-                    quiet={sorting && attention(t, context) === Attention.Quiet}
-                    rename={searching ? undefined : renameField(t)}
-                    closes={offersClose(t, closable)}
-                    handlers={rowHandlers}
-                  />
-                );
-              }}
+              renderRow={renderRow}
             />
           ));
-          const warpNeeds = collapsed ? branchNeeds(branches, threadBadgeNeeds, selected) : 0;
+          const warpNeeds = collapsed
+            ? branchNeeds(branches, threadBadgeNeeds, listSelection.selected)
+            : 0;
           return warp ? (
             <section
               key={warp.id}
@@ -8420,20 +8992,17 @@ const SidebarThreads = memo(function SidebarThreads({
             >
               <WarpHeader
                 warp={warp}
+                placement={placement}
                 activity={warpActivities.get(warp.id)}
                 needs={warpNeeds}
                 expanded={!collapsed}
-                toggle={populated ? () => setWarpCollapsed(warp.id, !collapsed) : undefined}
-                onPointerDown={(event) => beginWarpSort(event, warp, placement)}
-                create={async () => {
-                  setWarpCollapsed(warp.id, false);
-                  await createQuick(warp.id, undefined, false, undefined, true);
-                }}
+                populated={populated}
+                onToggle={handleWarpToggle}
+                onBeginSort={beginWarpSort}
+                onCreate={handleWarpCreate}
                 renaming={renamingWarp?.id === warp.id ? renamingWarp.value : undefined}
-                setRenaming={(value) =>
-                  setRenamingWarp(value === undefined ? undefined : { id: warp.id, value })
-                }
-                openMenu={(x, y) => setMenu({ id: warp.id, x, y, warp: true })}
+                onRename={handleWarpRename}
+                onOpenMenu={handleWarpOpenMenu}
                 fail={fail}
               />
               {/* Disconnect effects and defer folded rendering, but keep the DOM
@@ -8452,14 +9021,11 @@ const SidebarThreads = memo(function SidebarThreads({
     );
   }
   const waitingFamilies = needsTab
-    ? needsCount(
-        roots.filter((branch) => branch.thread.placement === 'active'),
-        {
-          alerts: state.alerts,
-          needs: threadBadgeNeeds,
-          unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
-        },
-      )
+    ? needsCount(activeRoots, {
+        alerts: state.alerts,
+        needs: threadBadgeNeeds,
+        unread: (t: Thread) => t.unread,
+      })
     : 0;
   return (
     <>
@@ -8472,7 +9038,7 @@ const SidebarThreads = memo(function SidebarThreads({
           warps={warps}
           toolOutput={config.search.toolOutput}
           controls={{
-            menu: (id, x, y, row) => openThreadMenu(id, x, y, row),
+            menu: openThreadMenu,
             confirming: confirmingMoveId,
             actions: threadActions,
             rename: renameField,
@@ -8524,7 +9090,7 @@ const SidebarThreads = memo(function SidebarThreads({
               </div>
             )}
             <SidebarTooltips>
-              <OfflineHosts threads={state.threads} />
+              <OfflineHosts threads={activeThreads} />
               {list('active')}
               <button
                 className="section-toggle sidebar-section"
@@ -8534,9 +9100,7 @@ const SidebarThreads = memo(function SidebarThreads({
                 }}
               >
                 <SectionChevron /> Backlog
-                <span className="count">
-                  {roots.filter((branch) => branch.thread.placement === 'backlog').length}
-                </span>
+                <span className="count">{backlogRoots.length}</span>
               </button>
               {backlog && list('backlog')}
               <button
@@ -8547,12 +9111,10 @@ const SidebarThreads = memo(function SidebarThreads({
                 }}
               >
                 <SectionChevron /> Retired
-                <span className="count">
-                  {roots.filter((branch) => branch.thread.placement === 'retired').length}
-                </span>
+                <span className="count">{retiredRootCount}</span>
               </button>
               {retired && (
-                <RetiredThreads groups={retiredThreadGroups(roots, warps)} selected={selected}>
+                <RetiredThreads groups={retiredGroups} selectionStore={selectionStore}>
                   {(segments) => list('retired', segments)}
                 </RetiredThreads>
               )}

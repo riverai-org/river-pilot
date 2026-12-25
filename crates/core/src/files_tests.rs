@@ -10,8 +10,10 @@ use serde_json::json;
 use sha2::Digest;
 
 use crate::files::{
-    Change, Files, PathKind, Preview, Save, classify_path, list_workspace_files, open_image,
-    path_hash, read_image,
+    Change, Files, PathKind, Preview, Save, classify_path, git_scan_with_budget_for_test,
+    is_safe_workspace_rel_path_for_test, list_workspace_files, list_workspace_files_cached,
+    list_workspace_files_with_budget_for_test, open_image, path_hash, read_image,
+    resolve_workspace_basenames,
 };
 
 #[test]
@@ -854,6 +856,629 @@ async fn workspace_files_do_not_follow_directory_symlinks() -> Result<()> {
     assert_eq!(
         list_workspace_files(root.path().to_str().context("temporary path")?.into()).await?,
         ["file.rs", "inside.rs"]
+    );
+    Ok(())
+}
+
+fn run_git_test(cwd: &Path, args: &[&str]) -> Result<()> {
+    let output = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .with_context(|| format!("running git {args:?}"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_fast_path_respects_gitignore_subdirectories_and_worktrees()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(repo.join("src"))?;
+    fs_err::create_dir_all(repo.join("ignored"))?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    for (path, content) in [
+        (".gitignore", "ignored/\n*.log\n"),
+        (".env", "hidden"),
+        ("README.md", "# root"),
+        ("ignored/skip.rs", ""),
+        ("src/inside.rs", ""),
+        ("src/debug.log", ""),
+        ("src/space name.rs", ""),
+        ("src/日本語.rs", ""),
+    ] {
+        fs_err::write(repo.join(path), content)?;
+    }
+    run_git_test(&repo, &["add", ".gitignore", "README.md", "src/inside.rs"])?;
+    run_git_test(&repo, &["commit", "-m", "initial"])?;
+    fs_err::write(repo.join("src/untracked.rs"), "")?;
+
+    let listed = list_workspace_files(repo.to_str().context("temporary path")?.into()).await?;
+    assert_eq!(
+        listed,
+        [
+            ".env",
+            ".gitignore",
+            "README.md",
+            "src/inside.rs",
+            "src/space name.rs",
+            "src/untracked.rs",
+            "src/日本語.rs",
+        ]
+    );
+
+    let sub = list_workspace_files(repo.join("src").to_str().context("sub")?.into()).await?;
+    assert_eq!(
+        sub,
+        ["inside.rs", "space name.rs", "untracked.rs", "日本語.rs"]
+    );
+
+    // Linked git worktree (`.git` is a `gitdir:` file, not a directory).
+    let wt = root.path().join("wt");
+    run_git_test(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            wt.to_str().context("wt")?,
+        ],
+    )?;
+    fs_err::write(wt.join("wt_only.rs"), "")?;
+    let wt_listed = list_workspace_files(wt.to_str().context("wt")?.into()).await?;
+    assert_eq!(
+        wt_listed,
+        [".gitignore", "README.md", "src/inside.rs", "wt_only.rs"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_cache_hits_and_invalidates_on_index_and_head_changes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(&repo)?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join("a.rs"), "fn a() {}")?;
+    run_git_test(&repo, &["add", "a.rs"])?;
+    run_git_test(&repo, &["commit", "-m", "initial"])?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    let first = list_workspace_files_cached(cwd.clone()).await?;
+    assert_eq!(first.paths(), ["a.rs"]);
+
+    // Adding an untracked file does not touch `.git/index` or `HEAD`, so the
+    // daemon cache returns the cached listing without re-scanning.
+    fs_err::write(repo.join("b.rs"), "fn b() {}")?;
+    let cached = list_workspace_files_cached(cwd.clone()).await?;
+    assert_eq!(cached.etag, first.etag);
+    assert_eq!(cached.paths(), ["a.rs"]);
+
+    // Staging `b.rs` updates `.git/index`, immediately invalidating the cache.
+    run_git_test(&repo, &["add", "b.rs"])?;
+    let after_index = list_workspace_files_cached(cwd.clone()).await?;
+    assert_ne!(after_index.etag, first.etag);
+    assert_eq!(after_index.paths(), ["a.rs", "b.rs"]);
+
+    // Committing updates the branch ref pointed to by `HEAD`, invalidating the
+    // cache even when a new untracked file is created without staging it.
+    run_git_test(&repo, &["commit", "-m", "add b"])?;
+    fs_err::write(repo.join("c.rs"), "fn c() {}")?;
+    let after_head = list_workspace_files_cached(cwd).await?;
+    assert_ne!(after_head.etag, after_index.etag);
+    assert_eq!(after_head.paths(), ["a.rs", "b.rs", "c.rs"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolve_workspace_basenames_matches_basename_index_semantics() -> Result<()> {
+    for with_git in [false, true] {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        for sub in ["docs", "apps/desktop/src", "a", "b"] {
+            fs_err::create_dir_all(dir.join(sub))?;
+        }
+        if with_git {
+            run_git_test(dir, &["init", "-b", "main"])?;
+        }
+        for path in [
+            "README.md",
+            "docs/README.md",
+            "apps/desktop/src/Markdown.tsx",
+            "a/index.ts",
+            "b/index.ts",
+        ] {
+            fs_err::write(dir.join(path), "")?;
+        }
+        if with_git {
+            run_git_test(dir, &["add", "."])?;
+            run_git_test(dir, &["commit", "-m", "seed"])?;
+        }
+
+        let cwd = dir.to_str().context("dir")?.to_owned();
+        let resolved = resolve_workspace_basenames(
+            cwd.clone(),
+            vec![
+                "README.md".into(),
+                "Markdown.tsx".into(),
+                "index.ts".into(),
+                "process.env".into(),
+                "a/index.ts".into(),
+                String::new(),
+            ],
+        )
+        .await?;
+        assert_eq!(
+            resolved.get("README.md"),
+            Some(&Some("README.md".to_owned())),
+            "root file must beat nested duplicate (with_git={with_git})"
+        );
+        assert_eq!(
+            resolved.get("Markdown.tsx"),
+            Some(&Some("apps/desktop/src/Markdown.tsx".to_owned())),
+            "unique nested basename must resolve (with_git={with_git})"
+        );
+        assert_eq!(
+            resolved.get("index.ts"),
+            Some(&None),
+            "ambiguous nested basename must resolve to None (with_git={with_git})"
+        );
+        assert!(
+            !resolved.contains_key("process.env"),
+            "missing basename must be omitted (with_git={with_git})"
+        );
+        assert!(
+            !resolved.contains_key("a/index.ts"),
+            "path with slash must be ignored (with_git={with_git})"
+        );
+
+        let empty = resolve_workspace_basenames(cwd, Vec::new()).await?;
+        assert!(empty.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_filters_deleted_and_sparse_checkout_entries() -> Result<()> {
+    // 1. Deleted tracked root file must not appear in listing or shadow nested match.
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(repo.join("docs"))?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join("README.md"), "# root")?;
+    fs_err::write(repo.join("docs/README.md"), "# docs")?;
+    run_git_test(&repo, &["add", "."])?;
+    run_git_test(&repo, &["commit", "-m", "seed"])?;
+    // Delete README.md on disk without staging (`git rm`), before the first scan.
+    fs_err::remove_file(repo.join("README.md"))?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    assert_eq!(list_workspace_files(cwd.clone()).await?, ["docs/README.md"]);
+    let resolved = resolve_workspace_basenames(cwd, vec!["README.md".into()]).await?;
+    assert_eq!(
+        resolved.get("README.md"),
+        Some(&Some("docs/README.md".to_owned()))
+    );
+
+    // 2. Sparse-checkout absent entries must not appear in listing.
+    let sparse_repo = root.path().join("sparse");
+    fs_err::create_dir_all(sparse_repo.join("src"))?;
+    fs_err::create_dir_all(sparse_repo.join("other"))?;
+    run_git_test(&sparse_repo, &["init", "-b", "main"])?;
+    fs_err::write(sparse_repo.join("src/kept.rs"), "")?;
+    fs_err::write(sparse_repo.join("other/excluded.rs"), "")?;
+    run_git_test(&sparse_repo, &["add", "."])?;
+    run_git_test(&sparse_repo, &["commit", "-m", "seed"])?;
+    let sparse_cwd = sparse_repo.to_str().context("sparse")?.to_owned();
+    // Prime cache before enabling sparse-checkout to verify sparse-checkout invalidates it too.
+    assert_eq!(
+        list_workspace_files(sparse_cwd.clone()).await?,
+        ["other/excluded.rs", "src/kept.rs"]
+    );
+    run_git_test(&sparse_repo, &["sparse-checkout", "init", "--cone"])?;
+    run_git_test(&sparse_repo, &["sparse-checkout", "set", "src"])?;
+    assert_eq!(list_workspace_files(sparse_cwd).await?, ["src/kept.rs"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_discovers_initialized_submodule_contents_and_excludes_gitlink_dir()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sub_origin = root.path().join("sub_origin");
+    fs_err::create_dir_all(&sub_origin)?;
+    run_git_test(&sub_origin, &["init", "-b", "main"])?;
+    fs_err::write(sub_origin.join(".gitignore"), "*.tmp\n")?;
+    fs_err::write(sub_origin.join("mod_file.rs"), "pub fn hi() {}")?;
+    run_git_test(&sub_origin, &["add", "."])?;
+    run_git_test(&sub_origin, &["commit", "-m", "sub init"])?;
+
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(&repo)?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join("main.rs"), "fn main() {}")?;
+    run_git_test(&repo, &["add", "main.rs"])?;
+    run_git_test(&repo, &["commit", "-m", "root init"])?;
+    run_git_test(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_origin.to_str().context("sub_origin")?,
+            "libs/sub",
+        ],
+    )?;
+    run_git_test(&repo, &["commit", "-m", "add submodule"])?;
+    // Ignored file inside the initialized submodule must stay ignored.
+    fs_err::write(repo.join("libs/sub/ignored.tmp"), "")?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    let listed = list_workspace_files(cwd.clone()).await?;
+    assert_eq!(
+        listed,
+        [
+            ".gitmodules",
+            "libs/sub/.gitignore",
+            "libs/sub/mod_file.rs",
+            "main.rs",
+        ]
+    );
+    let resolved = resolve_workspace_basenames(cwd, vec!["mod_file.rs".into()]).await?;
+    assert_eq!(
+        resolved.get("mod_file.rs"),
+        Some(&Some("libs/sub/mod_file.rs".to_owned()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_discovers_untracked_nested_git_repository_contents() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(&repo)?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join("root.rs"), "")?;
+    run_git_test(&repo, &["add", "root.rs"])?;
+    run_git_test(&repo, &["commit", "-m", "root init"])?;
+
+    // Unignored nested repository without an indexed gitlink (`git ls-files --others`
+    // emits `nested_repo/` with a trailing slash).
+    let nested = repo.join("nested_repo");
+    fs_err::create_dir_all(&nested)?;
+    run_git_test(&nested, &["init", "-b", "main"])?;
+    fs_err::write(nested.join(".gitignore"), "*.log\n")?;
+    fs_err::write(nested.join("inside.rs"), "")?;
+    fs_err::write(nested.join("skip.log"), "")?;
+    run_git_test(&nested, &["add", ".gitignore", "inside.rs"])?;
+    run_git_test(&nested, &["commit", "-m", "nested init"])?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    let listed = list_workspace_files(cwd.clone()).await?;
+    assert_eq!(
+        listed,
+        ["nested_repo/.gitignore", "nested_repo/inside.rs", "root.rs",]
+    );
+    let resolved = resolve_workspace_basenames(cwd, vec!["inside.rs".into()]).await?;
+    assert_eq!(
+        resolved.get("inside.rs"),
+        Some(&Some("nested_repo/inside.rs".to_owned()))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_files_git_rejects_candidates_beneath_symlinked_directories() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    fs_err::write(outside.path().join("inside.rs"), "outside copy")?;
+    let outside_sub = outside.path().join("sub");
+    fs_err::create_dir_all(&outside_sub)?;
+    run_git_test(&outside_sub, &["init", "-b", "main"])?;
+    fs_err::write(outside_sub.join("secret.rs"), "secret")?;
+    run_git_test(&outside_sub, &["add", "secret.rs"])?;
+    run_git_test(&outside_sub, &["commit", "-m", "outside sub"])?;
+
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(repo.join("pkg"))?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join("root.rs"), "")?;
+    fs_err::write(repo.join("pkg/inside.rs"), "tracked copy")?;
+    run_git_test(&repo, &["add", "."])?;
+    run_git_test(&repo, &["commit", "-m", "seed"])?;
+    run_git_test(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            outside_sub.to_str().context("outside_sub")?,
+            "pkg/sub",
+        ],
+    )?;
+    run_git_test(&repo, &["commit", "-m", "add submodule under pkg"])?;
+
+    // Replace the tracked `pkg` directory on disk with a symlink to `outside`.
+    // Cached Git entries `pkg/inside.rs` and gitlink `pkg/sub` must both be rejected.
+    fs_err::remove_dir_all(repo.join("pkg"))?;
+    std::os::unix::fs::symlink(outside.path(), repo.join("pkg"))?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    assert_eq!(list_workspace_files(cwd).await?, [".gitmodules", "root.rs"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_scan_enforces_streaming_entry_and_byte_budgets() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(&repo)?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    for i in 0..10 {
+        fs_err::write(repo.join(format!("file_{i:02}.rs")), "")?;
+    }
+    run_git_test(&repo, &["add", "."])?;
+    run_git_test(&repo, &["commit", "-m", "seed"])?;
+
+    assert!(git_scan_with_budget_for_test(&repo, 1, 4096).await.is_err());
+    assert!(git_scan_with_budget_for_test(&repo, 100, 10).await.is_err());
+    assert_eq!(
+        git_scan_with_budget_for_test(&repo, 100, 4096).await?.len(),
+        10
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_honors_dot_ignore_rules() -> Result<()> {
+    // 1. Root `.ignore` excludes tracked files (e.g. `vendor/Target.ts`) so `src/Target.ts`
+    //    resolves uniquely instead of becoming ambiguous.
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(repo.join("src"))?;
+    fs_err::create_dir_all(repo.join("vendor"))?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join(".ignore"), "vendor/\n")?;
+    fs_err::write(repo.join("src/Target.ts"), "")?;
+    fs_err::write(repo.join("vendor/Target.ts"), "")?;
+    run_git_test(&repo, &["add", "."])?;
+    run_git_test(&repo, &["commit", "-m", "seed"])?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    assert_eq!(
+        list_workspace_files(cwd.clone()).await?,
+        [".ignore", "src/Target.ts"]
+    );
+    let resolved = resolve_workspace_basenames(cwd, vec!["Target.ts".into()]).await?;
+    assert_eq!(
+        resolved.get("Target.ts"),
+        Some(&Some("src/Target.ts".to_owned()))
+    );
+
+    // 2. Nested `.ignore` inside a subdirectory also excludes matching tracked files.
+    let nested_repo = root.path().join("nested_ignore");
+    fs_err::create_dir_all(nested_repo.join("pkg/gen"))?;
+    fs_err::create_dir_all(nested_repo.join("pkg/src"))?;
+    run_git_test(&nested_repo, &["init", "-b", "main"])?;
+    fs_err::write(nested_repo.join("pkg/.ignore"), "gen/\n")?;
+    fs_err::write(nested_repo.join("pkg/gen/Widget.ts"), "")?;
+    fs_err::write(nested_repo.join("pkg/src/Widget.ts"), "")?;
+    run_git_test(&nested_repo, &["add", "."])?;
+    run_git_test(&nested_repo, &["commit", "-m", "seed"])?;
+
+    let nested_cwd = nested_repo.to_str().context("nested")?.to_owned();
+    assert_eq!(
+        list_workspace_files(nested_cwd.clone()).await?,
+        ["pkg/.ignore", "pkg/src/Widget.ts"]
+    );
+    let nested_resolved = resolve_workspace_basenames(nested_cwd, vec!["Widget.ts".into()]).await?;
+    assert_eq!(
+        nested_resolved.get("Widget.ts"),
+        Some(&Some("pkg/src/Widget.ts".to_owned()))
+    );
+
+    // 3. Gitignored nested `.ignore` (not returned by `git ls-files`) must still apply its rules.
+    let gitignored_dot_ignore = root.path().join("gitignored_dot_ignore");
+    fs_err::create_dir_all(gitignored_dot_ignore.join("pkg/gen"))?;
+    fs_err::create_dir_all(gitignored_dot_ignore.join("pkg/src"))?;
+    run_git_test(&gitignored_dot_ignore, &["init", "-b", "main"])?;
+    fs_err::write(gitignored_dot_ignore.join(".gitignore"), ".ignore\n")?;
+    fs_err::write(gitignored_dot_ignore.join("pkg/gen/Widget.ts"), "")?;
+    fs_err::write(gitignored_dot_ignore.join("pkg/src/Widget.ts"), "")?;
+    run_git_test(&gitignored_dot_ignore, &["add", "."])?;
+    run_git_test(&gitignored_dot_ignore, &["commit", "-m", "seed"])?;
+    // Untracked AND gitignored `pkg/.ignore` excludes `gen/`.
+    fs_err::write(gitignored_dot_ignore.join("pkg/.ignore"), "gen/\n")?;
+
+    let gi_cwd = gitignored_dot_ignore.to_str().context("gi")?.to_owned();
+    assert_eq!(
+        list_workspace_files(gi_cwd.clone()).await?,
+        [".gitignore", "pkg/src/Widget.ts"]
+    );
+    let gi_resolved = resolve_workspace_basenames(gi_cwd, vec!["Widget.ts".into()]).await?;
+    assert_eq!(
+        gi_resolved.get("Widget.ts"),
+        Some(&Some("pkg/src/Widget.ts".to_owned()))
+    );
+
+    // 4. Gitignored nested `.ignore` that un-ignores an untracked file under a directory with
+    //    no other Git candidates must still trigger the `.ignore` fallback.
+    let unignore_repo = root.path().join("gitignored_unignore");
+    fs_err::create_dir_all(unignore_repo.join("pkg"))?;
+    run_git_test(&unignore_repo, &["init", "-b", "main"])?;
+    fs_err::write(unignore_repo.join(".gitignore"), ".ignore\n*.ts\n")?;
+    run_git_test(&unignore_repo, &["add", ".gitignore"])?;
+    run_git_test(&unignore_repo, &["commit", "-m", "seed"])?;
+    fs_err::write(unignore_repo.join("pkg/.ignore"), "!Widget.ts\n")?;
+    fs_err::write(unignore_repo.join("pkg/Widget.ts"), "")?;
+
+    let un_cwd = unignore_repo.to_str().context("unignore")?.to_owned();
+    assert_eq!(
+        list_workspace_files(un_cwd.clone()).await?,
+        [".gitignore", "pkg/Widget.ts"]
+    );
+    let un_resolved = resolve_workspace_basenames(un_cwd, vec!["Widget.ts".into()]).await?;
+    assert_eq!(
+        un_resolved.get("Widget.ts"),
+        Some(&Some("pkg/Widget.ts".to_owned()))
+    );
+
+    // 5. A large subtree excluded by a nested `.ignore` can overflow Git's streaming budget
+    //    before nested rules are inspected, yet the bounded walk fallback succeeds when the
+    //    visible listing fits within budget.
+    let budget_repo = root.path().join("nested_ignore_budget");
+    fs_err::create_dir_all(budget_repo.join("pkg/huge"))?;
+    run_git_test(&budget_repo, &["init", "-b", "main"])?;
+    fs_err::write(budget_repo.join("keep.rs"), "")?;
+    fs_err::write(budget_repo.join("pkg/.ignore"), "huge/\n")?;
+    for i in 0..20 {
+        fs_err::write(budget_repo.join(format!("pkg/huge/gen_{i:02}.rs")), "")?;
+    }
+    run_git_test(&budget_repo, &["add", "."])?;
+    run_git_test(&budget_repo, &["commit", "-m", "seed"])?;
+    // `git_scan` overflows at max_bytes=120 on the 20 tracked files under `pkg/huge/`,
+    // while the visible listing (`keep.rs`, `pkg/.ignore`) is only 18 bytes.
+    assert!(
+        git_scan_with_budget_for_test(&budget_repo, 100, 120)
+            .await
+            .is_err()
+    );
+    let budget_cwd = budget_repo.to_str().context("budget")?.to_owned();
+    assert_eq!(
+        list_workspace_files_with_budget_for_test(budget_cwd, 100, 120).await?,
+        ["keep.rs", "pkg/.ignore"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_does_not_inherit_gitignore_above_repository_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    // Parent directory outside the child repository ignores `*.rs`.
+    fs_err::write(root.path().join(".gitignore"), "*.rs\n")?;
+    let child = root.path().join("child_repo");
+    fs_err::create_dir_all(&child)?;
+    run_git_test(&child, &["init", "-b", "main"])?;
+    fs_err::write(child.join("main.rs"), "fn main() {}")?;
+    run_git_test(&child, &["add", "main.rs"])?;
+    run_git_test(&child, &["commit", "-m", "seed"])?;
+
+    let cwd = child.to_str().context("child")?.to_owned();
+    assert_eq!(list_workspace_files(cwd).await?, ["main.rs"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_filters_tracked_files_excluded_by_gitignore() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(repo.join("docs"))?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join("README.md"), "# root")?;
+    fs_err::write(repo.join("docs/README.md"), "# docs")?;
+    run_git_test(&repo, &["add", "."])?;
+    run_git_test(&repo, &["commit", "-m", "seed"])?;
+    // Add `.gitignore` excluding tracked root `/README.md` without removing it from index.
+    fs_err::write(repo.join(".gitignore"), "/README.md\n")?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    assert_eq!(
+        list_workspace_files(cwd.clone()).await?,
+        [".gitignore", "docs/README.md"]
+    );
+    let resolved = resolve_workspace_basenames(cwd, vec!["README.md".into()]).await?;
+    assert_eq!(
+        resolved.get("README.md"),
+        Some(&Some("docs/README.md".to_owned()))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_files_git_preserves_unix_backslashes_and_rejects_escaping_paths() -> Result<()> {
+    for escaping in ["../outside", "a/../b", "/etc/passwd", "./a", "a//b", ""] {
+        assert!(
+            !is_safe_workspace_rel_path_for_test(escaping),
+            "must reject {escaping:?}"
+        );
+    }
+    assert!(is_safe_workspace_rel_path_for_test(r"..\outside"));
+
+    let root = tempfile::tempdir()?;
+    let outside = root.path().join("outside");
+    fs_err::create_dir_all(&outside)?;
+    run_git_test(&outside, &["init", "-b", "main"])?;
+    fs_err::write(outside.join("secret.rs"), "secret")?;
+    run_git_test(&outside, &["add", "secret.rs"])?;
+    run_git_test(&outside, &["commit", "-m", "outside"])?;
+
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(&repo)?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    // On Unix, `..\outside` is a literal filename inside `repo`, never a parent traversal
+    // into the sibling `../outside` repository.
+    fs_err::write(repo.join(r"..\outside"), "literal file")?;
+    fs_err::write(repo.join("root.rs"), "")?;
+    run_git_test(&repo, &["add", "."])?;
+    run_git_test(&repo, &["commit", "-m", "seed"])?;
+
+    let cwd = repo.to_str().context("repo")?.to_owned();
+    assert_eq!(list_workspace_files(cwd).await?, [r"..\outside", "root.rs"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_files_git_enforces_cumulative_byte_budget_across_nested_repos() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    fs_err::create_dir_all(&repo)?;
+    run_git_test(&repo, &["init", "-b", "main"])?;
+    fs_err::write(repo.join("root.rs"), "")?;
+    run_git_test(&repo, &["add", "root.rs"])?;
+    run_git_test(&repo, &["commit", "-m", "root"])?;
+
+    // Two nested repositories whose prefixed paths each fit under 80 bytes on their own,
+    // but whose combined prefixed output (`nested_a/alpha_file.rs` + `nested_a/beta_file.rs`
+    // + `nested_b/gamma_file.rs` + `nested_b/delta_file.rs` + `root.rs` = 95 bytes) exceeds 80.
+    for (dir, files) in [
+        ("nested_a", ["alpha_file.rs", "beta_file.rs"]),
+        ("nested_b", ["gamma_file.rs", "delta_file.rs"]),
+    ] {
+        let sub = repo.join(dir);
+        fs_err::create_dir_all(&sub)?;
+        run_git_test(&sub, &["init", "-b", "main"])?;
+        for f in files {
+            fs_err::write(sub.join(f), "")?;
+        }
+        run_git_test(&sub, &["add", "."])?;
+        run_git_test(&sub, &["commit", "-m", "sub"])?;
+    }
+
+    assert!(git_scan_with_budget_for_test(&repo, 100, 80).await.is_err());
+    assert_eq!(
+        git_scan_with_budget_for_test(&repo, 100, 200).await?,
+        [
+            "nested_a/alpha_file.rs",
+            "nested_a/beta_file.rs",
+            "nested_b/delta_file.rs",
+            "nested_b/gamma_file.rs",
+            "root.rs",
+        ]
     );
     Ok(())
 }

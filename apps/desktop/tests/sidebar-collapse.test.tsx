@@ -596,6 +596,7 @@ describe('Sidebar subthread & warp collapse UI', () => {
     // Delete root-a from the host snapshot: its ID is pruned cleanly.
     await act(async () => {
       emitRow(rowEntry('threads', 'root-a', 'root-a', null));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     });
     expect(JSON.parse(storageMap.get(SUBTHREADS_FOLD_KEY)!)).toEqual(['root-b']);
 

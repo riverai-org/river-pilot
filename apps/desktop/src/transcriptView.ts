@@ -17,7 +17,11 @@ export interface CollapsedSpan {
   events: number;
   startAt?: string;
   endAt?: string;
-  /** The turn's last span while work is unfinished, or its busy background tail. */
+  /**
+   * The turn's last span while work is unfinished, or its busy background
+   * tail; never while the thread runs nothing (`live`), whatever the states
+   * of the copies the window holds, one of which may have missed its end.
+   */
   active: boolean;
   /** The name of the span's latest tool call. */
   lastTool?: string;
@@ -84,7 +88,8 @@ export function isBlankReply(item: Omit<Item, 'threadId'>): boolean {
  * the whole item, not one cut at 1 KiB. Held items newer than every row
  * follow, those `isUpdate` folds as spans of their own. Tool calls among them
  * follow only when the rows are the transcript (`whole`); before the items
- * load, the item load shows them.
+ * load, the item load shows them. No span is active unless `live`, the
+ * thread running a turn or a tool call.
  */
 export function fromTurns(
   threadId: string,
@@ -92,6 +97,7 @@ export function fromTurns(
   held: readonly Item[],
   busy = false,
   whole = false,
+  live = true,
 ): (Item | CollapsedSpan)[] {
   const copies = new Map(held.map((item) => [item.id, item]));
   const listed = new Set(turns.map((entry) => entry.id));
@@ -167,6 +173,7 @@ export function fromTurns(
   }
   if (whole) activeAsCollapsed(rows, busy);
   else if (span && busy) span.active = true;
+  if (!live) for (const row of rows) if (row.kind === 'collapsed') row.active = false;
   return rows;
 }
 
@@ -191,6 +198,34 @@ function activeAsCollapsed(rows: (Item | CollapsedSpan)[], busy: boolean) {
     } else if (row.kind === 'user' && messageOf(row).type !== 'notice') finishTurn(false);
   }
   finishTurn(busy);
+}
+
+const settledCopies = new WeakMap<Item, Item>();
+
+/**
+ * `items`, for a thread that runs no turn, with each call the window holds as
+ * running that the thread does not list in `running` shown finished: it has
+ * ended, though the window may have missed the event that said so. Each such
+ * item keeps one copy, so unchanged items keep their identity. `stale` names them.
+ */
+export function settleCalls(
+  items: Item[],
+  running: ReadonlySet<string> | undefined,
+): { items: Item[]; stale: Item[] } {
+  const stale = items.filter(
+    (item) =>
+      item.kind === 'tool' &&
+      (item.state === 'running' || item.state === 'pending') &&
+      !running?.has(item.id),
+  );
+  if (!stale.length) return { items, stale };
+  const settled = (item: Item) => {
+    let copy = settledCopies.get(item);
+    if (!copy) settledCopies.set(item, (copy = { ...item, state: 'complete' }));
+    return copy;
+  };
+  const ended = new Set(stale);
+  return { items: items.map((item) => (ended.has(item) ? settled(item) : item)), stale };
 }
 
 /** The bytes at which a `turns` row cuts a string (`HEAD` in `core/src/turns.rs`). */
@@ -397,12 +432,20 @@ const INITIAL_COLLAPSE_CHECKPOINT: CollapseCheckpoint = {
 export function createUpdateCollapser() {
   let prevEntries: readonly TranscriptEntry[] = [];
   let prevBusy = false;
+  let prevLive = true;
   let prevRows: (Item | CollapsedSpan)[] = [];
   let prevCheckpoints: CollapseCheckpoint[] = [INITIAL_COLLAPSE_CHECKPOINT];
 
-  return (entries: TranscriptEntry[], busy: boolean): (Item | CollapsedSpan)[] => {
-    if (entries === prevEntries && busy === prevBusy) {
+  return (entries: TranscriptEntry[], busy: boolean, live = true): (Item | CollapsedSpan)[] => {
+    if (entries === prevEntries && busy === prevBusy && live === prevLive) {
       return prevRows;
+    }
+    // Every settled span's `active` depends on `live`: start over when it changes.
+    if (live !== prevLive) {
+      prevEntries = [];
+      prevRows = [];
+      prevCheckpoints = [INITIAL_COLLAPSE_CHECKPOINT];
+      prevLive = live;
     }
 
     let common = 0;
@@ -449,7 +492,7 @@ export function createUpdateCollapser() {
 
     const finishTurn = (active: boolean) => {
       if (lastSpanRow !== -1) {
-        setSpanActive(lastSpanRow, unfinished || (active && openSpanRow === lastSpanRow));
+        setSpanActive(lastSpanRow, live && (unfinished || (active && openSpanRow === lastSpanRow)));
       }
       span = undefined;
       openSpanRow = -1;
@@ -494,6 +537,7 @@ export function createUpdateCollapser() {
 
     prevEntries = entries;
     prevBusy = busy;
+    prevLive = live;
     prevRows = result;
     prevCheckpoints = checkpoints;
     return result;
@@ -502,18 +546,20 @@ export function createUpdateCollapser() {
 
 /**
  * The transcript's rows: each item `isUpdate` keeps, and every run of other
- * entries between them as one span that opens to show them.
+ * entries between them as one span that opens to show them. No span is
+ * active unless `live`, the thread running a turn or a tool call.
  */
 export function collapseUpdates(
   entries: TranscriptEntry[],
   busy: boolean,
+  live = true,
 ): (Item | CollapsedSpan)[] {
   const result: (Item | CollapsedSpan)[] = [];
   let span: CollapsedSpan | undefined;
   let lastSpan: CollapsedSpan | undefined;
   let unfinished = false;
   const finishTurn = (active: boolean) => {
-    if (lastSpan) lastSpan.active = unfinished || (active && span === lastSpan);
+    if (lastSpan) lastSpan.active = live && (unfinished || (active && span === lastSpan));
     span = undefined;
     lastSpan = undefined;
     unfinished = false;

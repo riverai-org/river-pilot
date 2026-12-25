@@ -191,7 +191,8 @@ import { act, backend as call, isLinkError, type ThreadPatch } from './api';
 import { imeKey, insertNewline, label, pressed } from './keys';
 import { effectiveSendKeyLabel, resolveMessageKey, sendMessageMode } from './sendMessage';
 import { modelWindow, OfferChip, retainedWindow, windowLabel, windowProviders } from './Palette';
-import { modelEffort, modelLabel, threadContextWindow } from './models';
+import { effortLabel, modelEffort, modelLabel, modelName, threadContextWindow } from './models';
+import { releaseEffortPreview, useEffortPreview } from './effortPreview';
 import { listsNoModels, useLoadedModels, useModelCatalog, useOwnModels } from './model-catalog';
 import {
   askModelAvailability,
@@ -208,6 +209,7 @@ import {
   CutText,
   fromTurns,
   mayBeCut,
+  settleCalls,
   turnConclusions,
   turnItems,
   isUpdate,
@@ -356,7 +358,7 @@ type ThreadChatProps = ThreadProps & {
   queued: QueuedMessage[];
   config: Config;
   /** Opens the model menu, on `select` if given. */
-  openPalette(select?: string): void;
+  openPalette(select?: string, anchor?: DOMRect): void;
   /** A kill of this thread is on its way and the host has not reported the thread stopped. */
   stopping?: boolean;
   /**
@@ -752,9 +754,13 @@ function ThreadChatInner({
   // Its windows too: the host reads the model by its own providers.
   const modelList = useLoadedModels(config, modelHost);
   const providers = windowProviders(config, modelHost, modelList);
-  const windowText = windowLabel(
-    threadContextWindow(thread) ?? modelWindow(config, model, providers, modelList),
-  );
+  const defaultWindow = modelWindow(config, model, providers, modelList);
+  const windowText = windowLabel(threadContextWindow(thread) ?? defaultWindow);
+  // The composer names the window only when the user chose one other than the model's default.
+  const chosenWindow =
+    thread.contextWindow && thread.contextWindow !== defaultWindow
+      ? windowLabel(thread.contextWindow)
+      : undefined;
   const resumesOutage = useOwnerSupports(thread.host, RESUME_OUTAGE);
   const askAvailability = useOwnerSupports(thread.host, 'model_availability');
   const availability = useModelAvailability(
@@ -2076,7 +2082,6 @@ function ThreadChatInner({
                       composer.current?.setSelectionRange(prompt.length, prompt.length);
                     });
                   }}
-                  focused={focused}
                   locked={composerLocked}
                 />
               )}
@@ -2380,17 +2385,22 @@ function ThreadChatInner({
                   ? `${unavailable.reason ?? `No provider ${modelHost ? `on ${modelHostName}` : 'here'} serves ${model}.`} Choose a model with ${label(config, 'model_palette')}.`
                   : `${[model, thread.effort, windowText].filter(Boolean).join(' · ')} · Choose model with ${label(config, 'model_palette')}`
               }
-              onClick={() => {
-                openPalette();
-              }}
+              aria-haspopup="dialog"
+              onClick={(event) =>
+                openPalette(
+                  undefined,
+                  (composerBox.current ?? event.currentTarget).getBoundingClientRect(),
+                )
+              }
             >
               <ModelButtonContent
                 config={config}
                 model={model}
                 host={modelHost}
                 unavailable={!!unavailable}
+                thread={thread.id}
                 effort={thread.effort}
-                window={windowText}
+                window={chosenWindow}
               />
             </button>
             <HostSegment thread={thread} config={config} />
@@ -2909,9 +2919,50 @@ function answersShownQuestion(item: Item, questions: Map<string, Item>) {
   return questions.get(item.answerTo ?? item.id)?.kind === 'question';
 }
 
+/** How long a call may stay running in the window, unlisted by its idle thread, before the debug log names it. */
+const STALE_CALL_MS = 60_000;
+const loggedStaleCalls = new Set<string>();
+
+/**
+ * Names in the debug log, once each, a call the window still holds as running
+ * a minute after its idle thread stopped listing it: the window missed the
+ * event that ended it, and this says where to look. A running call's last
+ * event the window keeps the time of is its start.
+ */
+function useStaleCallLog(threadId: string, threadHost: string | undefined, stale: Item[]) {
+  const unlisted = useRef(new Map<string, number>());
+  useEffect(() => {
+    const since = unlisted.current;
+    const now = Date.now();
+    const kept = new Map(
+      stale.map((item) => [`${threadId}:${item.id}`, since.get(`${threadId}:${item.id}`) ?? now]),
+    );
+    unlisted.current = kept;
+    const timers = stale.flatMap((item) => {
+      const key = `${threadId}:${item.id}`;
+      if (loggedStaleCalls.has(key)) return [];
+      const from = kept.get(key)!;
+      return setTimeout(
+        () => {
+          loggedStaleCalls.add(key);
+          console.debug('window holds a call as running that its idle thread does not list', {
+            threadId,
+            itemId: item.id,
+            thread: threadHost === undefined ? 'local' : 'linked',
+            msSinceStart: Date.now() - (Date.parse(item.at ?? '') || from),
+            msUnlisted: Date.now() - from,
+          });
+        },
+        Math.max(0, from + STALE_CALL_MS - Date.now()),
+      );
+    });
+    return () => timers.forEach(clearTimeout);
+  }, [threadId, threadHost, stale]);
+}
+
 export const Transcript = memo(function Transcript({
   cwd,
-  items,
+  items: heldItems,
   threadId,
   threadHost,
   status,
@@ -2985,8 +3036,20 @@ export const Transcript = memo(function Transcript({
   const references = useContext(ThreadRepositories);
   const briefs = useContext(DecisionBriefs);
   const busy = ['running', 'waiting', 'delegating'].includes(status);
-  const listed = turns && fromTurns(threadId, turns, items, busy, whole);
-  useDevServerOpener(threadId, threadHost, items, status);
+  // Work shows as under way only while the thread runs a turn or a tool call:
+  // a call the window holds as running may have missed the event that ended it.
+  const calls = useContext(RunningCalls);
+  const live = busy || !!calls?.running.size;
+  // So does each call: one the window holds as running that the idle thread
+  // does not list has ended.
+  const { items, stale } = useMemo(
+    () => (busy ? { items: heldItems, stale: [] } : settleCalls(heldItems, calls?.running)),
+    [busy, heldItems, calls?.running],
+  );
+  useStaleCallLog(threadId, threadHost, stale);
+  const listed = turns && fromTurns(threadId, turns, items, busy, whole, live);
+  // It acts on a call's real end, which a settled copy only stands in for.
+  useDevServerOpener(threadId, threadHost, heldItems, status);
   const shownItems = listed ? listed.filter((row): row is Item => row.kind !== 'collapsed') : items;
   const questions = questionReplies(shownItems);
   // Read from rows, an answer's question may lie in rows not read: the answer
@@ -3176,7 +3239,7 @@ export const Transcript = memo(function Transcript({
         answersLast(listed.filter((row) => row.kind === 'collapsed' || visible(row))),
         pending,
       )
-    : activePipeline.collapseUpdates(entries, busy);
+    : activePipeline.collapseUpdates(entries, busy, live);
   const latestReply = latestPeerReplyId(rows);
   const links = answerLinks(rows);
   const answeredBy = (id: string) => {
@@ -4500,33 +4563,39 @@ function UnavailableModel({
 }
 
 /**
- * The model the composer's chip names, as the picker does once its list is
- * loaded (`glm53 · Hosted`), from the list of the host that runs the
- * thread (`host`, a linked one's), with the reference as its tooltip, and its
- * effort and window beside it. Its own component, so the catalog loading
- * renders it alone.
+ * Show the model and effort, and the context window only when the user chose a non-default
+ * one. The button tooltip keeps the full reference and window.
  */
 function ModelButtonContent({
   config,
   model,
   host,
   unavailable,
-  effort,
+  thread,
+  effort: saved,
   window,
 }: {
   config: Config;
   model: string;
   host?: string;
   unavailable: boolean;
+  thread: string;
   effort?: string;
-  window: string;
+  window?: string;
 }) {
+  // A drag of the picker's slider shows here before it is released, and the level released on
+  // stays until the thread's own effort follows it.
+  const effort = useEffortPreview(thread) ?? saved;
+  useEffect(() => releaseEffortPreview(thread), [saved, thread]);
   const loaded = useLoadedModels(config, host);
   // Load this computer's list only while its model is unavailable, so the chip
   // knows whether to ask for a provider without eagerly listing on every thread.
   const own = useOwnModels(config, !host && unavailable);
   const list = host ? loaded : own;
-  const text = useMemo(() => modelLabel(list, model), [list, model]);
+  const name = useMemo(() => {
+    const served = list?.models.find((entry) => entry.id === model)?.model;
+    return modelName(served ?? model.slice(model.indexOf('/') + 1));
+  }, [list, model]);
   // No provider of this computer lists a model, and the host says none serves the thread's:
   // the chip asks for one, and the menu it opens offers the user's own provider (`Palette`).
   // A provider may run a model it does not list, so an empty list alone is not enough.
@@ -4539,15 +4608,14 @@ function ModelButtonContent({
     );
   return (
     <span className="model-button-content">
-      <span className="model-button-name" title={model}>
-        {text}
-      </span>
+      <span className="model-button-name">{name}</span>
       {unavailable && <small className="model-unavailable">unavailable</small>}
-      {effort ? <small className="model-button-effort">{effort}</small> : null}
-      <small className="model-button-window" title="Context window">
-        {window}
-      </small>
-      <Chevron />
+      {effort ? <small className="model-button-effort">{effortLabel(effort)}</small> : null}
+      {window && (
+        <small className="model-button-window" title="Context window">
+          {window}
+        </small>
+      )}
     </span>
   );
 }

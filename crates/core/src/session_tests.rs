@@ -216,6 +216,21 @@ async fn a_caller_holding_an_image_or_listing_is_not_sent_it_again() -> Result<(
     fs_err::write(root.path().join("repo/notes.md"), "new")?;
     let grown = list(Some(&etag)).await?;
     assert_eq!(grown["paths"], json!(["chart.png", "notes.md"]), "{grown}");
+
+    let resolve_req = Request::ResolveWorkspaceBasenames {
+        cwd: cwd.clone(),
+        names: vec!["notes.md".into(), "missing.rs".into()],
+        host: None,
+    };
+    assert_eq!(
+        resolve_req.requires(),
+        Some(crate::link::RESOLVE_WORKSPACE_BASENAMES)
+    );
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::RESOLVE_WORKSPACE_BASENAMES));
+    assert_eq!(resolve_req.lane(), crate::link::Lane::Data);
+    assert!(resolve_req.replay_safe());
+    let resolved = handle(&core, Actor::User, resolve_req).await?;
+    assert_eq!(resolved, json!({"notes.md": "notes.md"}));
     Ok(())
 }
 
@@ -4572,6 +4587,21 @@ async fn peer_document_rpcs_are_confined_to_owned_thread_workspaces() -> Result<
         assert!(
             format!("{err:#}").contains("denied"),
             "ListWorkspaceFiles on {bad_dir} must be denied: {err:#}"
+        );
+        let err = handle(
+            &core,
+            peer.clone(),
+            Request::ResolveWorkspaceBasenames {
+                cwd: bad_dir.clone(),
+                names: vec!["notes.md".into()],
+                host: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("denied"),
+            "ResolveWorkspaceBasenames on {bad_dir} must be denied: {err:#}"
         );
     }
 

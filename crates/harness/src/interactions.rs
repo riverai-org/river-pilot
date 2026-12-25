@@ -21,7 +21,7 @@ use crate::{
         Content, FunctionCall, FunctionCallTag, Item, Message, MessageTag, Reasoning,
         ReasoningSource, ReasoningTag, Role,
     },
-    messages::{IMAGE_LEFT_OUT, LeftOut, Upload, fingerprint, resize_image_base64},
+    messages::{IMAGE_LEFT_OUT, LeftOut, Upload, fingerprint},
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
@@ -107,10 +107,13 @@ fn content(part: &Content) -> Result<Value> {
         }
         Content::InputImage { image_url } => {
             if let Some(data) = image_url.strip_prefix("data:") {
-                let (mime, data) = data
-                    .split_once(";base64,")
-                    .context("Gemini image must be a base64 data URL")?;
-                json!({"type":"image","mime_type":mime,"data":data})
+                match data.split_once(";base64,") {
+                    Some((mime, data)) => json!({"type":"image","mime_type":mime,"data":data}),
+                    // Sent, it would fail this request and every later one.
+                    None => {
+                        json!({"type":"text","text":"[An image was here, but it could not be sent: the image is not a base64 data URL]"})
+                    }
+                }
             } else {
                 json!({"type":"image","uri":image_url})
             }
@@ -353,6 +356,16 @@ fn is_heif_container(bytes: &[u8]) -> bool {
     brand_matches(&bytes[8..12]) || bytes[16.min(end)..end].chunks_exact(4).any(brand_matches)
 }
 
+/// Whether an image of `mime_type` with base64 `data` goes to Gemini as it
+/// is: a HEIC/HEIF container, which Gemini reads and the `image` crate does
+/// not.
+fn keeps_heif(mime_type: &str, data: &str) -> bool {
+    matches!(mime_type, "image/heic" | "image/heif")
+        && STANDARD
+            .decode(data)
+            .is_ok_and(|bytes| is_heif_container(&bytes))
+}
+
 /// The Interactions API has no setting that offers tools without allowing
 /// calls, so a `tools_read_only` request sends none. Such a request, a
 /// compaction summary, has no turn for a message to correct.
@@ -364,6 +377,16 @@ pub fn body(request: &Request) -> Result<Value> {
 /// replaced by `IMAGE_LEFT_OUT`; course corrections are decided from the
 /// original content.
 pub(crate) fn body_omitting_images(request: &Request, omit_images_through: usize) -> Result<Value> {
+    body_and_left_out(request, omit_images_through).map(|(body, _)| body)
+}
+
+/// `body_omitting_images`, and the images it carries as notes because they
+/// cannot be read (`images::image_key`).
+pub(crate) fn body_and_left_out(
+    request: &Request,
+    omit_images_through: usize,
+) -> Result<(Value, Vec<u64>)> {
+    let mut left_out = Vec::new();
     let mut steps = input_steps(
         &request.input,
         !request.tools_read_only,
@@ -377,27 +400,25 @@ pub(crate) fn body_omitting_images(request: &Request, omit_images_through: usize
             if part["type"] == "image"
                 && let Some(data) = part["data"].as_str()
             {
-                match resize_image_base64(data) {
+                // The `image` crate does not decode HEIC/HEIF, which Gemini
+                // accepts natively. Preserve valid ISO-BMFF HEIC/HEIF containers
+                // unchanged (the stalled-upload fallback still bounds oversized
+                // requests), and never count them unreadable.
+                if part["mime_type"]
+                    .as_str()
+                    .is_some_and(|mime_type| keeps_heif(mime_type, data))
+                {
+                    continue;
+                }
+                match crate::images::checked(data) {
                     Ok((mime_type, resized)) => {
                         part["mime_type"] = json!(mime_type);
                         if let Some(data) = resized {
-                            part["data"] = json!(data);
+                            part["data"] = json!(&*data);
                         }
                     }
                     Err(error) => {
-                        // The `image` crate does not decode HEIC/HEIF, which Gemini
-                        // accepts natively. Preserve valid ISO-BMFF HEIC/HEIF containers
-                        // unchanged (the stalled-upload fallback still bounds oversized
-                        // requests).
-                        if matches!(
-                            part["mime_type"].as_str(),
-                            Some("image/heic" | "image/heif")
-                        ) && STANDARD
-                            .decode(data)
-                            .is_ok_and(|bytes| is_heif_container(&bytes))
-                        {
-                            continue;
-                        }
+                        left_out.push(crate::images::key(data));
                         warn!(
                             step = step_index,
                             part = part_index,
@@ -443,7 +464,7 @@ pub(crate) fn body_omitting_images(request: &Request, omit_images_through: usize
         };
         body["generation_config"]["thinking_level"] = json!(level);
     }
-    Ok(body)
+    Ok((body, left_out))
 }
 
 fn image_parts(body: &Value) -> usize {
@@ -857,22 +878,23 @@ impl ResponsesClient for InteractionsClient {
     ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
             let known = *self.left_out.lock();
-            let (body, confirmed) = {
+            let (body, left_out, confirmed) = {
                 let request = request.clone();
                 tokio::task::spawn_blocking(move || {
                     let confirmed = known.filter(|known| {
                         known.through <= request.input.len()
                             && known.fingerprint == fingerprint(&request.input[..known.through])
                     });
-                    let prepared = match confirmed {
-                        Some(known) => body_omitting_images(&request, known.through),
-                        None => body(&request),
-                    };
-                    prepared.map(|body| (body, confirmed))
+                    let through = confirmed.map_or(0, |known| known.through);
+                    body_and_left_out(&request, through)
+                        .map(|(body, left_out)| (body, left_out, confirmed))
                 })
                 .await
                 .context("preparing Interactions API request")??
             };
+            if !left_out.is_empty() {
+                let _ = sink.send(StreamEvent::ImagesLeftOut(left_out)).await;
+            }
             self.dialect.check_size(&body)?;
             let (body, lean, stalled, output_error, resends) = (
                 &body,

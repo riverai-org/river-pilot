@@ -123,7 +123,7 @@ describe('New thread model defaults', () => {
       // lists it: the fixture lists gpt-5.5 on OpenAI first.
       assert.equal(created.model, 'openai/gpt-5.5');
       await browser.waitUntil(async () =>
-        (await $('[aria-label="Model"]').getText()).includes('1M'),
+        (await $('[aria-label="Model"]').getAttribute('title')).includes('1M'),
       );
       await browser.execute((id) => {
         const row = document.querySelector(`.thread-row[data-thread="${id}"]`);
@@ -149,7 +149,7 @@ describe('New thread model defaults', () => {
         'openai/gpt-5.5',
       );
       await browser.waitUntil(async () =>
-        (await $('[aria-label="Model"]').getText()).includes('400K'),
+        (await $('[aria-label="Model"]').getAttribute('title')).includes('400K'),
       );
     } finally {
       await act({ action: 'set_config', patch: { defaultModel: config.defaultModel } });
@@ -174,10 +174,13 @@ describe('New thread model defaults', () => {
     });
     await act({ action: 'create_warp', name: 'Default model test', threads: [source] });
     await act({ action: 'set_config', patch: { defaultModel: 'gpt-5.5', defaultEffort: 'low' } });
+    // The fixture writes directly to the host. Load its config before creating a thread.
+    await browser.refresh();
+    await $('.status-bar').waitForExist();
     const selectSource = async () => {
       await $(`.thread-row[data-thread="${source}"] .thread-select`).click();
       await browser.waitUntil(async () =>
-        (await $('[aria-label="Model"]').getText()).includes('claude-opus-5'),
+        (await $('[aria-label="Model"]').getText()).includes('Claude Opus 5'),
       );
     };
     try {

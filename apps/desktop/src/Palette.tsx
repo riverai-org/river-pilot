@@ -6,16 +6,24 @@ import { EffortSlider } from './EffortSlider';
 import { imeKey } from './keys';
 import { focusedComposer } from './splitView';
 import { useModelAvailability } from './model-availability';
-import { listsNoModels, offersNoModels, useModelCatalog } from './model-catalog';
+import { offersNoModels, useModelCatalog } from './model-catalog';
 import { groupLead } from './providerGroups';
 import { cancelled } from './provisional';
-import { favoriteModels, toggleFavoriteModel } from './model-favorites';
+import {
+  favoriteModels,
+  recentModelChoices,
+  rememberModelChoices,
+  toggleFavoriteModel,
+} from './model-favorites';
 import {
   groupName,
+  effortLabel,
   modelEffort,
   modelEfforts,
+  modelName,
   modelParts,
   onePerGroup,
+  olderModels,
   rankModels,
   type ModelRow,
 } from './models';
@@ -375,10 +383,13 @@ export function Palette({
   config,
   host,
   hostName,
-  current,
-  currentEffort,
-  currentWindow,
+  current: threadModel,
+  currentEffort: threadEffort,
+  currentWindow: threadWindow,
   recent,
+  anchor,
+  used = [],
+  onPreviewEffort,
   select,
   choose,
   close,
@@ -397,6 +408,14 @@ export function Palette({
   currentEffort: string;
   currentWindow: number | null;
   recent: string[];
+  anchor?: DOMRect;
+  /** The models of the host's threads, most recently used first. */
+  used?: string[];
+  /**
+   * Shows the effort a drag of the composer's slider is over; none once it ends. `chosen`
+   * keeps the level released on until the thread has it, and with no level gives it up.
+   */
+  onPreviewEffort?(level?: string, chosen?: boolean): void;
   /** The model highlighted as it opens, if not the current one. */
   select?: string;
   choose(
@@ -411,10 +430,33 @@ export function Palette({
   /** Opens the Add provider sheet directly from the model picker. */
   addProvider?(): void;
 }) {
+  // A save can finish before the updated thread arrives. Keep subsequent choices on
+  // the acknowledged model, including its default (null) context window.
+  const [saved, setSaved] = useState<{ model: string; effort: string; window: number | null }>();
+  if (
+    saved &&
+    saved.model === threadModel &&
+    saved.effort === threadEffort &&
+    saved.window === threadWindow
+  )
+    setSaved(undefined);
+  const current = saved?.model ?? threadModel;
+  const currentEffort = saved?.effort ?? threadEffort;
+  const currentWindow = saved ? saved.window : threadWindow;
+  const [full, setFull] = useState(false);
+  // The composer's list marks the current model with a check; a row is highlighted only once
+  // the keyboard or a search moves to one.
+  const [navigated, setNavigated] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Set<string>>(() => new Set());
   const [favorites, setFavorites] = useState(favoriteModels);
+  const [chosen] = useState(recentModelChoices);
+  // The composer's list stays open after a choice, in the order it opened in: the rows do not
+  // move under the pointer as the thread takes the model chosen.
+  const [{ current: openedOn, used: usedAtOpen }] = useState({ current, used });
   const [query, setQuery] = useState('');
   const [choice, setChoice] = useState({ id: select ?? current, asTyped: false });
   const [effort, setEffort] = useState(currentEffort || config.defaultEffort);
+  const [previewEffort, setPreviewEffort] = useState<string>();
   const [chosenWindow, setChosenWindow] = useState(currentWindow || null);
   const [windowModel, setWindowModel] = useState(current);
   /**
@@ -432,6 +474,10 @@ export function Palette({
   const [consent, setConsent] = useState<SharingConsent | null>(null);
   const [sharingChanged, setSharingChanged] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const modelButton = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  /** The keys went elsewhere while a choice was saving: the composer's list closes once it has. */
+  const leaving = useRef(false);
   // Closing to open Settings hands focus to Settings rather than the composer behind it.
   const restoreComposer = useRef(true);
   useEffect(() => {
@@ -439,7 +485,6 @@ export function Palette({
     const value = prompt?.value;
     const selection =
       prompt && ([prompt.selectionStart, prompt.selectionEnd, prompt.selectionDirection] as const);
-    input.current?.focus();
     return () => {
       if (!restoreComposer.current) return;
       const current = focusedComposer();
@@ -453,15 +498,11 @@ export function Palette({
   const { list, refreshing, loading, error: loadError, refetch } = useModelCatalog(config, host);
   const onAddProvider = addProvider ?? openProviders;
   // No model to choose, as far as the list can say: offer the user's own provider.
-  const offerOwn =
-    !host && !!onAddProvider && offersNoModels(list) && !refreshing && !loading?.length && !query;
+  const emptyList = !host && offersNoModels(list) && !refreshing && !loading?.length;
+  const offerOwn = emptyList && !!onAddProvider && !query;
   // The host's own word on the thread's model: a provider may run one it does not list.
   const canAsk = useContext(DaemonCapabilities).includes('model_availability');
-  const ownAvailability = useModelAvailability(config, current, canAsk && offerOwn, host);
-  // Nothing can run any model, not even the thread's own: list nothing but that offer. A
-  // provider waiting for its sign-in, or one that may run a model it does not list, keeps
-  // the thread's model and its settings.
-  const noModels = offerOwn && listsNoModels(list) && ownAvailability?.available === false;
+  const ownAvailability = useModelAvailability(config, current, canAsk && emptyList, host);
   const canRefetch = useContext(DaemonCapabilities).includes('refresh_models');
   // A linked host's groups list in its own providers' order.
   const order = useMemo(
@@ -514,6 +555,15 @@ export function Palette({
     if (list) return catalogModels === list.models ? list : { ...list, models: catalogModels };
     return catalogModels.length ? { models: catalogModels, errors: [] } : undefined;
   }, [list, catalogModels]);
+  const hideCurrent =
+    emptyList &&
+    !!onAddProvider &&
+    catalogModels.length === 0 &&
+    (!current ||
+      ownAvailability?.available === false ||
+      (!!list?.unavailable?.length && ownAvailability?.available !== true));
+  const quick = anchor && !full;
+  const emptyPopover = quick && hideCurrent;
   /**
    * The promotion a row's model is under, which the menu marks: the account
    * its provider signs in with is offered sharing, and the offer names the
@@ -532,8 +582,19 @@ export function Palette({
   const promoted = (row: Row) => !!promotionOf(row);
   // The models an offer is for lead the menu, under their own heading,
   // until the user searches: each once, out of the groups below.
+  const older = useMemo(() => {
+    const ids = olderModels(catalogModels);
+    for (const id of [current, config.defaultModel, select, ...favorites]) if (id) ids.delete(id);
+    return ids;
+  }, [catalogModels, current, config.defaultModel, select, favorites]);
   const ranked = useMemo((): Row[] => {
-    const all = rankModels(catalogModels, query, recent, favorites, order);
+    const all = rankModels(
+      catalogModels,
+      query,
+      recent.filter((id) => !older.has(id)),
+      favorites,
+      order,
+    );
     if (query) return all;
     const seen = new Set<string>();
     // Keep each offer together, in the same order as its sign-in card and Try it chip.
@@ -555,43 +616,102 @@ export function Palette({
     return [...free, ...all.filter((row) => !seen.has(row.model.id))];
     // `promotionOf` reads the offers and the configuration, listed here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [catalogModels, query, recent, favorites, order, offers, config, host]);
+  }, [catalogModels, query, recent, favorites, order, offers, config, host, older]);
+  const olderCounts = new Map<string, number>();
+  if (!query)
+    for (const row of ranked) {
+      if (older.has(row.model.id) && row.section.startsWith('provider:'))
+        olderCounts.set(row.section, (olderCounts.get(row.section) ?? 0) + 1);
+    }
+  const visible = ranked.filter(
+    (row) =>
+      !(hideCurrent && row.model.id === current) &&
+      (!olderCounts.has(row.section) ||
+        openGroups.has(row.section) ||
+        !older.has(row.model.id) ||
+        choice.id === row.model.id),
+  );
+  const collapsed = [...olderCounts.keys()].filter(
+    (section) => !visible.some((row) => row.section === section),
+  );
+  const quickRows = useMemo(() => {
+    if (!quick) return ranked;
+    // The thread's own model, then the models chosen in this picker, then the other threads'.
+    const history = [...new Set([openedOn, ...chosen, ...usedAtOpen])].filter(Boolean);
+    // A thread may name its model without its provider.
+    const recency = (row: Row) => {
+      const index = history.findIndex((id) => id === row.model.id || id === servedId(row));
+      return index < 0 ? history.length : index;
+    };
+    const listed = new Set(catalogModels.map((model) => model.id));
+    const matches = ranked.filter(
+      (row) =>
+        listed.has(row.model.id) &&
+        (query || recency(row) < history.length || !older.has(row.model.id)),
+    );
+    // The models used last lead; with none, or too few, the latest of each provider follow.
+    if (!query) {
+      matches.sort((a, b) => recency(a) - recency(b));
+      // A model chosen by searching takes the last place, so its check shows.
+      const active = matches.findIndex((row) => row.model.id === current);
+      if (active >= 5) matches[4] = matches[active];
+    }
+    return (query ? matches : matches.slice(0, 5)).map((row) => ({
+      ...row,
+      group: '',
+      section: '',
+      source: row.source ?? row.model.providerName ?? row.model.provider,
+    }));
+  }, [quick, ranked, openedOn, usedAtOpen, chosen, catalogModels, query, older, current]);
+  const rowName = (row: Row) =>
+    modelName(row.model.model && row.bare ? row.model.model : row.model.id);
+  const sharedNames = new Set<string>();
+  if (quick) {
+    const seen = new Set<string>();
+    for (const row of quickRows) {
+      const name = rowName(row);
+      if (seen.has(name)) sharedNames.add(name);
+      seen.add(name);
+    }
+  }
   const typed = query.trim();
   // A pasted ID can match the name a provider serves, not just its full
   // reference. Keep the catalog settings even if the user clicked it before
   // discovery finished. Leave nicknames to the host.
   const providers = windowProviders(config, host, list);
   const exact = typed ? exactReference(ranked, typed, providers, effectiveList) : undefined;
-  const custom = exact && !exact.keepTyped ? '' : typed;
+  const custom = (exact && !exact.keepTyped) || (hideCurrent && typed === current) ? '' : typed;
   // Keep a choice made against a loaded catalog, even a cached one.
   // Favorites can appear before the host has listed any alternatives.
   const setSelected = (id: string) => setChoice({ id, asTyped: !!list && id === custom });
   const useExact = !choice.id || (choice.id === typed && (!custom || !choice.asTyped));
   const selection = exact && useExact ? exact.id : choice.id;
-  const rows: Row[] = custom
-    ? [...ranked, { model: { id: custom }, group: '', section: '' }]
-    : [...ranked];
+  const rows: Row[] = quick
+    ? quickRows
+    : custom
+      ? [...visible, { model: { id: custom }, group: '', section: '' }]
+      : visible;
   // Dismiss an offer's composer chip only once a promoted row for it has
   // actually been shown in this menu.
   const shownOfferTitles = useMemo(() => {
     if (host) return [];
     const titles = new Set<string>();
-    for (const row of ranked) {
+    for (const row of quick ? quickRows : ranked) {
       const promotion = promotionOf(row);
       if (promotion) titles.add(promotion.title);
     }
     return [...titles];
     // `promotionOf` reads the offers and the configuration, listed here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ranked, host, config, offers]);
+  }, [quick, quickRows, ranked, host, config, offers]);
   useEffect(() => {
     if (shownOfferTitles.length > 0) seeOffers(shownOfferTitles);
   }, [shownOfferTitles]);
   // Keep custom current and pending models available even after unfavoriting. With no
   // model listed and the thread's own one that no provider serves, that one alone goes: a
   // favorite or a pending choice a provider may run unlisted stays.
-  for (const id of [current, selection]) {
-    if (noModels && id === current) continue;
+  for (const id of quick ? [] : [current, selection]) {
+    if (hideCurrent && id === current) continue;
     if (id && (!query || id === selection) && !rows.some((row) => row.model.id === id))
       rows.splice(favorites.length, 0, {
         model: { id },
@@ -631,8 +751,9 @@ export function Palette({
       if (!unserved(rows[index].model.id)) return rows[index].model.id;
     return rows[cursor]?.model.id ?? '';
   };
-  const efforts = modelEfforts(highlighted ?? current, host);
-  const selectedEffort = modelEffort(highlighted ?? current, effort, host);
+  const effortModel = quick ? current : (highlighted ?? current);
+  const efforts = modelEfforts(effortModel, host);
+  const selectedEffort = modelEffort(effortModel, effort, host);
   const option = rows[cursor]?.model;
   const windows = windowChoices(config, highlighted ?? current, providers, list);
   /** The window the model runs with when none is chosen. */
@@ -650,18 +771,107 @@ export function Palette({
     savedWindow && chosenWindow === savedWindow
       ? savedWindow
       : retainedWindow(config, highlighted ?? current, providers, list, chosenWindow);
-  if (windowModel !== (highlighted ?? current)) {
+  if (!quick && windowModel !== (highlighted ?? current)) {
     setWindowModel(highlighted ?? current);
     setChosenWindow(selectedWindow);
   }
   useEffect(() => {
-    activeRow.current?.scrollIntoView({ block: 'nearest' });
-  }, [highlighted]);
+    // Again once a choice is saved: the search was disabled meanwhile, and gave up the keys.
+    if (phase === 'idle' && !leaving.current)
+      (emptyPopover ? modelButton : input).current?.focus({ preventScroll: true });
+  }, [full, emptyPopover, phase]);
+  useEffect(() => {
+    onPreviewEffort?.(previewEffort);
+    return () => onPreviewEffort?.();
+  }, [previewEffort, onPreviewEffort]);
+  // The composer's list is a menu: it closes when the window gives up the keys, as to the
+  // menu bar or another app, as well as on a press outside it.
+  useEffect(() => {
+    if (!quick) return;
+    // Only once the window has really given the keys up: a blur that the window answers with
+    // its focus at once, as around a menu bar's menu, closes nothing.
+    const away = () => {
+      setTimeout(() => {
+        if (document.hasFocus()) return;
+        // A choice on its way finishes first: the list closes behind it.
+        if (sending.current) leaving.current = true;
+        else close();
+      });
+    };
+    // Another dialog took the keys, as Settings opened from the menu bar does: the list closes
+    // under it, and leaves the keys where they went. Focus that only returns to the thread,
+    // as the composer takes it back, closes nothing: a press outside the list already does.
+    const moved = (event: FocusEvent) => {
+      if (!(event.target instanceof Element)) return;
+      if (panel.current?.contains(event.target)) return;
+      if (!event.target.closest('[role="dialog"], dialog, .modal-backdrop')) return;
+      restoreComposer.current = false;
+      // A choice on its way finishes first; the list then closes, and never takes the keys back.
+      if (sending.current) leaving.current = true;
+      else close();
+    };
+    window.addEventListener('blur', away);
+    document.addEventListener('focusin', moved);
+    return () => {
+      window.removeEventListener('blur', away);
+      document.removeEventListener('focusin', moved);
+    };
+  }, [quick, close]);
+  useEffect(() => {
+    const row = activeRow.current;
+    row?.scrollIntoView({ block: 'nearest' });
+    // Up and down only: the list never scrolls sideways.
+    const list = row?.closest('ul');
+    if (list?.scrollLeft) list.scrollLeft = 0;
+  }, [highlighted, full]);
+  const toggleOlder = (section: string, group: string) => {
+    const open = openGroups.has(section);
+    return (
+      <button
+        type="button"
+        className="older-models"
+        aria-expanded={open}
+        aria-label={group ? `${group}: older models` : 'Older models'}
+        disabled={busy}
+        onClick={() => {
+          const next = new Set(openGroups);
+          if (open) {
+            next.delete(section);
+            if (rows[cursor]?.section === section && older.has(choice.id)) setSelected(current);
+          } else next.add(section);
+          setOpenGroups(next);
+        }}
+      >
+        {open ? 'Hide older models' : `Older models (${olderCounts.get(section)})`}
+      </button>
+    );
+  };
   const dismiss = () => {
     if (!sending.current) close();
   };
-  const apply = async () => {
-    if (!highlighted || blocked || needsSharing || applying.current) return;
+  const apply = async (target = rows[cursor], level = effort) => {
+    if (!target || unserved(target.model.id) || applying.current || busy) return;
+    const id = target.model.id;
+    if (quick) {
+      setSelected(id);
+      const provider = signInOf(config, id, target.model.provider);
+      if (
+        !host &&
+        provider &&
+        (!offers ||
+          offers.some(
+            (o) =>
+              o.account === provider &&
+              o.offered &&
+              !o.enabled &&
+              o.promotion?.models.includes(servedId(target)),
+          ))
+      ) {
+        setEffort(level);
+        setFull(true);
+        return;
+      }
+    } else if (needsSharing) return;
     // The palette's own: closing it ends a wait for the thread's host, and
     // nothing of this choice touches a palette opened after.
     const signal = waits();
@@ -670,11 +880,17 @@ export function Palette({
     setPhase('saving');
     setError('');
     try {
-      if (sharing && sharingChecked && (await turnOnSharing(sharing))) {
+      if (!quick && sharing && sharingChecked && (await turnOnSharing(sharing))) {
         setPhase('idle');
         return;
       }
-      await choose(highlighted, selectedEffort, selectedWindow, {
+      const nextEffort = quick ? modelEffort(id, level, host) : selectedEffort;
+      const nextWindow = quick
+        ? id === current
+          ? currentWindow
+          : retainedWindow(config, id, providers, list, currentWindow)
+        : selectedWindow;
+      await choose(id, nextEffort, nextWindow, {
         signal,
         waiting: () => {
           if (signal.aborted) return;
@@ -687,8 +903,24 @@ export function Palette({
           setPhase('saving');
         },
       });
-      if (!signal.aborted) close();
+      // The model left stays in the list too: a thread keeps only the one it runs now.
+      if (id !== current) rememberModelChoices(id, current);
+      if (signal.aborted) return;
+      // The composer's list stays open: the effort can follow a model, or a model an effort.
+      if (quick && leaving.current) return;
+      if (quick) {
+        setSaved({ model: id, effort: nextEffort, window: nextWindow });
+        setChosenWindow(nextWindow);
+        setWindowModel(id);
+        setEffort(nextEffort);
+        setQuery('');
+        setSelected(id);
+        setNavigated(false);
+      } else close();
     } catch (error) {
+      onPreviewEffort?.(undefined, true);
+      // The composer's slider goes back to the effort the thread still has.
+      if (quick) setEffort(currentEffort || config.defaultEffort);
       // Closed while it waited for the thread's host: nothing to say.
       if (signal.aborted || cancelled(error)) return;
       if (error instanceof SharingNotSaved) {
@@ -700,7 +932,9 @@ export function Palette({
     } finally {
       applying.current = false;
       sending.current = false;
-      if (!signal.aborted) setPhase('idle');
+      // The keys went elsewhere while it saved: saved or not, the composer's list closes now.
+      if (!signal.aborted && quick && leaving.current) close();
+      else if (!signal.aborted) setPhase('idle');
     }
   };
   /**
@@ -718,15 +952,55 @@ export function Palette({
     if (changed) setConsent(null);
     return changed;
   };
+  const currentModel = quick ? catalogModels.find((option) => option.id === current) : undefined;
+  const openProviderSetup = () => {
+    if (sending.current || !onAddProvider) return;
+    restoreComposer.current = false;
+    close();
+    onAddProvider();
+  };
+  const width = 320;
   return (
-    <div className="palette-backdrop" data-tauri-drag-region="deep" onClick={dismiss}>
+    <div
+      className={quick ? 'palette-backdrop quick-model-backdrop' : 'palette-backdrop'}
+      data-tauri-drag-region="deep"
+      onClick={dismiss}
+      // The composer's list closes as a press lands outside it, title bar included, where the
+      // window takes the press for a drag and no click follows.
+      onMouseDown={
+        quick
+          ? (e) => {
+              if (e.target === e.currentTarget) dismiss();
+            }
+          : undefined
+      }
+    >
       <div
-        className="palette model-palette"
+        ref={panel}
+        className={quick ? 'palette quick-model' : 'palette model-palette'}
+        style={
+          quick
+            ? {
+                width: `min(${width}px, 100vw - 16px)`,
+                left: `clamp(8px, ${anchor.left}px, 100vw - ${width + 8}px)`,
+                bottom: `clamp(8px, 100vh - ${anchor.top - 8}px, max(8px, 100vh - 180px))`,
+                maxHeight: `min(100vh - 16px, max(164px, ${anchor.top - 16}px))`,
+              }
+            : undefined
+        }
         data-tauri-drag-region="false"
         role="dialog"
         aria-label="Choose model"
         aria-busy={busy}
         onClick={(e) => e.stopPropagation()}
+        // A press on the composer's list, off its controls, leaves the keys in its search.
+        onMouseDown={
+          quick
+            ? (e) => {
+                if (!(e.target as HTMLElement).closest('input, button')) e.preventDefault();
+              }
+            : undefined
+        }
         onKeyDown={(e) => {
           if (e.key === 'Escape') {
             e.preventDefault();
@@ -735,333 +1009,470 @@ export function Palette({
           }
         }}
       >
-        <div className="palette-search">
-          <input
-            ref={input}
-            aria-label="Model search"
-            placeholder="Search models…"
-            role="combobox"
-            aria-expanded="true"
-            aria-controls="model-options"
-            aria-activedescendant={highlighted ? `model-option-${cursor}` : undefined}
+        {emptyPopover && (
+          <button
+            ref={modelButton}
+            type="button"
+            className="quick-add-provider"
             disabled={busy}
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelected('');
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setSelected(step(1));
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setSelected(step(-1));
-              } else if (e.key === 'Enter' && !imeKey(e.nativeEvent)) {
-                e.preventDefault();
-                void apply();
-              }
-            }}
-          />
-        </div>
-        {/* The models scroll on the left; the chosen model's settings and the offer stay on the right. */}
-        <div className="palette-body">
-          <div className="palette-list">
-            <ul id="model-options" role="listbox" aria-label="Models">
-              {rows.map((row, index) => {
-                const { model, group, section, bare, source } = row;
-                const reason = unserved(model.id);
-                const isPromoted = promoted(row);
-                return (
-                  <Fragment key={model.id}>
-                    {group && section !== rows[index - 1]?.section && (
-                      <li className="palette-group" role="presentation">
-                        {group}
-                      </li>
-                    )}
-                    <li
-                      role="option"
-                      aria-selected={index === cursor}
-                      aria-disabled={reason ? true : undefined}
-                      title={reason}
-                      className={`${index === cursor ? 'active' : ''} ${model.id === current ? 'current' : ''} ${reason ? 'unserved' : ''} ${isPromoted ? 'promoted' : ''}`}
-                      id={`model-option-${index}`}
-                      ref={index === cursor ? activeRow : undefined}
-                      onClick={() => {
-                        if (busy) return;
-                        // A model the thread's host cannot run is shown, never chosen.
-                        if (!reason) setSelected(model.id);
-                        input.current?.focus({ preventScroll: true });
-                      }}
-                    >
-                      {/* Under its group's heading, or beside its group's name, a model shows
-                    the id its provider serves. */}
-                      <strong>{model.model && bare ? model.model : model.id}</strong>
-                      {/* The thread's own model joins the note beside it with a dot; with no
-                    note, a dot alone would read as one left out. */}
-                      {model.id === current &&
-                        !isPromoted &&
-                        (reason || model.id === custom || source || query) && (
-                          <span className="model-dot" aria-hidden="true">
-                            ·
-                          </span>
-                        )}
-                      {isPromoted && <span className="model-free">Free</span>}
-                      {reason ? (
-                        <small className="model-unserved">{reason}</small>
-                      ) : (
-                        <>
-                          {model.id === custom && <small>use as typed</small>}
-                          {model.id !== custom && (source || query) && (
-                            <small>
-                              {source ?? model.providerName ?? model.provider ?? model.api}
-                            </small>
-                          )}
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        className="model-favorite"
-                        aria-label={`Favorite ${model.id}`}
-                        aria-pressed={favorites.includes(model.id)}
-                        title={
-                          model.id === custom
-                            ? 'Apply this model before adding it to favorites'
-                            : favorites.includes(model.id)
-                              ? 'Remove from favorites'
-                              : 'Add to favorites'
-                        }
-                        disabled={busy || model.id === custom}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          try {
-                            const next = toggleFavoriteModel(model.id);
-                            setSelected(highlighted ?? current);
-                            setFavorites(next);
-                            setError('');
-                          } catch (error) {
-                            setError(`Could not save favorites: ${String(error)}`);
-                          }
-                        }}
-                      >
-                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                          <path d="m12 3 2.8 5.7 6.3.9-4.55 4.45 1.07 6.28L12 17.36l-5.62 2.97 1.07-6.28L2.9 9.6l6.3-.9Z" />
-                        </svg>
-                      </button>
-                    </li>
-                  </Fragment>
-                );
-              })}
-              {/* No provider of this computer lists a model: say so, and offer the user's own
-                  provider in place of a list that has nothing to choose. */}
-              {offerOwn ? (
-                <li className="palette-connect" role="presentation">
-                  <strong>No models available</strong>
-                  <p>Connect a provider you already use, with its API key or sign-in.</p>
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => {
-                      if (sending.current) return;
-                      restoreComposer.current = false;
-                      close();
-                      onAddProvider();
-                    }}
+            onClick={openProviderSetup}
+          >
+            No models available
+            <span>
+              Add provider <span aria-hidden="true">›</span>
+            </span>
+          </button>
+        )}
+        {!emptyPopover && (
+          <div className="model-choices">
+            <div className="palette-search">
+              <input
+                ref={input}
+                aria-label="Model search"
+                placeholder="Search models…"
+                role="combobox"
+                aria-expanded="true"
+                aria-controls="model-options"
+                aria-activedescendant={highlighted ? `model-option-${cursor}` : undefined}
+                // The composer's list stays open while a choice saves, and keeps the keys.
+                disabled={busy && !quick}
+                readOnly={busy}
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setSelected('');
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setNavigated(true);
+                    setSelected(step(1));
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setNavigated(true);
+                    setSelected(step(-1));
+                  } else if (e.key === 'Enter' && !imeKey(e.nativeEvent)) {
+                    e.preventDefault();
+                    void apply();
+                  }
+                }}
+              />
+              {quick && (
+                <button
+                  className="quick-all"
+                  aria-label="All models"
+                  type="button"
+                  // Never dimmed while a choice saves: the list stays open, and it would flash.
+                  onClick={() => {
+                    if (!query.trim()) setSelected(current);
+                    setChosenWindow(currentWindow);
+                    setWindowModel(current);
+                    setEffort(currentEffort || config.defaultEffort);
+                    setFull(true);
+                  }}
+                >
+                  All
+                  <svg
+                    aria-hidden="true"
+                    className="chevron"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 12 12"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
                   >
-                    Connect your own provider
-                  </button>
-                </li>
-              ) : (
-                list &&
-                rows.length === 0 && (
-                  <li className="empty">{refreshing ? 'Loading models…' : 'No model matches.'}</li>
-                )
+                    <path d="m4.5 3 3 3-3 3" />
+                  </svg>
+                </button>
               )}
-            </ul>
-          </div>
-          <div className="palette-side">
-            {/* With no model to choose, nothing to say of one; with none highlighted, only that. */}
-            {!(noModels && !highlighted) && (
-              <div className="palette-footer">
-                <ModelHeading list={effectiveList} id={highlighted} />
-                {(option?.images !== undefined || option?.tools !== undefined) && (
-                  <small>
-                    {[
-                      option.images === undefined
-                        ? null
-                        : option.images
-                          ? 'Image input'
-                          : 'No image input',
-                      option.tools === undefined
-                        ? null
-                        : option.tools
-                          ? 'Tool calls'
-                          : 'No tool calls',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </small>
-                )}
-                {highlighted && (
-                  <>
-                    <section className="palette-setting">
-                      <div className="palette-setting-head">
-                        <span>Reasoning effort</span>
-                        {efforts.length > 0 && (
-                          <span className="palette-setting-value">{selectedEffort}</span>
-                        )}
-                      </div>
-                      {efforts.length === 0 ? (
-                        <small>Set by the provider</small>
-                      ) : (
-                        <EffortSlider
-                          levels={efforts}
-                          value={selectedEffort}
-                          disabled={busy}
-                          choose={(level) => {
-                            setEffort(level);
+              {/* In the full picker the same corner adds a provider, as it lists all models in
+                  the composer's. */}
+              {!quick && !host && !offerOwn && onAddProvider && (
+                <button
+                  className="quick-all palette-add-provider"
+                  type="button"
+                  disabled={saving}
+                  onClick={openProviderSetup}
+                >
+                  Add provider
+                  <svg
+                    aria-hidden="true"
+                    className="chevron"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 12 12"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="m4.5 3 3 3-3 3" />
+                  </svg>
+                </button>
+              )}
+            </div>
+            {/* The models scroll on the left; the chosen model's settings and the offer stay on the right. */}
+            <div className="palette-body">
+              <div className="palette-list">
+                <ul id="model-options" role="listbox" aria-label="Models">
+                  {rows.map((row, index) => {
+                    const { model, group, section, bare } = row;
+                    // The composer's list names a provider only to tell two rows apart.
+                    const source = quick && !sharedNames.has(rowName(row)) ? undefined : row.source;
+                    const reason = unserved(model.id);
+                    const isPromoted = promoted(row);
+                    return (
+                      <Fragment key={model.id}>
+                        {(group || olderCounts.has(section)) &&
+                          section !== rows[index - 1]?.section && (
+                            <li className="palette-group" role="presentation">
+                              {group}
+                              {olderCounts.has(section) && toggleOlder(section, group)}
+                            </li>
+                          )}
+                        <li
+                          role="option"
+                          aria-selected={index === cursor}
+                          aria-current={quick && model.id === current ? true : undefined}
+                          aria-disabled={reason ? true : undefined}
+                          title={reason}
+                          className={`${index === cursor && (!quick || navigated || query) ? 'active' : ''} ${model.id === current ? 'current' : ''} ${reason ? 'unserved' : ''} ${isPromoted ? 'promoted' : ''}`}
+                          id={`model-option-${index}`}
+                          ref={index === cursor ? activeRow : undefined}
+                          onClick={() => {
+                            if (busy) return;
+                            // A model the thread's host cannot run is shown, never chosen.
+                            if (quick) void apply(row);
+                            else if (!reason) setSelected(model.id);
+                            input.current?.focus({ preventScroll: true });
                           }}
-                        />
-                      )}
-                    </section>
-                    <section className="palette-setting">
-                      <div className="palette-setting-head">
-                        <span>Context window</span>
-                        <span className="palette-setting-value">
-                          {windowLabel(selectedWindow ?? defaultWindow)}
-                        </span>
-                      </div>
-                      {/* One pill per window; the model's own is its default, chosen as no choice. */}
-                      <div
-                        className="segmented pills"
-                        role="radiogroup"
-                        aria-label="Context window"
-                      >
-                        {(savedWindow && !windows.includes(savedWindow)
-                          ? [...windows, savedWindow]
-                          : windows
-                        ).map((tokens) => {
-                          const isDefault = tokens === defaultWindow;
-                          const checked = isDefault
-                            ? selectedWindow === null || selectedWindow === tokens
-                            : selectedWindow === tokens;
-                          return (
+                        >
+                          {/* Under its group's heading, or beside its group's name, a model shows
+                    the id its provider serves. */}
+                          <strong title={model.id}>
+                            {modelName(model.model && bare ? model.model : model.id)}
+                          </strong>
+                          {/* The thread's own model joins the note beside it with a dot; with no
+                    note, a dot alone would read as one left out. */}
+                          {!quick &&
+                            model.id === current &&
+                            !isPromoted &&
+                            (reason || model.id === custom || source || query) && (
+                              <span className="model-dot" aria-hidden="true">
+                                ·
+                              </span>
+                            )}
+                          {isPromoted && <span className="model-free">Free</span>}
+                          {reason ? (
+                            <small className="model-unserved">{reason}</small>
+                          ) : (
+                            <>
+                              {model.id === custom && <small>use as typed</small>}
+                              {model.id !== custom && (source || (query && !quick)) && (
+                                <small>
+                                  {source ?? model.providerName ?? model.provider ?? model.api}
+                                </small>
+                              )}
+                            </>
+                          )}
+                          {quick && model.id === current && (
+                            <svg
+                              className="quick-check"
+                              aria-hidden="true"
+                              width="14"
+                              height="14"
+                              viewBox="0 0 14 14"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.6"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            >
+                              <path d="m3 7.5 2.8 2.8L11 4.5" />
+                            </svg>
+                          )}
+                          {!quick && (
                             <button
-                              key={tokens}
                               type="button"
-                              role="radio"
-                              aria-checked={checked}
-                              className={checked ? 'active' : ''}
-                              disabled={busy}
-                              onClick={() => {
-                                if (isDefault) {
-                                  setChosenWindow(null);
-                                } else {
-                                  setChosenWindow(tokens);
+                              className="model-favorite"
+                              aria-label={`Favorite ${model.id}`}
+                              aria-pressed={favorites.includes(model.id)}
+                              title={
+                                model.id === custom
+                                  ? 'Apply this model before adding it to favorites'
+                                  : favorites.includes(model.id)
+                                    ? 'Remove from favorites'
+                                    : 'Add to favorites'
+                              }
+                              disabled={busy || model.id === custom}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                try {
+                                  const next = toggleFavoriteModel(model.id);
+                                  setSelected(highlighted ?? current);
+                                  setFavorites(next);
+                                  setError('');
+                                } catch (error) {
+                                  setError(`Could not save favorites: ${String(error)}`);
                                 }
                               }}
                             >
-                              {isDefault ? `Default · ${windowLabel(tokens)}` : windowLabel(tokens)}
+                              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                                <path d="m12 3 2.8 5.7 6.3.9-4.55 4.45 1.07 6.28L12 17.36l-5.62 2.97 1.07-6.28L2.9 9.6l6.3-.9Z" />
+                              </svg>
                             </button>
-                          );
-                        })}
-                      </div>
-                    </section>
-                  </>
+                          )}
+                        </li>
+                      </Fragment>
+                    );
+                  })}
+                  {!quick &&
+                    collapsed.map((section) => {
+                      const group = ranked.find((row) => row.section === section)!.group;
+                      return (
+                        <li className="palette-group" key={section} role="presentation">
+                          {group}
+                          {toggleOlder(section, group)}
+                        </li>
+                      );
+                    })}
+                  {/* No provider of this computer lists a model: say so, and offer the user's own
+                  provider in place of a list that has nothing to choose. */}
+                  {offerOwn ? (
+                    <li className="palette-connect" role="presentation">
+                      <strong>No models available</strong>
+                      <p>Connect a provider you already use, with its API key or sign-in.</p>
+                      <button type="button" disabled={saving} onClick={openProviderSetup}>
+                        Connect your own provider
+                      </button>
+                    </li>
+                  ) : (
+                    list &&
+                    rows.length === 0 && (
+                      <li className="empty">
+                        {refreshing ? 'Loading models…' : 'No model matches.'}
+                      </li>
+                    )
+                  )}
+                </ul>
+              </div>
+              {!quick && (
+                <div className="palette-side">
+                  {/* With no model to choose, nothing to say of one; with none highlighted, only that. */}
+                  {!(hideCurrent && !highlighted) && (
+                    <div className="palette-footer">
+                      <ModelHeading list={effectiveList} id={highlighted} />
+                      {(option?.images !== undefined || option?.tools !== undefined) && (
+                        <small>
+                          {[
+                            option.images === undefined
+                              ? null
+                              : option.images
+                                ? 'Image input'
+                                : 'No image input',
+                            option.tools === undefined
+                              ? null
+                              : option.tools
+                                ? 'Tool calls'
+                                : 'No tool calls',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </small>
+                      )}
+                      {highlighted && (
+                        <>
+                          <section className="palette-setting">
+                            <div className="palette-setting-head">
+                              <span>Reasoning effort</span>
+                              {efforts.length > 0 && (
+                                <span className="palette-setting-value">
+                                  {effortLabel(selectedEffort)}
+                                </span>
+                              )}
+                            </div>
+                            {efforts.length === 0 ? (
+                              <small>Set by the provider</small>
+                            ) : (
+                              <EffortSlider
+                                levels={efforts}
+                                value={selectedEffort}
+                                disabled={busy}
+                                choose={(level) => {
+                                  setEffort(level);
+                                }}
+                              />
+                            )}
+                          </section>
+                          <section className="palette-setting">
+                            <div className="palette-setting-head">
+                              <span>Context window</span>
+                              <span className="palette-setting-value">
+                                {windowLabel(selectedWindow ?? defaultWindow)}
+                              </span>
+                            </div>
+                            {/* One pill per window; the model's own is its default, chosen as no choice. */}
+                            <div
+                              className="segmented pills"
+                              role="radiogroup"
+                              aria-label="Context window"
+                            >
+                              {(savedWindow && !windows.includes(savedWindow)
+                                ? [...windows, savedWindow]
+                                : windows
+                              ).map((tokens) => {
+                                const isDefault = tokens === defaultWindow;
+                                const checked = isDefault
+                                  ? selectedWindow === null || selectedWindow === tokens
+                                  : selectedWindow === tokens;
+                                return (
+                                  <button
+                                    key={tokens}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={checked}
+                                    className={checked ? 'active' : ''}
+                                    disabled={busy}
+                                    onClick={() => {
+                                      if (isDefault) {
+                                        setChosenWindow(null);
+                                      } else {
+                                        setChosenWindow(tokens);
+                                      }
+                                    }}
+                                  >
+                                    {isDefault
+                                      ? `Default · ${windowLabel(tokens)}`
+                                      : windowLabel(tokens)}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </section>
+                        </>
+                      )}
+                    </div>
+                  )}
+                  {sharing && (
+                    <SharingAsk
+                      config={config}
+                      provider={highlightedProvider ?? highlighted?.split('/')[0]}
+                      offer={sharing}
+                      checked={consentFor(consent, sharing)}
+                      check={(checked) => {
+                        setSharingChanged(false);
+                        setConsent(
+                          checked
+                            ? {
+                                account: sharing.account,
+                                version: sharing.version,
+                                signIn: sharing.signIn,
+                              }
+                            : null,
+                        );
+                      }}
+                      changed={sharingChanged || (!!consent && !consentFor(consent, sharing))}
+                      disabled={busy}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+            {quick ? (
+              <>
+                <small className="quick-status" role="status">
+                  {phase === 'waiting'
+                    ? 'Waiting for the new thread…'
+                    : refreshing && !list
+                      ? 'Loading models…'
+                      : ''}
+                </small>
+                {current && efforts.length > 1 && (
+                  <div className="quick-summary" title={current}>
+                    <EffortSlider
+                      levels={efforts}
+                      value={previewEffort ?? selectedEffort}
+                      // A drag while a choice saves previews nothing: its release is ignored.
+                      preview={(level) => setPreviewEffort(busy ? undefined : level)}
+                      // Not dimmed for the moment a choice saves: the list stays open, and a
+                      // slider that fades and returns reads as redrawn. `apply` ignores a
+                      // second choice meanwhile.
+                      disabled={!!unserved(current)}
+                      choose={(level) => {
+                        if (level === selectedEffort || applying.current || busy) return;
+                        // The slider and the composer keep the new level while it saves: the
+                        // thumb does not fall back to the old one and move again.
+                        setEffort(level);
+                        onPreviewEffort?.(level, true);
+                        void apply(
+                          { model: currentModel ?? { id: current }, group: '', section: '' },
+                          level,
+                        );
+                      }}
+                    />
+                  </div>
                 )}
+              </>
+            ) : (
+              <div className="palette-actions">
+                <small className="palette-hint" role="status">
+                  {refreshing
+                    ? list
+                      ? 'Refreshing models…'
+                      : 'Loading models…'
+                    : (blocked ??
+                      (needsSharing ? 'Turn on data sharing to use this model for free' : ''))}
+                </small>
+                <button
+                  type="button"
+                  className="palette-refresh"
+                  aria-label="Refresh models"
+                  title={
+                    canRefetch
+                      ? 'Refresh models'
+                      : 'Refresh models: this River Pilot daemon is too old to list models again; update it'
+                  }
+                  aria-busy={refreshing}
+                  disabled={busy || refreshing || !canRefetch}
+                  onClick={() => {
+                    void refetch();
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                    <path
+                      d="M13 8a5 5 0 1 1-1.46-3.54M13 2.5v3h-3"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </button>
+                <button type="button" disabled={saving} onClick={dismiss}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy || !highlighted || !!blocked || needsSharing}
+                  title={blocked ?? (needsSharing ? 'Turn on data sharing to continue' : undefined)}
+                  onClick={() => {
+                    void apply();
+                  }}
+                >
+                  {saving ? 'Applying…' : busy ? 'Waiting for the new thread…' : 'Apply'}
+                </button>
               </div>
             )}
-            {sharing && (
-              <SharingAsk
-                config={config}
-                provider={highlightedProvider ?? highlighted?.split('/')[0]}
-                offer={sharing}
-                checked={consentFor(consent, sharing)}
-                check={(checked) => {
-                  setSharingChanged(false);
-                  setConsent(
-                    checked
-                      ? {
-                          account: sharing.account,
-                          version: sharing.version,
-                          signIn: sharing.signIn,
-                        }
-                      : null,
-                  );
-                }}
-                changed={sharingChanged || (!!consent && !consentFor(consent, sharing))}
-                disabled={busy}
-              />
-            )}
           </div>
-        </div>
-        <div className="palette-actions">
-          {!host && !offerOwn && onAddProvider && (
-            <button
-              type="button"
-              className="palette-add-provider"
-              disabled={saving}
-              onClick={() => {
-                if (sending.current) return;
-                restoreComposer.current = false;
-                close();
-                onAddProvider();
-              }}
-            >
-              Add provider
-            </button>
-          )}
-          <small className="palette-hint" role="status">
-            {refreshing
-              ? list
-                ? 'Refreshing models…'
-                : 'Loading models…'
-              : (blocked ??
-                (needsSharing
-                  ? 'Turn on data sharing to use this model for free'
-                  : '↑↓ select · Enter apply · Esc cancel'))}
-          </small>
-          <button
-            type="button"
-            className="palette-refresh"
-            aria-label="Refresh models"
-            title={
-              canRefetch
-                ? 'Refresh models'
-                : 'Refresh models: this River Pilot daemon is too old to list models again; update it'
-            }
-            aria-busy={refreshing}
-            disabled={busy || refreshing || !canRefetch}
-            onClick={() => {
-              void refetch();
-            }}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-              <path
-                d="M13 8a5 5 0 1 1-1.46-3.54M13 2.5v3h-3"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </button>
-          <button type="button" disabled={saving} onClick={dismiss}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={busy || !highlighted || !!blocked || needsSharing}
-            title={blocked ?? (needsSharing ? 'Turn on data sharing to continue' : undefined)}
-            onClick={() => {
-              void apply();
-            }}
-          >
-            {saving ? 'Applying…' : busy ? 'Waiting for the new thread…' : 'Apply'}
-          </button>
-        </div>
-        {(error || loadError || !!list?.errors.length || !!list?.unavailable?.length) && (
+        )}
+        {(error ||
+          (!quick && (loadError || !!list?.errors.length || !!list?.unavailable?.length))) && (
           <ul className="palette-errors">
             {error && <li role="alert">{error}</li>}
             {loadError && <li role="alert">{loadError}</li>}
@@ -1122,7 +1533,7 @@ function ModelHeading({ list, id }: { list: ModelList | undefined; id: string | 
           {[provider, maker].filter(Boolean).join(' · ')}
         </span>
       )}
-      <strong className="palette-selection-name">{name}</strong>
+      <strong className="palette-selection-name">{modelName(name)}</strong>
     </div>
   );
 }

@@ -381,6 +381,7 @@ it('drops a pending cold-launch effort cycle if the thread starts running while 
   // Thread begins running before the model listing resolves.
   await act(async () => {
     emitRow({ ...makeThread('t-run', modelId, 'high'), status: 'running' });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   });
 
   await act(async () => {
@@ -615,7 +616,7 @@ it('opens Settings on Providers with Add provider open from the model picker', a
   });
   expect(container.querySelector('.palette')).not.toBeNull();
   const addButton = [
-    ...container.querySelectorAll<HTMLButtonElement>('.palette-actions button'),
+    ...container.querySelectorAll<HTMLButtonElement>('.palette-search button'),
   ].find((button) => button.textContent === 'Add provider');
   expect(addButton).toBeDefined();
   await act(async () => {
@@ -645,7 +646,7 @@ it('hides Add provider in the model picker for a shared-daemon client window', a
   });
   expect(container.querySelector('.palette')).not.toBeNull();
   const addButton = [
-    ...container.querySelectorAll<HTMLButtonElement>('.palette-actions button'),
+    ...container.querySelectorAll<HTMLButtonElement>('.palette-search button'),
   ].find((button) => button.textContent === 'Add provider');
   expect(addButton).toBeUndefined();
 });

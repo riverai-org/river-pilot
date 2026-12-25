@@ -360,6 +360,11 @@ pub const PATH_HASH: &str = "path_hash";
 /// git during `classify_path`. Came after `HOME_PATHS`, so it expands `~` too.
 pub const FILE_REMOTE_URL: &str = "file_remote_url";
 
+/// A daemon capability: it answers `resolve_workspace_basenames`, resolving
+/// only a requested batch of bare filenames against a workspace instead of
+/// transferring the full `list_workspace_files` listing.
+pub const RESOLVE_WORKSPACE_BASENAMES: &str = "resolve_workspace_basenames";
+
 /// A daemon capability: it serves `Request::ReadAttachmentPreview`, returning a
 /// bounded text snippet, rendered first-page PDF thumbnail, or binary size for
 /// a saved attachment or confined workspace file. Came after `HOME_PATHS`.

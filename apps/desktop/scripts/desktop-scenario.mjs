@@ -137,6 +137,7 @@ const PEER_SPECS = [
   'peer-history.e2e.mjs',
   'peer-image.e2e.mjs',
   'peer-prs.e2e.mjs',
+  'quiet-turn.e2e.mjs',
   'retire-flicker.e2e.mjs',
   'plan-review-list.e2e.mjs',
   'sidebar-order.e2e.mjs',

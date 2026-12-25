@@ -2,12 +2,59 @@ import { describe, expect, it } from 'vitest';
 import { modelWindow, windowChoices, windowProviders } from '../src/Palette';
 import {
   modelEffort,
+  modelName,
+  rankModels,
   modelEfforts,
   newestFirst,
+  olderModels,
   rememberEfforts,
   threadContextWindow,
 } from '../src/models';
 import { defaultConfig, type Config, type ModelList } from '../src/types';
+
+it('finds a catalog entry by display name or exact reference without changing its ID', () => {
+  const id = 'hosted/claude-fable-5-2';
+  const models: ModelList['models'] = [{ id, model: 'claude-fable-5-2', api: 'messages' }];
+  for (const query of ['Claude Fable 5.2', id]) {
+    expect(rankModels(models, query, [])[0]?.model.id).toBe(id);
+  }
+  expect(modelName('deepseek-ai/DeepSeek-V4.1-Flash')).toBe('DeepSeek V4.1 Flash');
+  expect(modelName('private/model-5-2')).toBe('private/model-5-2');
+});
+
+it('never folds a smaller model under a larger one: a parameter count is not a version', () => {
+  const ids = [
+    'a/Qwen3-8B',
+    'a/Qwen3-32B',
+    'a/gpt-oss-20b',
+    'a/gpt-oss-120b',
+    'a/Llama-3.1-8B-Instruct',
+    'a/Llama-3.1-70B-Instruct',
+    // A version of one size still folds under the next.
+    'a/Llama-3.0-8B-Instruct',
+  ];
+  const models = ids.map((id) => ({ id, model: id.slice(2), provider: 'a', api: 'chat' as const }));
+  const older = new Set(['a/Llama-3.0-8B-Instruct']);
+  expect(olderModels(models)).toEqual(older);
+  expect(olderModels(models.reverse())).toEqual(older);
+});
+
+it('compares versions only within the same provider and variant, independent of list order', () => {
+  const ids = [
+    'a/opus-4-5-20251101',
+    'a/opus-4-6',
+    'a/chat-5.9',
+    'a/chat-5.10',
+    'a/chat-5.9-mini',
+    'b/chat-5.9',
+    'a/solo-2025-10-01',
+    'a/solo-2026-01-01',
+  ];
+  const models = ids.map((id) => ({ id, api: 'chat' as const }));
+  const older = new Set(['a/opus-4-5-20251101', 'a/chat-5.9', 'a/solo-2025-10-01']);
+  expect(olderModels(models)).toEqual(older);
+  expect(olderModels(models.reverse())).toEqual(older);
+});
 
 /** This computer's providers, as a thread here reads its model by them. */
 const here = windowProviders(defaultConfig, undefined, undefined);

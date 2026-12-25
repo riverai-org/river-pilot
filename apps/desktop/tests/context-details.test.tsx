@@ -344,6 +344,10 @@ it("refetches at once, past the floor, when the user's own action changed the de
   }
 });
 
+it('keeps warmDetails LRU capacity at 64 threads to match transcript retention', () => {
+  expect(DETAILS_CACHE_LIMIT).toBe(64);
+});
+
 it('caps warmDetails and useDetails cached entries to an LRU of DETAILS_CACHE_LIMIT threads', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   resetWarmDetailsForTest();

@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act as action, backend } from '../src/api';
 import { DaemonCapabilities } from '../src/hooks';
+import { modelName } from '../src/models';
 import { Palette } from '../src/Palette';
 import { Settings } from '../src/Settings';
 import { defaultConfig } from '../src/types';
@@ -253,8 +254,8 @@ it('asks the thread host again when Settings has a newly listed model', async ()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
   vi.mocked(backend).mockResolvedValue({ models: [old], errors: [] });
   await open();
-  expect(container.textContent).toContain(old.model);
-  expect(container.textContent).not.toContain(added.model);
+  expect(container.textContent).toContain(modelName(old.model));
+  expect(container.textContent).not.toContain(modelName(added.model));
   clock.mockReturnValue(now + 60_000);
   vi.mocked(backend).mockResolvedValue({ models: [old, added, local], errors: [], sounds: [] });
   await renderSettings(config);
@@ -266,7 +267,7 @@ it('asks the thread host again when Settings has a newly listed model', async ()
   vi.mocked(backend).mockResolvedValue({ models: [old, added], errors: [] });
   await open();
   await type(container.querySelector('input')!, 'sonnet');
-  expect(container.textContent).toContain(added.model);
+  expect(container.textContent).toContain(modelName(added.model));
   expect(backend).toHaveBeenLastCalledWith('models', { host: 'discovery-host' });
   await type(container.querySelector('input')!, '');
   expect(container.textContent).not.toContain(local.model);

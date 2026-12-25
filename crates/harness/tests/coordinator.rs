@@ -9280,6 +9280,8 @@ async fn http_413_request_too_large_compacts_and_recovers() {
     let old = vec![
         Item::user(vec![
             Content::input_text("earlier screenshot"),
+            // Unreadable, and gone once compaction shortens the thread: the
+            // refused attempt that carried it tells the user nothing.
             Content::InputImage {
                 image_url: "data:image/png;base64,AAAA".into(),
             },
@@ -12167,10 +12169,23 @@ fn errors(events: &[Event]) -> Vec<&str> {
         .collect()
 }
 
-/// `len` characters of an image no other `seed` shares, which no decoder
-/// reads, so it goes out as it is.
+/// A real picture padded to `len` bytes, which goes out as it is.
+fn padded_png(len: usize, padding: u8) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut png = png.into_inner();
+    png.resize(len, padding);
+    png
+}
+
+/// About `len` characters of base64 of a picture no other `seed` shares.
 fn image(seed: char, len: usize) -> String {
-    seed.to_string().repeat(len)
+    base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        padded_png(len * 3 / 4, seed as u8),
+    )
 }
 
 fn shows(text: &str, image: String) -> Item {
@@ -12188,7 +12203,7 @@ async fn attach(handle: &river_pilot_harness::Handle, dir: &std::path::Path, siz
         .enumerate()
         .map(|(index, size)| {
             let path = dir.join(format!("new-{index}.png"));
-            fs_err::write(&path, vec![b'n'; *size]).unwrap();
+            fs_err::write(&path, padded_png(*size, b'n')).unwrap();
             river_pilot_harness::coordinator::Attachment {
                 path,
                 name: format!("new-{index}.png"),
@@ -12207,9 +12222,6 @@ async fn attach(handle: &river_pilot_harness::Handle, dir: &std::path::Path, siz
         .await
         .unwrap();
 }
-
-/// How each of `attach`'s pictures starts as a request holds it.
-const NEW_IMAGE_START: &str = "base64,bm5ubm5u";
 
 /// New images take a thread from under the server's limit to well over it in
 /// one step. Told the limit, the app shortens the thread first and sends
@@ -12246,7 +12258,8 @@ async fn images_that_take_a_thread_past_the_size_limit_shorten_it_before_it_is_s
         assert_eq!(refused, usize::from(!told), "told {told}");
         let answered = sent.last().unwrap();
         assert!(answered.size < 400_000);
-        assert_eq!(answered.input.matches(NEW_IMAGE_START).count(), 2);
+        let new_image = image('n', 80_000);
+        assert_eq!(answered.input.matches(&new_image).count(), 2);
         assert!(!answered.input.contains(&image('a', 50_000)), "told {told}");
         handle.kill();
     }
@@ -12309,16 +12322,69 @@ async fn images_too_large_for_any_request_are_left_out_without_a_refusal() {
     handle.kill();
 }
 
+/// An image no server can read goes as a note, and the user is told once
+/// which one it was.
+#[tokio::test]
+async fn the_user_is_told_once_of_an_image_that_could_not_be_read() {
+    let (server, base_url) = SizeLimited::serve(10_000_000, vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8, y as u8, 3]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    // The header reads; the pixels are cut off.
+    let cut = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        &png[..png.len() / 2],
+    );
+    let label = "Attached image \"cut.png\": /tmp/cut.png";
+    let history = vec![shows(label, cut), assistant("seen")];
+    let (handle, mut events) = server.thread(&base_url, dir.path(), history, true);
+    say(&handle, "and now?").await;
+    let turn = drain_until(&mut events, idle).await;
+    let told = format!("An image couldn't be read, so it was left out: {label}");
+    assert_eq!(errors(&turn), [told.as_str()]);
+    assert!(server.take()[0].input.contains("could not be sent"));
+    say(&handle, "again").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert_eq!(errors(&turn), Vec::<&str>::new());
+    handle.kill();
+
+    // Another thread is told too when the same image reaches it later,
+    // though nothing new was found unreadable meanwhile.
+    let (other, mut events) = server.thread(&base_url, dir.path(), vec![], true);
+    say(&other, "hello").await;
+    drain_until(&mut events, idle).await;
+    let path = dir.path().join("cut.png");
+    fs_err::write(&path, &png[..png.len() / 2]).unwrap();
+    other
+        .send(Input::User {
+            id: None,
+            text: "and this?".into(),
+            attachments: vec![river_pilot_harness::coordinator::Attachment {
+                path: path.clone(),
+                name: "cut.png".into(),
+                media_type: "image/png".into(),
+            }],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    let turn = drain_until(&mut events, idle).await;
+    let told = format!(
+        "An image couldn't be read, so it was left out: Attached image \"cut.png\": {}",
+        path.display()
+    );
+    assert_eq!(errors(&turn), [told.as_str()]);
+    other.kill();
+}
+
 /// A real picture, which the tool that shows it checks, padded to `len` bytes.
 fn picture(dir: &std::path::Path, name: &str, len: usize, padding: u8) -> std::path::PathBuf {
     let path = dir.join(format!("{name}.png"));
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(2, 2)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let mut png = png.into_inner();
-    png.resize(len, padding);
-    fs_err::write(&path, png).unwrap();
+    fs_err::write(&path, padded_png(len, padding)).unwrap();
     path
 }
 

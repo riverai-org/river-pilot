@@ -19,7 +19,7 @@ const REFETCH_STATS = (kind: string) => kind !== 'usage' && kind !== 'context';
 const NEWEST = { milestones: 'newest' };
 
 /** Maximum number of threads kept in the warm/local details LRU caches. */
-export const DETAILS_CACHE_LIMIT = 16;
+export const DETAILS_CACHE_LIMIT = 64;
 
 /** Details fetched ahead of a visit, so the header and status bar render on the first frame. */
 const warmDetails = new Map<string, ThreadDetails>();

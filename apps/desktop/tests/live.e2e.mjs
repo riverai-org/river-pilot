@@ -91,13 +91,15 @@ describe('River Pilot live smoke', () => {
       await $('button=Create thread').click();
       await browser.waitUntil(async () => (await $('.title-bar h1').getText()) === title);
       await $('button[aria-label="Model"]').click();
+      await $('button[aria-label="All models"]').click();
       await $('[aria-label="Model search"]').waitForDisplayed();
       await browser.waitUntil(async () => (await $$('.palette [role="option"]')).length > 0, {
         timeoutMsg: 'model list did not load from the live endpoints',
       });
       await $('[aria-label="Model search"]').setValue(model);
       await browser.waitUntil(
-        async () => (await $('.palette [role="option"].active strong').getText()) === model,
+        async () =>
+          (await $('.palette [role="option"].active strong').getAttribute('title')) === model,
         { timeoutMsg: `${model} is not the top palette match` },
       );
       await browser.keys('Enter');

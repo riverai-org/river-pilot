@@ -1,10 +1,12 @@
 import {
   type KeyboardEvent,
   memo,
+  useCallback,
   useContext,
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -60,6 +62,87 @@ import { focusElsewhereInPane } from './splitView';
 import type { Answer, Attachment, Item, Question } from './types';
 
 const noQuestions: Question[] = [];
+const noSelected: readonly string[] = [];
+
+/** Delay before persisting typed answer text to localStorage; flushed on blur/attach/unmount. */
+const DRAFT_SAVE_DELAY_MS = 250;
+
+/** Card-level answer metadata kept in React state; live text stays isolated in `QuestionAnswerInput`. */
+interface QuestionMeta {
+  selected: readonly string[];
+  skipped?: boolean;
+  hasText: boolean;
+  /** The text last pushed into `QuestionAnswerInput` on mount, refusal restore, or skip-clear. */
+  seedText: string;
+  seedVersion: number;
+}
+
+const emptyMeta: QuestionMeta = {
+  selected: noSelected,
+  hasText: false,
+  seedText: '',
+  seedVersion: 0,
+};
+
+/**
+ * Latest unflushed debounced draft per question key (`river-pilot:question:<thread>:<q>`),
+ * owned by the card instance that scheduled it. Lets a replacement card mounted in the same
+ * render (e.g. navigating back to Inbox before unmount cleanup runs) read live edits without
+ * waiting for the 250 ms timer or cleanup write.
+ */
+const pendingDrafts = new Map<string, { answer: Answer; owner: object }>();
+
+function readInitialDrafts(
+  threadId: string,
+  questions: readonly Question[],
+  fail: (error: unknown) => void,
+): { texts: Record<string, string>; meta: Record<string, QuestionMeta> } {
+  const texts: Record<string, string> = {};
+  const meta: Record<string, QuestionMeta> = {};
+  for (const question of questions) {
+    const keptKey = `river-pilot:question:${threadId}:${question.id}`;
+    const pending = pendingDrafts.get(keptKey);
+    let selected: readonly string[] = noSelected;
+    let text = '';
+    let skipped = false;
+    if (pending) {
+      selected = pending.answer.selected;
+      text = pending.answer.text;
+      skipped = pending.answer.skipped === true;
+    } else {
+      const saved = readAnswerDraft(keptKey);
+      if (saved) {
+        try {
+          const parsed: unknown = JSON.parse(saved);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            'selected' in parsed &&
+            Array.isArray(parsed.selected) &&
+            parsed.selected.every((s: unknown) => typeof s === 'string') &&
+            'text' in parsed &&
+            typeof parsed.text === 'string'
+          ) {
+            selected = parsed.selected;
+            text = parsed.text;
+            skipped = 'skipped' in parsed && parsed.skipped === true;
+          }
+        } catch (error) {
+          fail(error);
+        }
+      }
+    }
+    texts[question.id] = text;
+    meta[question.id] = {
+      selected,
+      ...(skipped ? { skipped: true } : {}),
+      hasText: text.trim().length > 0,
+      seedText: text,
+      seedVersion: 0,
+    };
+  }
+  return { texts, meta };
+}
 
 /** The daemon capability a thread's owner lists when an answer may carry pictures. */
 export const ANSWER_ATTACHMENTS = 'answer_attachments';
@@ -159,42 +242,14 @@ export const QuestionCard = memo(function QuestionCard({
   /** Set when the questions were asked as one form, which takes a note for all of them. */
   const asked = item.request?.form;
   const key = `river-pilot:question:${item.threadId}:${item.id}`;
-  // One note for every card of the form and the dock (`formNotes`): no copy here.
-  const note = useFormNote(item);
   const [submittedNote, setSubmittedNote] = useState<string>();
   const direction = chatDir(useContext(ChatTextDirection));
-  const [answers, setAnswers] = useState<Record<string, Answer>>(() =>
-    Object.fromEntries(
-      questions.map((question) => {
-        const saved = readAnswerDraft(`river-pilot:question:${item.threadId}:${question.id}`);
-        if (saved) {
-          try {
-            const parsed: unknown = JSON.parse(saved);
-            if (
-              parsed &&
-              typeof parsed === 'object' &&
-              'selected' in parsed &&
-              Array.isArray(parsed.selected) &&
-              parsed.selected.every((s: unknown) => typeof s === 'string') &&
-              'text' in parsed &&
-              typeof parsed.text === 'string'
-            )
-              return [
-                question.id,
-                {
-                  selected: parsed.selected,
-                  text: parsed.text,
-                  ...('skipped' in parsed && parsed.skipped === true ? { skipped: true } : {}),
-                },
-              ];
-          } catch (error) {
-            fail(error);
-          }
-        }
-        return [question.id, { selected: [], text: '' }];
-      }),
-    ),
-  );
+  const [initial] = useState(() => readInitialDrafts(item.threadId, questions, fail));
+  const textsRef = useRef<Record<string, string>>(initial.texts);
+  const [meta, setMeta] = useState<Record<string, QuestionMeta>>(initial.meta);
+  const draftTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const dirtyDrafts = useRef<Set<string>>(new Set());
+  const draftOwner = useRef({});
   const [chosen, setChosen] = useState<boolean | undefined>(() =>
     localStorage.getItem(`${key}:expanded`) === 'true'
       ? true
@@ -215,16 +270,161 @@ export const QuestionCard = memo(function QuestionCard({
   const [restored, setRestored] = useState<string>();
   if (refused && item.state === 'pending' && restored !== refused.id) {
     setRestored(refused.id);
-    setAnswers(
+    setMeta((current) =>
       Object.fromEntries(
         Object.entries(refused.answers).map(([question, answer]) => [
           question,
-          withAttachments(answer, []),
+          {
+            selected: answer.selected,
+            ...(answer.skipped ? { skipped: true } : {}),
+            hasText: answer.text.trim().length > 0,
+            seedText: answer.text,
+            seedVersion: (current[question]?.seedVersion ?? 0) + 1,
+          },
         ]),
       ),
     );
     setSubmitted(undefined);
   }
+  const host = useContext(FileHost);
+  const sending = outgoing?.state === 'saving';
+  const latest = useRef({ item, meta, host, fail, reply, sending });
+  useLayoutEffect(() => {
+    latest.current = { item, meta, host, fail, reply, sending };
+  });
+  const clearDraftTimer = useCallback((question: string) => {
+    const timer = draftTimers.current.get(question);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      draftTimers.current.delete(question);
+    }
+  }, []);
+  const dropDraftSave = useCallback(
+    (question: string) => {
+      clearDraftTimer(question);
+      dirtyDrafts.current.delete(question);
+      pendingDrafts.delete(`river-pilot:question:${latest.current.item.threadId}:${question}`);
+    },
+    [clearDraftTimer],
+  );
+  const writeDraftNow = useCallback(
+    (question: string, answer: Answer) => {
+      dropDraftSave(question);
+      const { item: currentItem, fail: reportError } = latest.current;
+      try {
+        localStorage.setItem(
+          answerDraftKey(`river-pilot:question:${currentItem.threadId}:${question}`),
+          JSON.stringify(answer),
+        );
+      } catch (error) {
+        reportError(error);
+      }
+    },
+    [dropDraftSave],
+  );
+  const currentAnswerOf = useCallback((question: string): Answer => {
+    const { item: currentItem, meta: currentMeta } = latest.current;
+    const state = currentMeta[question] ?? emptyMeta;
+    const keptKey = `river-pilot:question:${currentItem.threadId}:${question}`;
+    if (state.skipped && answerPictures(keptKey).length > 0) return { selected: [], text: '' };
+    const text = textsRef.current[question] ?? '';
+    return state.skipped
+      ? { selected: [], text: '', skipped: true }
+      : { selected: [...state.selected], text };
+  }, []);
+  const flushDraft = useCallback(
+    (question: string) => {
+      if (!dirtyDrafts.current.has(question)) return;
+      clearDraftTimer(question);
+      const { item: currentItem, reply: currentReply, sending: currentSending } = latest.current;
+      const keptKey = `river-pilot:question:${currentItem.threadId}:${question}`;
+      const pending = pendingDrafts.get(keptKey);
+      if (pending && pending.owner !== draftOwner.current) {
+        dirtyDrafts.current.delete(question);
+        return;
+      }
+      if (currentItem.state !== 'pending' || (currentReply && !currentSending)) {
+        dirtyDrafts.current.delete(question);
+        if (pending?.owner === draftOwner.current) pendingDrafts.delete(keptKey);
+        return;
+      }
+      writeDraftNow(question, currentAnswerOf(question));
+    },
+    [clearDraftTimer, currentAnswerOf, writeDraftNow],
+  );
+  const flushAllDrafts = useCallback(() => {
+    for (const question of [...dirtyDrafts.current]) flushDraft(question);
+  }, [flushDraft]);
+  const syncSeedTexts = useCallback(() => {
+    setMeta((current) => {
+      let changed = false;
+      const next: Record<string, QuestionMeta> = { ...current };
+      for (const [question, text] of Object.entries(textsRef.current)) {
+        const existing = next[question] ?? emptyMeta;
+        if (existing.seedText !== text) {
+          next[question] = {
+            ...existing,
+            seedText: text,
+            seedVersion: existing.seedVersion + 1,
+          };
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, []);
+  const scheduleDraftSave = useCallback(
+    (question: string) => {
+      clearDraftTimer(question);
+      dirtyDrafts.current.add(question);
+      const keptKey = `river-pilot:question:${latest.current.item.threadId}:${question}`;
+      pendingDrafts.set(keptKey, { answer: currentAnswerOf(question), owner: draftOwner.current });
+      draftTimers.current.set(
+        question,
+        setTimeout(() => {
+          draftTimers.current.delete(question);
+          const {
+            item: currentItem,
+            reply: currentReply,
+            sending: currentSending,
+          } = latest.current;
+          const pending = pendingDrafts.get(keptKey);
+          if (pending && pending.owner !== draftOwner.current) {
+            dirtyDrafts.current.delete(question);
+            return;
+          }
+          if (currentItem.state !== 'pending' || (currentReply && !currentSending)) {
+            dirtyDrafts.current.delete(question);
+            if (pending?.owner === draftOwner.current) pendingDrafts.delete(keptKey);
+            return;
+          }
+          // Retain dirty status while a save is in flight so a failed save can still flush it.
+          if (currentSending) return;
+          writeDraftNow(question, currentAnswerOf(question));
+        }, DRAFT_SAVE_DELAY_MS),
+      );
+    },
+    [clearDraftTimer, currentAnswerOf, writeDraftNow],
+  );
+  const restoredTexts = useRef<string>(undefined);
+  useLayoutEffect(() => {
+    if (!refused || item.state !== 'pending' || restoredTexts.current === refused.id) return;
+    restoredTexts.current = refused.id;
+    for (const question of new Set([...dirtyDrafts.current, ...Object.keys(refused.answers)]))
+      dropDraftSave(question);
+    textsRef.current = Object.fromEntries(
+      Object.entries(refused.answers).map(([question, answer]) => [question, answer.text]),
+    );
+  }, [refused, item.state, dropDraftSave]);
+  // If another card's save failed and brought the form back, restore live text and flush dirty drafts.
+  const wasReplying = useRef(Boolean(reply));
+  useEffect(() => {
+    if (wasReplying.current && !reply && item.state === 'pending') {
+      syncSeedTexts();
+      flushAllDrafts();
+    }
+    wasReplying.current = Boolean(reply);
+  }, [reply, item.state, syncSeedTexts, flushAllDrafts]);
   // A refused answer's pictures come back with it, once, whichever card shows it.
   useEffect(() => {
     if (!refused || item.state !== 'pending') return;
@@ -243,38 +443,42 @@ export const QuestionCard = memo(function QuestionCard({
     if (refused && item.state !== 'pending') void dismissAnswer(refused.id).catch(fail);
   }, [refused, item.state, fail]);
   useEffect(() => {
-    if (item.state !== 'pending') settleAnswer(item.threadId, item.id);
-  }, [item.state, item.threadId, item.id, outgoing]);
+    if (item.state !== 'pending') {
+      for (const question of questions) dropDraftSave(question.id);
+      for (const question of [...dirtyDrafts.current]) dropDraftSave(question);
+      settleAnswer(item.threadId, item.id);
+    }
+  }, [item.state, item.threadId, item.id, outgoing, questions, dropDraftSave]);
   // An answer left unsent for a question answered another way can never be sent. The
   // window lets go of it as it hears of the item; this covers one it only ever loaded.
   useEffect(() => forgetResolvedAnswer(item), [item]);
+  useEffect(() => {
+    window.addEventListener('pagehide', flushAllDrafts);
+    return () => {
+      window.removeEventListener('pagehide', flushAllDrafts);
+      flushAllDrafts();
+    };
+  }, [flushAllDrafts]);
   /** Dismissed on this device ahead of the host's echo. */
   const [explained, setExplained] = useState(false);
-  const sending = outgoing?.state === 'saving';
   /** The key a question's unsent answer is kept under, which names its pictures and uploads too. */
   const kept = (question: string) => `river-pilot:question:${item.threadId}:${question}`;
   // An answer's pictures are held outside the card, which folds away and returns.
   useAnswerUploads();
   // A picture is an answer. Every card of a question shares its pictures, so one
   // added in another card takes the place of a skip chosen in this one.
-  const shown = (question: string): Answer => {
-    const answer = answers[question] ?? { selected: [], text: '' };
-    return answer.skipped && answerPictures(kept(question)).length
-      ? { selected: [], text: '' }
-      : answer;
-  };
-  const unanswered = questions.findIndex(
-    (question) =>
-      !shown(question.id).skipped &&
-      !shown(question.id).selected.length &&
-      !shown(question.id).text.trim() &&
-      !answerPictures(kept(question.id)).length,
-  );
+  const unanswered = questions.findIndex((question) => {
+    const state = meta[question.id] ?? emptyMeta;
+    const pictures = answerPictures(kept(question.id));
+    if (pictures.length > 0) return false;
+    if (state.skipped) return false;
+    if (state.selected.length > 0) return false;
+    return !state.hasText;
+  });
   const complete = questions.length > 0 && unanswered === -1;
   // Pictures are saved on the thread's host, so they are offered where the card
   // knows that host (its files are the thread's) and both this window's daemon,
   // which carries the answer, and that host take them.
-  const host = useContext(FileHost);
   const ownFiles = useContext(FileThread) === item.threadId;
   const carried = useContext(DaemonCapabilities).includes(ANSWER_ATTACHMENTS);
   const taken = useOwnerSupports(host ?? undefined, ANSWER_ATTACHMENTS);
@@ -291,33 +495,126 @@ export const QuestionCard = memo(function QuestionCard({
     if (card && focusElsewhereInPane(card)) return;
     target?.focus({ preventScroll: true });
   }, [autoFocus, expanded, item.state, sending]);
-  /** Saved as typed, so another card of the same question never writes over it. */
-  function change(question: string, answer: Answer) {
-    // A skip takes no pictures: those it holds go, and those still on their way are taken back.
-    if (answer.skipped) {
-      takeBackUploads(kept(question));
-      setAnswerPictures(kept(question), []);
-    }
-    setAnswers((current) => ({ ...current, [question]: answer }));
-    try {
-      localStorage.setItem(answerDraftKey(kept(question)), JSON.stringify(answer));
-    } catch (error) {
-      fail(error);
-    }
-  }
-  /** Saves `files` on the thread's host; each joins `question`'s answer as it lands, in order. */
-  function attach(question: string, files: File[]) {
-    const pictures = files.filter((file) => ANSWER_PICTURES.includes(attachmentMediaType(file)));
-    // A picture is an answer: it takes the place of a skip.
-    if (pictures.length && shown(question).skipped) change(question, { selected: [], text: '' });
-    declineUpload(
-      kept(question),
-      pictures.length < files.length
-        ? 'Only PNG, JPEG, GIF and WebP pictures can be added to an answer.'
-        : '',
+  const onTextChange = useCallback(
+    (question: string, text: string) => {
+      textsRef.current[question] = text;
+      const nextHasText = text.trim().length > 0;
+      const current = latest.current.meta[question] ?? emptyMeta;
+      if (current.hasText !== nextHasText || current.skipped) {
+        const next: QuestionMeta = {
+          ...current,
+          skipped: undefined,
+          hasText: nextHasText,
+        };
+        latest.current.meta = { ...latest.current.meta, [question]: next };
+        setMeta((prev) => {
+          const existing = prev[question] ?? emptyMeta;
+          if (existing.hasText === nextHasText && !existing.skipped) return prev;
+          return {
+            ...prev,
+            [question]: {
+              ...existing,
+              skipped: undefined,
+              hasText: nextHasText,
+            },
+          };
+        });
+      }
+      scheduleDraftSave(question);
+    },
+    [scheduleDraftSave],
+  );
+  const onSelectOption = useCallback(
+    (question: string, option: string, multiple: boolean) => {
+      const current = latest.current.meta[question] ?? emptyMeta;
+      const selected = current.selected.includes(option)
+        ? current.selected.filter((value) => value !== option)
+        : multiple
+          ? [...current.selected, option]
+          : [option];
+      const text = textsRef.current[question] ?? '';
+      const next: QuestionMeta = {
+        ...current,
+        selected,
+        skipped: undefined,
+        hasText: text.trim().length > 0,
+      };
+      latest.current.meta = { ...latest.current.meta, [question]: next };
+      setMeta((prev) => ({ ...prev, [question]: next }));
+      writeDraftNow(question, { selected: [...selected], text });
+    },
+    [writeDraftNow],
+  );
+  const onToggleSkip = useCallback(
+    (question: string) => {
+      const { item: currentItem, meta: currentMeta } = latest.current;
+      const keptKey = `river-pilot:question:${currentItem.threadId}:${question}`;
+      const current = currentMeta[question] ?? emptyMeta;
+      const wasSkipped = !!current.skipped && answerPictures(keptKey).length === 0;
+      const nextSkipped = !wasSkipped;
+      // A skip takes no pictures: those it holds go, and those still on their way are taken back.
+      if (nextSkipped) {
+        takeBackUploads(keptKey);
+        setAnswerPictures(keptKey, []);
+      }
+      textsRef.current[question] = '';
+      const next: QuestionMeta = {
+        selected: noSelected,
+        ...(nextSkipped ? { skipped: true } : {}),
+        hasText: false,
+        seedText: '',
+        seedVersion: current.seedVersion + 1,
+      };
+      latest.current.meta = { ...currentMeta, [question]: next };
+      setMeta((prev) => ({ ...prev, [question]: next }));
+      writeDraftNow(
+        question,
+        nextSkipped ? { selected: [], text: '', skipped: true } : { selected: [], text: '' },
+      );
+    },
+    [writeDraftNow],
+  );
+  const onRemovePicture = useCallback((question: string, picture: Attachment) => {
+    const keptKey = `river-pilot:question:${latest.current.item.threadId}:${question}`;
+    setAnswerPictures(
+      keptKey,
+      answerPictures(keptKey).filter((heldPicture) => heldPicture.path !== picture.path),
     );
-    uploadPictures(kept(question), pictures, host ?? undefined);
-  }
+  }, []);
+  /** Saves `files` on the thread's host; each joins `question`'s answer as it lands, in order. */
+  const onAttach = useCallback(
+    (question: string, files: File[]) => {
+      const { item: currentItem, meta: currentMeta, host: currentHost } = latest.current;
+      const keptKey = `river-pilot:question:${currentItem.threadId}:${question}`;
+      const pictures = files.filter((file) => ANSWER_PICTURES.includes(attachmentMediaType(file)));
+      const current = currentMeta[question] ?? emptyMeta;
+      const wasSkipped = !!current.skipped && answerPictures(keptKey).length === 0;
+      // A picture is an answer: it takes the place of a skip.
+      if (pictures.length && wasSkipped) {
+        textsRef.current[question] = '';
+        const next: QuestionMeta = {
+          selected: noSelected,
+          hasText: false,
+          seedText: '',
+          seedVersion: current.seedVersion + 1,
+        };
+        latest.current.meta = { ...currentMeta, [question]: next };
+        setMeta((prev) => ({ ...prev, [question]: next }));
+        writeDraftNow(question, { selected: [], text: '' });
+      } else {
+        // Flush any debounced text edit before `setAnswerPictures` migrates the draft key.
+        flushDraft(question);
+      }
+      declineUpload(
+        keptKey,
+        pictures.length < files.length
+          ? 'Only PNG, JPEG, GIF and WebP pictures can be added to an answer.'
+          : '',
+      );
+      uploadPictures(keptKey, pictures, currentHost ?? undefined);
+    },
+    [flushDraft, writeDraftNow],
+  );
   async function submit() {
     if (busy || stranded) return;
     if (!complete) {
@@ -329,7 +626,7 @@ export const QuestionCard = memo(function QuestionCard({
       Object.fromEntries(
         questions.map((question) => [
           question.id,
-          withAttachments(shown(question.id), answerPictures(kept(question.id))),
+          withAttachments(currentAnswerOf(question.id), answerPictures(kept(question.id))),
         ]),
       ),
     );
@@ -337,6 +634,10 @@ export const QuestionCard = memo(function QuestionCard({
   async function send(answers: Record<string, Answer>) {
     if (submitting.current) return;
     submitting.current = true;
+    // Flush dirty drafts and sync seedText before `saving` unmounts the inputs,
+    // so a delayed failed save remounts with the live text and keeps the draft.
+    flushAllDrafts();
+    syncSeedTexts();
     // Send waits for every picture, so only Ignore finds one still on its way.
     for (const question of questions) takeBackUploads(kept(question.id));
     try {
@@ -359,6 +660,7 @@ export const QuestionCard = memo(function QuestionCard({
       }
       // The outbox holds the answer now, pictures and all.
       for (const question of questions) {
+        dropDraftSave(question.id);
         dropAnswerDraft(kept(question.id), accepted);
         declineUpload(kept(question.id), '');
       }
@@ -367,6 +669,8 @@ export const QuestionCard = memo(function QuestionCard({
       localStorage.removeItem(`${key}:collapsed`);
       localStorage.removeItem(`${key}:expanded`);
     } catch (error) {
+      syncSeedTexts();
+      flushAllDrafts();
       fail(error);
     } finally {
       submitting.current = false;
@@ -441,49 +745,41 @@ export const QuestionCard = memo(function QuestionCard({
         void submit();
       }}
     >
-      {questions.map((question) => (
-        <QuestionFields
-          key={question.id}
-          question={question}
-          at={item.at}
-          cwd={cwd}
-          openDocument={openDocument}
-          answer={shown(question.id)}
-          sending={sending}
-          expanded={expanded}
-          skippable={questions.length > 1}
-          inForm={!!asked}
-          onChange={(answer) => change(question.id, answer)}
-          pictures={answerPictures(kept(question.id))}
-          removePicture={(picture) =>
-            setAnswerPictures(
-              kept(question.id),
-              answerPictures(kept(question.id)).filter((held) => held.path !== picture.path),
-            )
-          }
-          attach={attachable ? (files) => attach(question.id, files) : undefined}
-          uploading={answerUploads(kept(question.id)).uploading}
-          declined={answerUploads(kept(question.id)).declined}
-          fail={fail}
-        />
-      ))}
-      {asked && (
-        <label className="question-note">
-          <span>Note for the whole form (optional)</span>
-          <textarea
-            dir={direction}
-            value={note}
-            rows={2}
-            disabled={sending}
-            placeholder="Anything that applies to every answer…"
-            onChange={(event) => setFormNote(item, event.target.value)}
-            onKeyDown={(event) => {
-              if (!imeKey(event.nativeEvent))
-                newline(event, keys, sendMode, (text) => setFormNote(item, text));
-            }}
+      {questions.map((question) => {
+        const state = meta[question.id] ?? emptyMeta;
+        const pictures = answerPictures(kept(question.id));
+        const uploads = answerUploads(kept(question.id));
+        const skipped = !!state.skipped && pictures.length === 0;
+        const selected = state.skipped && pictures.length > 0 ? noSelected : state.selected;
+        return (
+          <QuestionFields
+            key={question.id}
+            question={question}
+            at={item.at}
+            cwd={cwd}
+            openDocument={openDocument}
+            selected={selected}
+            skipped={skipped}
+            seedText={state.seedText}
+            seedVersion={state.seedVersion}
+            sending={sending}
+            expanded={expanded}
+            skippable={questions.length > 1}
+            inForm={!!asked}
+            onTextChange={onTextChange}
+            onTextBlur={flushDraft}
+            onSelectOption={onSelectOption}
+            onToggleSkip={onToggleSkip}
+            pictures={pictures}
+            onRemovePicture={onRemovePicture}
+            onAttach={attachable ? onAttach : undefined}
+            uploading={uploads.uploading}
+            declined={uploads.declined}
+            fail={fail}
           />
-        </label>
-      )}
+        );
+      })}
+      {asked && <FormNoteInput item={item} dir={direction} disabled={sending} />}
       {stranded && (
         <p className="question-attach-declined" role="alert">
           Pictures cannot be sent to this thread’s host right now. Take them out to send your answer
@@ -684,20 +980,219 @@ function ChoiceMark({ multiple, checked }: { multiple: boolean; checked: boolean
   );
 }
 
-function QuestionFields({
+/**
+ * One form's note box: subscribes to `formNotes` locally so typing a note
+ * never re-renders the enclosing `QuestionCard` or its Markdown/options.
+ */
+const FormNoteInput = memo(function FormNoteInput({
+  item,
+  dir,
+  disabled,
+}: {
+  item: Item;
+  dir: 'ltr' | 'rtl' | 'auto' | undefined;
+  disabled: boolean;
+}) {
+  const note = useFormNote(item);
+  const keys = useContext(KeyConfig);
+  const sendMode = sendMessageMode.use();
+  return (
+    <label className="question-note">
+      <span>Note for the whole form (optional)</span>
+      <textarea
+        dir={dir}
+        value={note}
+        rows={2}
+        disabled={disabled}
+        placeholder="Anything that applies to every answer…"
+        onChange={(event) => setFormNote(item, event.target.value)}
+        onKeyDown={(event) => {
+          if (!imeKey(event.nativeEvent))
+            newline(event, keys, sendMode, (text) => setFormNote(item, text));
+        }}
+      />
+    </label>
+  );
+});
+
+const QuestionPrompt = memo(function QuestionPrompt({
+  id,
   question,
   at,
   cwd,
   openDocument,
-  answer,
+  dir,
+}: {
+  id: string;
+  question: string;
+  at?: string;
+  cwd?: string;
+  openDocument?(path: string): void;
+  dir: 'ltr' | 'rtl' | 'auto' | undefined;
+}) {
+  const references = useContext(ThreadRepositories);
+  const text = useMemo(() => withoutCitationMarkers(question), [question]);
+  return (
+    <div id={id} className="question-prompt markdown" dir={dir} onCopy={copyRichSelection}>
+      <Markdown text={text} at={at} cwd={cwd} {...references} openDocument={openDocument} />
+    </div>
+  );
+});
+
+const QuestionAttachments = memo(function QuestionAttachments({
+  questionId,
+  pictures,
+  uploading,
+  sending,
+  onRemovePicture,
+  fail,
+}: {
+  questionId: string;
+  pictures: readonly Attachment[];
+  uploading: readonly Upload[];
+  sending: boolean;
+  onRemovePicture(questionId: string, picture: Attachment): void;
+  fail(error: unknown): void;
+}) {
+  const remove = useCallback(
+    (picture: Attachment) => onRemovePicture(questionId, picture),
+    [onRemovePicture, questionId],
+  );
+  return (
+    <ComposerAttachments
+      attachments={pictures}
+      uploading={uploading}
+      locked={sending}
+      remove={remove}
+      fail={fail}
+    />
+  );
+});
+
+/**
+ * Isolated answer textarea: owns live text state and skips `fitTextHeight`'s
+ * off-flow mirror reflow on keystrokes that cannot change the box's height
+ * (same-line typing, single-line edits at min-height, or typing past max-height).
+ */
+const QuestionAnswerInput = memo(function QuestionAnswerInput({
+  questionId,
+  hasOptions,
+  dir,
+  expanded,
+  seedText,
+  seedVersion,
+  onTextChange,
+  onTextBlur,
+  onAttach,
+  onEscapeToOption,
+}: {
+  questionId: string;
+  hasOptions: boolean;
+  dir: 'ltr' | 'rtl' | 'auto' | undefined;
+  expanded: boolean;
+  seedText: string;
+  seedVersion: number;
+  onTextChange(questionId: string, text: string): void;
+  onTextBlur(questionId: string): void;
+  onAttach?(questionId: string, files: File[]): void;
+  onEscapeToOption(): void;
+}) {
+  const keys = useContext(KeyConfig);
+  const sendMode = sendMessageMode.use();
+  const fontSize = useContext(ChatFontSize);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState(seedText);
+  const [seenVersion, setSeenVersion] = useState(seedVersion);
+  if (seedVersion !== seenVersion) {
+    setSeenVersion(seedVersion);
+    setText(seedText);
+  }
+  const previous = useRef<{ text: string; expanded: boolean; fontSize: number } | undefined>(
+    undefined,
+  );
+  const baseHeight = useRef(0);
+  const fitState = useRef({ atMin: false, atMax: false });
+  useLayoutEffect(() => {
+    const element = input.current;
+    if (!expanded || !element) {
+      previous.current = { text, expanded, fontSize };
+      return;
+    }
+    const prev = previous.current;
+    previous.current = { text, expanded, fontSize };
+    if (prev && prev.fontSize !== fontSize) baseHeight.current = 0;
+    if (prev && prev.expanded && prev.fontSize === fontSize && element.clientHeight > 0) {
+      const fits = element.scrollHeight <= element.clientHeight;
+      const appended = text.length > prev.text.length && text.startsWith(prev.text);
+      if (fits && element.style.height && (appended || fitState.current.atMin)) return;
+      if (!fits && fitState.current.atMax) return;
+    }
+    fitTextHeight(element, 2);
+    if (element.clientHeight > 0) {
+      const fitted = parseFloat(element.style.height) || 0;
+      const style = getComputedStyle(element);
+      const maxH = parseFloat(style.maxHeight);
+      const minH = parseFloat(style.minHeight) || 0;
+      if (!text && fitted > 0) baseHeight.current = fitted;
+      fitState.current = {
+        atMin: fitted > 0 && fitted <= Math.max(minH, baseHeight.current),
+        atMax: Number.isFinite(maxH) && fitted >= maxH,
+      };
+    }
+  }, [text, expanded, fontSize]);
+  const write = (next: string) => {
+    setText(next);
+    onTextChange(questionId, next);
+  };
+  return (
+    <textarea
+      ref={input}
+      dir={dir}
+      aria-label="Your answer"
+      placeholder={hasOptions ? 'Answer or details…' : 'Your answer…'}
+      value={text}
+      rows={1}
+      onChange={(event) => write(event.target.value)}
+      onBlur={() => onTextBlur(questionId)}
+      onPaste={(event) => {
+        const files = [...event.clipboardData.files];
+        if (!onAttach || !files.length) return;
+        event.preventDefault();
+        onAttach(questionId, files);
+      }}
+      onKeyDown={(event) => {
+        if (imeKey(event.nativeEvent)) return;
+        newline(event, keys, sendMode, write);
+        if (event.key === 'Escape' && hasOptions) {
+          event.preventDefault();
+          event.stopPropagation();
+          onEscapeToOption();
+        }
+      }}
+    />
+  );
+});
+
+const QuestionFields = memo(function QuestionFields({
+  question,
+  at,
+  cwd,
+  openDocument,
+  selected,
+  skipped,
+  seedText,
+  seedVersion,
   sending,
   expanded,
   skippable,
   inForm,
-  onChange,
+  onTextChange,
+  onTextBlur,
+  onSelectOption,
+  onToggleSkip,
   pictures,
-  removePicture,
-  attach,
+  onRemovePicture,
+  onAttach,
   uploading,
   declined,
   fail,
@@ -707,56 +1202,47 @@ function QuestionFields({
   at?: string;
   cwd?: string;
   openDocument?(path: string): void;
-  answer: Answer;
+  selected: readonly string[];
+  skipped: boolean;
+  seedText: string;
+  seedVersion: number;
   sending: boolean;
   expanded: boolean;
   skippable: boolean;
   /** One of a form's questions, whose own recommendation no card line shows. */
   inForm: boolean;
-  onChange(answer: Answer): void;
+  onTextChange(questionId: string, text: string): void;
+  onTextBlur(questionId: string): void;
+  onSelectOption(questionId: string, option: string, multiple: boolean): void;
+  onToggleSkip(questionId: string): void;
   /** The pictures the answer will carry. */
   pictures: readonly Attachment[];
-  removePicture(picture: Attachment): void;
+  onRemovePicture(questionId: string, picture: Attachment): void;
   /** Adds pictures to the answer; absent where the thread's host takes none. */
-  attach?(files: File[]): void;
+  onAttach?(questionId: string, files: File[]): void;
   /** Pictures on their way to the host. */
   uploading: readonly Upload[];
   /** Why the last file given was not added. */
   declined?: string;
   fail(error: unknown): void;
 }) {
-  const keys = useContext(KeyConfig);
-  const sendMode = sendMessageMode.use();
-  const fontSize = useContext(ChatFontSize);
   const dir = chatDir(useContext(ChatTextDirection));
-  const references = useContext(ThreadRepositories);
   const contextRecommended = useContext(Recommendation);
-  const recommended = new Set(
-    (contextRecommended?.length ? contextRecommended : recommendedOptions(question)).map(
-      withoutCitationMarkers,
-    ),
+  const recommended = useMemo(
+    () =>
+      new Set(
+        (contextRecommended?.length ? contextRecommended : recommendedOptions(question)).map(
+          withoutCitationMarkers,
+        ),
+      ),
+    [contextRecommended, question],
   );
-  const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const fieldset = useRef<HTMLFieldSetElement>(null);
   const promptId = useId();
-  useLayoutEffect(() => {
-    if (!expanded || !input.current) return;
-    fitTextHeight(input.current, 2);
-  }, [answer.text, expanded, fontSize]);
-  function select(option: string) {
-    onChange({
-      text: answer.text,
-      selected: answer.selected.includes(option)
-        ? answer.selected.filter((value) => value !== option)
-        : question.multiple
-          ? [...answer.selected, option]
-          : [option],
-    });
-  }
-  function write(text: string) {
-    onChange({ selected: answer.selected, text });
-  }
+  const focusFirstOption = useCallback(() => {
+    fieldset.current?.querySelector<HTMLButtonElement>('.question-option')?.focus();
+  }, []);
   return (
     <fieldset
       ref={fieldset}
@@ -782,19 +1268,18 @@ function QuestionFields({
         if (option === undefined) return;
         event.preventDefault();
         event.stopPropagation();
-        select(option);
+        onSelectOption(question.id, option, !!question.multiple);
         fieldset.current?.querySelectorAll<HTMLButtonElement>('.question-option')[index]?.focus();
       }}
     >
-      <div id={promptId} className="question-prompt markdown" dir={dir} onCopy={copyRichSelection}>
-        <Markdown
-          text={withoutCitationMarkers(question.question)}
-          at={at}
-          cwd={cwd}
-          {...references}
-          openDocument={openDocument}
-        />
-      </div>
+      <QuestionPrompt
+        id={promptId}
+        question={question.question}
+        at={at}
+        cwd={cwd}
+        openDocument={openDocument}
+        dir={dir}
+      />
       {inForm && !question.options?.length && recommended.size > 0 && (
         <p className="question-recommendation">
           <strong>Recommended:</strong>{' '}
@@ -804,18 +1289,19 @@ function QuestionFields({
       {!!question.options?.length && (
         <p className="question-selection-hint">
           {question.multiple ? 'Select all that apply' : 'Choose one'}
-          {question.multiple && answer.selected.length > 0 && (
+          {question.multiple && selected.length > 0 && (
             <span className="question-selection-count">
               {' · '}
-              {answer.selected.length} selected
+              {selected.length} selected
             </span>
           )}
         </p>
       )}
       <div className="question-options">
         {question.options?.map((option, index) => {
-          const checked = answer.selected.includes(option);
-          const isRecommended = recommended.has(withoutCitationMarkers(option));
+          const checked = selected.includes(option);
+          const cleanOption = withoutCitationMarkers(option);
+          const isRecommended = recommended.has(cleanOption);
           return (
             <button
               key={option}
@@ -824,12 +1310,12 @@ function QuestionFields({
               aria-pressed={checked}
               data-recommended={isRecommended || undefined}
               onClick={() => {
-                select(option);
+                onSelectOption(question.id, option, !!question.multiple);
               }}
             >
               <ChoiceMark multiple={!!question.multiple} checked={checked} />
               <span className="markdown" dir={dir}>
-                <MarkdownLabel text={withoutCitationMarkers(option)} />
+                <MarkdownLabel text={cleanOption} />
               </span>
               {isRecommended && <span className="question-option-recommended">Recommended</span>}
               <kbd className="question-option-key">
@@ -842,13 +1328,9 @@ function QuestionFields({
           <button
             type="button"
             className="question-skip"
-            aria-pressed={!!answer.skipped}
+            aria-pressed={skipped}
             onClick={() => {
-              onChange(
-                answer.skipped
-                  ? { selected: [], text: '' }
-                  : { selected: [], text: '', skipped: true },
-              );
+              onToggleSkip(question.id);
             }}
           >
             <span>Skip this question</span>
@@ -856,31 +1338,19 @@ function QuestionFields({
         )}
       </div>
       <div className="question-reply">
-        <textarea
-          ref={input}
+        <QuestionAnswerInput
+          questionId={question.id}
+          hasOptions={!!question.options?.length}
           dir={dir}
-          aria-label="Your answer"
-          placeholder={question.options?.length ? 'Answer or details…' : 'Your answer…'}
-          value={answer.text}
-          rows={1}
-          onChange={(event) => write(event.target.value)}
-          onPaste={(event) => {
-            const files = [...event.clipboardData.files];
-            if (!attach || !files.length) return;
-            event.preventDefault();
-            attach(files);
-          }}
-          onKeyDown={(event) => {
-            if (imeKey(event.nativeEvent)) return;
-            newline(event, keys, sendMode, write);
-            if (event.key === 'Escape' && question.options?.length) {
-              event.preventDefault();
-              event.stopPropagation();
-              fieldset.current?.querySelector<HTMLButtonElement>('.question-option')?.focus();
-            }
-          }}
+          expanded={expanded}
+          seedText={seedText}
+          seedVersion={seedVersion}
+          onTextChange={onTextChange}
+          onTextBlur={onTextBlur}
+          onAttach={onAttach}
+          onEscapeToOption={focusFirstOption}
         />
-        {attach && (
+        {onAttach && (
           <>
             <input
               ref={picker}
@@ -891,7 +1361,7 @@ function QuestionFields({
               onChange={(event) => {
                 const files = Array.from(event.currentTarget.files ?? []);
                 event.currentTarget.value = '';
-                if (files.length) attach(files);
+                if (files.length) onAttach(question.id, files);
               }}
             />
             <button
@@ -922,11 +1392,12 @@ function QuestionFields({
           </>
         )}
       </div>
-      <ComposerAttachments
-        attachments={pictures}
+      <QuestionAttachments
+        questionId={question.id}
+        pictures={pictures}
         uploading={uploading}
-        locked={sending}
-        remove={removePicture}
+        sending={sending}
+        onRemovePicture={onRemovePicture}
         fail={fail}
       />
       {declined && (
@@ -936,4 +1407,4 @@ function QuestionFields({
       )}
     </fieldset>
   );
-}
+});

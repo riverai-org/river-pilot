@@ -2226,6 +2226,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::HOME_PATHS,
     link::PATH_HASH,
     link::FILE_REMOTE_URL,
+    link::RESOLVE_WORKSPACE_BASENAMES,
     link::ATTACHMENT_PREVIEW,
     link::PHONE_ATTACHMENT_PREVIEW,
     link::ATTACHMENT_SLICE,

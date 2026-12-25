@@ -15,13 +15,18 @@ import type { EditorCommands } from '../src/editorCommands';
 import { planText } from './long-plan';
 
 const markdown = vi.hoisted(() => ({ parses: 0 }));
-vi.mock('react-markdown', async (original) => {
-  const actual = await original<typeof import('react-markdown')>();
+vi.mock('../src/markdownCache', async (original) => {
+  const actual = await original<typeof import('../src/markdownCache')>();
   return {
     ...actual,
-    default: (props: Parameters<typeof actual.default>[0]) => {
-      markdown.parses++;
-      return actual.default(props);
+    parseChatMarkdown: (
+      text: Parameters<typeof actual.parseChatMarkdown>[0],
+      options?: Parameters<typeof actual.parseChatMarkdown>[1],
+    ) => {
+      const before = actual.getMarkdownCacheStats().misses;
+      const tree = actual.parseChatMarkdown(text, options);
+      if (actual.getMarkdownCacheStats().misses > before) markdown.parses++;
+      return tree;
     },
   };
 });

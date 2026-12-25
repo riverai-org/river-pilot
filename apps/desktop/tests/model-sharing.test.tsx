@@ -113,10 +113,11 @@ async function settle() {
   });
 }
 
-async function openMenu() {
+async function openMenu(anchor?: DOMRect) {
   await act(async () => {
     root.render(
       <Palette
+        anchor={anchor}
         config={config}
         current="gpt-5.5"
         currentEffort="high"
@@ -169,6 +170,16 @@ afterEach(async () => {
   container.remove();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('opens consent instead of switching directly to a model that requires sharing', async () => {
+  host([offer()]);
+  await act(async () => refreshSharing());
+  await openMenu(new DOMRect());
+  await pick('kimi');
+  expect(choose).not.toHaveBeenCalled();
+  expect(box().checked).toBe(false);
+  expect(apply().disabled).toBe(true);
 });
 
 it('asks nothing for models whose provider signs in with no account', async () => {

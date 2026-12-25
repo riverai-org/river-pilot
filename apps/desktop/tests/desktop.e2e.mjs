@@ -1440,10 +1440,11 @@ describe('River Pilot desktop', () => {
     await $('button=Create thread').click();
     await browser.waitUntil(async () => (await $('.title-bar h1').getText()) === 'Second tenant');
     await $('button[aria-label="Model"]').click();
+    await $('button[aria-label="All models"]').click();
     await $('[aria-label="Model search"]').waitForDisplayed();
     await browser.waitUntil(async () => (await $$('.palette [role="option"]')).length >= 2);
     const options = await $$('.palette [role="option"] strong').map((o) => o.getText());
-    assert.ok(options.includes('gpt-5.5-mini'), options.join(','));
+    assert.ok(options.includes('GPT-5.5 Mini'), options.join(','));
     assert.ok(!options.includes('whisper-1'), options.join(','));
     assert.ok(!options.includes('gpt-5.5-2026-03-01'), options.join(','));
     const listed = await browser.execute(() =>
@@ -1451,23 +1452,22 @@ describe('River Pilot desktop', () => {
         (row) =>
           [...row.querySelectorAll(':scope > strong, :scope > small')]
             .map((part) => part.textContent)
-            .join(' · ') || row.textContent,
+            .join(' · ') || row.firstChild.textContent,
       ),
     );
     // Each provider's models under its name, in the configured order; a
     // signed-out ChatGPT offers none. A recent model names its provider.
     assert.deepEqual(listed, [
       'recent',
-      'gpt-5.5 · OpenAI',
+      'GPT-5.5 · OpenAI',
       'OpenAI',
-      'gpt-6.2-astra',
-      'gpt-6-astra',
-      'gpt-5.5-mini',
-      'zai-org/GLM-5.3-Flash',
+      'GPT-6.2 Astra',
+      'GPT-5.5 Mini',
+      'GLM 5.3 Flash',
       'Anthropic',
-      'claude-fable-5-1',
+      'Claude Fable 5.1',
       'Google',
-      'gemini-4-argon',
+      'Gemini 4 Argon',
     ]);
     await browser.saveScreenshot('test-results/palette.png');
     assert.equal(
@@ -1478,17 +1478,18 @@ describe('River Pilot desktop', () => {
     // Signing in is available without leaving the model picker.
     await $('.palette-errors button[aria-label="Sign in to ChatGPT"]').waitForClickable();
     assert.equal((await $$('.palette-errors li[role="status"]')).length, 1);
-    await $('.palette .segmented').$('button=low').click();
+    await $('[aria-label="Reasoning effort"]').$('button=low').click();
     await $('[aria-label="Model search"]').setValue('mini');
     await browser.keys('Enter');
     await browser.waitUntil(async () =>
-      (await $('button[aria-label="Model"]').getText()).includes('gpt-5.5-mini'),
+      (await $('button[aria-label="Model"]').getText()).includes('GPT-5.5 Mini'),
     );
     const thread = (await invoke('snapshot')).threads.find((t) => t.title === 'Second tenant');
     assert.equal(thread.model, 'openai/gpt-5.5-mini');
     assert.equal(thread.effort, 'low');
     assert.equal(thread.window, 0);
     await $('button[aria-label="Model"]').click();
+    await $('button[aria-label="All models"]').click();
     await $('[aria-label="Model search"]').waitForDisplayed();
     await $('[aria-label="Model search"]').setValue('gpt-5.5');
     await $('[aria-label="Context window"]').$('button=1M').click();

@@ -16,8 +16,7 @@ same setting is `defaultWorkspace` in the config file. The filesystem root is no
 After folder setup, River Pilot creates the welcome thread in that folder.
 
 A thread with no messages offers three starter prompts. Clicking one fills the
-composer; nothing is sent until you send it. While the composer is empty and
-focus is in no field, 1, 2 or 3 picks one too. In the composer a digit is text.
+composer; nothing is sent until you send it.
 
 ## Worktree location
 

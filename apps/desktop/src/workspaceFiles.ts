@@ -2,6 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useSyncExternalStore } from 'react';
 import { fileArgs } from './hosts';
 
+/** A daemon capability: resolves a batch of basenames without listing every file in the workspace. */
+export const RESOLVE_WORKSPACE_BASENAMES = 'resolve_workspace_basenames';
+
 /**
  * Precomputed basename lookup for one workspace:
  * - `string`: exact root-level path (`README.md`) or unique basename match (`apps/desktop/src/Markdown.tsx`)
@@ -15,16 +18,31 @@ interface Entry {
   /** The listing's identity on its host: asked again with it, the host answers `unchanged`. */
   etag?: string;
   error?: string;
+  /** Timestamp of the last completed attempt (success or failure), used for retry backoff. */
   fetchedAt: number;
+  /** Timestamp of the last successful listing (or `unchanged` confirmation), used for data freshness. */
+  updatedAt?: number;
   inFlight?: Promise<void>;
+}
+
+interface BasenameEntry {
+  resolved: Map<string, { value: string | null; fetchedAt: number }>;
+  pending: Set<string>;
+  inFlight: Set<string>;
+  scheduled: boolean;
+  knownSupported: boolean;
 }
 
 /** What `list_workspace_files` answers: a bare list from a host that predates `known`. */
 type Listing = string[] | { etag?: string; paths?: string[]; unchanged?: boolean };
 
-const TTL_MS = 30_000;
+export const TTL_MS = 5 * 60_000;
+const MAX_BASENAME_BATCH = 1_000;
 const entries = new Map<string, Entry>();
+const basenameEntries = new Map<string, BasenameEntry>();
+const unsupportedHosts = new Set<string>();
 const listeners = new Map<string, Set<() => void>>();
+const basenameListeners = new Map<string, Map<string, Set<() => void>>>();
 
 export function workspaceKey(cwd: string, host: string | null): string {
   return `${host ?? ''}\0${cwd}`;
@@ -56,8 +74,25 @@ export function buildBasenameIndex(paths: readonly string[]): BasenameIndex {
 
 function notify(key: string) {
   const subs = listeners.get(key);
-  if (!subs) return;
-  for (const listener of subs) listener();
+  if (subs) {
+    for (const listener of subs) listener();
+  }
+  const byName = basenameListeners.get(key);
+  if (byName) {
+    for (const nameSubs of byName.values()) {
+      for (const listener of nameSubs) listener();
+    }
+  }
+}
+
+function notifyBasenames(key: string, names: readonly string[]) {
+  const byName = basenameListeners.get(key);
+  if (!byName) return;
+  for (const name of names) {
+    const subs = byName.get(name);
+    if (!subs) continue;
+    for (const listener of subs) listener();
+  }
 }
 
 function subscribe(key: string, listener: () => void): () => void {
@@ -71,6 +106,158 @@ function subscribe(key: string, listener: () => void): () => void {
     subs.delete(listener);
     if (subs.size === 0) listeners.delete(key);
   };
+}
+
+function subscribeBasename(key: string, name: string, listener: () => void): () => void {
+  let byName = basenameListeners.get(key);
+  if (!byName) {
+    byName = new Map();
+    basenameListeners.set(key, byName);
+  }
+  let subs = byName.get(name);
+  if (!subs) {
+    subs = new Set();
+    byName.set(name, subs);
+  }
+  subs.add(listener);
+  return () => {
+    subs.delete(listener);
+    if (subs.size === 0) {
+      byName.delete(name);
+      if (byName.size === 0) basenameListeners.delete(key);
+    }
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isUnsupportedBasenameRpcError(error: unknown): boolean {
+  const text = String(error).toLowerCase();
+  return (
+    text.includes(RESOLVE_WORKSPACE_BASENAMES) ||
+    text.includes('unknown command') ||
+    text.includes('unknown variant') ||
+    (text.includes('command') && text.includes('not found')) ||
+    text.includes('does not support')
+  );
+}
+
+function getResolvedBasename(key: string, name: string): string | undefined {
+  const fullEntry = entries.get(key);
+  const full = fullEntry?.basenames;
+  const baseHit = basenameEntries.get(key)?.resolved.get(name);
+  if (full && (!baseHit || (fullEntry.updatedAt ?? 0) >= baseHit.fetchedAt)) {
+    const hit = full.get(name);
+    return typeof hit === 'string' ? hit : undefined;
+  }
+  return baseHit && typeof baseHit.value === 'string' ? baseHit.value : undefined;
+}
+
+function sendBasenameBatch(
+  cwd: string,
+  host: string | null,
+  key: string,
+  state: BasenameEntry,
+  batch: string[],
+  knownSupported: boolean,
+) {
+  for (const name of batch) state.inFlight.add(name);
+  const hostKey = host ?? '';
+
+  void invoke<Record<string, string | null>>('resolve_workspace_basenames', {
+    ...fileArgs(cwd, host === null ? null : { host }),
+    names: batch,
+  })
+    .then((reply) => {
+      for (const name of batch) state.inFlight.delete(name);
+      if (!isPlainObject(reply)) {
+        if (!knownSupported) {
+          unsupportedHosts.add(hostKey);
+          void ensureWorkspaceFiles(cwd, host);
+        }
+        return;
+      }
+      const fetchedAt = Date.now();
+      for (const name of batch) {
+        const raw = reply[name];
+        state.resolved.set(name, {
+          value: typeof raw === 'string' ? raw : null,
+          fetchedAt,
+        });
+      }
+      notifyBasenames(key, batch);
+    })
+    .catch((error: unknown) => {
+      for (const name of batch) state.inFlight.delete(name);
+      if (!knownSupported || isUnsupportedBasenameRpcError(error)) {
+        if (!knownSupported) unsupportedHosts.add(hostKey);
+        void ensureWorkspaceFiles(cwd, host);
+      }
+    });
+}
+
+function flushWorkspaceBasenames(cwd: string, host: string | null, key: string) {
+  const state = basenameEntries.get(key);
+  if (!state) return;
+  state.scheduled = false;
+  if (state.pending.size === 0) return;
+  const all = [...state.pending];
+  state.pending.clear();
+  const knownSupported = state.knownSupported;
+  state.knownSupported = false;
+  for (let offset = 0; offset < all.length; offset += MAX_BASENAME_BATCH) {
+    sendBasenameBatch(
+      cwd,
+      host,
+      key,
+      state,
+      all.slice(offset, offset + MAX_BASENAME_BATCH),
+      knownSupported,
+    );
+  }
+}
+
+function requestWorkspaceBasename(
+  cwd: string,
+  host: string | null,
+  name: string,
+  canResolve: boolean | undefined,
+) {
+  const key = workspaceKey(cwd, host);
+  const now = Date.now();
+  const full = entries.get(key);
+  const fullUpdatedAt = full?.updatedAt ?? 0;
+  if (full?.basenames && fullUpdatedAt > 0 && now - fullUpdatedAt < TTL_MS) return;
+
+  const hostKey = host ?? '';
+  if (canResolve === false || (canResolve === undefined && unsupportedHosts.has(hostKey))) {
+    void ensureWorkspaceFiles(cwd, host);
+    return;
+  }
+
+  let state = basenameEntries.get(key);
+  if (!state) {
+    state = {
+      resolved: new Map(),
+      pending: new Set(),
+      inFlight: new Set(),
+      scheduled: false,
+      knownSupported: false,
+    };
+    basenameEntries.set(key, state);
+  }
+  const existing = state.resolved.get(name);
+  if (existing && now - existing.fetchedAt < TTL_MS) return;
+  if (state.pending.has(name) || state.inFlight.has(name)) return;
+
+  state.pending.add(name);
+  if (canResolve === true) state.knownSupported = true;
+  if (!state.scheduled) {
+    state.scheduled = true;
+    queueMicrotask(() => flushWorkspaceBasenames(cwd, host, key));
+  }
 }
 
 /**
@@ -99,7 +286,14 @@ export function ensureWorkspaceFiles(
     .then((listed) => {
       const reply = Array.isArray(listed) ? { paths: listed } : (listed ?? {});
       if (reply.unchanged && held) {
-        entries.set(key, { ...held, error: undefined, inFlight: undefined, fetchedAt: Date.now() });
+        const now = Date.now();
+        entries.set(key, {
+          ...held,
+          error: undefined,
+          inFlight: undefined,
+          fetchedAt: now,
+          updatedAt: now,
+        });
         return notify(key);
       }
       if (!Array.isArray(reply.paths))
@@ -107,11 +301,13 @@ export function ensureWorkspaceFiles(
           `list_workspace_files for ${cwd} on ${host ?? 'this machine'} returned no files`,
         );
       const paths = reply.paths.filter((item): item is string => typeof item === 'string');
+      const now = Date.now();
       entries.set(key, {
         paths,
         basenames: buildBasenameIndex(paths),
         etag: reply.etag,
-        fetchedAt: Date.now(),
+        fetchedAt: now,
+        updatedAt: now,
       });
       notify(key);
     })
@@ -122,6 +318,7 @@ export function ensureWorkspaceFiles(
         etag: existing?.etag,
         error: String(error),
         fetchedAt: Date.now(),
+        updatedAt: existing?.updatedAt,
       });
       notify(key);
     });
@@ -139,10 +336,12 @@ export function setWorkspaceFilesForTest(
   if (!paths) {
     entries.delete(key);
   } else {
+    const now = Date.now();
     entries.set(key, {
       paths: [...paths],
       basenames: buildBasenameIndex(paths),
-      fetchedAt: Date.now(),
+      fetchedAt: now,
+      updatedAt: now,
     });
   }
   notify(key);
@@ -151,6 +350,8 @@ export function setWorkspaceFilesForTest(
 /** Clears all cached workspace file indexes (for tests). */
 export function clearWorkspaceFilesCache() {
   entries.clear();
+  basenameEntries.clear();
+  unsupportedHosts.clear();
 }
 
 /** The files of `(cwd, host)` as last listed, if they are. */
@@ -165,6 +366,30 @@ export function cachedBasenameIndex(
 ): BasenameIndex | undefined {
   if (!cwd) return undefined;
   return entries.get(workspaceKey(cwd, host))?.basenames;
+}
+
+/**
+ * Subscribes to the resolved workspace-relative path for one bare `name` in `(cwd, host)`.
+ * Batches requests from all mounted inline-code spans in the same commit into one lightweight
+ * `resolve_workspace_basenames` RPC, falling back to `list_workspace_files` when the target daemon
+ * does not advertise `resolve_workspace_basenames`.
+ */
+export function useWorkspaceBasename(
+  cwd: string | undefined,
+  host: string | null,
+  name: string | undefined,
+  canResolve?: boolean,
+): string | undefined {
+  const key = cwd && name ? workspaceKey(cwd, host) : '';
+  useEffect(() => {
+    if (!cwd || !name) return;
+    requestWorkspaceBasename(cwd, host, name, canResolve);
+  }, [cwd, host, name, canResolve]);
+  return useSyncExternalStore(
+    (listener) => (key && name ? subscribeBasename(key, name, listener) : () => {}),
+    () => (key && name ? getResolvedBasename(key, name) : undefined),
+    () => (key && name ? getResolvedBasename(key, name) : undefined),
+  );
 }
 
 /**

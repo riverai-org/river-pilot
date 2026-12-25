@@ -108,7 +108,6 @@ describe('Composer top toolbar controls', () => {
               <span className="model-button-content">
                 <span className="model-button-name">Claude Opus 4.6 (1M context)</span>
                 <small className="model-button-effort">xhigh</small>
-                <small className="model-button-window">1M</small>
               </span>
             </button>
             <HostSegment thread={thread} config={config} />
