@@ -1672,6 +1672,26 @@ impl Catalog {
         Ok(with_provider(config, model.clone(), &ids))
     }
 
+    /// `default_for_create` for a new thread. One that a `human` creates does
+    /// not go to an account because the provider new threads were on has not
+    /// answered since the start: it stays on their model.
+    pub(crate) async fn default_for_thread(&self, config: &Config, human: bool) -> Result<String> {
+        let found = Box::pin(self.default_for_create(config)).await?;
+        let theirs = match crate::provider::split(&config.providers, &found) {
+            Some((provider, _)) => on_sign_in(config, provider),
+            // A message to it goes to the first that lists it by then.
+            None => config.providers.iter().any(|it| on_sign_in(config, it)),
+        };
+        let silent = |last: &str| {
+            crate::provider::split(&config.providers, last)
+                .is_some_and(|(provider, _)| self.known_models(provider).is_none())
+        };
+        let last = self
+            .remembered(config)
+            .filter(|last| human && theirs && silent(last) && self.listed_before(config, last));
+        Ok(last.unwrap_or(found))
+    }
+
     /// A bare ID routes in provider order. Removing a model from one
     /// subscription must not redirect its threads to a later API key.
     async fn excluded_route<'a>(
@@ -1798,12 +1818,6 @@ impl Catalog {
             let refused = !config.default_model_explicit && self.excludes_fixed(provider, id);
             return (!refused).then_some(model);
         }
-        let last = self.saved.lock().as_ref().and_then(|s| s.1.in_use.clone());
-        // Only where nobody chose one, and as it is all set up now.
-        let last = last.filter(|it| {
-            !config.default_model_explicit
-                && InUse::of(config, it.model.clone()).as_ref() == Some(it)
-        });
         // Whether its provider names it, once that has answered: then an old
         // listing no longer counts, nor does a model that nobody chose and
         // that was not picked again.
@@ -1813,11 +1827,19 @@ impl Catalog {
             Some(models.iter().any(|entry| entry.id == id))
         };
         let named = config.providers.iter().map(|p| format!("{}/{model}", p.id));
-        last.map(|last| last.model)
+        self.remembered(config)
             .filter(|reference| answers(reference).is_none())
             .into_iter()
             .chain(named.filter(|reference| answers(reference) != Some(false)))
             .find(|reference| self.listed_before(config, reference))
+    }
+
+    /// The model new threads were on when its provider last answered, where
+    /// nobody chose one and it is all set up now as it was then.
+    fn remembered(&self, config: &Config) -> Option<String> {
+        let last = self.saved.lock().as_ref()?.1.in_use.clone()?;
+        let same = InUse::of(config, last.model.clone()).as_ref() == Some(&last);
+        (same && !config.default_model_explicit).then_some(last.model)
     }
 
     /// What new threads start on without `account`, if that is known, and
@@ -2258,6 +2280,14 @@ fn with_provider(config: &Config, model: String, ids: &[String]) -> String {
     }
     let mut named = config.providers.iter().map(|p| format!("{}/{model}", p.id));
     named.find(|it| ids.contains(it)).unwrap_or(model)
+}
+
+/// Whether `provider` is reached through an account somebody signs in to,
+/// rather than a key.
+pub(crate) fn on_sign_in(config: &Config, provider: &Provider) -> bool {
+    provider.account().is_some_and(|account| {
+        account == crate::oauth::CHATGPT || config.sign_ins.contains_key(account)
+    })
 }
 
 /// Whether `reference` names a provider on `account`.
@@ -3450,7 +3480,7 @@ impl ResponsesClient for RoutedClient {
                     && is_trace_shared_provider(&self.core, &route.provider, presets)
                 {
                     return Err(RequestError::Terminal(
-                        "This thread is privacy-locked on private wallet credits and cannot revert to a trace-shared provider. Choose a private model or add credits to continue."
+                        "This thread is privacy-locked. Choose a private model or add credits to continue."
                             .to_owned(),
                     )
                     .into());

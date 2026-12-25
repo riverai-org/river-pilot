@@ -3261,16 +3261,7 @@ impl Store {
         }
         items.reverse();
         for item in &mut items {
-            if item["notification"] == true
-                && item["needs"].is_null()
-                && item["originThreadId"].is_null()
-            {
-                item["needs"] = json!(rows(
-                    &self.conn,
-                    "SELECT coalesce(json_extract(body,'$.declaration'),json_object('kind',coalesce(json_extract(body,'$.declaredKind'),'decision'),'url',json_extract(body,'$.url'),'title',json_extract(body,'$.title'))) FROM human_decisions WHERE thread_id=?1 AND json_extract(body,'$.itemId')=?2 ORDER BY rowid",
-                    params![id, item["id"].as_str()],
-                )?);
-            }
+            with_needs(&self.conn, id, item)?;
         }
         let reply_scan_start = if is_latest_page {
             Some((
@@ -3342,25 +3333,7 @@ impl Store {
         } else {
             Vec::new()
         };
-        let references: Vec<&str> = items
-            .iter()
-            .filter(|item| item["kind"] == "user")
-            .filter_map(|item| {
-                item["answerTo"]
-                    .as_str()
-                    .or_else(|| item["id"].as_str()?.strip_prefix("answer-"))
-            })
-            .chain(
-                unread
-                    .iter()
-                    .filter_map(|answer| answer.answer_to.as_deref()),
-            )
-            .collect();
-        let related = rows(
-            &self.conn,
-            "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND id IN (SELECT value FROM json_each(?2)) AND json_extract(body,'$.kind')='question'",
-            params![id, serde_json::to_string(&references)?],
-        )?;
+        let related = related_questions(&self.conn, id, &items, &unread)?;
         let latest_reply_id = if let (true, Some(first_seq)) = (is_latest_page, before) {
             // Check the newest 100 items already loaded in memory first before
             // scanning earlier history below `first_seq`.
@@ -3415,6 +3388,44 @@ impl Store {
             page["latestReplyId"] = json!(latest_reply_id);
         }
         Ok(page)
+    }
+
+    /// Every item of thread `id` from seq `from` through `through` (to its
+    /// newest without one), in seq order: the work a span of `turns` rows
+    /// stands for, read when the span opens. `before` is always null: the
+    /// range says nothing of what lies before it.
+    pub fn transcript_range(&self, id: &str, from: i64, through: Option<i64>) -> Result<Value> {
+        self.thread(id)?;
+        let through = through.unwrap_or(i64::MAX);
+        let mut items = inherited_items(&self.conn, id, from, through, &[])?;
+        items.extend(rows(
+            &self.conn,
+            "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq",
+            params![id, from, through],
+        )?);
+        for item in &mut items {
+            with_needs(&self.conn, id, item)?;
+        }
+        let related = related_questions(&self.conn, id, &items, &[])?;
+        Ok(json!({"threadId":id,"items":items,"related":related,"before":null}))
+    }
+
+    /// Item `item` of thread `id` with its seq, alone, for a window that
+    /// must find which of its turns holds it.
+    pub fn transcript_item(&self, id: &str, item: &str) -> Result<Value> {
+        self.thread(id)?;
+        let mut items = rows(
+            &self.conn,
+            "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND id=?2",
+            params![id, item],
+        )?;
+        if items.is_empty() {
+            items = inherited_items(&self.conn, id, i64::MIN, i64::MAX, &[item])?;
+        }
+        for item in &mut items {
+            with_needs(&self.conn, id, item)?;
+        }
+        Ok(json!({"threadId":id,"items":items,"related":[],"before":null}))
     }
 
     /// Reads the stored `tool.output` string of a single item in `thread_id`
@@ -3805,7 +3816,132 @@ impl Store {
             "forkPreview": true,
         }))
     }
+}
 
+/// The items fork `thread` inherits from its ancestors
+/// (`fork::inherited_chain_conn`) as its transcript shows them, with their
+/// seqs: from seq `from` through `through`, and with `ids` only those. Its
+/// `turns` rows fold the same items; a thread that is no fork inherits none.
+pub(crate) fn inherited_items(
+    conn: &Connection,
+    thread: &str,
+    from: i64,
+    through: i64,
+    ids: &[&str],
+) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    for (ancestor_id, upper, nearer_ids) in crate::fork::inherited_chain_conn(conn, thread)? {
+        let ceiling = through.min(upper.saturating_sub(1));
+        if ceiling < from {
+            continue;
+        }
+        items.extend(rows(
+            conn,
+            "SELECT json_set(
+                    json_remove(body,'$.request'),
+                    '$.seq',seq,
+                    '$.threadId',?4,
+                    '$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?1),
+                    '$.state',CASE WHEN json_extract(body,'$.state') IN ('running','pending')
+                        THEN 'resolved' ELSE json_extract(body,'$.state') END)
+                FROM items
+                WHERE thread_id=?1 AND seq>=?2 AND seq<=?3 AND json_valid(body)
+                  AND (?6='[]' OR id IN (SELECT value FROM json_each(?6)))
+                  AND (json_extract(body,'$.kind') IN ('user','assistant','reasoning','tool','compaction')
+                    OR json_extract(body,'$.notification')=1)
+                  AND NOT EXISTS(
+                      SELECT 1 FROM json_each(?5) AS n
+                      JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                        AND own.id=items.id
+                        AND own.seq<json_extract(n.value,'$[1]')
+                  )
+                ORDER BY seq",
+            params![
+                &ancestor_id,
+                from,
+                ceiling,
+                thread,
+                serde_json::to_string(&nearer_ids)?,
+                serde_json::to_string(ids)?
+            ],
+        )?);
+    }
+    Ok(items)
+}
+
+/// The newest reply or notification fork `thread` inherits, from its
+/// nearest ancestor that has one: what a window pages back to when the fork
+/// has none of its own.
+pub(crate) fn inherited_latest_reply(conn: &Connection, thread: &str) -> Result<Option<String>> {
+    for (ancestor_id, upper, nearer_ids) in crate::fork::inherited_chain_conn(conn, thread)?
+        .into_iter()
+        .rev()
+    {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT id FROM items
+                    WHERE thread_id=?1 AND seq<?2
+                      AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1)
+                      AND NOT EXISTS(
+                          SELECT 1 FROM json_each(?3) AS n
+                          JOIN items own ON own.thread_id=json_extract(n.value,'$[0]')
+                            AND own.id=items.id
+                            AND own.seq<json_extract(n.value,'$[1]')
+                      )
+                    ORDER BY seq DESC LIMIT 1",
+                params![&ancestor_id, upper, serde_json::to_string(&nearer_ids)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// Gives a notification item of `thread`'s own that names no needs the ones
+/// it declared. An item a fork inherited (`originThreadId`) is left as it is.
+pub(crate) fn with_needs(conn: &Connection, thread: &str, item: &mut Value) -> Result<()> {
+    if item["notification"] == true && item["needs"].is_null() && item["originThreadId"].is_null() {
+        item["needs"] = json!(rows(
+            conn,
+            "SELECT coalesce(json_extract(body,'$.declaration'),json_object('kind',coalesce(json_extract(body,'$.declaredKind'),'decision'),'url',json_extract(body,'$.url'),'title',json_extract(body,'$.title'))) FROM human_decisions WHERE thread_id=?1 AND json_extract(body,'$.itemId')=?2 ORDER BY rowid",
+            params![thread, item["id"].as_str()],
+        )?);
+    }
+    Ok(())
+}
+
+/// The questions the answers among `items` and `unread` reply to.
+pub(crate) fn related_questions(
+    conn: &Connection,
+    id: &str,
+    items: &[Value],
+    unread: &[crate::queue::QueuedMessage],
+) -> Result<Vec<Value>> {
+    let references: Vec<&str> = items
+        .iter()
+        .filter(|item| item["kind"] == "user")
+        .filter_map(|item| {
+            item["answerTo"]
+                .as_str()
+                .or_else(|| item["id"].as_str()?.strip_prefix("answer-"))
+        })
+        .chain(
+            unread
+                .iter()
+                .filter_map(|answer| answer.answer_to.as_deref()),
+        )
+        .collect();
+    rows(
+        conn,
+        "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND id IN (SELECT value FROM json_each(?2)) AND json_extract(body,'$.kind')='question'",
+        params![id, serde_json::to_string(&references)?],
+    )
+}
+
+impl Store {
     /// Drives one bounded chunk of `log_latest_backfill` on this connection,
     /// returning `true` when complete.
     pub fn backfill_log_latest_chunk(&mut self, limit_rows: usize) -> Result<bool> {

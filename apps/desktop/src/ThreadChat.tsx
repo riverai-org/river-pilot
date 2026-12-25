@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -67,7 +68,13 @@ import { useBriefSummaries, usePlanReference } from './planStore';
 import { briefIdFromPagePath } from './pageBridge';
 import { rememberable } from './Memory';
 import { RememberDialog } from './RememberDialog';
-import { createPeerGrouper, latestPeerReplyId, peerExchange, type PeerRow } from './peerRows';
+import {
+  createPeerGrouper,
+  groupPeers,
+  latestPeerReplyId,
+  peerExchange,
+  type PeerRow,
+} from './peerRows';
 import { openInReader, readerTitle } from './readerStore';
 import {
   attachmentMediaType,
@@ -192,7 +199,7 @@ import {
   type Availability,
 } from './model-availability';
 import { ProviderSetup, setupError } from './SetupPrompt';
-import { createWorkGrouper, threadTotals, workDone, WorkContent } from './WorkBlock';
+import { createWorkGrouper, groupWork, threadTotals, workDone, WorkContent } from './WorkBlock';
 import { TurnImages } from './TurnImages';
 import { useDevServerOpener } from './devServer';
 import { localTimestamp } from './Timestamp';
@@ -200,8 +207,12 @@ import {
   createUpdateCollapser,
   CutText,
   fromTurns,
+  mayBeCut,
   turnConclusions,
+  turnItems,
+  isUpdate,
   type CollapsedSpan,
+  type TranscriptEntry,
   type TurnEntry,
 } from './transcriptView';
 import { formatDuration, toolHeading, useNow } from './Trace';
@@ -244,8 +255,9 @@ import { answerLinks, type AnswerLink } from './answers';
 import { useTranscript } from './useTranscript';
 import { useWaitOwner } from './afterConfirmed';
 import { NotCreated, confirmedLatest } from './provisional';
-import { useTurns } from './useTurns';
-import { isCopyingFork, mergeItems, type TranscriptCache } from './transcripts';
+import { TRANSCRIPT_ROWS, useTurns } from './useTurns';
+import { useRows } from './rows';
+import { isCopyingFork, mergeItems, overRows, type TranscriptCache } from './transcripts';
 import { MessageAttachments } from './MessageAttachments';
 import { PlanTasks } from './PlanTasks';
 import {
@@ -296,6 +308,7 @@ const CONTEXT_RETRIES = 6;
 const MAX_AUTO_LOAD_ITEMS = 500;
 
 const noContext: ThreadContext = { docs: [], skills: [], invalidSkills: [] };
+const noItems: Item[] = [];
 
 export { flushDrafts } from './composerDrafts';
 
@@ -402,10 +415,29 @@ function ThreadChatInner({
   const createFailed = thread.provisional?.failed;
   /** The thread a send was refused for, as its host never created it: said in the composer, never silently. */
   const [notSent, setNotSent] = useState<string>();
+  // A thread this window's daemon owns, when it reads rows whole, is shown
+  // from its `turns` rows: the newest are read by bytes until they fill the
+  // pane, and a span of work reads its items when it opens.
+  const selfHost = useSelfHost();
   const copyingFork = isCopyingFork(thread);
+  const rowsMode =
+    useContext(DaemonCapabilities).includes(TRANSCRIPT_ROWS) &&
+    !provisional &&
+    !copyingFork &&
+    (!thread.host || thread.host === selfHost);
   const beforePageCommit = useRef<(() => void) | undefined>(undefined);
-  const history = useTranscript(transcripts, thread.id, controlItems, () =>
+  const history = useTranscript(transcripts, thread.id, controlItems, rowsMode, () =>
     beforePageCommit.current?.(),
+  );
+  const rowView = useTurns(thread.id, rowsMode, true);
+  // A new function after a reread empties the rows' items, so an open span
+  // whose read it voided reads again.
+  const epoch = history.epoch;
+  const loadSpan = useCallback(
+    (from: number, through?: number) => {
+      if (rowsMode && epoch !== undefined) transcripts.span(thread.id, from, through).catch(fail);
+    },
+    [rowsMode, transcripts, thread.id, fail, epoch],
   );
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   // A message in the transcript is one the host has taken: it records the
@@ -414,10 +446,87 @@ function ThreadChatInner({
   // for a linked host's thread arrives a frame or more after the item, and
   // after the reply to it: drawn from that row, the message would sit below
   // its reply, then move above it.
-  const items = history.items;
+  const rowEntries = useMemo(
+    () => rowView.entries && overRows(turnItems(thread.id, rowView.entries), rowView.related),
+    [thread.id, rowView.entries, rowView.related],
+  );
+  const rowItems = useMemo(
+    () => rowEntries && overRows(rowEntries, history.items),
+    [rowEntries, history.items],
+  );
+  // Nothing shows until the rows do: items the cache holds already, as from
+  // a prefetch, would paint unplaced a frame before them.
+  const items = rowsMode ? (rowItems ?? noItems) : history.items;
+  /** The ids of the entries the rows show, work spans among them, which a saved position may name. */
+  const rowIds = useMemo(
+    () => new Set(rowView.entries?.map((entry) => entry.id)),
+    [rowView.entries],
+  );
+  // An entry its row may hold cut, or one still running, whose row holds no
+  // text, with no whole copy held, is read whole.
+  const cutIds = useMemo(() => {
+    const held = new Set(history.items.map((item) => item.id));
+    return rowView.entries
+      ?.filter(
+        (entry) =>
+          !held.has(entry.id) &&
+          (mayBeCut(entry) || (entry.kind !== 'work' && entry.state === 'running')),
+      )
+      .map((entry) => entry.id)
+      .join(' ');
+  }, [rowView.entries, history.items]);
+  useEffect(() => {
+    for (const id of cutIds?.split(' ').filter(Boolean) ?? [])
+      transcripts.item(thread.id, id).catch((error: unknown) => {
+        console.debug('Could not read a transcript entry whole', id, error);
+      });
+  }, [transcripts, thread.id, cutIds, epoch]);
+  // An answer the host took and the thread has not read yet shows with its
+  // question, which may lie in rows not read: each such question is read alone.
+  const answered = useRows((rows) => {
+    if (!rowsMode) return '';
+    const ids: string[] = [];
+    for (const message of rows.queued.values())
+      if (message.threadId === thread.id && message.answerTo) ids.push(message.answerTo);
+    return ids.join(' ');
+  });
+  const unheldQuestions = answered
+    .split(' ')
+    .filter((id) => id && !rowIds.has(id) && !history.items.some((item) => item.id === id))
+    .join(' ');
+  useEffect(() => {
+    for (const id of unheldQuestions.split(' ').filter(Boolean))
+      transcripts.item(thread.id, id).catch((error: unknown) => {
+        console.debug('Could not read the question of an unread answer', id, error);
+      });
+  }, [transcripts, thread.id, unheldQuestions, epoch]);
+  /** What the transcript has loaded: the rows, or the item pages. */
+  const view = useMemo(
+    () =>
+      rowsMode
+        ? {
+            loaded: rowView.loaded,
+            before: rowView.before,
+            loading: rowView.loading,
+            error: rowView.error && `Could not load messages: ${rowView.error}`,
+            latestReplyId: rowView.latestReplyId ?? null,
+            load: rowView.loadOlder,
+          }
+        : history,
+    [
+      rowsMode,
+      rowView.loaded,
+      rowView.before,
+      rowView.loading,
+      rowView.error,
+      rowView.latestReplyId,
+      rowView.loadOlder,
+      history,
+    ],
+  );
   const [latestTarget, setLatestTarget] = useState<string>();
   const latestItem =
-    revealLatest && !latestTarget && history.loaded ? latestHumanItem(items)?.id : undefined;
+    revealLatest && !latestTarget && view.loaded ? latestHumanItem(items)?.id : undefined;
   if (latestItem && !latestTarget) setLatestTarget(latestItem);
   /** An item a link in the conversation asked for that was not loaded yet. */
   const [jump, setJump] = useState<string>();
@@ -434,7 +543,19 @@ function ThreadChatInner({
     : revealLatest
       ? null
       : (activeSavedAnchor ?? (previewItem ? { id: previewItem, offset: 0 } : null));
+  // Shown: an entry of the rows, or an item in a span whose items were read,
+  // or one newer than every row; not a held item inside a span still unread,
+  // or older than the rows read so far.
+  const shows = (id: string) => {
+    if (rowIds.has(id)) return true;
+    const seq = history.items.find((item) => item.id === id)?.seq;
+    if (seq === undefined) return false;
+    const oldest = rowView.entries?.[0]?.seq;
+    if (oldest === undefined || (seq < oldest && rowView.before !== null)) return false;
+    return spanRead(history.spans, rowView.entries, seq);
+  };
   const anchorMissing =
+    !rowsMode &&
     !reveal &&
     !revealLatest &&
     activeSavedAnchor != null &&
@@ -443,31 +564,54 @@ function ThreadChatInner({
     !history.items.some((item) => item.id === activeSavedAnchor.id);
   const anchorCapped =
     anchorMissing && !continueAnchor && history.items.length >= MAX_AUTO_LOAD_ITEMS;
-  const restoring =
-    history.loaded &&
-    history.before !== null &&
-    ((revealLatest && !reveal && history.latestReplyId !== null) ||
+  const rowAnchor = useRowAnchor(
+    transcripts,
+    thread.id,
+    rowsMode && view.loaded && anchor != null && !shows(anchor.id) ? anchor.id : undefined,
+  );
+  const oldestRow = rowView.entries?.[0]?.seq;
+  // Opened at the latest human reply: rows are read back until one shows.
+  const seekingLatest =
+    revealLatest && !reveal && view.loaded && view.before !== null && !!view.latestReplyId;
+  const restoring = rowsMode
+    ? seekingLatest ||
       (anchor != null &&
-        !history.items.some((item) => item.id === anchor.id) &&
-        (!!reveal || continueAnchor || history.items.length < MAX_AUTO_LOAD_ITEMS)));
+        view.loaded &&
+        !shows(anchor.id) &&
+        (rowAnchor === undefined ||
+          (rowAnchor !== null &&
+            ((view.before !== null && oldestRow !== undefined && rowAnchor < oldestRow) ||
+              !spanRead(history.spans, rowView.entries, rowAnchor)))))
+    : history.loaded &&
+      history.before !== null &&
+      ((revealLatest && !reveal && history.latestReplyId !== null) ||
+        (anchor != null &&
+          !history.items.some((item) => item.id === anchor.id) &&
+          (!!reveal || continueAnchor || history.items.length < MAX_AUTO_LOAD_ITEMS)));
+  const pagesBack =
+    restoring &&
+    (!rowsMode ||
+      seekingLatest ||
+      (typeof rowAnchor === 'number' && oldestRow !== undefined && rowAnchor < oldestRow));
   useEffect(() => {
-    if (restoring && !history.loading && !history.error) void history.load();
-  }, [restoring, history]);
+    if (pagesBack && !view.loading && !view.error) void view.load();
+  }, [pagesBack, view]);
   const opensAtLatest =
     !requestedReveal && !jump && !revealLatest && !savedAnchor && !thread.scroll;
   // The saved turns stand in while the messages load, and while they fail to, as with their host
   // offline. A failed reset keeps `resetPending`, so a fork's dropped history never comes back.
-  const previewing = (!history.loaded || restoring) && !history.resetPending && opensAtLatest;
+  const previewing =
+    !rowsMode && (!history.loaded || restoring) && !history.resetPending && opensAtLatest;
   const turnsPreview = useTurns(thread.id, previewing && !provisional && !copyingFork);
   const turns = turnsPreview.entries;
   const turnsShown = previewing && !!turns?.length;
   // Rows with earlier history above them stand on the dock, and stay there once it all loads.
   const [tail, setTail] = useState(false);
-  if (!tail && history.loaded && history.before !== null) setTail(true);
+  if (!tail && view.loaded && view.before !== null) setTail(true);
   const showTail = tail || (turnsShown && turnsPreview.hasEarlier);
   const heldItems = useMemo(
-    () => (turnsShown ? mergeItems(items, controlItems) : items),
-    [turnsShown, items, controlItems],
+    () => (turnsShown || rowsMode ? mergeItems(items, controlItems) : items),
+    [turnsShown, rowsMode, items, controlItems],
   );
   // Placeholders appear only once a load has been slow for a beat, never
   // for the ordinary case where the page is cached or arrives at once.
@@ -479,8 +623,8 @@ function ThreadChatInner({
     copyingFork && (!history.loaded || (!history.forkPreview && items.length === 0)),
     300,
   );
-  const loadingShown = useDelayedFlag(!copyingFork && !history.loaded, 300);
-  const waitingLong = useDelayedFlag(!copyingFork && !history.loaded, 10_000);
+  const loadingShown = useDelayedFlag(!copyingFork && !view.loaded, 300);
+  const waitingLong = useDelayedFlag(!copyingFork && !view.loaded, 10_000);
   const restoringShown = useDelayedFlag(restoring, 300);
   const [contents, updateDraft] = useComposerDraft(thread, fail);
   const { text: draft, attachments } = contents;
@@ -553,12 +697,12 @@ function ThreadChatInner({
     // Settled by its item; by the queue listing it only for an owner that
     // says nothing else (`acknowledgeListed`), once the first page has loaded.
     acknowledge(done.filter((message) => received.has(message.item.id)).map((m) => m.item.id));
-    if (history.loaded) acknowledgeListed(done.map((message) => message.item.id));
+    if (view.loaded) acknowledgeListed(done.map((message) => message.item.id));
     // The host holds a message whose answer never arrived: it was delivered.
     settleHeld(
       held.filter((message) => message.state === 'failed').map((message) => message.item.id),
     );
-  }, [items, queued, outbox, history.loaded]);
+  }, [items, queued, outbox, view.loaded]);
   const [context, setContext] = useState<ThreadContext>();
   const { docs, skills } = context ?? noContext;
   const [showSkills, setShowSkills] = useState(false);
@@ -672,8 +816,8 @@ function ThreadChatInner({
   const heldAnswers = useHeldAnswers(thread.id);
   const reportOverComposer = useReportOverComposer();
   const pendingApprovals = useMemo(
-    () => items.filter((item) => item.kind === 'approval' && item.state === 'pending'),
-    [items],
+    () => heldItems.filter((item) => item.kind === 'approval' && item.state === 'pending'),
+    [heldItems],
   );
   const briefs = useContext(DecisionBriefs);
   const warpDirectory = useContext(WarpDirectory);
@@ -1318,12 +1462,12 @@ function ThreadChatInner({
   const reportBehind =
     reports &&
     !lastReport &&
-    history.before !== null &&
-    !!history.latestReplyId &&
-    history.latestReplyId !== closedReport;
+    view.before !== null &&
+    !!view.latestReplyId &&
+    view.latestReplyId !== closedReport;
   useEffect(() => {
-    if (reportBehind && !history.loading && !history.error) void history.load();
-  }, [reportBehind, history]);
+    if (reportBehind && !view.loading && !view.error) void view.load();
+  }, [reportBehind, view]);
   const closeReport = (id: string) => {
     setClosedReport(id);
     try {
@@ -1345,7 +1489,7 @@ function ThreadChatInner({
   }
   // A thread nobody has written in, whose agent is not at work: it offers a start.
   const unstarted =
-    history.loaded &&
+    view.loaded &&
     !restoring &&
     heldItems.length === 0 &&
     all.length === 0 &&
@@ -1358,7 +1502,7 @@ function ThreadChatInner({
       ? `${ownerLink.name} not responding for ${formatGap(silentMs)}`
       : null;
   const slot: SlotStatus =
-    history.loaded || sending || (live && !turnsShown)
+    view.loaded || sending || (live && !turnsShown)
       ? slotStatus({
           status: thread.status,
           items,
@@ -1368,17 +1512,17 @@ function ThreadChatInner({
           waits: outstandingRequests.length > 0,
         })
       : 'none';
-  const historyBeforeRef = useRef(history.before);
+  const historyBeforeRef = useRef(view.before);
   const anchorDismissedRef = useRef(anchorDismissed);
   useLayoutEffect(() => {
-    historyBeforeRef.current = history.before;
+    historyBeforeRef.current = view.before;
     anchorDismissedRef.current = anchorDismissed;
-  }, [history.before, anchorDismissed]);
+  }, [view.before, anchorDismissed]);
   const previewShown = turnsShown || pending.length > 0;
   useLayoutEffect(() => {
-    const preview = !history.loaded && previewShown;
+    const preview = !view.loaded && previewShown;
     if (
-      (!history.loaded && !preview) ||
+      (!view.loaded && !preview) ||
       restoring ||
       !list.current ||
       !floor.current ||
@@ -1445,7 +1589,7 @@ function ThreadChatInner({
       if (motion.current === controller) motion.current = undefined;
     };
   }, [
-    history.loaded,
+    view.loaded,
     previewShown,
     restoring,
     thread.id,
@@ -1472,18 +1616,18 @@ function ThreadChatInner({
   );
   const showAlertBanner = shouldShowAlertBanner({
     openAlerts,
-    historyLoaded: history.loaded,
+    historyLoaded: view.loaded,
     restoring,
     turnsShown,
     lastVisibleItemId,
   });
   /** `history.loaded` and `restoring` as of the latest commit, for a page that started loading earlier. */
-  const historyLoadedNow = useRef(history.loaded);
+  const historyLoadedNow = useRef(view.loaded);
   const restoringNow = useRef(restoring);
   const snapToLatest = useRef(false);
   const restoreAnchor = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
-    historyLoadedNow.current = history.loaded;
+    historyLoadedNow.current = view.loaded;
     restoringNow.current = restoring;
     beforePageCommit.current = () => {
       // Only page commits onto an already-loaded transcript need motion
@@ -1500,24 +1644,57 @@ function ThreadChatInner({
       motion.current?.reflow('preserve');
       restoreAnchor.current = captureTranscriptAnchor(list.current, content.current);
     };
-  }, [history.loaded, restoring]);
+  }, [view.loaded, restoring]);
+  // A page of items commits through the cache, which runs `beforePageCommit`;
+  // rows commit through the row store, so their read runs it.
   function loadEarlier() {
-    void history.load();
+    void (rowsMode ? view.load(() => beforePageCommit.current?.()) : history.load());
   }
   function approachHistory() {
     const viewport = list.current;
     if (
       !viewport ||
       viewport.scrollTop > Math.min(600, viewport.clientHeight) ||
-      !history.loaded ||
-      history.before === null ||
-      history.loading ||
-      history.error ||
+      !view.loaded ||
+      view.before === null ||
+      view.loading ||
+      view.error ||
       restoring
     )
       return;
     loadEarlier();
   }
+  /** Find holds a query: every row is read, so it finds what any of them says. */
+  const [finding, setFinding] = useState(false);
+  /**
+   * Reads older rows, with no input, while those shown fall short of the
+   * pane and a margin of another pane, or while find holds a query: the
+   * pane is full on any monitor, and stays full as it grows.
+   */
+  const fill = useEffectEvent(() => {
+    const viewport = list.current;
+    const body = content.current;
+    if (
+      !rowsMode ||
+      !viewport ||
+      !body ||
+      !view.loaded ||
+      view.before === null ||
+      view.loading ||
+      view.error ||
+      restoring
+    )
+      return;
+    if (finding || body.getBoundingClientRect().height < viewport.clientHeight * 2) loadEarlier();
+  });
+  useLayoutEffect(() => fill(), [rowView.entries, rowView.loading, rowView.before, finding]);
+  useEffect(() => {
+    const viewport = list.current;
+    if (!rowsMode || !viewport) return;
+    const observer = new ResizeObserver(() => fill());
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [rowsMode]);
   useLayoutEffect(() => {
     if (restoreAnchor.current) {
       restoreAnchor.current();
@@ -1532,7 +1709,7 @@ function ThreadChatInner({
       }
     }
     motion.current?.update();
-  }, [history.state, items, busy, queuedIds, outbox, history.before]);
+  }, [history.state, items, busy, queuedIds, outbox, view.before]);
   const submissionToReveal = pending.find((message) => message.state !== 'failed')?.item.id;
   useLayoutEffect(() => {
     if (!submissionToReveal) return;
@@ -1586,10 +1763,10 @@ function ThreadChatInner({
   const backgroundWork = backgroundWorkWaiting(thread);
   const reply = useMemo(
     () =>
-      suggestNext && history.loaded
-        ? suggestionReply(items, history.before !== null, backgroundWork)
+      suggestNext && view.loaded
+        ? suggestionReply(items, view.before !== null, backgroundWork)
         : undefined,
-    [items, suggestNext, history.loaded, history.before, backgroundWork],
+    [items, suggestNext, view.loaded, view.before, backgroundWork],
   );
   const [composing, setComposing] = useState(false);
   const local = modelHost === undefined;
@@ -1780,10 +1957,16 @@ function ThreadChatInner({
   const runningWork = useMemo(
     () => (
       <OwnerSilent.Provider value={silent !== null}>
-        <RunningWork thread={thread} items={items} scroller={list} fail={fail} />
+        <RunningWork
+          thread={thread}
+          items={heldItems}
+          scroller={list}
+          fail={fail}
+          showItem={jumpToItem}
+        />
       </OwnerSilent.Provider>
     ),
-    [silent, thread, items, list, fail],
+    [silent, thread, heldItems, list, fail, jumpToItem],
   );
   const recovery = useMemo(() => {
     if (modelHost || thread.status !== 'failed' || !model) return;
@@ -1812,8 +1995,9 @@ function ThreadChatInner({
         <div
           id={transcriptId}
           className={config.chatTables?.fullWidth ? 'messages full-width-tables' : 'messages'}
-          data-history-loaded={history.loaded && !restoring}
+          data-history-loaded={view.loaded && !restoring && !(rowsMode && view.loading)}
           data-tail={showTail ? '' : undefined}
+          data-rows={rowsMode ? '' : undefined}
           // An enlarged image steps through the thread's images with the arrow keys.
           data-image-gallery=""
           ref={list}
@@ -1846,8 +2030,8 @@ function ThreadChatInner({
           <div className="messages-floor" ref={floor}>
             <div className="messages-content" ref={content}>
               <div data-transcript-history>
-                {copyingShown && !history.error && <p role="status">Copying history…</p>}
-                {loadingShown && !history.error && (waitingLong || !turnsShown) && (
+                {copyingShown && !view.error && <p role="status">Copying history…</p>}
+                {loadingShown && !view.error && (waitingLong || !turnsShown) && (
                   <p role="status">
                     {waitingLong ? (
                       <>
@@ -1861,22 +2045,20 @@ function ThreadChatInner({
                     )}
                   </p>
                 )}
-                {restoringShown && !history.error && (
+                {restoringShown && !view.error && (
                   <p role="status">Restoring saved reading position…</p>
                 )}
-                {history.loaded && history.before !== null && !restoring && !history.error && (
+                {view.loaded && view.before !== null && !restoring && !view.error && (
                   <p
-                    role={history.loading ? 'status' : undefined}
-                    style={{ visibility: history.loading ? 'visible' : 'hidden' }}
+                    role={view.loading ? 'status' : undefined}
+                    style={{ visibility: view.loading ? 'visible' : 'hidden' }}
                   >
                     Loading earlier messages…
                   </p>
                 )}
-                {history.error && (
+                {view.error && (
                   <p role={turnsShown ? 'status' : 'alert'}>
-                    {turnsShown
-                      ? 'Showing saved messages. Newer ones could not load.'
-                      : history.error}{' '}
+                    {turnsShown ? 'Showing saved messages. Newer ones could not load.' : view.error}{' '}
                     <button type="button" onClick={loadEarlier}>
                       Retry loading messages
                     </button>
@@ -1917,7 +2099,11 @@ function ThreadChatInner({
                           fork={fork}
                           pending={pending}
                           hostQueued={hostQueued}
-                          turns={turnsShown ? turns : undefined}
+                          turns={rowsMode ? rowView.entries : turnsShown ? turns : undefined}
+                          whole={rowsMode}
+                          spans={history.spans}
+                          loadSpan={loadSpan}
+                          revealSeq={typeof rowAnchor === 'number' ? rowAnchor : undefined}
                           totals={stats ? threadTotals(stats) : undefined}
                         />
                       </ShowTranscriptItem>
@@ -1945,7 +2131,12 @@ function ThreadChatInner({
           </div>
         </div>
         <ChatScrollbar viewport={list} content={floor} controls={transcriptId} />
-        <ChatFind threadId={thread.id} viewport={list} content={content} />
+        <ChatFind
+          threadId={thread.id}
+          viewport={list}
+          content={content}
+          onSearch={rowsMode && view.before !== null ? setFinding : undefined}
+        />
         <QuoteSelection
           scroller={list}
           quote={quote}
@@ -2733,11 +2924,26 @@ export const Transcript = memo(function Transcript({
   pending = [],
   hostQueued,
   turns,
+  whole = false,
+  spans,
+  loadSpan,
+  revealSeq,
   totals,
 }: {
   items: Item[];
-  /** The thread's turn rows, shown in place of `items` until they load. */
+  /**
+   * The thread's turn rows: the transcript when `whole`, else shown in place
+   * of `items` until they load.
+   */
   turns?: readonly TurnEntry[];
+  /** `turns` hold every entry whole: nothing in them is cut. */
+  whole?: boolean;
+  /** The spans of work whose items `items` holds (`TranscriptState.spans`). */
+  spans?: ReadonlyMap<number, number>;
+  /** Reads the items of the span of work from seq `from` through `through` (the newest without one). */
+  loadSpan?(from: number, through?: number): void;
+  /** The seq of an item to open the span of work holding it for. */
+  revealSeq?: number;
   cwd: string;
   threadId: string;
   /** The host the thread runs on, as `fileHost` gives it: `undefined` for this computer. */
@@ -2779,10 +2985,13 @@ export const Transcript = memo(function Transcript({
   const references = useContext(ThreadRepositories);
   const briefs = useContext(DecisionBriefs);
   const busy = ['running', 'waiting', 'delegating'].includes(status);
-  const listed = turns && fromTurns(threadId, turns, items, busy);
+  const listed = turns && fromTurns(threadId, turns, items, busy, whole);
   useDevServerOpener(threadId, threadHost, items, status);
   const shownItems = listed ? listed.filter((row): row is Item => row.kind !== 'collapsed') : items;
   const questions = questionReplies(shownItems);
+  // Read from rows, an answer's question may lie in rows not read: the answer
+  // stands for it (`standalone`).
+  const allQuestions = listed ? questionReplies(items) : questions;
   /** A decision the dock held: its answer shows where it was sent, with its question, not where it was asked. */
   const fromDock = (question: Item | undefined) => question?.kind === 'question';
   const inQuestion = (item: Item) =>
@@ -2790,8 +2999,8 @@ export const Transcript = memo(function Transcript({
   const shownAnswers = new Map<string, string[]>();
   const answeredFromDock = new Set<string>();
   for (const item of shownItems) {
-    if (!answersShownQuestion(item, questions)) continue;
-    const question = questions.get(item.answerTo ?? item.id)!;
+    if (!answersShownQuestion(item, allQuestions)) continue;
+    const question = allQuestions.get(item.answerTo ?? item.id)!;
     if (fromDock(question)) answeredFromDock.add(question.id);
     else shownAnswers.set(question.id, [...(shownAnswers.get(question.id) ?? []), item.id]);
   }
@@ -2800,7 +3009,9 @@ export const Transcript = memo(function Transcript({
   // Shown under the id of the row the host writes on reading the answer, so that row replaces this one in place.
   const unread: { question: string; at: string; row: Item }[] = [];
   const unsent = new Set<string>();
-  for (const item of shownItems) {
+  // Read from rows, an answered question may lie in rows not read: its
+  // answer still shows, standing for it.
+  for (const item of listed ? items : shownItems) {
     if (!fromDock(item) || answeredFromDock.has(item.id)) continue;
     const held = item.state === 'pending' ? heldAnswer(threadId, item.id) : undefined;
     const answered = held
@@ -2874,13 +3085,85 @@ export const Transcript = memo(function Transcript({
     (item.kind !== 'approval' || item.state !== 'pending') &&
     !inQuestion(item) &&
     (item.kind !== 'system' || item.state !== 'resolved');
+  // A span whose items were read, or whose every event the window holds, as
+  // one it watched stream in, shows them: every item from its first up to the
+  // row after it, which takes in calls made since its row was written. One not
+  // read names the running calls the window holds in it, so Jump finds it.
+  if (listed) {
+    for (const [index, row] of listed.entries()) {
+      if (row.kind !== 'collapsed' || !row.seqs) continue;
+      const next = listed[index + 1];
+      const bound = !next ? Infinity : next.kind === 'collapsed' ? next.seqs?.seq : next.seq;
+      row.readTo = bound === undefined || bound === Infinity ? undefined : bound - 1;
+      const { seq } = row.seqs;
+      const within = items.filter(
+        (item) =>
+          item.seq !== undefined &&
+          item.seq >= seq &&
+          item.seq < (bound ?? Infinity) &&
+          !isUpdate(item) &&
+          visible(item),
+      );
+      const end = row.active ? (row.readTo ?? Infinity) : row.seqs.through;
+      const through = row.seqs.through;
+      if (
+        !spanCovered(spans, turns, seq, end) &&
+        heldEvents(within.filter((item) => item.seq! <= through)) < row.events
+      ) {
+        row.runningCalls = within
+          .filter(
+            (item) =>
+              item.kind === 'tool' && (item.state === 'running' || item.state === 'pending'),
+          )
+          .map((item) => item.id);
+        continue;
+      }
+      row.entries = groupPeers(groupWork(within, row.active && status === 'running'));
+      row.lastCall = within.findLast((item) => item.kind === 'tool' && item.tool?.name);
+    }
+  }
+  const revealSpan =
+    revealSeq === undefined
+      ? undefined
+      : listed?.find(
+          (row): row is CollapsedSpan =>
+            row.kind === 'collapsed' &&
+            !!row.seqs &&
+            row.seqs.seq <= revealSeq &&
+            revealSeq <= row.seqs.through,
+        );
+  useEffect(() => {
+    if (!revealSpan?.itemId || !revealSpan.seqs) return;
+    openedPreviews.set(revealSpan.itemId, revealSpan.seqs);
+    loadSpan?.(
+      revealSpan.seqs.seq,
+      revealSpan.active ? revealSpan.readTo : revealSpan.seqs.through,
+    );
+  }, [
+    revealSpan?.itemId,
+    revealSpan?.seqs,
+    revealSpan?.active,
+    revealSpan?.readTo,
+    openedPreviews,
+    loadSpan,
+  ]);
   const entries = activePipeline.groupPeers(
     activePipeline.groupWork(
       withSends(answersLast(items.filter(visible)), pending),
       status === 'running',
     ),
   );
-  const conclusions = turnConclusions(entries, busy);
+  // Read from rows, a turn's work is its spans, whose items may be unread.
+  const conclusions = turnConclusions(
+    listed
+      ? listed.map((row): TranscriptEntry =>
+          row.kind === 'collapsed'
+            ? { kind: 'work', id: row.id, items: [], continuing: false, compactionsBefore: 0 }
+            : row,
+        )
+      : entries,
+    busy,
+  );
   const read = useMemo(() => readMessages(items), [items]);
   const latest = entries.at(-1)?.id;
   // While the thread works, the first open task in its newest task list is the step it is on.
@@ -2945,8 +3228,12 @@ export const Transcript = memo(function Transcript({
       <UserMessage
         key={entry.id}
         item={entry}
-        question={questions.get(entry.answerTo ?? entry.id)}
-        standalone={fromDock(questions.get(entry.answerTo ?? entry.id))}
+        question={allQuestions.get(entry.answerTo ?? entry.id)}
+        standalone={
+          fromDock(questions.get(entry.answerTo ?? entry.id)) ||
+          (!questions.has(entry.answerTo ?? entry.id) &&
+            allQuestions.has(entry.answerTo ?? entry.id))
+        }
         answeredBy={answeredBy(entry.id)}
         receipt={
           entry.kind !== 'user' || entry.from || unsent.has(entry.id)
@@ -2990,39 +3277,41 @@ export const Transcript = memo(function Transcript({
       />
     );
   return (
-    <CutText.Provider value={!!listed}>
-      <OpenedPreviews value={openedPreviews}>
-        <ToolFiles.Provider value={toolFiles}>
-          {delivered.map((item) => (
-            <DeliveredAnswer key={item.id} threadId={threadId} question={item.id} />
-          ))}
-          {rows.flatMap((row) =>
-            row.kind === 'collapsed'
-              ? [
-                  <CollapsedUpdates
-                    key={row.id}
-                    span={row}
-                    cwd={cwd}
-                    references={references}
-                    liveTasks={spanContainsId(row, liveTasks) ? liveTasks : undefined}
-                    openDocument={openDocument}
-                    fail={fail}
-                    fork={fork}
-                  />,
-                ]
-              : sends.get(row.id)?.state === 'failed'
+    <CutText.Provider value={!!listed && !whole}>
+      <LoadSpan value={loadSpan}>
+        <OpenedPreviews value={openedPreviews}>
+          <ToolFiles.Provider value={toolFiles}>
+            {delivered.map((item) => (
+              <DeliveredAnswer key={item.id} threadId={threadId} question={item.id} />
+            ))}
+            {rows.flatMap((row) =>
+              row.kind === 'collapsed'
                 ? [
-                    render(row),
-                    <PendingSendError
-                      key={`${row.id}:send-error`}
-                      send={sends.get(row.id)!}
+                    <CollapsedUpdates
+                      key={row.id}
+                      span={row}
+                      cwd={cwd}
+                      references={references}
+                      liveTasks={spanContainsId(row, liveTasks) ? liveTasks : undefined}
+                      openDocument={openDocument}
                       fail={fail}
+                      fork={fork}
                     />,
                   ]
-                : [render(row)],
-          )}
-        </ToolFiles.Provider>
-      </OpenedPreviews>
+                : sends.get(row.id)?.state === 'failed'
+                  ? [
+                      render(row),
+                      <PendingSendError
+                        key={`${row.id}:send-error`}
+                        send={sends.get(row.id)!}
+                        fail={fail}
+                      />,
+                    ]
+                  : [render(row)],
+            )}
+          </ToolFiles.Provider>
+        </OpenedPreviews>
+      </LoadSpan>
     </CutText.Provider>
   );
 });
@@ -3389,6 +3678,79 @@ function CollapsedEntry({
   );
 }
 
+/** Reads the items of a span of work read from `turns` rows when it opens (`Transcript`'s `loadSpan`). */
+const LoadSpan = createContext<((from: number, through?: number) => void) | undefined>(undefined);
+
+/**
+ * Whether the items of the work holding seq `seq` were read: a span of
+ * `spans` covers it, or no work entry of `turns`, when given, does.
+ */
+function spanRead(
+  spans: ReadonlyMap<number, number> | undefined,
+  turns: readonly TurnEntry[] | undefined,
+  seq: number,
+): boolean {
+  for (const [from, through] of spans ?? []) if (from <= seq && seq <= through) return true;
+  return (
+    !!turns &&
+    !turns.some((entry) => entry.kind === 'work' && entry.seq <= seq && seq <= entry.through)
+  );
+}
+
+/**
+ * The events among `items` as a `turns` row counts them (`Work::events` in
+ * `core/src/turns.rs`): every one but reasoning with no text.
+ */
+function heldEvents(items: readonly Item[]): number {
+  return items.filter((item) => item.kind !== 'reasoning' || item.text.trim()).length;
+}
+
+/**
+ * Whether the items of the span from seq `from` through `through` were read:
+ * a span a refold grew past what was read shows unread, and reads again. A
+ * span no row's work stands for is of items newer than every row, which the
+ * window holds already.
+ */
+function spanCovered(
+  spans: ReadonlyMap<number, number> | undefined,
+  turns: readonly TurnEntry[] | undefined,
+  from: number,
+  through: number,
+): boolean {
+  const held = spans?.get(from);
+  if (held !== undefined && held >= through) return true;
+  return !turns?.some(
+    (entry) => entry.kind === 'work' && entry.seq <= from && from <= entry.through,
+  );
+}
+
+/**
+ * The seq of item `id` of a thread shown from its rows, read from its host:
+ * undefined while unread or with no `id`, null when the host has no such item.
+ */
+function useRowAnchor(
+  transcripts: TranscriptCache,
+  threadId: string,
+  id: string | undefined,
+): number | null | undefined {
+  const [found, setFound] = useState<{ id: string; seq: number | null }>();
+  useEffect(() => {
+    if (!id) return;
+    let current = true;
+    transcripts.item(threadId, id).then(
+      (seq) => current && setFound({ id, seq: seq ?? null }),
+      (error: unknown) => {
+        console.debug('Could not find a transcript item', id, error);
+        if (current) setFound({ id, seq: null });
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [transcripts, threadId, id]);
+  return id && found?.id === id ? found.seq : undefined;
+}
+
 type OpenedPreviews = Map<string, { seq: number; through: number }>;
 
 /** The items of each turns-preview span left open in this transcript, by its first item: each loaded span holding one opens. */
@@ -3453,7 +3815,15 @@ const CollapsedUpdates = memo(
     const titles = useContext(ThreadTitles);
     const heading = span.active ? currentAction(span, titles) : undefined;
     const openedPreviews = useContext(OpenedPreviews);
+    const loadSpan = useContext(LoadSpan);
     if (!expanded && items.some((item) => openedPreview(openedPreviews, item))) setExpanded(true);
+    const unread = expanded && !span.entries.length ? span.seqs : undefined;
+    const [unreadFrom, unreadThrough] = [unread?.seq, unread?.through];
+    const readTo = span.readTo;
+    useEffect(() => {
+      if (unreadFrom === undefined) return;
+      loadSpan?.(unreadFrom, span.active ? readTo : unreadThrough);
+    }, [unreadFrom, unreadThrough, span.active, readTo, loadSpan]);
     useEffect(() => {
       if (!expanded) return;
       for (const item of items) {
@@ -3469,13 +3839,15 @@ const CollapsedUpdates = memo(
           data-item-id={items[0]?.id ?? span.itemId}
           data-scroll-items={items.map((item) => item.id).join(' ')}
           data-running-calls={
-            items
-              .filter(
-                (item) =>
-                  item.kind === 'tool' && (item.state === 'running' || item.state === 'pending'),
-              )
-              .map((item) => item.id)
-              .join(' ') || undefined
+            [
+              ...items
+                .filter(
+                  (item) =>
+                    item.kind === 'tool' && (item.state === 'running' || item.state === 'pending'),
+                )
+                .map((item) => item.id),
+              ...(span.runningCalls ?? []),
+            ].join(' ') || undefined
           }
           data-complete="true"
           data-active={span.active || undefined}
@@ -3568,7 +3940,7 @@ const CollapsedUpdates = memo(
           )}
         </details>
         {/* Videos stay in sight while the work is folded. */}
-        <TurnImages items={items} />
+        <TurnImages items={items} videos={span.videos} />
       </>
     );
   },
@@ -3590,6 +3962,9 @@ const CollapsedUpdates = memo(
         previous.span.itemId === next.span.itemId &&
         previous.span.seqs?.seq === next.span.seqs?.seq &&
         previous.span.seqs?.through === next.span.seqs?.through &&
+        previous.span.videos?.length === next.span.videos?.length &&
+        previous.span.runningCalls?.join(' ') === next.span.runningCalls?.join(' ') &&
+        previous.span.readTo === next.span.readTo &&
         sameSpanEntries(previous.span.entries, next.span.entries))),
 );
 

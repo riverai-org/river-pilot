@@ -1333,10 +1333,6 @@ pub fn apply(
         // ERROR_ACCESS_DENIED while any image inside it is executing.
         let exe = bundle::executable(&app);
         if exe.is_file() {
-            use std::os::windows::process::CommandExt as _;
-            use windows_sys::Win32::System::Threading::{
-                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-            };
             #[expect(
                 clippy::disallowed_methods,
                 reason = "run to completion: stops the app's local daemon before swapping the Windows bundle"
@@ -1346,8 +1342,7 @@ pub fn apply(
                 .args(["daemon", "stop"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+                .stderr(std::process::Stdio::null());
             let _ = crate::process::output(stop_cmd, Duration::from_secs(25));
         }
     }

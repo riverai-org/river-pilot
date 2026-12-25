@@ -275,7 +275,7 @@ describe('providerWallets pure helpers', () => {
     expect(isDefinitePreChargeError(new Error('network timeout'))).toBe(false);
   });
 
-  it('distinguishes Free · traces shared vs Hosted API · private without affecting staff or BYOK', () => {
+  it('distinguishes Free · Data sharing on vs Hosted API · private without affecting staff or BYOK', () => {
     const config: Config = {
       ...defaultConfig,
       providers: [
@@ -322,7 +322,7 @@ describe('providerWallets pure helpers', () => {
     const sharedOff: SharingOffer[] = [{ ...sharedOn[0], enabled: false }];
 
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, sharedOn)?.label).toBe(
-      'Free · traces shared',
+      'Free · Data sharing on',
     );
     // Staff / non-sharing hosted account sees NO trace-shared label.
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, sharedOff)).toBeNull();

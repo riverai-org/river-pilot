@@ -1,4 +1,5 @@
 import { shownNeed } from './citationMarkers';
+import { byUrgency, type Urgency } from './needOrder';
 import { needControlKey, openNeeds, type HumanNeed } from './NeedsYou';
 import type { Item, NeedsHuman, Thread } from './types';
 
@@ -71,21 +72,6 @@ export function pendingTrayControlsKey(items: readonly Item[]): string {
   return pending.length ? JSON.stringify(pending) : '';
 }
 
-const PRIORITY_RANK: Record<NonNullable<NeedsHuman['priority']>, number> = {
-  p0: 0,
-  p1: 1,
-  p2: 2,
-  p3: 3,
-};
-
-function priorityRank(priority: NeedsHuman['priority']): number {
-  return priority ? PRIORITY_RANK[priority] : 4;
-}
-
-function pausesAgent(kind: HumanNeed['kind']): boolean {
-  return kind === 'question' || kind === 'approval';
-}
-
 /** Collapses whitespace/newlines and truncates to `maxChars` Unicode code points with `…`. */
 export function formatTrayLabel(
   raw: string,
@@ -131,7 +117,7 @@ export interface BuildTrayStateInput {
 /**
  * Projects the current window state into the system tray snapshot:
  * - Notification badge (`needs_you` > `unread` > `none`)
- * - Open Needs-you items ordered most urgent / newest first
+ * - Open Needs-you items ordered most urgent (`byUrgency`), then newest first
  * - Recent non-deleted, non-retired threads ordered by `lastUsedAt` descending
  */
 export function buildTrayState({
@@ -150,8 +136,7 @@ export function buildTrayState({
   const seenControlKeys = new Set<string>();
   type RankedNeed = {
     item: TrayNeedItem;
-    pauses: boolean;
-    priority: number;
+    urgency: Urgency;
     since: string;
   };
   const rankedNeeds: RankedNeed[] = [];
@@ -173,8 +158,7 @@ export function buildTrayState({
         threadId: need.threadId,
         ...(itemId ? { itemId } : {}),
       },
-      pauses: pausesAgent(need.kind),
-      priority: priorityRank(need.priority),
+      urgency: need,
       since: need.since ?? '',
     });
   }
@@ -216,16 +200,14 @@ export function buildTrayState({
         threadId: item.threadId,
         itemId: item.id,
       },
-      pauses: true,
-      priority: 4,
+      urgency: { kind: item.kind },
       since: item.at,
     });
   }
 
   rankedNeeds.sort(
     (a, b) =>
-      Number(b.pauses) - Number(a.pauses) ||
-      a.priority - b.priority ||
+      byUrgency(a.urgency, b.urgency) ||
       b.since.localeCompare(a.since) ||
       a.item.id.localeCompare(b.item.id),
   );

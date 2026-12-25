@@ -12,7 +12,7 @@
  * app's compose `Message` and `AnswerMessage`). `river-pilot`'s Rust test writes
  * them to `threadRefs.json`, and `tests/thread-refs.test.ts`
  * fails when this registry differs from it, either way. The rest are kept
- * by hand: `transcript_page` takes its thread as a bare command parameter,
+ * by hand: `transcript_page` and `transcript_range` take their thread as a bare command parameter,
  * and workflow operations and backend methods read their input untyped, so
  * nothing checks these against the host.
  */
@@ -82,6 +82,7 @@ export const THREAD_REFERENCES: Readonly<Record<string, ThreadReferences>> = {
   compose_send: { enforced: true, paths: { '': ['message.threadId'] } },
   compose_answer: { enforced: true, paths: { '': ['answer.threadId'] } },
   transcript_page: { enforced: false, paths: { '': ['threadId'] } },
+  transcript_range: { enforced: false, paths: { '': ['threadId'] } },
   workflow: {
     by: 'operation',
     enforced: false,

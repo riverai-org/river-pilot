@@ -82,7 +82,16 @@ describe('Outstanding peer requests', () => {
     await browser.waitUntil(async () => (await $('.title-bar h1').getText()) === 'Image mirror');
     await $(`${row} .thread-select`).click();
     await browser.refresh();
-    await $(wait).waitForExist();
+    // After a reload the sibling is still named and its wait row linked, with no turn opened.
+    await $(chip).waitForDisplayed();
+    assert.equal(await $(chip).getText(), 'Image mirror');
+    await $(`${wait} .message-reference`).waitForExist();
+    await $('.messages .collapsed-updates').waitForExist();
+    assert.equal(
+      await $('.messages .collapsed-updates[open]').isExisting(),
+      false,
+      'no span was opened to show the wait',
+    );
     const snapshot = await invoke('snapshot');
     assert.equal(snapshot.threads.find((thread) => thread.id === caller).parent, null);
     assert.equal(snapshot.threads.find((thread) => thread.id === peer).parent, null);
@@ -122,9 +131,19 @@ describe('Outstanding peer requests', () => {
     await $(`.message.peer[data-item-id="${incoming.id}"]`).waitForDisplayed();
     assert.deepEqual(await visibleIds(), expected);
     await browser.refresh();
-    await $(`.collapsed-updates[data-scroll-items~="${incoming.id}"]`).waitForDisplayed();
-    await openSpans();
-    await $(`.message.peer[data-item-id="${incoming.id}"]`).waitForDisplayed();
+    // Reloaded, the transcript paints from its turn rows, and a span reads its items when it
+    // opens: open the spans as they paint until the incoming result shows.
+    await browser.waitUntil(
+      async () => {
+        await openSpans();
+        return $(`.message.peer[data-item-id="${incoming.id}"]`).isDisplayed();
+      },
+      { timeout: 15_000, timeoutMsg: 'the incoming result never showed after a reload' },
+    );
+    await browser.waitUntil(
+      async () => JSON.stringify(await visibleIds()) === JSON.stringify(expected),
+      { timeout: 10_000, timeoutMsg: 'the reloaded transcript never showed every row in order' },
+    );
     assert.deepEqual(await visibleIds(), expected);
   });
 });

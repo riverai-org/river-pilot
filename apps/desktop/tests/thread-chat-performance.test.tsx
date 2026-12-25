@@ -6,7 +6,14 @@ import { ThreadChat } from '../src/ThreadChat';
 import { act as appAction } from '../src/api';
 import { invoke } from '@tauri-apps/api/core';
 import { groupWork } from '../src/WorkBlock';
-import { createTranscriptCache } from '../src/transcripts';
+import {
+  createTranscriptCache,
+  type TranscriptPage,
+  type TranscriptRange,
+} from '../src/transcripts';
+import { DaemonCapabilities } from '../src/hooks';
+import { rowsStore } from '../src/rows';
+import { resetTurnPaging } from '../src/useTurns';
 import { flushDrafts } from '../src/composerDrafts';
 import { setReportOverComposer } from '../src/reportPlacement';
 import {
@@ -265,6 +272,1371 @@ it('loads older pages to reveal the latest human reply and keeps that target whi
   expect(container.querySelector('[data-item-id="reply"].search-revealed')).not.toBeNull();
   expect(container.querySelector('[data-item-id="new-reply"].search-revealed')).toBeNull();
   expect(fail).not.toHaveBeenCalled();
+});
+
+it('reads rows back to reveal the latest human reply when the thread is shown from its rows', async () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value });
+  const thread = makeThread();
+  const row = (seq: number, entry: object) => ({
+    seq: 1,
+    tbl: 'turns',
+    key: JSON.stringify([thread.id, seq]),
+    row: {
+      thread_id: thread.id,
+      seq,
+      through: seq,
+      items: 1,
+      shown: 1,
+      body: { entries: [{ seq, state: 'complete', ...entry }] },
+    },
+  });
+  const pulls: unknown[] = [];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command !== 'pull') return null;
+    const read = (args as { args: { before?: number; full?: boolean } }).args;
+    pulls.push(read);
+    return read.before === undefined
+      ? {
+          entries: [row(2, { kind: 'assistant', id: 'progress', text: 'Still working' })],
+          before: 2,
+          latestReplyId: 'reply',
+          related: [],
+        }
+      : {
+          entries: [
+            row(1, { kind: 'assistant', id: 'reply', text: 'Ready for review', reply: true }),
+          ],
+          before: null,
+          related: [],
+        };
+  });
+  const fetch = vi.fn();
+  const transcripts = createTranscriptCache(fetch);
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+            revealLatest
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    expect(fetch).not.toHaveBeenCalled();
+    expect(pulls).toMatchObject([{ full: true }, { full: true, before: 2 }]);
+    expect(container.querySelector('[data-item-id="reply"].search-revealed')).not.toBeNull();
+    expect(fail).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('names a running call held in an unread span of rows, so Jump opens that span', async () => {
+  const thread = { ...makeThread(), status: 'running' as const, runningTools: ['call-1'] };
+  const row = (seq: number, entries: object[]) => ({
+    seq: 1,
+    tbl: 'turns',
+    key: JSON.stringify([thread.id, seq]),
+    row: { thread_id: thread.id, seq, through: seq + 9, items: 10, shown: 1, body: { entries } },
+  });
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            row(1, [
+              { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+              { kind: 'work', id: 'w1', seq: 2, through: 10, events: 9, unfinished: 0 },
+              { kind: 'assistant', id: 'mid', seq: 11, state: 'complete', text: 'Halfway' },
+              { kind: 'work', id: 'w2', seq: 12, through: 20, events: 9, unfinished: 1 },
+            ]),
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const call: Item = {
+    id: 'call-1',
+    threadId: thread.id,
+    kind: 'tool',
+    state: 'running',
+    text: '',
+    seq: 5,
+    tool: { name: 'bash', arguments: {} },
+  };
+  const transcripts = createTranscriptCache(vi.fn());
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[call]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    const blocks = [...container.querySelectorAll('.work-block')];
+    expect(blocks.map((block) => block.getAttribute('data-running-calls'))).toEqual([
+      'call-1',
+      null,
+    ]);
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('shows a running call Jump asked for once its unread span reads, however late', async () => {
+  const thread = {
+    ...makeThread(),
+    status: 'running' as const,
+    runningTools: ['call-1'],
+  };
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 1]),
+              row: {
+                thread_id: thread.id,
+                seq: 1,
+                through: 11,
+                items: 11,
+                shown: 2,
+                body: {
+                  entries: [
+                    {
+                      kind: 'user',
+                      id: 'ask',
+                      seq: 1,
+                      state: 'complete',
+                      text: 'Go',
+                      at: '2026-01-01T00:00:00Z',
+                    },
+                    { kind: 'work', id: 'w1', seq: 2, through: 10, events: 9, unfinished: 1 },
+                    { kind: 'assistant', id: 'mid', seq: 11, state: 'complete', text: 'Halfway' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal('CSS', { escape: (value: string) => value, supports: () => false });
+  const call: Item = {
+    id: 'call-1',
+    threadId: thread.id,
+    kind: 'tool',
+    state: 'running',
+    text: '',
+    seq: 5,
+    tool: { name: 'bash', arguments: { command: 'sleep 600' } },
+  };
+  const scrolled = vi.fn();
+  Element.prototype.scrollIntoView = scrolled;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+    setTimeout(() => callback(performance.now()), 0),
+  );
+  const ranges: { range: TranscriptRange; resolve: (page: TranscriptPage) => void }[] = [];
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    (_, range) => new Promise((resolve) => ranges.push({ range, resolve })),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[call]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    await act(async () => container.querySelector<HTMLButtonElement>('.running-count')!.click());
+    const jump = [...document.querySelectorAll<HTMLButtonElement>('.running-row button')].find(
+      (button) => button.textContent === 'Jump',
+    )!;
+    await act(async () => jump.click());
+    // Far longer than any frame budget: the reveal waits on the read, not the clock.
+    for (let wait = 0; wait < 200; wait++)
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(container.querySelector('[data-call-id="call-1"]')).toBeNull();
+    for (let round = 0; round < 4 && !container.querySelector('[data-call-id="call-1"]'); round++) {
+      for (const { range, resolve } of ranges.splice(0))
+        resolve({
+          threadId: thread.id,
+          items:
+            'item' in range || (range.from <= 5 && (range.through ?? Infinity) >= 5) ? [call] : [],
+          before: null,
+        });
+      for (let wait = 0; wait < 10; wait++)
+        await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    }
+    const cell = container.querySelector('[data-call-id="call-1"]');
+    expect(cell).not.toBeNull();
+    expect(scrolled.mock.contexts).toContain(cell);
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
+});
+
+it('shows an accepted answer the thread has not read when its question is older than the rows', async () => {
+  const thread = makeThread();
+  const question: Item = {
+    id: 'ask',
+    threadId: thread.id,
+    kind: 'question',
+    text: 'Ship it?',
+    state: 'resolved',
+    seq: 3,
+    doneAt: '2026-01-01T00:00:00Z',
+    request: {
+      id: 'ask',
+      question: true,
+      questions: [
+        {
+          id: 'ask',
+          question: 'Ship it?',
+          options: ['Yes', 'No'],
+          answer: { selected: ['Yes'], text: '' },
+        },
+      ],
+    },
+  };
+  const consumed = {
+    kind: 'user',
+    id: 'answer-ask',
+    answerTo: 'ask',
+    seq: 60,
+    state: 'complete',
+    text: 'Yes',
+    message: {
+      type: 'answer',
+      question: 'ask',
+      questions: question.request!.questions,
+      via: 'question',
+    },
+  };
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 50]),
+              row: {
+                thread_id: thread.id,
+                seq: 50,
+                through: 51,
+                items: 2,
+                shown: 2,
+                body: {
+                  entries: [
+                    { kind: 'user', id: 'go', seq: 50, state: 'complete', text: 'Go' },
+                    { kind: 'assistant', id: 'done', seq: 51, state: 'complete', text: 'Done' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: 50,
+          related: [],
+        }
+      : null,
+  );
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    async () => ({ threadId: thread.id, items: [question], before: null }),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  rowsStore.apply({
+    entries: [
+      {
+        seq: 1,
+        tbl: 'queued_messages',
+        key: 'answer-ask',
+        row: {
+          rowid: 1,
+          body: {
+            id: 'answer-ask',
+            threadId: thread.id,
+            prompt: 'Yes',
+            skills: [],
+            attachments: [],
+            state: 'queued',
+            answerTo: 'ask',
+          },
+        },
+      },
+    ],
+    through: 0,
+  });
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    expect(fetchRange.mock.calls).toEqual([[thread.id, { item: 'ask' }]]);
+    const answers = () => container.querySelectorAll('.messages [data-item-id="answer-ask"]');
+    expect(answers()).toHaveLength(1);
+    expect(answers()[0].querySelector('.answer-value')?.textContent).toBe('Yes');
+    // The thread reads it: its row replaces the one the window stood in for.
+    await act(async () =>
+      rowsStore.apply({
+        entries: [
+          {
+            seq: 2,
+            tbl: 'turns',
+            key: JSON.stringify([thread.id, 60]),
+            row: {
+              thread_id: thread.id,
+              seq: 60,
+              through: 60,
+              items: 1,
+              shown: 1,
+              body: { entries: [consumed] },
+            },
+          },
+          { seq: 3, tbl: 'queued_messages', key: 'answer-ask', row: null },
+        ],
+        through: 0,
+      }),
+    );
+    expect(answers()).toHaveLength(1);
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+    rowsStore.apply({
+      entries: [{ seq: 4, tbl: 'queued_messages', key: 'answer-ask', row: null }],
+      through: 0,
+    });
+  }
+});
+
+it('reads the question of an unread answer again when a reread voids the read in flight', async () => {
+  const thread = makeThread();
+  const question: Item = {
+    id: 'ask',
+    threadId: thread.id,
+    kind: 'question',
+    text: 'Ship it?',
+    state: 'resolved',
+    seq: 3,
+    doneAt: '2026-01-01T00:00:00Z',
+    request: {
+      id: 'ask',
+      question: true,
+      questions: [
+        {
+          id: 'ask',
+          question: 'Ship it?',
+          options: ['Yes', 'No'],
+          answer: { selected: ['Yes'], text: '' },
+        },
+      ],
+    },
+  };
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 50]),
+              row: {
+                thread_id: thread.id,
+                seq: 50,
+                through: 51,
+                items: 2,
+                shown: 2,
+                body: {
+                  entries: [
+                    { kind: 'user', id: 'go', seq: 50, state: 'complete', text: 'Go' },
+                    { kind: 'assistant', id: 'done', seq: 51, state: 'complete', text: 'Done' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: 50,
+          related: [],
+        }
+      : null,
+  );
+  const reads: ((page: TranscriptPage) => void)[] = [];
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    () => new Promise((resolve) => reads.push(resolve)),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  rowsStore.apply({
+    entries: [
+      {
+        seq: 11,
+        tbl: 'queued_messages',
+        key: 'answer-ask',
+        row: {
+          rowid: 1,
+          body: {
+            id: 'answer-ask',
+            threadId: thread.id,
+            prompt: 'Yes',
+            skills: [],
+            attachments: [],
+            state: 'queued',
+            answerTo: 'ask',
+          },
+        },
+      },
+    ],
+    through: 0,
+  });
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    expect(fetchRange).toHaveBeenCalledTimes(1);
+    await act(async () => transcripts.reread([thread.id]));
+    await act(async () => {});
+    expect(fetchRange).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      for (const resolve of reads.splice(0))
+        resolve({ threadId: thread.id, items: [question], before: null });
+    });
+    await act(async () => {});
+    expect(container.querySelectorAll('.messages [data-item-id="answer-ask"]')).toHaveLength(1);
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+    rowsStore.apply({
+      entries: [{ seq: 14, tbl: 'queued_messages', key: 'answer-ask', row: null }],
+      through: 0,
+    });
+  }
+});
+
+it('reads an earlier active span only up to the row after it', async () => {
+  const thread = { ...makeThread(), status: 'running' as const };
+  const row = (seq: number, through: number, entries: object[]) => ({
+    seq: 1,
+    tbl: 'turns',
+    key: JSON.stringify([thread.id, seq]),
+    row: {
+      thread_id: thread.id,
+      seq,
+      through,
+      items: through - seq + 1,
+      shown: 1,
+      body: { entries },
+    },
+  });
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            row(1, 500, [
+              { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+              { kind: 'work', id: 'w1', seq: 2, through: 10, events: 9, unfinished: 1 },
+              { kind: 'assistant', id: 'mid', seq: 11, state: 'complete', text: 'Halfway' },
+              { kind: 'work', id: 'w2', seq: 12, through: 500, events: 489, unfinished: 0 },
+            ]),
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    async () => ({ threadId: thread.id, items: [], before: null }),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    const first = container.querySelector<HTMLDetailsElement>('.work-block')!;
+    await act(async () => {
+      first.open = true;
+      first.dispatchEvent(new Event('toggle'));
+    });
+    await act(async () => {});
+    expect(fetchRange).toHaveBeenCalledWith(thread.id, { from: 2, through: 10 });
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('reads an active span up to a row that arrived after it was shown', async () => {
+  const thread = { ...makeThread(), status: 'running' as const };
+  const row = (seq: number, through: number, entries: object[]) => ({
+    seq: 1,
+    tbl: 'turns',
+    key: JSON.stringify([thread.id, seq]),
+    row: {
+      thread_id: thread.id,
+      seq,
+      through,
+      items: through - seq + 1,
+      shown: 1,
+      body: { entries },
+    },
+  });
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            row(1, 10, [
+              { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+              { kind: 'work', id: 'w1', seq: 2, through: 10, events: 9, unfinished: 1 },
+            ]),
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    async () => ({ threadId: thread.id, items: [], before: null }),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    await act(async () =>
+      rowsStore.apply({
+        entries: [
+          {
+            ...row(11, 500, [
+              { kind: 'assistant', id: 'later', seq: 11, state: 'complete', text: 'Later' },
+              { kind: 'work', id: 'w2', seq: 12, through: 500, events: 489, unfinished: 0 },
+            ]),
+            seq: 2,
+          },
+        ],
+        through: 0,
+      }),
+    );
+    const first = container.querySelector<HTMLDetailsElement>('.work-block')!;
+    await act(async () => {
+      first.open = true;
+      first.dispatchEvent(new Event('toggle'));
+    });
+    await act(async () => {});
+    expect(fetchRange).toHaveBeenCalledWith(thread.id, { from: 2, through: 10 });
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('shows the work the window holds newer than every row without reading it', async () => {
+  const thread = makeThread();
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 1]),
+              row: {
+                thread_id: thread.id,
+                seq: 1,
+                through: 4,
+                items: 4,
+                shown: 2,
+                body: {
+                  entries: [
+                    { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+                    { kind: 'work', id: 'w1', seq: 2, through: 3, events: 2, unfinished: 0 },
+                    { kind: 'assistant', id: 'done', seq: 4, state: 'complete', text: 'Done' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const digest = (id: string, seq: number): Item => ({
+    id,
+    threadId: thread.id,
+    kind: 'peer',
+    state: 'complete',
+    from: 'captain',
+    peer: { kind: 'watch' },
+    text: `Digest ${seq}`,
+    seq,
+  });
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>();
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[digest('digest-a', 10), digest('digest-b', 11)]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    const spans = [...container.querySelectorAll('.work-block')];
+    expect(spans.map((span) => span.getAttribute('data-scroll-items'))).toEqual([
+      '',
+      'digest-a digest-b',
+    ]);
+    expect(fetchRange).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('shows a span of rows whose every event the window holds without reading it', async () => {
+  const thread = makeThread();
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 1]),
+              row: {
+                thread_id: thread.id,
+                seq: 1,
+                through: 5,
+                items: 5,
+                shown: 2,
+                body: {
+                  entries: [
+                    { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+                    { kind: 'work', id: 'think', seq: 2, through: 4, events: 2, unfinished: 0 },
+                    { kind: 'assistant', id: 'done', seq: 5, state: 'complete', text: 'Done' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const held: Item[] = [
+    { id: 'think', threadId: thread.id, kind: 'reasoning', state: 'complete', text: '', seq: 2 },
+    ...[3, 4].map((seq): Item => ({
+      id: `call-${seq}`,
+      threadId: thread.id,
+      kind: 'tool',
+      state: 'complete',
+      text: '',
+      seq,
+      tool: { name: 'bash', arguments: {} },
+    })),
+  ];
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>();
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={held}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    const span = container.querySelector('.work-block')!;
+    expect(span.getAttribute('data-scroll-items')).toBe('think call-3 call-4');
+    expect(fetchRange).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('reads a span again when a refold grows it past what was read', async () => {
+  const thread = makeThread();
+  const row = (through: number, logSeq: number) => ({
+    seq: logSeq,
+    tbl: 'turns',
+    key: JSON.stringify([thread.id, 1]),
+    row: {
+      thread_id: thread.id,
+      seq: 1,
+      through: through + 1,
+      items: through + 1,
+      shown: 2,
+      body: {
+        entries: [
+          { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+          { kind: 'work', id: 'w1', seq: 2, through, events: through - 1, unfinished: 0 },
+          { kind: 'assistant', id: 'done', seq: through + 1, state: 'complete', text: 'Done' },
+        ],
+      },
+    },
+  });
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull' ? { entries: [row(10, 1)], before: null, related: [] } : null,
+  );
+  const call = (seq: number): Item => ({
+    id: `call-${seq}`,
+    threadId: thread.id,
+    kind: 'tool',
+    state: 'complete',
+    text: '',
+    seq,
+    tool: { name: 'bash', arguments: { command: `step ${seq}` } },
+  });
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    async (_, range) => {
+      const { from, through } = range as { from: number; through: number };
+      const items: Item[] = [];
+      for (let seq = from; seq <= through; seq++) items.push(call(seq));
+      return { threadId: thread.id, items, before: null };
+    },
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    const span = container.querySelector<HTMLDetailsElement>('.work-block')!;
+    await act(async () => {
+      span.open = true;
+      span.dispatchEvent(new Event('toggle'));
+    });
+    await act(async () => {});
+    expect(fetchRange).toHaveBeenLastCalledWith(thread.id, { from: 2, through: 10 });
+    await act(async () => rowsStore.apply({ entries: [row(11, 2)], through: 0 }));
+    await act(async () => {});
+    expect(fetchRange).toHaveBeenLastCalledWith(thread.id, { from: 2, through: 11 });
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('reads a created plan whole when its row holds the card cut', async () => {
+  const thread = makeThread();
+  const output = JSON.stringify({ id: 'p', title: 'Plan', summary: 's'.repeat(2000) });
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 7]),
+              row: {
+                thread_id: thread.id,
+                seq: 7,
+                through: 7,
+                items: 1,
+                shown: 1,
+                body: {
+                  entries: [
+                    {
+                      kind: 'tool',
+                      id: 'plan',
+                      seq: 7,
+                      state: 'complete',
+                      text: '',
+                      tool: { name: 'create_plan', arguments: {}, output: output.slice(0, 1024) },
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    async () => ({
+      threadId: thread.id,
+      items: [
+        {
+          id: 'plan',
+          threadId: thread.id,
+          kind: 'tool',
+          state: 'complete',
+          text: '',
+          seq: 7,
+          tool: { name: 'create_plan', arguments: {}, output },
+        },
+      ],
+      before: null,
+    }),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    expect(fetchRange.mock.calls).toEqual([[thread.id, { item: 'plan' }]]);
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('reads a running reply whole when the window holds no copy of it', async () => {
+  const thread = { ...makeThread(), status: 'running' as const };
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 1]),
+              row: {
+                thread_id: thread.id,
+                seq: 1,
+                through: 2,
+                items: 2,
+                shown: 2,
+                body: {
+                  entries: [
+                    { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+                    { kind: 'assistant', id: 'streaming', seq: 2, state: 'running', text: '' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    async () => ({
+      threadId: thread.id,
+      items: [
+        {
+          id: 'streaming',
+          threadId: thread.id,
+          kind: 'assistant',
+          state: 'running',
+          text: 'Halfway through the answer',
+          seq: 2,
+        },
+      ],
+      before: null,
+    }),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    expect(fetchRange.mock.calls).toEqual([[thread.id, { item: 'streaming' }]]);
+    expect(container.textContent).toContain('Halfway through the answer');
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('shows a pending approval older than the rows read', async () => {
+  const thread = makeThread();
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 50]),
+              row: {
+                thread_id: thread.id,
+                seq: 50,
+                through: 51,
+                items: 2,
+                shown: 2,
+                body: {
+                  entries: [
+                    { kind: 'user', id: 'ask', seq: 50, state: 'complete', text: 'Go' },
+                    { kind: 'assistant', id: 'done', seq: 51, state: 'complete', text: 'Done' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: 50,
+          related: [],
+        }
+      : null,
+  );
+  const approval: Item = {
+    id: 'approve-old',
+    threadId: thread.id,
+    kind: 'approval',
+    state: 'pending',
+    text: 'bash\n{"command":"ls"}',
+    seq: 3,
+    request: { id: 'request-old', question: false },
+  };
+  const transcripts = createTranscriptCache(vi.fn());
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[approval]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    expect(container.querySelector('.approval-panel')).not.toBeNull();
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('reads the rows back to a running call older than them when Jump asks for it', async () => {
+  const thread = { ...makeThread(), status: 'running' as const, runningTools: ['old-call'] };
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command !== 'pull') return null;
+    const before = (args as { args: { before?: number } }).args.before;
+    return before === undefined
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 50]),
+              row: {
+                thread_id: thread.id,
+                seq: 50,
+                through: 51,
+                items: 2,
+                shown: 2,
+                body: {
+                  entries: [
+                    {
+                      kind: 'user',
+                      id: 'ask',
+                      seq: 50,
+                      state: 'complete',
+                      text: 'Go',
+                      at: '2026-01-01T00:00:00Z',
+                    },
+                    { kind: 'assistant', id: 'done', seq: 51, state: 'complete', text: 'Done' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: 50,
+          related: [],
+        }
+      : { entries: [], before: null, related: [] };
+  });
+  const call: Item = {
+    id: 'old-call',
+    threadId: thread.id,
+    kind: 'tool',
+    state: 'running',
+    text: '',
+    seq: 3,
+    tool: { name: 'bash', arguments: {} },
+  };
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal('CSS', { escape: (value: string) => value, supports: () => false });
+  const fetchRange = vi.fn<(threadId: string, range: TranscriptRange) => Promise<TranscriptPage>>(
+    async () => ({ threadId: thread.id, items: [call], before: null }),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[call]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    expect(container.querySelector('.work-block')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('.running-count')!.click());
+    const jump = [...document.querySelectorAll<HTMLButtonElement>('.running-row button')].find(
+      (button) => button.textContent === 'Jump',
+    )!;
+    await act(async () => jump.click());
+    await act(async () => {});
+    expect(fetchRange).toHaveBeenCalledWith(thread.id, { item: 'old-call' });
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.some(
+          ([command, args]) =>
+            command === 'pull' && (args as { args: { before?: number } }).args.before === 50,
+        ),
+    ).toBe(true);
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
+});
+
+it('reads an open span again when a reread voids its read in flight', async () => {
+  const thread = makeThread();
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'pull'
+      ? {
+          entries: [
+            {
+              seq: 1,
+              tbl: 'turns',
+              key: JSON.stringify([thread.id, 1]),
+              row: {
+                thread_id: thread.id,
+                seq: 1,
+                through: 11,
+                items: 11,
+                shown: 2,
+                body: {
+                  entries: [
+                    { kind: 'user', id: 'ask', seq: 1, state: 'complete', text: 'Go' },
+                    { kind: 'work', id: 'w', seq: 2, through: 10, events: 9, unfinished: 0 },
+                    { kind: 'assistant', id: 'done', seq: 11, state: 'complete', text: 'Done' },
+                  ],
+                },
+              },
+            },
+          ],
+          before: null,
+          related: [],
+        }
+      : null,
+  );
+  const reads: ((page: { threadId: string; items: Item[]; before: null }) => void)[] = [];
+  const fetchRange = vi.fn(
+    () =>
+      new Promise<{ threadId: string; items: Item[]; before: null }>((done) => reads.push(done)),
+  );
+  const transcripts = createTranscriptCache(
+    vi.fn(),
+    undefined,
+    () => false,
+    () => false,
+    fetchRange,
+  );
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={thread}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => thread)}
+            fail={fail}
+            fork={fork}
+            config={defaultConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => {});
+    const span = container.querySelector<HTMLDetailsElement>('.collapsed-updates')!;
+    await act(async () => {
+      span.open = true;
+      span.dispatchEvent(new Event('toggle'));
+    });
+    expect(fetchRange).toHaveBeenCalledTimes(1);
+    await act(async () => transcripts.reread([thread.id]));
+    expect(fetchRange).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.render(null));
+    resetTurnPaging();
+  }
 });
 
 it('does not page through a peer-only thread when no human reply exists', async () => {

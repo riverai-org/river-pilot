@@ -3,9 +3,10 @@
 //! prompt, a reply, a question, an approval, an error or an alert is the
 //! item itself with its seq, without its thread id, its tool output or
 //! the copy of its text in `message`, and with every string cut to `HEAD`
-//! bytes; `textBytes` is the length of a cut `text`. Every run of tool
-//! calls, reasoning, peer events, notices and background prose between
-//! them is one `work` summary. A prompt starts a row, and a row closes at
+//! bytes; `textBytes` is the length of a cut `text`. A plan or brief the
+//! thread created is shown too, as its card. Every run of tool calls,
+//! reasoning, peer events, thread-to-thread requests, notices and
+//! background prose between them is one `work` summary. A prompt starts a row, and a row closes at
 //! `ROW_ITEMS` items or `ROW_BYTES` of entries, so a row's content
 //! depends only on the item it starts at: a fold from any row's first
 //! item rebuilds that row and the rows after it.
@@ -49,14 +50,41 @@ fn has_text(item: &Value) -> bool {
         .is_some_and(|text| !text.trim().is_empty())
 }
 
+/// The tools whose result is a document the user keeps seeing, as a card.
+const CREATED_DOCUMENTS: &[&str] = &["create_plan", "create_brief"];
+
+/// The `{id, title, summary}` of the document a finished `create_plan` or
+/// `create_brief` call of this thread saved.
+fn created_document(item: &Value) -> Option<Value> {
+    let name = item["tool"]["name"].as_str()?;
+    if !CREATED_DOCUMENTS.contains(&name)
+        || item["state"] != "complete"
+        || !item["originThreadId"].is_null()
+    {
+        return None;
+    }
+    let output: Value = serde_json::from_str(item["tool"]["output"].as_str()?).ok()?;
+    let card = json!({"id": output["id"], "title": output["title"], "summary": output["summary"]});
+    ["id", "title", "summary"]
+        .iter()
+        .all(|key| card[key].is_string())
+        .then_some(card)
+}
+
 pub fn class(item: &Value) -> Class {
     match item["kind"].as_str() {
         Some("user") => {
-            let notice = match item["message"]["type"].as_str() {
-                Some(kind) => kind == "notice",
-                None => item["interruptedAt"].is_string() || item["scheduled"] == true,
+            // As the window reads an item from before messages (`messageOf`).
+            let work = match item["message"]["type"].as_str() {
+                Some(kind) => kind == "notice" || kind == "request",
+                None => {
+                    item["answerTo"].is_null()
+                        && (item["interruptedAt"].is_string()
+                            || !item["from"].is_null()
+                            || item["scheduled"] == true)
+                }
             };
-            if notice { Class::Work } else { Class::Prompt }
+            if work { Class::Work } else { Class::Prompt }
         }
         Some("assistant") => {
             if item["state"] != "running"
@@ -71,6 +99,7 @@ pub fn class(item: &Value) -> Class {
             }
         }
         Some("question" | "approval" | "error" | "system") => Class::Entry,
+        Some("tool") if created_document(item).is_some() => Class::Entry,
         _ => Class::Work,
     }
 }
@@ -83,20 +112,35 @@ pub fn entry(mut item: Value, seq: i64) -> Value {
     if item["state"] == "running" {
         item["text"] = json!("");
     }
-    let text = item["text"].as_str().map_or(0, str::len);
-    cut(&mut item);
+    let mut entry = full_entry(item, seq);
+    let text = entry["text"].as_str().map_or(0, str::len);
+    cut(&mut entry);
+    if text > HEAD
+        && let Some(object) = entry.as_object_mut()
+    {
+        object.insert("textBytes".into(), json!(text));
+    }
+    entry
+}
+
+/// `entry` with every string whole, read from the item as it is now, a
+/// running one's text so far among them: what a window that shows a thread
+/// from its rows reads (`sync::TurnsArgs::full`). A created document's tool
+/// output is only its card.
+pub fn full_entry(mut item: Value, seq: i64) -> Value {
+    let card = created_document(&item);
     if let Some(object) = item.as_object_mut() {
         object.remove("threadId");
         if let Some(tool) = object.get_mut("tool").and_then(Value::as_object_mut) {
-            tool.remove("output");
+            match card {
+                Some(card) => tool.insert("output".into(), json!(card.to_string())),
+                None => tool.remove("output"),
+            };
         }
         if let Some(message) = object.get_mut("message").and_then(Value::as_object_mut) {
             message.remove("text");
         }
         object.insert("seq".into(), json!(seq));
-        if text > HEAD {
-            object.insert("textBytes".into(), json!(text));
-        }
     }
     item
 }
@@ -122,7 +166,12 @@ struct Work {
     end_at: Option<String>,
     unfinished: u64,
     last_tool: Option<String>,
+    /// The videos the run's tool calls attached, newest last, at most `VIDEOS`.
+    videos: Vec<Value>,
 }
+
+/// The videos a `work` entry carries, which show below the work while it is folded.
+const VIDEOS: usize = 8;
 
 impl Work {
     fn entry(self) -> Value {
@@ -136,6 +185,7 @@ impl Work {
             "endAt": self.end_at,
             "unfinished": self.unfinished,
             "lastTool": self.last_tool,
+            "videos": self.videos,
         })
     }
 }
@@ -220,6 +270,7 @@ impl Fold {
                     end_at: None,
                     unfinished: 0,
                     last_tool: None,
+                    videos: Vec::new(),
                 });
                 work.through = seq;
                 // Hidden thoughts still anchor the run and contribute elapsed time.
@@ -245,6 +296,26 @@ impl Fold {
                 }
                 if let Some(tool) = item["tool"]["name"].as_str() {
                     work.last_tool = Some(tool.to_owned());
+                }
+                let attachments = match item["kind"].as_str() {
+                    Some("tool") => item["attachments"].as_array(),
+                    _ => None,
+                };
+                for attachment in attachments.into_iter().flatten() {
+                    let video = attachment["mediaType"]
+                        .as_str()
+                        .is_some_and(|kind| kind.starts_with("video/"));
+                    if video
+                        && !work
+                            .videos
+                            .iter()
+                            .any(|seen| seen["path"] == attachment["path"])
+                    {
+                        work.videos.push(attachment.clone());
+                        if work.videos.len() > VIDEOS {
+                            work.videos.remove(0);
+                        }
+                    }
                 }
             }
             Class::Prompt | Class::Entry => {

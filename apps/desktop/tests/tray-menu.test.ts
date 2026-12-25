@@ -210,6 +210,28 @@ describe('trayMenu', () => {
     });
   });
 
+  it('lists a decision without a priority after p3, and equally urgent ones newest first', () => {
+    const needs = [
+      makeNeed('none-old', { since: '2026-12-09T08:00:00Z' }),
+      makeNeed('p3', { priority: 'p3', since: '2026-12-09T07:00:00Z' }),
+      makeNeed('none-new', { since: '2026-12-09T09:00:00Z' }),
+      makeNeed('p1-old', { priority: 'p1', since: '2026-12-09T06:00:00Z' }),
+      makeNeed('p1-new', { priority: 'p1', since: '2026-12-09T10:00:00Z' }),
+    ];
+    const state = buildTrayState({
+      threads: [makeThread('t1')],
+      needsHuman: needs,
+      isUnread: () => false,
+    });
+    expect(state.needs.map((n) => n.id)).toEqual([
+      'p1-new',
+      'p1-old',
+      'p3',
+      'none-new',
+      'none-old',
+    ]);
+  });
+
   it('filters locally resolved controls and held answers and falls back to pending items', () => {
     const threads = [makeThread('t1', { title: 'Worker' })];
     const needs: NeedsHuman[] = [

@@ -30,9 +30,9 @@ use crate::{
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
-        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamEvent, StreamPhase, Usage,
-        format_http_error, http_client_awaiting_headers, parse_frame, quota_error, read_http_error,
-        retry_after, with_retries_with,
+        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamDiagnostics, StreamEvent,
+        StreamPhase, Usage, format_http_error, http_client_awaiting_headers, parse_frame,
+        quota_error, read_http_error, retry_after, with_retries_with,
     },
 };
 
@@ -1127,6 +1127,7 @@ impl MessagesClient {
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
+        let mut diagnostics = StreamDiagnostics::new("messages", self.endpoint(), body, &response);
         let mut stream = response.bytes_stream();
         let mut frames = SseFrames::default();
         let mut state = Blocks {
@@ -1146,10 +1147,11 @@ impl MessagesClient {
             let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
                 Err(_) => return Err(self.retry.stream_timeout_error("", phase)),
                 Ok(None) => break,
-                Ok(Some(Err(error))) => {
-                    return Err(retryable(format!("stream read failed: {error}")));
+                Ok(Some(Err(error))) => return Err(diagnostics.read_error("", error)),
+                Ok(Some(Ok(chunk))) => {
+                    diagnostics.record_chunk(chunk.len());
+                    chunk
                 }
-                Ok(Some(Ok(chunk))) => chunk,
             };
             frames.push_bounded(&chunk, &mut byte_budget)?;
             while let Some(frame) = frames.next_frame()? {

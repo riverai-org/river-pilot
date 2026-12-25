@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DecisionBrief } from '../src/DecisionBrief';
 import { DecisionDock } from '../src/DecisionDock';
 import { openDecisions, type DockDecision } from '../src/dockDecisions';
@@ -235,6 +235,141 @@ it('reads a decision’s warp from the thread its brief names, never from the as
     own: undefined,
     loose: undefined,
     unnamed: undefined,
+  });
+});
+
+it('lists a thread’s decisions by priority, then in the order they were asked', () => {
+  const asked = ['first', 'second', 'third', 'fourth', 'fifth'].map((id, seq) => ({
+    ...decision(id).item,
+    seq,
+  }));
+  const brief = (id: string, priority?: NeedsHuman['priority']) =>
+    [
+      id,
+      {
+        threadId: 'chief',
+        url: 'thread:chief',
+        priority,
+        question: decision(id).item,
+      } as NeedsHuman,
+    ] as const;
+  const order = (briefs: ReturnType<typeof brief>[]) =>
+    openDecisions('chief', [...asked].reverse(), new Map(briefs), new Set(), {
+      warps: [],
+      warpOf: {},
+    }).map((each) => each.item.id);
+  // `fifth` has no card on Needs you yet: it ranks with the decisions that have no priority.
+  expect(
+    order([brief('first'), brief('second', 'p2'), brief('third', 'p0'), brief('fourth', 'p2')]),
+  ).toEqual(['third', 'second', 'fourth', 'first', 'fifth']);
+  // A board update raising `fourth` to p0 puts it among the p0 decisions, after `third`, asked first.
+  expect(
+    order([brief('first'), brief('second', 'p2'), brief('third', 'p0'), brief('fourth', 'p0')]),
+  ).toEqual(['third', 'fourth', 'second', 'first', 'fifth']);
+});
+
+it('fits the list to its first four rows again when the same decisions reorder', async () => {
+  // Rows lie one under the other, `tall` twice as high as the rest.
+  const height = (element: Element) => (element.getAttribute('data-decision') === 'tall' ? 60 : 30);
+  const jsdomOffsetTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetTop');
+  Object.defineProperty(HTMLElement.prototype, 'offsetTop', {
+    configurable: true,
+    get(this: HTMLElement) {
+      let top = 0;
+      for (let above = this.previousElementSibling; above; above = above.previousElementSibling)
+        top += height(above);
+      return top;
+    },
+  });
+  try {
+    await show(['a', 'tall', 'c', 'd', 'e'].map((id) => decision(id)));
+    await press(container.querySelector('.dock-heading'));
+    const body = () => container.querySelector<HTMLUListElement>('.dock-body')!;
+    expect(body().style.maxHeight).toBe('150px');
+    // A priority change moves `tall` last: the first four rows are shorter now.
+    await show(['a', 'c', 'd', 'e', 'tall'].map((id) => decision(id)));
+    expect(body().style.maxHeight).toBe('120px');
+  } finally {
+    if (jsdomOffsetTop) Object.defineProperty(HTMLElement.prototype, 'offsetTop', jsdomOffsetTop);
+    else delete (HTMLElement.prototype as { offsetTop?: number }).offsetTop;
+  }
+});
+
+describe('the decision the dock has open', () => {
+  const ASKED = ['first', 'port', 'other', 'urgent', 'newest'];
+  // The dock's rows as the thread lists them, from each open decision's priority.
+  const listed = (priorities: Record<string, NeedsHuman['priority']>) =>
+    openDecisions(
+      'chief',
+      Object.keys(priorities).map((id) => ({ ...decision(id).item, seq: ASKED.indexOf(id) })),
+      new Map(
+        Object.entries(priorities).map(([id, priority]) => [
+          id,
+          {
+            threadId: 'chief',
+            url: 'thread:chief',
+            priority,
+            question: decision(id).item,
+          } as NeedsHuman,
+        ]),
+      ),
+      new Set(),
+      { warps: [], warpOf: {} },
+    );
+  const open = () =>
+    [...container.querySelectorAll<HTMLElement>('.dock-row[data-open]')].map(
+      (each) => each.dataset.decision,
+    );
+
+  // Each case changes the rows around `port`, open with an answer being typed, then a board update
+  // raises a row above it and a new p0 decision arrives; it stays open with what was typed.
+  it.each([
+    { when: 'as the reader opened it', start: { port: 'p2', other: 'p3' }, change: {} },
+    {
+      when: 'after a priority change sorts a row above it',
+      start: { port: 'p2', other: 'p3' },
+      change: { other: 'p1' },
+    },
+    {
+      when: 'after a more urgent decision arrives above it',
+      start: { port: 'p2', other: 'p3' },
+      change: { urgent: 'p0' },
+    },
+    {
+      when: 'after a row above it leaves',
+      start: { first: 'p1', port: 'p2', other: 'p3' },
+      change: { first: undefined },
+    },
+  ] as const)('keeps it open $when', async ({ start, change }) => {
+    await show(listed(start));
+    await press(container.querySelector('.dock-heading'));
+    await press(row('port').querySelector('.dock-question'));
+    const field = draft('port')!;
+    await type(field, 'Half an answer');
+    field.focus();
+    const held = Object.fromEntries(
+      Object.entries({ ...start, ...change }).filter(([, priority]) => priority),
+    ) as Record<string, NeedsHuman['priority']>;
+    await show(listed(held));
+    await show(listed({ ...held, other: 'p0', newest: 'p0' }));
+    const ids = [...container.querySelectorAll<HTMLElement>('.dock-row')].map(
+      (each) => each.dataset.decision,
+    );
+    expect(ids.indexOf('port')).toBeGreaterThan(0);
+    expect(open()).toEqual(['port']);
+    expect(draft('port')).toBe(field);
+    expect(field.value).toBe('Half an answer');
+    expect(document.activeElement).toBe(field);
+  });
+
+  it('opens no other decision when the open one leaves, unless one alone is left', async () => {
+    await show(listed({ port: 'p2', other: 'p3', first: 'p1' }));
+    await press(container.querySelector('.dock-heading'));
+    await press(row('port').querySelector('.dock-question'));
+    await show(listed({ urgent: 'p0', other: 'p3', first: 'p1' }));
+    expect(open()).toEqual([]);
+    await show(listed({ other: 'p3' }));
+    expect(open()).toEqual(['other']);
   });
 });
 

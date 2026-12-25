@@ -63,6 +63,20 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lean: bool,
     },
+    /// Part of a thread this daemon owns, for a window that shows it from
+    /// its `turns` rows (`link::TRANSCRIPT_ROWS`): with `from`, every item
+    /// from that seq through `through` (to the newest without one), the
+    /// work a span of rows stands for; with `item`, that item alone, with
+    /// its seq.
+    TranscriptRange {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        through: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
+    },
     /// A replica catching up on one thread: every item appended after
     /// `after_seq`, plus the current body of each item in `refresh`, which
     /// the replica holds unfinished and the owner may have changed in place.
@@ -621,6 +635,7 @@ impl Request {
             | Request::Rows
             | Request::Views
             | Request::TranscriptPage { .. }
+            | Request::TranscriptRange { .. }
             | Request::ItemsSince { .. }
             | Request::ListWorkspaceFiles { .. }
             | Request::FileRemoteUrl { .. }
@@ -768,6 +783,7 @@ impl Request {
             } => Some(crate::link::APPROVE_FOR_THREAD),
             Request::SnapshotSince { .. } => Some(crate::link::SNAPSHOT_SINCE),
             Request::Pull { .. } => Some(crate::link::PULL),
+            Request::TranscriptRange { .. } => Some(crate::link::wire::TRANSCRIPT_ROWS),
             Request::LinkedSignIn { .. } => Some(crate::link::LINKED_SIGN_IN),
             Request::Act {
                 action: crate::action::Action::ReportError { .. },
@@ -1158,6 +1174,7 @@ impl Request {
             | Request::Rows
             | Request::Views
             | Request::TranscriptPage { .. }
+            | Request::TranscriptRange { .. }
             | Request::ListWorkspaceFiles { .. }
             | Request::ClassifyPath { .. }
             | Request::FileRemoteUrl { .. }
@@ -1265,6 +1282,7 @@ impl Request {
             Request::NextMessageDebug { .. } => "next_message_debug",
             Request::SetNextMessagePrefetch { .. } => "set_next_message_prefetch",
             Request::TranscriptPage { .. } => "transcript_page",
+            Request::TranscriptRange { .. } => "transcript_range",
             Request::ItemsSince { .. } => "items_since",
             Request::Act { .. } => "act",
             Request::Workflow { .. } => "workflow",
@@ -3672,6 +3690,43 @@ async fn run_in_session(
             require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
             transcript_page_for_session(core, &actor, &policy, thread_id, before, allow_stale, lean)
                 .await
+        }
+        Request::TranscriptRange {
+            thread_id,
+            from,
+            through,
+            item,
+        } => {
+            require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
+            let core = core.clone();
+            let actor = actor.clone();
+            let policy = policy.clone();
+            tokio::task::spawn_blocking(move || {
+                let store = core.state.reader.lock();
+                let _snapshot = store
+                    .conn
+                    .is_autocommit()
+                    .then(|| store.conn.unchecked_transaction())
+                    .transpose()?;
+                let thread = store.thread(&thread_id)?;
+                ensure!(
+                    store.owns(&thread),
+                    "transcript_range reads only threads this host owns; {thread_id} is {}'s",
+                    thread.host
+                );
+                // In the snapshot the items are read in, as `transcript_page`
+                // checks: a thread made private meanwhile is refused.
+                if matches!(actor, Actor::Peer(_)) {
+                    policy.require_thread_flags(&actor, &thread.flags)?;
+                }
+                match (from, item) {
+                    (Some(from), None) => store.transcript_range(&thread_id, from, through),
+                    (None, Some(item)) => store.transcript_item(&thread_id, &item),
+                    _ => bail!("transcript_range names from or item, one of them"),
+                }
+            })
+            .await
+            .context("joining a transcript range read")?
         }
         Request::ItemsSince {
             thread_id,

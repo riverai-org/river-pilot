@@ -2184,3 +2184,355 @@ async fn messages_pings_after_a_thinking_block_bridge_the_idle_gap_up_to_the_sil
         after_preamble.elapsed()
     );
 }
+
+#[derive(Clone, Default)]
+struct CapturedWarn {
+    fields: std::collections::BTreeMap<String, String>,
+}
+
+struct WarnCapture {
+    events: Arc<Mutex<Vec<CapturedWarn>>>,
+}
+
+impl tracing::Subscriber for WarnCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        struct Visitor(std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Visitor {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.insert(field.name().to_owned(), value.to_string());
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+        let mut visitor = Visitor(std::collections::BTreeMap::new());
+        event.record(&mut visitor);
+        self.events.lock().push(CapturedWarn { fields: visitor.0 });
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+async fn broken_chunk_server(raw_wire_response: Vec<u8>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            if let Some(at) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                break at + 4;
+            }
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&buffer[..count]);
+        };
+        let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + length {
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&buffer[..count]);
+        }
+        socket.write_all(&raw_wire_response).await.unwrap();
+        socket.flush().await.unwrap();
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn all_wire_clients_preserve_stream_error_source_chain_and_log_safe_diagnostics() {
+    let sentinel_body = "SENSITIVE_STREAM_PAYLOAD_9911";
+    let sentinel_secret = "test-secret-token-8822";
+    let sentinel_url_secret = "url-secret-7733";
+    let sse_first_chunk = format!(
+        "data: {}\n\n",
+        json!({"type":"response.output_text.delta","item_id":"m1","delta":sentinel_body})
+    );
+    let gemini_first_chunk = format!(
+        "data: {}\n\n",
+        json!({"event_type":"interaction.created","interaction":{"id":sentinel_body}})
+    );
+
+    let wire_for = |chunk: &str, encoding: Option<&str>, req_id: &str, broken_tail: &str| {
+        let enc_header = encoding
+            .map(|value| format!("Content-Encoding: {value}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream\r\n\
+             {enc_header}\
+             Transfer-Encoding: chunked\r\n\
+             X-Request-Id: {req_id}\r\n\
+             Connection: close\r\n\r\n\
+             {:x}\r\n{chunk}\r\n\
+             {broken_tail}",
+            chunk.len(),
+        )
+        .into_bytes()
+    };
+
+    let truncated_tail = "400\r\ndata: {\"type\":\"partial";
+    let bad_chunk_tail = "ZZZZ\r\n";
+
+    struct Case<'a> {
+        api: &'a str,
+        expected_prefix: &'a str,
+        wire_bytes: Vec<u8>,
+        min_bytes: usize,
+        expected_enc: Option<&'a str>,
+        expected_req_id: &'a str,
+        expected_cause_hint: &'a str,
+    }
+
+    let cases = [
+        Case {
+            api: "responses",
+            expected_prefix: "stream read failed:",
+            wire_bytes: wire_for(
+                &sse_first_chunk,
+                Some("identity"),
+                "req-diag-42",
+                truncated_tail,
+            ),
+            min_bytes: sse_first_chunk.len(),
+            expected_enc: Some("identity"),
+            expected_req_id: "req-diag-42",
+            expected_cause_hint: "end of file",
+        },
+        Case {
+            api: "chat",
+            expected_prefix: "stream read failed:",
+            wire_bytes: wire_for(
+                &sse_first_chunk,
+                Some("identity"),
+                "req-diag-42",
+                truncated_tail,
+            ),
+            min_bytes: sse_first_chunk.len(),
+            expected_enc: Some("identity"),
+            expected_req_id: "req-diag-42",
+            expected_cause_hint: "end of file",
+        },
+        Case {
+            api: "messages",
+            expected_prefix: "stream read failed:",
+            wire_bytes: wire_for(
+                &sse_first_chunk,
+                Some("identity"),
+                "req-diag-42",
+                truncated_tail,
+            ),
+            min_bytes: sse_first_chunk.len(),
+            expected_enc: Some("identity"),
+            expected_req_id: "req-diag-42",
+            expected_cause_hint: "end of file",
+        },
+        Case {
+            api: "interactions",
+            expected_prefix: "Gemini stream read failed:",
+            wire_bytes: wire_for(
+                &gemini_first_chunk,
+                Some("identity"),
+                "req-diag-42",
+                truncated_tail,
+            ),
+            min_bytes: gemini_first_chunk.len(),
+            expected_enc: Some("identity"),
+            expected_req_id: "req-diag-42",
+            expected_cause_hint: "end of file",
+        },
+        Case {
+            api: "responses",
+            expected_prefix: "stream read failed:",
+            wire_bytes: wire_for(&sse_first_chunk, None, "req-bad-chunk-99", bad_chunk_tail),
+            min_bytes: sse_first_chunk.len(),
+            expected_enc: None,
+            expected_req_id: "req-bad-chunk-99",
+            expected_cause_hint: "chunk",
+        },
+    ];
+
+    for Case {
+        api,
+        expected_prefix,
+        wire_bytes,
+        min_bytes,
+        expected_enc,
+        expected_req_id,
+        expected_cause_hint,
+    } in cases
+    {
+        let raw_base_url = broken_chunk_server(wire_bytes).await;
+        let expected_host = raw_base_url
+            .strip_prefix("http://")
+            .expect("loopback http URL")
+            .to_owned();
+        let base_url = format!("http://user:{sentinel_url_secret}@{expected_host}");
+        let endpoint = Endpoint {
+            base_url,
+            auth: AuthScheme::Bearer,
+            credential: Credential::Token(sentinel_secret.into()),
+        };
+        let policy = RetryPolicy {
+            attempts: 1,
+            base_delay: Duration::from_millis(1),
+            idle_timeout: Duration::from_secs(5),
+            ..RetryPolicy::default()
+        };
+        let client: Box<dyn ResponsesClient> = match api {
+            "responses" => Box::new(HttpClient::new(endpoint, policy).unwrap()),
+            "chat" => Box::new(ChatClient::new(endpoint, policy).unwrap()),
+            "messages" => Box::new(MessagesClient::new(endpoint, policy).unwrap()),
+            "interactions" => Box::new(
+                river_pilot_harness::interactions::InteractionsClient::new(endpoint, policy)
+                    .unwrap(),
+            ),
+            _ => unreachable!(),
+        };
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(WarnCapture {
+            events: Arc::clone(&events),
+        });
+
+        let (sink, _rx) = mpsc::channel(64);
+        let error = client.stream(&request(), sink).await.unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(
+            message.contains(expected_prefix),
+            "{api} ({expected_req_id}): missing prefix in {message:?}"
+        );
+        // Must preserve the underlying hyper/io cause after reqwest's generic
+        // "error decoding response body" wrapper.
+        let after_decode = message
+            .split_once("error decoding response body: ")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{api} ({expected_req_id}): expected error source chain after 'error decoding response body: ', got {message:?}"
+                )
+            })
+            .1;
+        assert!(
+            !after_decode.starts_with("(after ") && !after_decode.trim().is_empty(),
+            "{api} ({expected_req_id}): empty source cause in {message:?}"
+        );
+        assert!(
+            after_decode
+                .to_ascii_lowercase()
+                .contains(expected_cause_hint),
+            "{api} ({expected_req_id}): expected cause hint {expected_cause_hint:?} in {after_decode:?}"
+        );
+        assert!(
+            !message.contains(sentinel_body)
+                && !message.contains(sentinel_secret)
+                && !message.contains(sentinel_url_secret),
+            "{api}: leaked sensitive text in error: {message:?}"
+        );
+
+        let captured = events.lock().clone();
+        let warn = captured
+            .iter()
+            .find(|e| {
+                e.fields
+                    .get("message")
+                    .is_some_and(|m| m.contains("model response stream read failed"))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{api} ({expected_req_id}): expected structured warn log, captured {:?}",
+                    captured.iter().map(|e| &e.fields).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(warn.fields.get("api").map(String::as_str), Some(api));
+        assert_eq!(
+            warn.fields.get("host").map(String::as_str),
+            Some(expected_host.as_str())
+        );
+        assert_eq!(warn.fields.get("model").map(String::as_str), Some("test"));
+        assert_eq!(warn.fields.get("status").map(String::as_str), Some("200"));
+        assert_eq!(
+            warn.fields.get("content_type").map(String::as_str),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            warn.fields.get("transfer_encoding").map(String::as_str),
+            Some("chunked")
+        );
+        assert_eq!(
+            warn.fields.get("request_id").map(String::as_str),
+            Some(expected_req_id)
+        );
+        let expected_encoding = expected_enc.unwrap_or("-");
+        assert_eq!(
+            warn.fields.get("content_encoding").map(String::as_str),
+            Some(expected_encoding)
+        );
+        let bytes_read: u64 = warn
+            .fields
+            .get("bytes_read")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            bytes_read >= min_bytes as u64,
+            "{api}: expected bytes_read >= {min_bytes}, got {bytes_read}"
+        );
+        let chunks_read: u64 = warn
+            .fields
+            .get("chunks_read")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            chunks_read >= 1,
+            "{api}: expected chunks_read >= 1, got {chunks_read}"
+        );
+        let logged_err = warn.fields.get("error").map(String::as_str).unwrap_or("");
+        assert!(
+            logged_err.contains("error decoding response body: ")
+                && logged_err
+                    .to_ascii_lowercase()
+                    .contains(expected_cause_hint),
+            "{api}: warn log missing source chain ({expected_cause_hint:?}): {logged_err:?}"
+        );
+        for val in warn.fields.values() {
+            assert!(
+                !val.contains(sentinel_body)
+                    && !val.contains(sentinel_secret)
+                    && !val.contains(sentinel_url_secret),
+                "{api}: warn log leaked sensitive value: {val:?}"
+            );
+        }
+    }
+}

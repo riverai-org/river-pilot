@@ -178,6 +178,12 @@ pub struct TurnsArgs {
     /// The most rows wanted, when fewer than `limit_bytes` would hold.
     #[serde(default)]
     pub limit_rows: Option<usize>,
+    /// Every entry other than `work` whole, as its item holds it, rather
+    /// than cut at `turns::HEAD` (`link::TRANSCRIPT_ROWS`): for a window
+    /// that shows the thread from its rows. One thread only; its owner
+    /// answers it.
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// The relay call `call`, one of `directory`, `sync` and `turns`.
@@ -338,16 +344,45 @@ pub fn directory(conn: &Connection, args: DirectoryArgs) -> Result<Value> {
 pub fn turns(core: &Core, args: TurnsArgs) -> Result<Value> {
     let limit = bytes(args.limit_bytes);
     let mut page = Page::default();
+    let mut whole = None;
     let (before, rest) = match (&args.thread_id, args.thread_ids.as_slice()) {
         (Some(thread), []) => {
+            // A thread just created may not be listed yet: a window showing
+            // it from its rows lists it now, rather than read it as empty.
+            let unlisted = !listed(&core.state.reader.lock().conn, thread)?;
+            if args.full && unlisted && unlisted_own(core, thread)? {
+                crate::projector::reconcile(core, std::slice::from_ref(thread))?;
+            }
             ensure!(
                 listed(&core.state.reader.lock().conn, thread)?,
                 "This host lists no thread {thread}"
             );
-            let before = page.read(core, thread, args.before, limit, args.limit_rows)?;
+            let first = page.entries.len();
+            let mut before = page.read(core, thread, args.before, limit, args.limit_rows)?;
+            if args.full {
+                let reader = core.state.reader.lock();
+                // One snapshot: a fork's ancestors are authorized in the
+                // snapshot their items are read in.
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let (kept, related) =
+                    restore(&reader.conn, thread, &mut page.entries[first..], limit)?;
+                if first + kept < page.entries.len() {
+                    page.entries.truncate(first + kept);
+                    before = page.entries.last().map(row_seq).transpose()?;
+                }
+                whole = Some(Whole::read(&reader.conn, thread, related, args.before)?);
+            }
             (before, &[][..])
         }
         (None, threads) => {
+            ensure!(
+                !args.full,
+                "A turns call reads whole entries of one thread only"
+            );
             ensure!(
                 threads.len() <= WANT,
                 "A turns call names {} threads; the most is {WANT}",
@@ -371,7 +406,7 @@ pub fn turns(core: &Core, args: TurnsArgs) -> Result<Value> {
         (Some(_), _) => bail!("A turns call names threadId or threadIds, not both"),
     };
     let reader = core.state.reader.lock();
-    Ok(json!({
+    let mut reply = json!({
         "entries": page.entries,
         "asOf": match page.as_of {
             Some(as_of) => as_of,
@@ -380,7 +415,157 @@ pub fn turns(core: &Core, args: TurnsArgs) -> Result<Value> {
         "generation": log::generation(&reader.conn)?,
         "before": before,
         "rest": rest,
-    }))
+    });
+    if let Some(whole) = whole {
+        reply["related"] = json!(whole.related);
+        if let Some(latest) = whole.latest_reply {
+            reply["latestReplyId"] = json!(latest);
+        }
+    }
+    Ok(reply)
+}
+
+/// What a whole read carries besides its rows, as `transcript_page` does.
+struct Whole {
+    /// The questions the page's answers reply to, wherever they are.
+    related: Vec<Value>,
+    /// On the newest page, the thread's latest reply or notification
+    /// (`Some(None)` for none), which a window pages back to.
+    latest_reply: Option<Option<String>>,
+}
+
+impl Whole {
+    fn read(
+        conn: &Connection,
+        thread: &str,
+        related: Vec<Value>,
+        before: Option<i64>,
+    ) -> Result<Self> {
+        let latest_reply = match before {
+            Some(_) => None,
+            None => {
+                let own: Option<String> = conn.query_row(
+                    "SELECT id FROM items WHERE thread_id=?1 AND (json_extract(body,'$.reply')=1 OR json_extract(body,'$.notification')=1) ORDER BY seq DESC LIMIT 1",
+                    [thread],
+                    |row| row.get(0),
+                )
+                .optional()?;
+                Some(match own {
+                    Some(id) => Some(id),
+                    None => crate::store::inherited_latest_reply(conn, thread)?,
+                })
+            }
+        };
+        Ok(Self {
+            related,
+            latest_reply,
+        })
+    }
+}
+
+/// The seq of the `turns` row a page entry carries.
+fn row_seq(entry: &Entry) -> Result<i64> {
+    let row = entry
+        .row
+        .as_ref()
+        .context("a turns page entry with no row")?;
+    serde_json::from_str::<Value>(row.get())?["seq"]
+        .as_i64()
+        .context("a turns row with no seq")
+}
+
+/// Puts each entry of `entries`, rows of `thread` newest first, other than
+/// `work`, back whole, from its item: one read of the items the entries
+/// name. An entry whose item is gone, which the next fold drops, stays as
+/// the row has it. Returns how many rows, whole, with the questions their
+/// answers reply to, fit in `limit` bytes (at least one, as a page always
+/// holds a row), and those questions.
+fn restore(
+    conn: &Connection,
+    thread: &str,
+    entries: &mut [Entry],
+    limit: usize,
+) -> Result<(usize, Vec<Value>)> {
+    let mut rows = entries
+        .iter()
+        .map(|entry| {
+            let row = entry
+                .row
+                .as_ref()
+                .context("a turns page entry with no row")?;
+            Ok(serde_json::from_str::<Value>(row.get())?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ids: Vec<&str> = rows
+        .iter()
+        .flat_map(|row| row["body"]["entries"].as_array().into_iter().flatten())
+        .filter(|entry| entry["kind"] != "work")
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    let mut items = HashMap::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT id, seq, body FROM items WHERE thread_id=?1 AND id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let mut found = statement.query(params![thread, serde_json::to_string(&ids)?])?;
+    while let Some(row) = found.next()? {
+        let (id, seq, body): (String, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let mut item: Value = serde_json::from_str(&body)?;
+        crate::store::with_needs(conn, thread, &mut item)?;
+        items.insert(id, crate::turns::full_entry(item, seq));
+    }
+    // A fork's rows fold the items it inherits too.
+    let inherited: Vec<&str> = ids
+        .iter()
+        .copied()
+        .filter(|id| !items.contains_key(*id))
+        .collect();
+    if !inherited.is_empty() {
+        for item in crate::store::inherited_items(conn, thread, i64::MIN, i64::MAX, &inherited)? {
+            let (Some(id), Some(seq)) =
+                (item["id"].as_str().map(str::to_owned), item["seq"].as_i64())
+            else {
+                continue;
+            };
+            items.insert(id, crate::turns::full_entry(item, seq));
+        }
+    }
+    let (mut held, mut kept) = (0, 0);
+    let mut related = Vec::new();
+    let mut named = HashSet::new();
+    for (entry, row) in entries.iter_mut().zip(&mut rows) {
+        if kept > 0 && held >= limit {
+            break;
+        }
+        let mut answers = Vec::new();
+        for shown in row["body"]["entries"].as_array_mut().into_iter().flatten() {
+            if shown["kind"] == "work" {
+                continue;
+            }
+            if let Some(item) = shown["id"].as_str().and_then(|id| items.get(id)) {
+                *shown = item.clone();
+            }
+            answers.push(shown.clone());
+        }
+        for question in crate::store::related_questions(conn, thread, &answers, &[])? {
+            if named.insert(question["id"].as_str().unwrap_or_default().to_owned()) {
+                held += question.to_string().len();
+                related.push(question);
+            }
+        }
+        let body = row.to_string();
+        held += body.len() + entry.key.len() + turn_rows::TABLE.len() + log::ENTRY_JSON;
+        entry.row = Some(RawValue::from_string(body)?);
+        kept += 1;
+    }
+    Ok((kept, related))
+}
+
+/// Whether `thread` is one this host owns, whatever its directory lists.
+fn unlisted_own(core: &Core, thread: &str) -> Result<bool> {
+    let reader = core.state.reader.lock();
+    Ok(reader
+        .find_thread(thread)?
+        .is_some_and(|found| !found.deleted && reader.owns(&found)))
 }
 
 fn listed(conn: &Connection, thread: &str) -> Result<bool> {

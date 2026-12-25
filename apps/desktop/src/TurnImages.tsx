@@ -9,22 +9,32 @@ export const TURN_IMAGES_SHOWN = 8;
 
 /** Only videos appear below folded work, even for older calls with saved pictures. */
 export function turnImages(items: readonly Item[]): Attachment[] {
+  return videoAttachments(
+    items.flatMap((item) => (item.kind === 'tool' ? (item.attachments ?? []) : [])),
+  );
+}
+
+function videoAttachments(attachments: readonly Attachment[]): Attachment[] {
   const seen = new Set<string>();
   const images: Attachment[] = [];
-  for (const item of items) {
-    if (item.kind !== 'tool') continue;
-    for (const attachment of item.attachments ?? []) {
-      if (!isVideo(attachment.mediaType) || seen.has(attachment.path)) continue;
-      seen.add(attachment.path);
-      images.push(attachment);
-    }
+  for (const attachment of attachments) {
+    if (!isVideo(attachment.mediaType) || seen.has(attachment.path)) continue;
+    seen.add(attachment.path);
+    images.push(attachment);
   }
   return images;
 }
 
-export function TurnImages({ items }: { items: readonly Item[] }) {
+/** The videos of a run of work: its tool calls' when it holds them, else `videos`, as its row names them. */
+export function TurnImages({
+  items,
+  videos,
+}: {
+  items: readonly Item[];
+  videos?: readonly Attachment[];
+}) {
   const host = useContext(FileHost);
-  const images = turnImages(items);
+  const images = items.length || !videos ? turnImages(items) : videoAttachments(videos);
   if (!images.length) return null;
   const shown = images.slice(-TURN_IMAGES_SHOWN);
   const earlier = images.length - shown.length;

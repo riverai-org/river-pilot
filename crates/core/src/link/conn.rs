@@ -109,7 +109,7 @@ impl Transport {
         strict_host_key: bool,
     ) -> Result<tokio::process::Command> {
         river_pilot_harness::environment::may_spawn();
-        match self {
+        let command = match self {
             Transport::Command { argv } => {
                 let mut argv = argv.clone();
                 if let Some(last) = argv.last_mut() {
@@ -127,7 +127,7 @@ impl Transport {
                 let (program, args) = argv.split_first().context("the link command is empty")?;
                 let mut command = tokio::process::Command::new(program);
                 command.args(args);
-                Ok(command)
+                command
             }
             Transport::Ssh {
                 program,
@@ -189,9 +189,14 @@ impl Transport {
                     ]);
                 }
                 command.arg("--").arg(destination).arg(remote);
-                Ok(command)
+                command
             }
-        }
+        };
+        #[cfg(windows)]
+        let mut command = command;
+        #[cfg(windows)]
+        river_pilot_harness::environment::own_group(command.as_std_mut());
+        Ok(command)
     }
 
     /// Starts one connection's child with piped stdio; `legacy` dials a

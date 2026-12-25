@@ -54,6 +54,31 @@ const GROUPS: { label: string; legacy?: true; kinds: readonly Kind[] }[] = [
 
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
+/** The row shown, by key, and the rows by key in the order it was last shown among. */
+type Shown = { key: string; order: readonly string[] };
+
+/**
+ * Where the shown row is among `keys`: the picked one, wherever it sorted to. One that left, or
+ * that a filter or the folded Dismissed list hides, gives way to the next row of the order it was
+ * last shown in that is still listed, else the nearest one before it; with none of them left, or
+ * none picked, the first row. -1 when there is no row.
+ */
+function shownIndex(keys: readonly string[], picked: Shown | undefined): number {
+  if (picked) {
+    const at = picked.order.indexOf(picked.key);
+    const after = picked.order.slice(at + 1);
+    const before = picked.order.slice(0, Math.max(at, 0)).reverse();
+    for (const key of [picked.key, ...after, ...before]) {
+      const index = keys.indexOf(key);
+      if (index >= 0) return index;
+    }
+  }
+  return keys.length ? 0 : -1;
+}
+
+const sameKeys = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((key, index) => key === b[index]);
+
 /**
  * The Inbox: what threads declared they need from the user, as a list, with
  * the selected row beside it where it can be answered without opening its
@@ -81,7 +106,7 @@ export function Inbox({
   const placed = usePlacedNeeds(needs);
   const [chosenFilter, setFilter] = useState<Kind>();
   const [showDismissed, setShowDismissed] = useState(false);
-  const [picked, setPicked] = useState<{ key: string; index: number }>();
+  const [picked, setPicked] = useState<Shown>();
   const { saving, dismissAll } = useDismissAll(fail);
   const self = useSelfHost();
   const detail = useRef<HTMLElement>(null);
@@ -102,10 +127,13 @@ export function Inbox({
   const rows = [...groups.flatMap((group) => group.items), ...(showDismissed ? dismissed : [])];
   // What the filter leaves out is not seen.
   useNeedsShown(active);
-  // The selected row, or the one that took its place when it left the list.
-  const found = rows.findIndex((need) => needKey(need) === picked?.key);
-  const index = found >= 0 ? found : Math.min(picked?.index ?? 0, rows.length - 1);
-  const current = rows.at(index);
+  const keys = rows.map(needKey);
+  const index = shownIndex(keys, picked);
+  const current = index >= 0 ? rows[index] : undefined;
+  // The row shown is the pick, by key, whatever showed it, so a row that sorts in above it never
+  // takes its place and an answer begun in it stays.
+  if (current && (picked?.key !== keys[index] || !sameKeys(picked.order, keys)))
+    setPicked({ key: keys[index], order: keys });
   const currentOwner = current
     ? threads.find((thread) => thread.id === current.threadId && !thread.deleted)
     : undefined;
@@ -134,8 +162,7 @@ export function Inbox({
   const working = threads.filter((thread) => !thread.deleted && isRunning(thread.status)).length;
 
   const pick = (to: number) => {
-    const need = rows.at(to);
-    if (need) setPicked({ key: needKey(need), index: to });
+    if (to >= 0 && to < keys.length) setPicked({ key: keys[to], order: keys });
   };
   const openCurrent = () => {
     if (current) openThread(current.threadId, current.question?.id ?? current.itemId, current.id);

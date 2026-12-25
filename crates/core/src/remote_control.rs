@@ -4345,25 +4345,29 @@ pub fn host_name() -> String {
     HOST_NAME.clone()
 }
 
-fn machine_name() -> String {
+pub(crate) fn run_name_command(program: &str, args: &[&str]) -> Option<String> {
     river_pilot_harness::environment::may_spawn();
     #[expect(
         clippy::disallowed_methods,
         clippy::disallowed_types,
         reason = "run to completion: scutil and hostname, which start nothing"
     )]
-    let command = |program: &str, args: &[&str]| {
-        std::process::Command::new(program)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .filter(|name| !name.is_empty())
+    let output = {
+        let mut command = std::process::Command::new(program);
+        #[cfg(windows)]
+        river_pilot_harness::environment::own_group(&mut command);
+        command.args(args).output().ok()
     };
-    command("scutil", &["--get", "ComputerName"])
+    output
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+fn machine_name() -> String {
+    run_name_command("scutil", &["--get", "ComputerName"])
         .or_else(|| {
-            command("hostname", &[])
+            run_name_command("hostname", &[])
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .map(|name| short_hostname(&name).to_owned())
                 .filter(|name| !name.is_empty())

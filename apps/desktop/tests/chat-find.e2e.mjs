@@ -244,7 +244,8 @@ describe('Find in conversation', () => {
       operation: 'create',
       input: { title: 'Find fixture', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
     });
-    seedLongTranscript(id);
+    // Few enough matches that every turn's stay under the count's limit: find reads every turn.
+    seedLongTranscript(id, 4);
     await seedThreadOnReload(id);
     await browser.refresh();
     await $('.messages[data-history-loaded="true"]').waitForExist();
@@ -262,13 +263,28 @@ describe('Find in conversation', () => {
       { timeoutMsg: 'the find input never took the focus' },
     );
 
-    // Plain text ignores case and counts every rendered match.
+    // Plain text ignores case and counts every match in the transcript: find
+    // reads every turn not shown yet, and counts what they say.
     await setValue(FIND, 'SECOND result');
-    const expected = await renderedCount('second result', 'gi');
-    assert.ok(expected > 1, `the seeded transcript renders ${expected} matches`);
-    const first = await waitStatus(
-      (text) => new RegExp(`^\\d+ of ${expected}$`).test(text),
-      `the find bar never counted ${expected} matches`,
+    let expected = 0;
+    let first = '';
+    await browser.waitUntil(
+      async () => {
+        expected = await renderedCount('second result', 'gi');
+        first = await status();
+        return (
+          expected >= 4 * 200 &&
+          !(await browser.execute(() =>
+            [...document.querySelectorAll('[data-transcript-history] p')].some((line) =>
+              line.textContent.includes('Loading earlier'),
+            ),
+          )) &&
+          new RegExp(`^\\d+ of ${expected}$`).test(first)
+        );
+      },
+      {
+        timeoutMsg: `the find bar never counted every turn's matches; it shows "${first}" of ${expected}`,
+      },
     );
     const at = Number(first.split(' ')[0]);
     const match = await currentMatch();

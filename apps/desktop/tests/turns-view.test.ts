@@ -155,6 +155,43 @@ describe('fromTurns', () => {
     expect(rows[2]).toBe(whole);
   });
 
+  it('marks only the last span of a turn active when the rows are the transcript, as items do', () => {
+    const running = { ...work, unfinished: 1 };
+    const later = { ...work, id: 't2', seq: 5, through: 6, unfinished: 0 };
+    const rows = fromTurns('a', [prompt, running, reply, later], [], true, true);
+    expect(rows.filter((row) => row.kind === 'collapsed').map((row) => row.active)).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it('folds a shown entry whose held copy turned background into the work before it', () => {
+    const background: Item = { ...reply, threadId: 'a', display: 'background' };
+    const rows = fromTurns('a', [prompt, work, reply], [background], false, true);
+    expect(rows.map((row) => row.id)).toEqual(['p', 'collapsed-t1']);
+    expect(rows[1]).toMatchObject({ seqs: { seq: 2, through: reply.seq } });
+  });
+
+  it('folds held tool calls no row counts yet when the rows are the transcript', () => {
+    const call = (id: string, seq: number): Item => ({
+      kind: 'tool',
+      id,
+      seq,
+      threadId: 'a',
+      text: '',
+      state: 'complete',
+      tool: { name: 'bash', arguments: {} },
+    });
+    const rows = fromTurns(
+      'a',
+      [prompt, work, reply],
+      [call('t9', 9), call('t10', 10)],
+      false,
+      true,
+    );
+    expect(rows.map((row) => row.id)).toEqual(['p', 'collapsed-t1', 'r', 'collapsed-t9']);
+  });
+
   it('shows a prompt from a row as the daemon serializes it, without the copy in its message', () => {
     const row = JSON.parse(
       '{"entries":[{"kind":"user","id":"p","seq":1,"state":"complete","at":"2026-11-16T10:00:00Z","text":"Ask about turns","message":{"type":"text"}},' +

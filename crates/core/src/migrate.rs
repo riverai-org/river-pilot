@@ -79,9 +79,12 @@ pub fn require_quit(root: &Path, what: &str) -> Result<crate::store::Exclusive> 
         clippy::disallowed_types,
         reason = "run to completion: pgrep, which starts nothing"
     )]
-    let running = std::process::Command::new("pgrep")
-        .args(["-x", exe_name])
-        .output();
+    let running = {
+        let mut command = std::process::Command::new("pgrep");
+        #[cfg(windows)]
+        river_pilot_harness::environment::own_group(&mut command);
+        command.args(["-x", exe_name]).output()
+    };
     if let Ok(output) = running
         && output.status.success()
         && String::from_utf8_lossy(&output.stdout)

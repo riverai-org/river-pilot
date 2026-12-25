@@ -57,8 +57,11 @@ export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?():
       .finally(() => setSaving(null));
   };
   const checked = saving ?? offer.enabled;
+  const [intro, ...details] = later ? (offer.disclosure ?? '').split('\n\n') : [];
+  const expandedText = details.join('\n\n');
   return (
     <div className="sharing-switch" aria-busy={saving !== null}>
+      {intro && expandedText && <p className="first-run-what">{intro}</p>}
       <label className="check">
         <input
           type="checkbox"
@@ -68,13 +71,23 @@ export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?():
         />
         <span>{offer.offered ? offer.title : `Share data with ${offer.name}`}</span>
       </label>
-      <Disclosure offer={offer} />
+      {intro && expandedText ? (
+        <details>
+          <summary>Learn more about what’s shared</summary>
+          <Disclosure offer={{ ...offer, disclosure: expandedText }} />
+        </details>
+      ) : (
+        <Disclosure offer={offer} />
+      )}
       {changed && <p role="status">{CHANGED}</p>}
       {failed && <p role="alert">{NOT_SAVED}</p>}
       {later && (
-        <button className="link" disabled={saving !== null} onClick={later}>
-          Set up later
-        </button>
+        <>
+          <span className="muted">You can change this any time in Settings → Privacy.</span>
+          <button className="link" disabled={saving !== null} onClick={later}>
+            Set up later
+          </button>
+        </>
       )}
     </div>
   );

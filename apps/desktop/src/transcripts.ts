@@ -51,8 +51,21 @@ export interface TranscriptPage {
   forkPreview?: boolean;
 }
 
+/** Part of a thread shown from its rows (`transcript_range`): a span of seqs, or one item. */
+export type TranscriptRange = { from: number; through?: number } | { item: string };
+
 export interface TranscriptState {
   items: Item[];
+  /**
+   * For a thread shown from its `turns` rows (`rows`), the spans of work whose
+   * items were read (`span`): each first seq with the last, Infinity for one
+   * read to the newest item.
+   */
+  spans?: ReadonlyMap<number, number>;
+  /** Shown from its `turns` rows (`rows`): `items` holds only what was read over them. */
+  rows?: boolean;
+  /** Counts the times a thread shown from its rows was emptied, as by a reread: reads in flight then are void. */
+  epoch?: number;
   loaded: boolean;
   loading: boolean;
   before: number | null;
@@ -72,6 +85,25 @@ export function mergeItems(current: Item[], incoming: Item[]): Item[] {
   const items = new Map(current.map((item) => [item.id, item]));
   for (const item of incoming) items.set(item.id, mergeItem(items.get(item.id), item));
   return [...items.values()].sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity));
+}
+
+/**
+ * `rows`, a thread's items as its `turns` rows hold them, with each copy in
+ * `whole` read whole in place of the row's copy of the same write (`rev`) or
+ * an older one, and the rest of `whole` among them by seq. A row's copy cuts
+ * its strings; a whole read of the same write gives them back, whatever its
+ * state.
+ */
+export function overRows(rows: Item[], whole: Item[]): Item[] {
+  if (!whole.length) return rows;
+  const byId = new Map(whole.map((item) => [item.id, item]));
+  const items = rows.map((row) => {
+    const copy = byId.get(row.id);
+    if (!copy) return row;
+    byId.delete(row.id);
+    return (copy.rev ?? 0) >= (row.rev ?? 0) ? copy : row;
+  });
+  return mergeItems(items, [...byId.values()]);
 }
 
 const finished = (item: Item) => item.state === 'complete' || item.state === 'resolved';
@@ -550,6 +582,8 @@ export function createTranscriptCache(
   isPeerThread: (threadId: string, host?: string) => boolean = () => false,
   /** Whether the link to the thread's host is down, or up and not caught up yet. */
   isBehind: (threadId: string) => boolean = () => false,
+  fetchRange: (threadId: string, range: TranscriptRange) => Promise<TranscriptPage> = () =>
+    Promise.reject(new Error('This window reads no transcript ranges')),
 ) {
   /** A change to a transcript's items, given the oldest loaded page's cursor. */
   type Update = (items: Item[], before: number | null) => Item[];
@@ -589,6 +623,15 @@ export function createTranscriptCache(
     held?: boolean;
     /** A reread asked for while held, run once confirmed. */
     heldReread?: boolean;
+    /**
+     * Shown from its `turns` rows: never read by page. It holds the items the
+     * change log and the live lane bring, and the spans read with `span`.
+     */
+    rows?: boolean;
+    /** The span reads in flight, by first seq. */
+    spanReads?: Map<number, { through: number; read: Promise<void> }>;
+    /** The item reads in flight, by item id. */
+    itemReads?: Map<string, Promise<number | undefined>>;
   };
   const entries = new Map<string, Entry>();
   const deleted = new Map<string, Set<string>>();
@@ -655,6 +698,7 @@ export function createTranscriptCache(
     observers.forEach((observer) => observer(threadId));
   };
   let clock = 0;
+  let epochs = 0;
   const touch = (entry: Entry) => {
     entry.used = ++clock;
   };
@@ -696,7 +740,7 @@ export function createTranscriptCache(
   ) {
     let entry = entries.get(threadId);
     if (entry?.request) return entry.request;
-    if (entry?.held) return Promise.resolve();
+    if (entry?.held || entry?.rows) return Promise.resolve();
     if (!replace && entry?.state.loaded && (!earlier || entry.state.before === null))
       return Promise.resolve();
     if (!entry) {
@@ -783,7 +827,9 @@ export function createTranscriptCache(
         }
         target.state = {
           items,
-          before: nextBefore,
+          spans: target.state.spans,
+          ...(target.rows ? { rows: true, epoch: target.state.epoch } : {}),
+          before: target.rows ? null : nextBefore,
           latestReplyId:
             page.latestReplyId === undefined ? target.state.latestReplyId : page.latestReplyId,
           stale: earlier ? target.state.stale : page.stale,
@@ -857,6 +903,44 @@ export function createTranscriptCache(
       held: true,
       heldReread: reread,
     });
+  }
+
+  function seedRows(threadId: string, items: Item[]) {
+    entries.set(threadId, {
+      state: { items, rows: true, epoch: ++epochs, loaded: true, loading: false, before: null },
+      updates: [],
+      used: ++clock,
+      rows: true,
+    });
+  }
+
+  /**
+   * `fetched`, read for rows entry `entry` of `threadId`, laid over what it
+   * holds: an item deleted since, or held at a later write (`rev`), keeps
+   * what the window has.
+   */
+  function holdRead(threadId: string, entry: Entry, fetched: Item[]): Item[] {
+    const gone = deleted.get(threadId);
+    const held = new Map(entry.state.items.map((item) => [item.id, item]));
+    const fresh = fetched.filter((item) => {
+      if (gone?.has(item.id)) return false;
+      const mine = held.get(item.id);
+      return !(mine?.rev !== undefined && item.rev !== undefined && mine.rev > item.rev);
+    });
+    return putItems(entry.state.items, keepFinished(entry.state.items, fresh));
+  }
+
+  async function readItem(threadId: string, itemId: string, entry: Entry | undefined) {
+    const page = await fetchRange(threadId, { item: itemId });
+    const found = page.items.find((item) => item.id === itemId);
+    if (found && entry?.rows && entries.get(threadId) === entry) {
+      const items = holdRead(threadId, entry, [found]);
+      if (items !== entry.state.items) {
+        entry.state = { ...entry.state, items };
+        notify(threadId);
+      }
+    }
+    return found?.seq;
   }
 
   function endHold(entry: Entry) {
@@ -1032,6 +1116,84 @@ export function createTranscriptCache(
       return load(threadId, initial, false);
     },
     /**
+     * Thread `threadId` shown from its `turns` rows: loaded at once, read by
+     * no page, and holding from now on the items the change log and the live
+     * lane bring, over the rows, and the spans `span` reads. Items it held
+     * already stay.
+     */
+    rows(threadId: string) {
+      const entry = entries.get(threadId);
+      if (entry?.held) return;
+      if (entry?.rows) {
+        touch(entry);
+        return;
+      }
+      if (entry?.request) {
+        entry.rows = true;
+        entry.needsRefresh = false;
+        entry.state = { ...entry.state, rows: true, epoch: ++epochs };
+        notify(threadId);
+        return;
+      }
+      seedRows(threadId, entry?.state.loaded ? entry.state.items : []);
+      notify(threadId);
+    },
+    /**
+     * Thread `threadId` is read by page again, as when its owner stops
+     * reading rows whole: what it held from its rows goes, and its latest
+     * page is read.
+     */
+    pages(threadId: string, initial: Item[] = []) {
+      if (!entries.get(threadId)?.rows) return;
+      entries.delete(threadId);
+      notify(threadId);
+      void load(threadId, initial, false);
+    },
+    /**
+     * Reads, once, the items from seq `from` through `through` (the newest
+     * without one) of a thread shown from its rows: the work a span of its
+     * rows stands for. Kept with the transcript until the budget evicts it;
+     * a copy the window holds that is finished or newer wins.
+     */
+    span(threadId: string, from: number, through?: number): Promise<void> {
+      const entry = entries.get(threadId);
+      if (!entry?.rows) return Promise.resolve();
+      const held = entry.state.spans?.get(from);
+      if (held !== undefined && held >= (through ?? Infinity)) return Promise.resolve();
+      const reads = (entry.spanReads ??= new Map());
+      const running = reads.get(from);
+      // A read under way covers the span as it was asked for; one asked for
+      // further, as a refold that grew the span asks, reads again after it.
+      if (running && running.through >= (through ?? Infinity)) return running.read;
+      if (running) return running.read.then(() => this.span(threadId, from, through));
+      const read = fetchRange(threadId, { from, through })
+        .then((page) => {
+          if (entries.get(threadId) !== entry) return;
+          const items = holdRead(threadId, entry, [...page.items, ...(page.related ?? [])]);
+          const spans = new Map(entry.state.spans).set(from, through ?? Infinity);
+          entry.state = { ...entry.state, items, spans };
+          notify(threadId);
+          if (!listeners.has(threadId)) scheduleEvict();
+        })
+        .finally(() => reads.delete(from));
+      reads.set(from, { through: through ?? Infinity, read });
+      return read;
+    },
+    /**
+     * Reads item `itemId` of a thread shown from its rows whole from its host,
+     * holds it over the rows, and gives its seq: for a jump to it, or for an
+     * entry its row holds cut.
+     */
+    item(threadId: string, itemId: string): Promise<number | undefined> {
+      const entry = entries.get(threadId);
+      const reads = entry?.rows ? (entry.itemReads ??= new Map()) : undefined;
+      const running = reads?.get(itemId);
+      if (running) return running;
+      const read = readItem(threadId, itemId, entry).finally(() => reads?.delete(itemId));
+      reads?.set(itemId, read);
+      return read;
+    },
+    /**
      * Loads the latest page of threads the user is likely to open next,
      * a few at a time, so switching to them never shows a placeholder.
      * Already-warm threads cost nothing.
@@ -1113,6 +1275,13 @@ export function createTranscriptCache(
       copying.clear();
       clearToolOutputCache();
       for (const [threadId, entry] of [...entries]) {
+        // A thread shown from its rows reads them again with the row store;
+        // the items and spans held over them go, and open spans read again.
+        if (entry.rows) {
+          seedRows(threadId, []);
+          notify(threadId);
+          continue;
+        }
         if (!entry.held && listeners.has(threadId)) {
           renew(threadId, entry);
           continue;
@@ -1163,6 +1332,13 @@ export function createTranscriptCache(
       for (const threadId of [...threadIds]) {
         const entry = entries.get(threadId);
         if (!entry) continue;
+        // The rows are read again by their own reset; the items and spans held
+        // over them may have missed changes, so they go, and open spans read again.
+        if (entry.rows) {
+          seedRows(threadId, []);
+          notify(threadId);
+          continue;
+        }
         if (entry.held) {
           entry.heldReread = true;
           continue;

@@ -1,7 +1,7 @@
 import { createContext } from 'react';
 import type { PeerRow } from './peerRows';
 import type { WorkRun } from './WorkBlock';
-import type { Item } from './types';
+import type { Attachment, Item } from './types';
 import { messageOf } from './userMessage';
 
 /** Text read from `turns` rows, any string of which may be cut at 1 KiB: nothing in it offers a copy. */
@@ -27,6 +27,16 @@ export interface CollapsedSpan {
   itemId?: string;
   /** The seqs of the first and last item of the work a span read from `turns` rows stands for. */
   seqs?: { seq: number; through: number };
+  /** The videos the work a span read from `turns` rows stands for attached, newest last. */
+  videos?: Attachment[];
+  /** The running calls the window holds in the work of a span whose items are not read. */
+  runningCalls?: string[];
+  /**
+   * The last seq before the row after a span read from `turns` rows: an
+   * active span reads its items up to it, taking in calls made since its row
+   * was written. Absent for the transcript's last span.
+   */
+  readTo?: number;
 }
 
 /** A run of work in a `turns` row: the tool calls, reasoning and notices between two entries. */
@@ -42,6 +52,8 @@ export interface TurnWork {
   endAt?: string | null;
   unfinished: number;
   lastTool?: string | null;
+  /** The videos the run's tool calls attached, newest last (`VIDEOS` in `core/src/turns.rs`). */
+  videos?: Attachment[];
 }
 
 /**
@@ -64,19 +76,22 @@ export function isBlankReply(item: Omit<Item, 'threadId'>): boolean {
 }
 
 /**
- * A thread's turns as its transcript shows them before its items load: each
- * item entry, or the window's own copy of it, and each run of work as a span
- * with no entries, which opens to its work once the items load. An entry
+ * A thread's turns as its transcript shows them: each item entry, or the
+ * window's own copy of it, and each run of work as a span with no entries,
+ * which opens to its work once its items are read. An entry
  * still running or pending shows only as the window's copy: a streaming
  * reply's row holds no text, and an approval or a question is answered from
  * the whole item, not one cut at 1 KiB. Held items newer than every row
- * follow, but not tools, whose work the rows count.
+ * follow, those `isUpdate` folds as spans of their own. Tool calls among them
+ * follow only when the rows are the transcript (`whole`); before the items
+ * load, the item load shows them.
  */
 export function fromTurns(
   threadId: string,
   turns: readonly TurnEntry[],
   held: readonly Item[],
   busy = false,
+  whole = false,
 ): (Item | CollapsedSpan)[] {
   const copies = new Map(held.map((item) => [item.id, item]));
   const listed = new Set(turns.map((entry) => entry.id));
@@ -100,6 +115,7 @@ export function fromTurns(
       span.events += entry.events;
       span.active ||= entry.unfinished > 0;
       span.lastTool = entry.lastTool ?? span.lastTool;
+      if (entry.videos?.length) span.videos = [...(span.videos ?? []), ...entry.videos];
       includeTime(span, entry.startAt, entry.endAt);
       if (entry.events > 0) lastEventRow = entry.rowSeq;
       skippedReply = false;
@@ -110,15 +126,32 @@ export function fromTurns(
       skippedReply = true;
       continue;
     }
+    // An entry the window holds a newer copy of that is no longer shown, as a
+    // reply turned background, folds into the work until its row is refolded.
+    if (whole && copy && !isUpdate(copy)) {
+      if (!span) {
+        span = newSpan(copy.id);
+        rows.push(span);
+      }
+      if (copy.seq !== undefined)
+        span.seqs = { seq: span.seqs?.seq ?? copy.seq, through: copy.seq };
+      includeItem(span, copy);
+      continue;
+    }
     span = undefined;
     if (copy) rows.push(copy);
     else if (entry.state === 'complete' || entry.state === 'resolved')
       rows.push({ ...entry, message: withText(entry), threadId });
   }
   for (const item of held) {
-    if (listed.has(item.id) || item.kind === 'tool' || (item.seq ?? Infinity) <= through) continue;
+    if (
+      listed.has(item.id) ||
+      (item.kind === 'tool' && !whole && !isUpdate(item)) ||
+      (item.seq ?? Infinity) <= through
+    )
+      continue;
     if (isBlankReply(item)) continue;
-    if (item.kind === 'reasoning') {
+    if (!isUpdate(item)) {
       if (!span) {
         span = newSpan(item.id);
         rows.push(span);
@@ -132,8 +165,124 @@ export function fromTurns(
       rows.push(item);
     }
   }
-  if (span && busy) span.active = true;
+  if (whole) activeAsCollapsed(rows, busy);
+  else if (span && busy) span.active = true;
   return rows;
+}
+
+/**
+ * Marks the spans of `rows`, the transcript, active as `collapseUpdates` does
+ * the spans of items: only each turn's last span, while anything in the turn is unfinished
+ * or, for the newest turn of a busy thread, while that span ends the rows.
+ */
+function activeAsCollapsed(rows: (Item | CollapsedSpan)[], busy: boolean) {
+  let last: CollapsedSpan | undefined;
+  let unfinished = false;
+  const finishTurn = (open: boolean) => {
+    if (last) last.active = unfinished || (open && rows.at(-1) === last);
+    last = undefined;
+    unfinished = false;
+  };
+  for (const row of rows) {
+    if (row.kind === 'collapsed') {
+      unfinished ||= row.active;
+      row.active = false;
+      last = row;
+    } else if (row.kind === 'user' && messageOf(row).type !== 'notice') finishTurn(false);
+  }
+  finishTurn(busy);
+}
+
+/** The bytes at which a `turns` row cuts a string (`HEAD` in `core/src/turns.rs`). */
+const HEAD = 1024;
+const encoder = new TextEncoder();
+
+/**
+ * `next`, a row's entries from the change log, with each string the row
+ * cut back whole where `held`, the thread's entries the window already
+ * holds, has it whole: a row read whole (`full`) that the tail then sends
+ * again keeps what the window read. A cut string is the first `HEAD`
+ * bytes of the whole one, cut at a character. Only a held copy of the same
+ * item write (`rev`), and for the text one of the length the row names
+ * (`textBytes`), lends its strings, and a running reply its text so far.
+ */
+export function keepWhole(
+  next: TurnEntry[],
+  held: ReadonlyMap<string, TurnEntry> | undefined,
+): TurnEntry[] {
+  if (!held?.size) return next;
+  return next.map((entry) => {
+    if (entry.kind === 'work') return entry;
+    const old = held.get(entry.id);
+    if (!old || old.kind === 'work' || old.rev !== entry.rev) return entry;
+    // A row holds no running text; a whole read of the same write does.
+    if (entry.state === 'running' && old.state === 'running' && !entry.text && old.text)
+      return { ...entry, text: old.text };
+    const cutBytes = (entry as { textBytes?: number }).textBytes;
+    if (cutBytes !== undefined && cutBytes !== encoder.encode(old.text).length) return entry;
+    const whole = uncut(entry, old) as typeof entry & { textBytes?: number };
+    if (whole !== entry && whole.text !== entry.text) delete whole.textBytes;
+    return whole;
+  });
+}
+
+/**
+ * Whether a `turns` row may hold `entry` cut: its text names a cut length
+ * (`textBytes`), or some other string is as long as a cut leaves one, such
+ * as a created plan's card output. A string that long and whole reads once
+ * more, needlessly.
+ */
+export function mayBeCut(entry: TurnEntry): boolean {
+  if (entry.kind === 'work') return false;
+  if ((entry as { textBytes?: number }).textBytes !== undefined) return true;
+  const cutLength = (value: unknown): boolean => {
+    if (typeof value === 'string')
+      return (
+        value.length > (HEAD - 4) / 4 &&
+        value.length <= HEAD &&
+        encoder.encode(value).length > HEAD - 4 &&
+        encoder.encode(value).length <= HEAD
+      );
+    if (Array.isArray(value)) return value.some(cutLength);
+    if (value && typeof value === 'object') return Object.values(value).some(cutLength);
+    return false;
+  };
+  return cutLength(entry);
+}
+
+function uncut(cut: unknown, whole: unknown): unknown {
+  if (typeof cut === 'string')
+    return typeof whole === 'string' &&
+      whole.length > cut.length &&
+      whole.startsWith(cut) &&
+      encoder.encode(cut).length > HEAD - 4
+      ? whole
+      : cut;
+  if (!cut || typeof cut !== 'object' || !whole || typeof whole !== 'object') return cut;
+  if (Array.isArray(cut)) {
+    if (!Array.isArray(whole)) return cut;
+    let changed = false;
+    const result = cut.map((value, index) => {
+      const restored = uncut(value, whole[index]);
+      changed ||= restored !== value;
+      return restored;
+    });
+    return changed ? result : cut;
+  }
+  let result: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(cut)) {
+    const restored = uncut(value, (whole as Record<string, unknown>)[key]);
+    if (restored !== value) (result ??= { ...(cut as Record<string, unknown>) })[key] = restored;
+  }
+  return result ?? cut;
+}
+
+/** The items a thread's `turns` rows show, other than its work, as whole items. */
+export function turnItems(threadId: string, turns: readonly TurnEntry[]): Item[] {
+  const items: Item[] = [];
+  for (const entry of turns)
+    if (entry.kind !== 'work') items.push({ ...entry, message: withText(entry), threadId });
+  return items;
 }
 
 /** A row drops the copy of an item's text its `message` holds; this puts it back. */

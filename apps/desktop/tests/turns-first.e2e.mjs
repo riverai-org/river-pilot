@@ -38,10 +38,10 @@ const idle = async (id) => {
   return snapshot.threads.find((thread) => thread.id === id)?.status === 'idle';
 };
 
-describe('a thread opens from its turns while its items load', () => {
+describe('a thread opens from its turns with no item read', () => {
   const id = randomUUID();
 
-  it('paints the prompt, the work and the reply with the item load held', async () => {
+  it('paints the prompt, the work and the whole reply with the data lane held, and reads the work when it opens', async () => {
     assert.ok(control, 'the scenario runner provides the link control directory');
     await $('.status-bar').waitForExist();
     await invoke('workflow', {
@@ -78,7 +78,7 @@ describe('a thread opens from its turns while its items load', () => {
       await $(`.thread-row[data-thread="${id}"] .thread-select`).click();
       await browser.waitUntil(() => shown('.message.assistant', 'Reply to turns-1.'), {
         timeout: 10_000,
-        timeoutMsg: 'the reply never painted from the turns while the items were held',
+        timeoutMsg: 'the reply never painted from the turns while the data lane was held',
       });
       assert.ok(
         await shown('.message.user', 'bad wifi fixture turns-1'),
@@ -86,14 +86,14 @@ describe('a thread opens from its turns while its items load', () => {
       );
       assert.ok(await $('.collapsed-updates').isDisplayed(), "the turn's work paints as a summary");
       assert.equal(
-        await $('.messages .copy-message').isExisting(),
-        false,
-        'nothing read from the turns offers a copy',
-      );
-      assert.equal(
         await $('.messages').getAttribute('data-history-loaded'),
-        'false',
-        'the items are still held',
+        'true',
+        'the turns are the transcript: nothing waits on the items',
+      );
+      await $('.collapsed-updates > summary').click();
+      assert.ok(
+        await shown('.collapsed-updates[open] [role="status"]', 'Loading events'),
+        "the turn's work waits on the held data lane",
       );
       assert.equal(
         await shown('p[role="status"]', 'Loading messages'),
@@ -112,8 +112,14 @@ describe('a thread opens from its turns while its items load', () => {
     }
 
     await browser.waitUntil(
-      async () => (await $('.messages').getAttribute('data-history-loaded')) === 'true',
-      { timeout: 30_000, timeoutMsg: 'the items never loaded once the link let them through' },
+      () =>
+        browser.execute(
+          () =>
+            document.querySelector(
+              '.collapsed-updates[open] .work-content > :not([role="status"])',
+            ) !== null,
+        ),
+      { timeout: 30_000, timeoutMsg: "the turn's work never loaded once the link let it through" },
     );
     assert.ok(await shown('.message.assistant', 'Reply to turns-1.'));
   });

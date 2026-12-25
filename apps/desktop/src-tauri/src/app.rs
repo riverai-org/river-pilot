@@ -985,6 +985,7 @@ where
             views,
             tail_from,
             transcript_page,
+            transcript_range,
             suggest_next_message,
             next_message_debug,
             set_next_message_prefetch,
@@ -2138,6 +2139,26 @@ async fn transcript_page(
             before,
             allow_stale: allow_stale.unwrap_or(false),
             lean: lean.unwrap_or(true),
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn transcript_range(
+    hub: tauri::State<'_, Hub>,
+    thread_id: String,
+    from: Option<i64>,
+    through: Option<i64>,
+    item: Option<String>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::TranscriptRange {
+            thread_id,
+            from,
+            through,
+            item,
         },
     )
     .await

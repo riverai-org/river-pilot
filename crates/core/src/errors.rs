@@ -359,17 +359,19 @@ pub fn list_startup_problem(
     problem
 }
 
-/// Removes the Needs-you card titled `title`, if one is shown.
-pub fn withdraw(core: &Core, title: &str) {
+/// Removes the Needs-you card titled `title`, if one is shown, and reports
+/// whether a card was removed.
+pub fn withdraw(core: &Core, title: &str) -> bool {
     {
         let mut notices = core.state.notices.lock();
         let before = notices.len();
         notices.retain(|notice| notice.title != title);
         if notices.len() == before {
-            return;
+            return false;
         }
     }
     emit_notices(core);
+    true
 }
 
 /// Removes any Needs-you card waiting on `account`'s readiness, if one is shown.

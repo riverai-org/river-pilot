@@ -312,7 +312,8 @@ pub(crate) fn tail(core: &Core, after: log::Seq) -> Result<(log::Seq, bool, BTre
     Ok((through, more, written))
 }
 
-fn reconcile(core: &Core, threads: &[String]) -> Result<usize> {
+/// Writes the directory rows of `threads` that differ from their threads.
+pub(crate) fn reconcile(core: &Core, threads: &[String]) -> Result<usize> {
     let changes = changes(&core.state.reader.lock(), threads)?;
     if !changes.is_empty() {
         core.state.store.lock_fair(|store| write(store, &changes))?;

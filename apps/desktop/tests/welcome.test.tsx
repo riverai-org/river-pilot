@@ -520,6 +520,24 @@ describe('first-run welcome', () => {
     return probe;
   }
 
+  it('shows the provider summary and lets people read the full notice without opting in', async () => {
+    native.sharing = async () => [
+      { ...sharing, disclosure: 'Short summary.\n\nDetails.\n\nRetention.' },
+    ];
+    await signIn();
+    expect(container.querySelector('.sharing-switch .first-run-what')?.textContent).toBe(
+      'Short summary.',
+    );
+    const details = container.querySelector<HTMLDetailsElement>('.sharing-switch details')!;
+    expect(details.open).toBe(false);
+    await act(async () => details.querySelector('summary')!.click());
+    expect(details.open).toBe(true);
+    expect(details.textContent).toContain('Details.\n\nRetention.');
+    expect(details.querySelector('a')?.href).toBe(sharing.policyUrl);
+    expect(checkbox().checked).toBe(false);
+    expect(native.save).not.toHaveBeenCalled();
+  });
+
   it('waits for the signed-in account and a confirmed choice before checking inference', async () => {
     let read!: (offers: SharingOffer[]) => void;
     native.sharing = () => new Promise((resolve) => (read = resolve));
@@ -527,7 +545,7 @@ describe('first-run welcome', () => {
     expect(probe).not.toHaveBeenCalled();
     expect(heading()).not.toBe('You’re ready');
     await act(async () => read([sharing]));
-    expect(heading()).toBe('Data sharing');
+    expect(heading()).toBe(`Help improve ${sharing.name}`);
     expect(checkbox().checked).toBe(false);
     expect(container.textContent).toContain(sharing.title);
     expect(container.textContent).toContain(sharing.disclosure);

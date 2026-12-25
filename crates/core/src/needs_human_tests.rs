@@ -544,6 +544,14 @@ fn notifications_keep_individual_need_rows_through_dismissal_and_pr_closure() ->
         let store = Store::open(root.path())?;
         let page = store.transcript_page(&owner, None)?;
         assert_eq!(page["items"][0]["needs"], json!(declarations));
+        let found = store.transcript_item(&owner, &notification.id)?;
+        assert_eq!(
+            found["items"][0]["needs"],
+            json!(declarations),
+            "a single-item read names the needs as a page does"
+        );
+        let range = store.transcript_range(&owner, 0, None)?;
+        assert_eq!(range["items"][0]["needs"], json!(declarations));
         let remaining = store.needs_human(None)?;
         assert_eq!(remaining.len(), 2, "a PR closing leaves decisions open");
         assert!(remaining.iter().all(|need| need.dismissed));

@@ -721,6 +721,7 @@ export function App() {
         const thread = peerThreadsStore.get().find(named) ?? stateRef.current.threads.find(named);
         return hostOf(thread)?.synced === false;
       },
+      (threadId, range) => hostInvoke<TranscriptPage>('transcript_range', { threadId, ...range }),
     ),
   );
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);

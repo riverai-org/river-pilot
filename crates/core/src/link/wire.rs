@@ -226,6 +226,13 @@ pub const PULL: &str = "pull";
 /// where either end lacks it keeps the broadcast and the snapshots.
 pub const PEER_TAIL: &str = "peer_tail";
 
+/// A daemon capability: for a thread it owns, a `turns` pull with `full`
+/// carries every shown entry whole (`sync::TurnsArgs::full`), and
+/// `transcript_page` with `from` reads the items of one span of rows and
+/// with `item` the seq of one item. A window that sees it shows such a
+/// thread from its rows, loading a span's items when it opens.
+pub const TRANSCRIPT_ROWS: &str = "transcript_rows";
+
 /// A daemon capability: `sync::replica` accepts `checkNeeds`, `needDigests`,
 /// and `reposDigest`, and `SnapshotSince` accepts `needDigests` and
 /// `reposDigest`, so reconnects can skip resending unchanged needs (and their

@@ -21,6 +21,7 @@ import {
 } from './deliveredState';
 import { rowsStore } from './rows';
 import type { TranscriptCache } from './transcripts';
+import { subscribeTurnReads, turnsFirstReadPending } from './useTurns';
 import type {
   Answer,
   Attachment,
@@ -148,9 +149,11 @@ const deferredReceived = new Map<string, Set<string>>();
  * first page and has not landed it yet, or keeps rows back until a page after
  * a dropped link (`transcripts.ts` buffers incoming item rows until that page
  * resolves, so settling `deliveredState` early would hide the only visible
- * copy of a message sent meanwhile).
+ * copy of a message sent meanwhile), or its first whole read of rows has not
+ * landed (`useTurns`), behind which a thread shown from its rows hides its items.
  */
 function buffersRows(threadId: string): boolean {
+  if (turnsFirstReadPending(threadId)) return true;
   for (const cache of transcriptCaches.keys()) {
     const state = cache.get(threadId);
     if (state.holding || (!state.loaded && (state.loading || state.error !== undefined)))
@@ -178,7 +181,14 @@ export function followTranscripts(cache: ObservedTranscripts): () => void {
   if (existing) {
     existing.count += 1;
   } else {
-    const stop = cache.observe((threadId) => flushDeferredReceived(threadId));
+    const stopCache = cache.observe((threadId) => flushDeferredReceived(threadId));
+    const stopTurns = subscribeTurnReads(() => {
+      for (const threadId of [...deferredReceived.keys()]) flushDeferredReceived(threadId);
+    });
+    const stop = () => {
+      stopCache();
+      stopTurns();
+    };
     transcriptCaches.set(cache, { count: 1, stop });
   }
   return () => {

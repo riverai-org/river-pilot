@@ -454,6 +454,8 @@ mod warps_tests;
 pub mod web_search;
 #[cfg(all(test, unix))]
 mod web_search_tests;
+#[cfg(all(test, windows))]
+mod windows_no_console_tests;
 pub mod workflow;
 #[cfg(test)]
 mod workflow_tests;

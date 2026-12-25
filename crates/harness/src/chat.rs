@@ -25,7 +25,7 @@ use crate::{
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, Request, RequestError,
         ResponsesClient, RetryPolicy, Routing, SentResponse, SessionAuth, SharedBackoff, SseFrames,
-        StreamEvent, StreamPhase, Usage, affordable_output, format_http_error,
+        StreamDiagnostics, StreamEvent, StreamPhase, Usage, affordable_output, format_http_error,
         http_client_awaiting_headers, quota_error, read_http_error, retry_after, with_retries_with,
     },
     tools::BoxFuture,
@@ -230,6 +230,7 @@ impl ChatClient {
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
+        let mut diagnostics = StreamDiagnostics::new("chat", self.endpoint(), body, &response);
         let mut stream = response.bytes_stream();
         let mut frames = SseFrames::default();
         let mut state = Chunks::new(&self.dialect, &body["model"]);
@@ -244,10 +245,11 @@ impl ChatClient {
             let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
                 Err(_) => return Err(self.retry.stream_timeout_error("", phase)),
                 Ok(None) => break,
-                Ok(Some(Err(error))) => {
-                    return Err(retryable(format!("stream read failed: {error}")));
+                Ok(Some(Err(error))) => return Err(diagnostics.read_error("", error)),
+                Ok(Some(Ok(chunk))) => {
+                    diagnostics.record_chunk(chunk.len());
+                    chunk
                 }
-                Ok(Some(Ok(chunk))) => chunk,
             };
             frames.push(&chunk);
             while let Some(frame) = frames.next_frame()? {

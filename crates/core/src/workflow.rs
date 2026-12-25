@@ -2034,168 +2034,9 @@ async fn execute_inner(
                 &settings,
             )?)
         }
-        "create_worktree" => {
-            let thread = state.store.lock().thread(id)?;
-            crate::legacy::require_local(&thread, "Creating a worktree")?;
-            if let Some(setup) = &thread.setup
-                && setup.state == SetupState::Preparing
-            {
-                bail!("Workspace setup is already running for this thread");
-            }
-            let project = crate::project::root(&Machine, &thread.cwd).await?;
-            let (branch, destination) =
-                resolve_worktree(state, &project.root, &thread.title, &input).await?;
-            if agent {
-                let thread =
-                    create_agent_worktree(core, id, &project.root, &branch, &destination).await?;
-                json!({"cwd": thread.cwd, "branch": branch, "instruction": "Your shell commands now run in this worktree."})
-            } else {
-                begin_worktree(core, id, &project.root, &branch, &destination)?;
-                json!(state.store.lock().thread(id)?)
-            }
-        }
-        "recreate_worktree" => {
-            // A worktree whose branch is gone: a fresh worktree at the same
-            // path on a new branch off the default branch, so the thread
-            // keeps its folder and the agent can carry on.
-            let thread = state.store.lock().thread(id)?;
-            crate::legacy::require_local(&thread, "Recreating a worktree")?;
-            let intent = fs_err::read_to_string(intent_path(state, id))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .unwrap_or_default();
-            let repository = input["repository"]
-                .as_str()
-                .or_else(|| intent["repository"].as_str())
-                .map(str::to_owned)
-                .or_else(|| {
-                    let store = state.store.lock();
-                    crate::store::rows(
-                        &store.conn,
-                        "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
-                        [id],
-                    )
-                    .ok()?
-                    .pop()?["repository"]
-                        .as_str()
-                        .and_then(crate::project::primary_checkout)
-                })
-                .context("The thread's repository is not recorded; choose a folder instead")?;
-            let destination = input["cwd"]
-                .as_str()
-                .or_else(|| intent["cwd"].as_str())
-                .unwrap_or(&thread.cwd)
-                .to_owned();
-            let old_branch = input["branch"]
-                .as_str()
-                .or_else(|| intent["branch"].as_str())
-                .unwrap_or("work")
-                .to_owned();
-            let branch = match input["newBranch"].as_str() {
-                Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
-                _ => format!("{old_branch}-2"),
-            };
-            if Path::new(&destination).exists() {
-                bail!("{destination} already exists; choose a folder instead");
-            }
-            {
-                let mut store = state.store.lock();
-                if store
-                    .thread(id)?
-                    .setup
-                    .as_ref()
-                    .is_some_and(|setup| setup.state == SetupState::Preparing)
-                {
-                    bail!("Workspace setup is already running for this thread");
-                }
-                store.set_setup(id, None)?;
-            }
-            begin_worktree(core, id, &repository, &branch, &destination)?;
-            if agent {
-                let thread = crate::action::await_setup(core, id).await?;
-                if let Some(setup) = &thread.setup {
-                    bail!("Worktree not created: {}", setup.detail);
-                }
-                json!({"cwd": thread.cwd, "branch": branch, "instruction": "Your shell commands now run in this fresh worktree off the default branch."})
-            } else {
-                json!(state.store.lock().thread(id)?)
-            }
-        }
-        "dismiss_setup" => {
-            crate::worktree_cleanup::with_intent(id, || -> Result<()> {
-                let mut store = state.store.lock();
-                if store
-                    .thread(id)?
-                    .setup
-                    .as_ref()
-                    .is_some_and(|setup| setup.state == SetupState::Preparing)
-                {
-                    bail!("Wait for workspace setup to finish before dismissing it");
-                }
-                store.set_setup(id, None)?;
-                remove_intent(&intent_path(state, id))
-            })?;
-            state.agent.wake_peer(core, id)?;
-            json!(state.store.lock().thread(id)?)
-        }
-        "retry_setup" => {
-            if let Some(thread) = crate::worktree_cleanup::claim(core, id)? {
-                crate::worktree_cleanup::start_recreation(core, id)?;
-                json!(thread)
-            } else {
-                let retryable = intent_path(state, id).exists();
-                let mut store = state.store.lock();
-                let thread = store.thread(id)?;
-                if thread.setup.is_none() || thread.worktree_removed.is_some() || !retryable {
-                    json!(thread)
-                } else {
-                    if thread
-                        .setup
-                        .as_ref()
-                        .is_some_and(|setup| setup.state == SetupState::Preparing)
-                    {
-                        bail!("Workspace setup is already running for this thread");
-                    }
-                    let thread = restart_setup(&mut store, id)?;
-                    drop(store);
-                    spawn_setup(core.clone(), id.to_owned())?;
-                    json!(thread)
-                }
-            }
-        }
-        // Without a folder: the newest Claude Code and Codex sessions from every project, for
-        // first-run setup. A daemon from before this refuses the request for its missing `cwd`.
-        "import_candidates" if input["cwd"].as_str().is_none_or(str::is_empty) => {
-            let candidates = tokio::task::spawn_blocking(|| {
-                river_pilot_harness::import::discover_recent(
-                    &river_pilot_harness::import::Roots::from_env(),
-                    RECENT_IMPORTS,
-                )
-            })
-            .await
-            .context("listing recent sessions")?;
-            json!(candidates)
-        }
-        "import_candidates" => {
-            let cwd = PathBuf::from(required(&input, "cwd")?);
-            let database = match std::env::var_os("RIVER_PILOT_CURSOR_STATE_DB") {
-                Some(path) => PathBuf::from(path),
-                None => core
-                    .state
-                    .system_config_dir
-                    .join("Cursor/User/globalStorage/state.vscdb"),
-            };
-            let candidates = tokio::task::spawn_blocking(move || {
-                let mut candidates = river_pilot_harness::import::discover(
-                    &river_pilot_harness::import::Roots::from_env(),
-                    &cwd,
-                );
-                crate::cursor_import::name_sessions(&mut candidates, &database)?;
-                Ok::<_, anyhow::Error>(candidates)
-            })
-            .await
-            .context("listing importable sessions")??;
-            json!(candidates)
+        "create_worktree" | "recreate_worktree" | "dismiss_setup" | "retry_setup"
+        | "import_candidates" => {
+            Box::pin(execute_workspace_setup(core, id, operation, input, agent)).await?
         }
         "import" => {
             Uuid::parse_str(id).context("invalid new thread ID")?;
@@ -3683,6 +3524,187 @@ async fn execute_inner(
         announce_change(core, id, operation)?;
     }
     Ok(result)
+}
+
+/// The workspace setup and session-import listing operations, in a frame of
+/// their own. Unoptimized, the frame that polls `execute_inner` holds every
+/// arm's temporaries at once (several copies of a `Thread` for each `?` on
+/// one), and an in-process call passed on to a linked computer nests a
+/// second one on the same stack.
+async fn execute_workspace_setup(
+    core: &Core,
+    id: &str,
+    operation: &str,
+    input: Value,
+    agent: bool,
+) -> Result<Value> {
+    let state = &core.state;
+    Ok(match operation {
+        "create_worktree" => {
+            let thread = state.store.lock().thread(id)?;
+            crate::legacy::require_local(&thread, "Creating a worktree")?;
+            if let Some(setup) = &thread.setup
+                && setup.state == SetupState::Preparing
+            {
+                bail!("Workspace setup is already running for this thread");
+            }
+            let project = crate::project::root(&Machine, &thread.cwd).await?;
+            let (branch, destination) =
+                resolve_worktree(state, &project.root, &thread.title, &input).await?;
+            if agent {
+                let thread =
+                    create_agent_worktree(core, id, &project.root, &branch, &destination).await?;
+                json!({"cwd": thread.cwd, "branch": branch, "instruction": "Your shell commands now run in this worktree."})
+            } else {
+                begin_worktree(core, id, &project.root, &branch, &destination)?;
+                json!(state.store.lock().thread(id)?)
+            }
+        }
+        "recreate_worktree" => {
+            // A worktree whose branch is gone: a fresh worktree at the same
+            // path on a new branch off the default branch, so the thread
+            // keeps its folder and the agent can carry on.
+            let thread = state.store.lock().thread(id)?;
+            crate::legacy::require_local(&thread, "Recreating a worktree")?;
+            let intent = fs_err::read_to_string(intent_path(state, id))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .unwrap_or_default();
+            let repository = input["repository"]
+                .as_str()
+                .or_else(|| intent["repository"].as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let store = state.store.lock();
+                    crate::store::rows(
+                        &store.conn,
+                        "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
+                        [id],
+                    )
+                    .ok()?
+                    .pop()?["repository"]
+                        .as_str()
+                        .and_then(crate::project::primary_checkout)
+                })
+                .context("The thread's repository is not recorded; choose a folder instead")?;
+            let destination = input["cwd"]
+                .as_str()
+                .or_else(|| intent["cwd"].as_str())
+                .unwrap_or(&thread.cwd)
+                .to_owned();
+            let old_branch = input["branch"]
+                .as_str()
+                .or_else(|| intent["branch"].as_str())
+                .unwrap_or("work")
+                .to_owned();
+            let branch = match input["newBranch"].as_str() {
+                Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
+                _ => format!("{old_branch}-2"),
+            };
+            if Path::new(&destination).exists() {
+                bail!("{destination} already exists; choose a folder instead");
+            }
+            {
+                let mut store = state.store.lock();
+                if store
+                    .thread(id)?
+                    .setup
+                    .as_ref()
+                    .is_some_and(|setup| setup.state == SetupState::Preparing)
+                {
+                    bail!("Workspace setup is already running for this thread");
+                }
+                store.set_setup(id, None)?;
+            }
+            begin_worktree(core, id, &repository, &branch, &destination)?;
+            if agent {
+                let thread = crate::action::await_setup(core, id).await?;
+                if let Some(setup) = &thread.setup {
+                    bail!("Worktree not created: {}", setup.detail);
+                }
+                json!({"cwd": thread.cwd, "branch": branch, "instruction": "Your shell commands now run in this fresh worktree off the default branch."})
+            } else {
+                json!(state.store.lock().thread(id)?)
+            }
+        }
+        "dismiss_setup" => {
+            crate::worktree_cleanup::with_intent(id, || -> Result<()> {
+                let mut store = state.store.lock();
+                if store
+                    .thread(id)?
+                    .setup
+                    .as_ref()
+                    .is_some_and(|setup| setup.state == SetupState::Preparing)
+                {
+                    bail!("Wait for workspace setup to finish before dismissing it");
+                }
+                store.set_setup(id, None)?;
+                remove_intent(&intent_path(state, id))
+            })?;
+            state.agent.wake_peer(core, id)?;
+            json!(state.store.lock().thread(id)?)
+        }
+        "retry_setup" => {
+            if let Some(thread) = crate::worktree_cleanup::claim(core, id)? {
+                crate::worktree_cleanup::start_recreation(core, id)?;
+                json!(thread)
+            } else {
+                let retryable = intent_path(state, id).exists();
+                let mut store = state.store.lock();
+                let thread = store.thread(id)?;
+                if thread.setup.is_none() || thread.worktree_removed.is_some() || !retryable {
+                    json!(thread)
+                } else {
+                    if thread
+                        .setup
+                        .as_ref()
+                        .is_some_and(|setup| setup.state == SetupState::Preparing)
+                    {
+                        bail!("Workspace setup is already running for this thread");
+                    }
+                    let thread = restart_setup(&mut store, id)?;
+                    drop(store);
+                    spawn_setup(core.clone(), id.to_owned())?;
+                    json!(thread)
+                }
+            }
+        }
+        // Without a folder: the newest Claude Code and Codex sessions from every project, for
+        // first-run setup. A daemon from before this refuses the request for its missing `cwd`.
+        "import_candidates" if input["cwd"].as_str().is_none_or(str::is_empty) => {
+            let candidates = tokio::task::spawn_blocking(|| {
+                river_pilot_harness::import::discover_recent(
+                    &river_pilot_harness::import::Roots::from_env(),
+                    RECENT_IMPORTS,
+                )
+            })
+            .await
+            .context("listing recent sessions")?;
+            json!(candidates)
+        }
+        "import_candidates" => {
+            let cwd = PathBuf::from(required(&input, "cwd")?);
+            let database = match std::env::var_os("RIVER_PILOT_CURSOR_STATE_DB") {
+                Some(path) => PathBuf::from(path),
+                None => core
+                    .state
+                    .system_config_dir
+                    .join("Cursor/User/globalStorage/state.vscdb"),
+            };
+            let candidates = tokio::task::spawn_blocking(move || {
+                let mut candidates = river_pilot_harness::import::discover(
+                    &river_pilot_harness::import::Roots::from_env(),
+                    &cwd,
+                );
+                crate::cursor_import::name_sessions(&mut candidates, &database)?;
+                Ok::<_, anyhow::Error>(candidates)
+            })
+            .await
+            .context("listing importable sessions")??;
+            json!(candidates)
+        }
+        _ => bail!("Unknown workspace setup operation: {operation}"),
+    })
 }
 
 fn warp_auth(
@@ -5187,7 +5209,8 @@ async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value>
                 name
             } else if use_default {
                 // Listing can recover the account behind the original default.
-                state.catalog.default_for_create(&config).await?
+                let human = input["humanCreated"] == true;
+                state.catalog.default_for_thread(&config, human).await?
             } else {
                 state.catalog.resolve(&config, &name).await?.unwrap_or(name)
             }

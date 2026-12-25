@@ -68,6 +68,8 @@ impl Drop for ReapOnDrop {
 
 fn finish_with_input(mut command: Command, input: &[u8], timeout: Duration) -> Result<Finished> {
     let what = describe(&command);
+    #[cfg(windows)]
+    river_pilot_process::own_group(&mut command);
     command
         .stdin(stdin_for(input))
         .stdout(Stdio::piped())
@@ -520,5 +522,112 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("did not finish"), "{err}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::{
+        os::windows::process::CommandExt as _,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    use windows_sys::Win32::System::{Console::GetConsoleWindow, Threading::DETACHED_PROCESS};
+
+    use super::output;
+
+    const ROLE_ENV: &str = "RIVER_PILOT_INSTALLER_NO_CONSOLE_ROLE";
+    const OUT_ENV: &str = "RIVER_PILOT_INSTALLER_NO_CONSOLE_OUT";
+    const TEST_NAME: &str = "process::windows_tests::output_spawns_without_console_window";
+
+    fn has_console_window() -> bool {
+        // SAFETY: Win32 query taking no pointers; returns NULL when no console window exists.
+        unsafe { !GetConsoleWindow().is_null() }
+    }
+
+    fn read_probe(path: &Path) -> bool {
+        match fs_err::read_to_string(path).unwrap().trim() {
+            "1" => true,
+            "0" => false,
+            other => panic!("unexpected console probe output {other:?}"),
+        }
+    }
+
+    #[test]
+    fn output_spawns_without_console_window() {
+        match std::env::var(ROLE_ENV).ok().as_deref() {
+            Some("probe") => {
+                let out = PathBuf::from(std::env::var_os(OUT_ENV).expect("missing probe output"));
+                fs_err::write(&out, if has_console_window() { "1" } else { "0" }).unwrap();
+                return;
+            }
+            Some("parent") => {
+                assert!(
+                    !has_console_window(),
+                    "DETACHED_PROCESS parent should not have a console window"
+                );
+                let exe = std::env::current_exe().unwrap();
+                let out = PathBuf::from(std::env::var_os(OUT_ENV).expect("missing probe output"));
+
+                // Positive control: spawning without CREATE_NO_WINDOW allocates a console window.
+                let control = Command::new(&exe)
+                    .args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(ROLE_ENV, "probe")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .unwrap();
+                assert!(
+                    control.status.success(),
+                    "positive control failed: {control:?}"
+                );
+                assert!(
+                    read_probe(&out),
+                    "expected console-less parent spawning without CREATE_NO_WINDOW to allocate a console window"
+                );
+                fs_err::remove_file(&out).unwrap();
+
+                // Production `process::output` must suppress console window allocation.
+                let mut cmd = Command::new(&exe);
+                cmd.args(["--exact", TEST_NAME, "--nocapture"])
+                    .env(ROLE_ENV, "probe");
+                output(cmd, Duration::from_secs(30)).unwrap();
+                assert!(
+                    !read_probe(&out),
+                    "installer process::output allocated a console window on Windows"
+                );
+                return;
+            }
+            Some(other) => panic!("unexpected {ROLE_ENV}={other:?}"),
+            None => {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = dir.path().join("probe.txt");
+        let spawned = Command::new(&exe)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(ROLE_ENV, "parent")
+            .env(OUT_ENV, &out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(DETACHED_PROCESS)
+            .output()
+            .unwrap();
+        assert!(
+            spawned.status.success(),
+            "detached parent test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            spawned.status,
+            String::from_utf8_lossy(&spawned.stdout),
+            String::from_utf8_lossy(&spawned.stderr),
+        );
+        assert!(
+            !read_probe(&out),
+            "detached parent did not leave a passing no-console probe result"
+        );
     }
 }

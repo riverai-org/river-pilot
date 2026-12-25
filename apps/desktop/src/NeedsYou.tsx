@@ -17,6 +17,7 @@ import { Actions, FileHost, FileThread, Recommendation, recommendedOptions } fro
 import { ThreadRepositories } from './githubRepositories';
 import { useThreadReferences } from './threadReferences';
 import { linkedThread, needTarget } from './needNavigation';
+import { byUrgency } from './needOrder';
 import { Markdown, ThreadFiles } from './Markdown';
 import { copyRichSelection } from './richCopy';
 import { scopeLabel } from './Memory';
@@ -285,7 +286,6 @@ export const NeedsYou = memo(function NeedsYou({
   const active = humanNeeds.filter((need) => !need.dismissed);
   const dismissed = humanNeeds.filter((need) => need.dismissed);
   const isAction = (need: HumanNeed) => need.declaredKind === 'action';
-  const pauses = (need: HumanNeed) => need.kind === 'question' || need.kind === 'approval';
   const groups = [
     { label: 'PR approvals', kinds: ['pr_approval'] },
     { label: 'Actions', kinds: ['decision'], action: true },
@@ -295,12 +295,10 @@ export const NeedsYou = memo(function NeedsYou({
     .map(({ label, kinds, legacy = false, action = false }) => ({
       label,
       legacy,
-      items: active
-        .filter(
-          (need) =>
-            kinds.includes(need.kind) && !!need.legacy === legacy && isAction(need) === action,
-        )
-        .sort((a, b) => Number(pauses(b)) - Number(pauses(a))),
+      items: active.filter(
+        (need) =>
+          kinds.includes(need.kind) && !!need.legacy === legacy && isAction(need) === action,
+      ),
     }))
     .filter(({ items }) => items.length);
   const renderNeed = (need: HumanNeed) => (
@@ -365,15 +363,23 @@ export const NeedsYou = memo(function NeedsYou({
   );
 });
 
-/** The needs the list shows, each kept where it was first shown; a new one goes after the rest. */
+/** Where a need is placed: by its row and its priority, so a new priority is a new place. */
+const placeKey = (need: HumanNeed) => `${needKey(need)}\0${need.priority ?? ''}`;
+
+/**
+ * The needs the list shows, most urgent first (`byUrgency`). Among needs as urgent as each other,
+ * each keeps where it was first shown and a new one goes after the rest. One whose priority
+ * changes is new to its new priority: it moves once, after the others there, as a fresh list
+ * would show it, since the daemon lists a redeclared need as new.
+ */
 export function usePlacedNeeds(needs: NeedsHuman[]): HumanNeed[] {
   const shown = needs.filter(isHumanNeed);
-  const [order, setOrder] = useState<Order>(() => placeRows(undefined, shown.map(needKey)));
-  const placed = placeRows(order, shown.map(needKey));
+  const [order, setOrder] = useState<Order>(() => placeRows(undefined, shown.map(placeKey)));
+  const placed = placeRows(order, shown.map(placeKey));
   if (placed !== order) setOrder(placed);
   return shown
-    .map((need) => ({ need, place: placed.places.get(needKey(need))! }))
-    .sort((a, b) => a.place - b.place)
+    .map((need) => ({ need, place: placed.places.get(placeKey(need))! }))
+    .sort((a, b) => byUrgency(a.need, b.need) || a.place - b.place)
     .map(({ need }) => need);
 }
 

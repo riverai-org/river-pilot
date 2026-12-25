@@ -78,7 +78,10 @@ waiting on you, across every host the window shows. Unread threads do not
 count toward it.
 
 The Inbox page lists what threads declared, questions and approvals first, and
-shows the selected row beside the list. A question or an approval is answered
+shows the selected row beside the list. The selected row, the first one until you
+pick another, stays selected while rows sort in above it. When it leaves the list,
+or a filter hides it, the next row in the list as you last saw it takes its place,
+else the one before it. A question or an approval is answered
 there without opening its thread; any other row has its own controls and a
 button that opens the thread. The up and down arrows move through the list,
 Enter opens the thread, and a letter chooses that option of the selected
@@ -219,7 +222,14 @@ approvals show too. Something only the user can do, such as signing in, is a
 decision: a question the user answers once it is done. Attaching a PR
 (`attach_pr`) does not put it on Needs you.
 Groups run PR approvals, actions, questions and tool approvals, then decisions,
-across all threads, with the selected thread's items highlighted. Each PR item
+across all threads, with the selected thread's items highlighted. Within a group,
+a question or tool approval that pauses its thread comes first, then cards by
+priority, `p0` to `p3`, then cards without one. Cards of the same priority keep
+the place they were first shown in, and a new one goes after them; a card whose
+priority changes moves once, after the cards already at its new priority.
+The Inbox, the decision dock and the system tray menu (Windows and Linux) order
+cards the same way; among cards of the same priority, the dock lists them in
+the order they were asked and the tray menu newest first. Each PR item
 carries a chip for its GitHub state, from the PR's last observation: `merge`,
 `approve`, `checks failed`, `changes requested`, `conflict`, `behind`,
 `blocked`, `pending`, `queued`, `armed`, `draft`, `merged` or `closed`. Only the

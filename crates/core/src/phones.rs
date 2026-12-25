@@ -2695,34 +2695,41 @@ pub(crate) struct Tailscale {
 /// This machine's Tailscale name and addresses, when Tailscale runs here
 /// and answers within `TAILSCALE_TIMEOUT`.
 async fn tailscale() -> Option<Tailscale> {
-    river_pilot_harness::environment::may_spawn();
     for program in [
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ] {
-        #[expect(
-            clippy::disallowed_methods,
-            clippy::disallowed_types,
-            reason = "run to completion: `tailscale status`, which starts nothing, within TAILSCALE_TIMEOUT, killed on drop"
-        )]
-        let output = tokio::time::timeout(
-            TAILSCALE_TIMEOUT,
-            tokio::process::Command::new(program)
-                .args(["status", "--json", "--peers=false"])
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        let Ok(Ok(output)) = output else { continue };
-        if !output.status.success() {
-            continue;
-        }
-        if let Some(status) = parse_tailscale(&output.stdout) {
+        if let Some(status) = tailscale_from(program, TAILSCALE_TIMEOUT).await {
             return Some(status);
         }
     }
     None
+}
+
+pub(crate) async fn tailscale_from(program: &str, timeout: Duration) -> Option<Tailscale> {
+    river_pilot_harness::environment::may_spawn();
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "run to completion: `tailscale status`, which starts nothing, within TAILSCALE_TIMEOUT, killed on drop"
+    )]
+    let output = {
+        let mut command = tokio::process::Command::new(program);
+        #[cfg(windows)]
+        river_pilot_harness::environment::own_group(command.as_std_mut());
+        command
+            .args(["status", "--json", "--peers=false"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        tokio::time::timeout(timeout, command.output()).await
+    };
+    let Ok(Ok(output)) = output else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+    parse_tailscale(&output.stdout)
 }
 
 #[derive(Deserialize)]

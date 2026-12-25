@@ -115,6 +115,7 @@ async fn a_client_wants_a_thread_pages_its_turns_and_tails_only_its_changes() ->
                 before,
                 limit_bytes: Some(1),
                 limit_rows: None,
+                full: false,
             },
         )?;
         assert!(page["asOf"].as_i64() >= first["through"].as_i64());
@@ -168,6 +169,7 @@ async fn a_client_wants_a_thread_pages_its_turns_and_tails_only_its_changes() ->
             before: None,
             limit_bytes: Some(1),
             limit_rows: None,
+            full: false,
         },
     )?;
     assert_eq!(
@@ -182,6 +184,7 @@ async fn a_client_wants_a_thread_pages_its_turns_and_tails_only_its_changes() ->
             before: None,
             limit_bytes: None,
             limit_rows: Some(3),
+            full: false,
         },
     )?;
     assert_eq!(turn_keys(&three), held(&core, &mine)?[..3]);
@@ -196,6 +199,7 @@ async fn a_client_wants_a_thread_pages_its_turns_and_tails_only_its_changes() ->
                 before: None,
                 limit_bytes,
                 limit_rows: Some(3),
+                full: false,
             },
         )
     };
@@ -225,6 +229,7 @@ async fn a_client_wants_a_thread_pages_its_turns_and_tails_only_its_changes() ->
             before: None,
             limit_bytes: Some(1),
             limit_rows: Some(1_000_000),
+            full: false,
         },
     )?;
     assert_eq!(
@@ -280,6 +285,7 @@ async fn a_reply_the_projector_has_not_folded_yet_triggers_background_catch_up_w
             before: None,
             limit_bytes: None,
             limit_rows: None,
+            full: false,
         },
     )?["entries"][0]["row"]["through"]
         .as_i64()
@@ -304,6 +310,7 @@ async fn a_reply_the_projector_has_not_folded_yet_triggers_background_catch_up_w
             before: None,
             limit_bytes: None,
             limit_rows: None,
+            full: false,
         },
     )?;
     assert_eq!(
@@ -405,6 +412,7 @@ async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_
                 before: None,
                 limit_bytes: None,
                 limit_rows: None,
+                full: false,
             },
         )?;
         assert_eq!(shown_ids(&page), ["ask"]);
@@ -417,6 +425,7 @@ async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_
             before: None,
             limit_bytes: None,
             limit_rows: Some(1),
+            full: false,
         },
     )?;
     assert_eq!(batch["entries"].as_array().map(Vec::len), Some(ids.len()));
@@ -434,6 +443,7 @@ async fn pull_turns_returns_immediately_and_coalesces_repeated_background_catch_
                     before: None,
                     limit_bytes: None,
                     limit_rows: None,
+                    full: false,
                 },
             )?;
             if shown_ids(&updated) != ["ask", "later"] {
@@ -527,6 +537,7 @@ async fn a_thread_nothing_folded_is_folded_when_its_turns_are_first_read() -> Re
                 before: None,
                 limit_bytes: None,
                 limit_rows: None,
+                full: false,
             },
         )
     };
@@ -958,6 +969,7 @@ async fn a_page_holds_rows_of_one_fold() -> Result<()> {
                     before: None,
                     limit_bytes: Some(usize::MAX),
                     limit_rows: None,
+                    full: false,
                 },
             )
         }
@@ -3194,6 +3206,381 @@ async fn replica_incremental_does_not_bloat_pages_with_unrelated_request_threads
     );
 
     core.state.agent.shutdown();
+    Ok(())
+}
+
+fn work_of(page: &Value) -> Vec<Value> {
+    page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| {
+            entry["row"]["body"]["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_full_turns_read_carries_each_shown_entry_whole_and_a_range_reads_one_turns_work()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let id = thread(&core, "Whole")?;
+    let long = "a long line of prose. ".repeat(150);
+    write(
+        &core,
+        &id,
+        "ask",
+        "user",
+        json!({"text": long, "message": {"type": "text", "text": long}}),
+    )?;
+    for index in 0..5 {
+        call(&core, &id, &format!("call-{index}"), "complete")?;
+    }
+    write(
+        &core,
+        &id,
+        "digest",
+        "user",
+        json!({"text": "A digest", "message": {"type": "request", "text": "A digest"}}),
+    )?;
+    let plan = json!({"id": "plan-1", "title": "Plan", "summary": "S", "text": long});
+    write(
+        &core,
+        &id,
+        "plan",
+        "tool",
+        json!({"tool": {"name": "create_plan", "arguments": {}, "output": plan.to_string()}}),
+    )?;
+    write(&core, &id, "reply", "assistant", json!({"text": long}))?;
+    write(
+        &core,
+        &id,
+        "next",
+        "user",
+        json!({"text": "Next", "message": {"type": "text"}}),
+    )?;
+    caught_up(&core, after)?;
+    let read = |full| {
+        sync::turns(
+            &core,
+            TurnsArgs {
+                thread_id: Some(id.clone()),
+                thread_ids: Vec::new(),
+                before: None,
+                limit_bytes: None,
+                limit_rows: None,
+                full,
+            },
+        )
+    };
+
+    let cut = work_of(&read(false)?);
+    let reply = cut
+        .iter()
+        .find(|entry| entry["id"] == "reply")
+        .context("no reply")?;
+    assert_eq!(reply["text"].as_str().map(str::len), Some(1024));
+    assert_eq!(reply["textBytes"], json!(long.len()));
+
+    let whole = work_of(&read(true)?);
+    for shown in ["ask", "reply"] {
+        let entry = whole
+            .iter()
+            .find(|entry| entry["id"] == shown)
+            .context("no entry")?;
+        assert_eq!(entry["text"], json!(long), "{shown} is whole");
+        assert!(entry["textBytes"].is_null() && entry["threadId"].is_null());
+    }
+    let card = whole
+        .iter()
+        .find(|entry| entry["id"] == "plan")
+        .context("a created plan shows as its card")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(card["tool"]["output"].as_str().unwrap_or_default())?,
+        json!({"id": "plan-1", "title": "Plan", "summary": "S"})
+    );
+    assert!(
+        whole.iter().all(|entry| entry["id"] != "digest"),
+        "a thread-to-thread request folds into the work: {whole:?}"
+    );
+    let work = whole
+        .iter()
+        .find(|entry| entry["kind"] == "work")
+        .context("no work")?;
+    let seqs: Vec<i64> = {
+        let store = core.state.store.lock();
+        let mut statement = store.conn.prepare(
+            "SELECT seq FROM items WHERE thread_id=?1 AND (id LIKE 'call-%' OR id='digest') ORDER BY seq",
+        )?;
+        statement
+            .query_map([&id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    assert_eq!(work["seq"], json!(seqs[0]));
+    assert_eq!(work["through"], json!(seqs[seqs.len() - 1]));
+    assert_eq!(work["events"], json!(seqs.len()));
+
+    let range = crate::session::handle(
+        &core,
+        crate::action::Actor::User,
+        crate::session::Request::TranscriptRange {
+            thread_id: id.clone(),
+            from: work["seq"].as_i64(),
+            through: work["through"].as_i64(),
+            item: None,
+        },
+    )
+    .await?;
+    let ids: Vec<&str> = range["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["call-0", "call-1", "call-2", "call-3", "call-4", "digest"]
+    );
+    let found = crate::session::handle(
+        &core,
+        crate::action::Actor::User,
+        crate::session::Request::TranscriptRange {
+            thread_id: id.clone(),
+            from: None,
+            through: None,
+            item: Some("call-3".into()),
+        },
+    )
+    .await?;
+    assert_eq!(found["items"][0]["seq"], json!(seqs[3]));
+    assert!(
+        crate::peers::dial_capabilities()
+            .iter()
+            .any(|capability| capability == crate::link::wire::TRANSCRIPT_ROWS)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_turns_read_pages_by_the_bytes_of_its_whole_rows() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let id = thread(&core, "Long replies")?;
+    let long = "a long reply line. ".repeat(1600);
+    for turn in 0..6 {
+        write(
+            &core,
+            &id,
+            &format!("ask-{turn}"),
+            "user",
+            json!({"text": "Go", "message": {"type": "text"}}),
+        )?;
+        write(
+            &core,
+            &id,
+            &format!("reply-{turn}"),
+            "assistant",
+            json!({"text": long}),
+        )?;
+    }
+    caught_up(&core, after)?;
+    let (mut before, mut replies) = (None, Vec::new());
+    loop {
+        let page = sync::turns(
+            &core,
+            TurnsArgs {
+                thread_id: Some(id.clone()),
+                thread_ids: Vec::new(),
+                before,
+                limit_bytes: Some(16 * 1024),
+                limit_rows: None,
+                full: true,
+            },
+        )?;
+        let size = serde_json::to_vec(&page)?.len();
+        assert!(
+            page["entries"].as_array().map(Vec::len) == Some(1) || size < 3 * 16 * 1024,
+            "a page of whole rows overran its bytes: {size}"
+        );
+        for entry in work_of(&page) {
+            if entry["kind"] == "assistant" {
+                assert_eq!(entry["text"], json!(long));
+                replies.push(entry["id"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        before = page["before"].as_i64();
+        if before.is_none() {
+            break;
+        }
+    }
+    replies.sort();
+    assert_eq!(
+        replies,
+        (0..6)
+            .map(|turn| format!("reply-{turn}"))
+            .collect::<Vec<_>>(),
+        "every row once"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_turns_read_lists_and_folds_an_owned_thread_the_directory_lacks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    backfill(&core)?;
+    let id = thread(&core, "Just made")?;
+    write(
+        &core,
+        &id,
+        "ask",
+        "user",
+        json!({"text": "Go", "message": {"type": "text"}}),
+    )?;
+    write(&core, &id, "reply", "assistant", json!({"text": "Done"}))?;
+    let read = |full| {
+        sync::turns(
+            &core,
+            TurnsArgs {
+                thread_id: Some(id.clone()),
+                thread_ids: Vec::new(),
+                before: None,
+                limit_bytes: None,
+                limit_rows: None,
+                full,
+            },
+        )
+    };
+    assert!(
+        read(false).is_err(),
+        "a cut read of an unlisted thread is refused as before"
+    );
+    let ids: Vec<Value> = work_of(&read(true)?)
+        .iter()
+        .map(|entry| entry["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("ask"), json!("reply")]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_turns_read_names_the_latest_reply_and_the_questions_its_answers_reply_to()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let id = thread(&core, "Answers")?;
+    write(
+        &core,
+        &id,
+        "ask",
+        "question",
+        json!({"state": "resolved", "request": {"id": "q", "question": true}}),
+    )?;
+    write(
+        &core,
+        &id,
+        "report",
+        "assistant",
+        json!({"text": "Report", "reply": true}),
+    )?;
+    let long = "filler prose. ".repeat(400);
+    for turn in 0..8 {
+        write(
+            &core,
+            &id,
+            &format!("go-{turn}"),
+            "user",
+            json!({"text": "Go", "message": {"type": "text"}}),
+        )?;
+        write(
+            &core,
+            &id,
+            &format!("say-{turn}"),
+            "assistant",
+            json!({"text": long}),
+        )?;
+    }
+    write(
+        &core,
+        &id,
+        "answer",
+        "user",
+        json!({"text": "Yes", "answerTo": "ask"}),
+    )?;
+    caught_up(&core, after)?;
+    let page = sync::turns(
+        &core,
+        TurnsArgs {
+            thread_id: Some(id.clone()),
+            thread_ids: Vec::new(),
+            before: None,
+            limit_bytes: Some(1024),
+            limit_rows: None,
+            full: true,
+        },
+    )?;
+    assert!(page["before"].is_i64(), "the newest page leaves older rows");
+    assert_eq!(page["latestReplyId"], json!("report"));
+    let related: Vec<&Value> = page["related"].as_array().into_iter().flatten().collect();
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0]["id"], json!("ask"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_turns_read_counts_the_questions_it_carries_toward_its_bytes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let id = thread(&core, "Big questions")?;
+    let long = "a long question body. ".repeat(600);
+    for index in 0..6 {
+        write(
+            &core,
+            &id,
+            &format!("ask-{index}"),
+            "question",
+            json!({"state": "resolved", "text": long, "request": {"id": format!("q{index}"), "question": true}}),
+        )?;
+    }
+    for index in 0..6 {
+        write(
+            &core,
+            &id,
+            &format!("answer-{index}"),
+            "user",
+            json!({"text": "Yes", "answerTo": format!("ask-{index}")}),
+        )?;
+    }
+    caught_up(&core, after)?;
+    let page = sync::turns(
+        &core,
+        TurnsArgs {
+            thread_id: Some(id.clone()),
+            thread_ids: Vec::new(),
+            before: None,
+            limit_bytes: Some(1024),
+            limit_rows: None,
+            full: true,
+        },
+    )?;
+    let related = page["related"].as_array().map_or(0, Vec::len);
+    assert!(
+        page["entries"].as_array().map(Vec::len) == Some(1) && related <= 6,
+        "one row and its questions past the bytes: {} rows, {related} questions",
+        page["entries"].as_array().map_or(0, Vec::len)
+    );
+    assert!(
+        serde_json::to_vec(&page)?.len() < 6 * long.len(),
+        "the page carried every question at once"
+    );
     Ok(())
 }
 

@@ -776,7 +776,8 @@ impl Completion {
 /// `unreachable_window` bounds the monotonic time spent retrying a request
 /// the model never received (DNS, connect, TLS, HTTP 408, and a 503 that the
 /// service sent before any answer), and `rate_limit_window` the time spent waiting out rate limits
-/// and provider overload (HTTP 429 and 529). Monotonic time stops while the
+/// and provider overload (HTTP 429 and 529), never ending before the outage
+/// window of an outage the same request met. Monotonic time stops while the
 /// host sleeps. A zero `unreachable_window` retries an unanswered request
 /// like an answered one.
 #[derive(Clone, Debug, PartialEq)]
@@ -945,8 +946,8 @@ pub enum RequestError {
         after: Option<Duration>,
     },
     /// The provider refused for now: a rate limit, concurrency cap, or service
-    /// overload (HTTP 429, 503 `busy`, or 529). Retried within
-    /// `rate_limit_window`, not the attempt budget.
+    /// overload (HTTP 429, 529, or a 503 `busy` that may not be repeated).
+    /// Retried within `rate_limit_window`, not the attempt budget.
     RateLimited {
         message: String,
         after: Option<Duration>,
@@ -1270,10 +1271,11 @@ impl RequestError {
 
 impl RequestError {
     /// A retryable refusal in the service error shape (`service_error`) on
-    /// a 503 says the service is unavailable, as the bare status does
-    /// (`from_status`), when the dialect says the 503 may be repeated
-    /// (`Dialect::repeatable`); one that may not keeps the answered-retry
-    /// budget, whichever way it was classified.
+    /// a 503, `busy` or not, says the service is unavailable, as the bare
+    /// status does (`from_status`), when the dialect says the 503 may be
+    /// repeated (`Dialect::repeatable`): it is waited out for the whole
+    /// outage window. One that may not keeps the answered-retry budget, or
+    /// the rate-limit window if `busy`, whichever way it was classified.
     pub(crate) fn unavailable(
         self,
         status: reqwest::StatusCode,
@@ -1281,7 +1283,9 @@ impl RequestError {
         repeatable: bool,
     ) -> Self {
         match self {
-            Self::Retryable { message, after } if status.as_u16() == 503 && repeatable => {
+            Self::Retryable { message, after } | Self::RateLimited { message, after, .. }
+                if status.as_u16() == 503 && repeatable =>
+            {
                 Self::Unreachable {
                     message,
                     base_url: base_url.to_owned(),
@@ -1420,6 +1424,22 @@ struct RateLimit {
     since: SystemTime,
     started: Instant,
     attempts: u32,
+}
+
+/// How long a rate limit is waited out: `rate_limit_window` from its start,
+/// or until the end of the outage window of an outage the request met
+/// before or during it, if later, so a rate limit never cuts an outage's
+/// wait short.
+fn rate_limit_window(
+    policy: &RetryPolicy,
+    limit: &RateLimit,
+    outage: Option<&Unreachable>,
+) -> Duration {
+    outage.map_or(policy.rate_limit_window, |outage| {
+        (outage.started + policy.unreachable_window)
+            .saturating_duration_since(limit.started)
+            .max(policy.rate_limit_window)
+    })
 }
 
 pub async fn with_retries<T, F, Fut>(
@@ -1570,7 +1590,8 @@ where
                     attempts: 0,
                 });
                 let elapsed = clock::now().saturating_duration_since(limit.started);
-                if elapsed >= policy.rate_limit_window {
+                let window = rate_limit_window(policy, limit, unreachable.as_ref());
+                if elapsed >= window {
                     break Err(RequestError::Exhausted {
                         message: reason,
                         attempts: index,
@@ -1578,7 +1599,7 @@ where
                         rate_limited_for: Some(elapsed),
                     });
                 }
-                let wait = gate_wait.min(policy.rate_limit_window - elapsed);
+                let wait = gate_wait.min(window - elapsed);
                 let retry = Retry {
                     attempt: index + 1,
                     max_attempts: 0,
@@ -1749,7 +1770,8 @@ where
                 });
                 limit.attempts += 1;
                 let elapsed = since(limit.started);
-                if elapsed >= policy.rate_limit_window {
+                let window = rate_limit_window(policy, limit, unreachable.as_ref());
+                if elapsed >= window {
                     break Err(RequestError::Exhausted {
                         message,
                         attempts: index,
@@ -1781,7 +1803,7 @@ where
                         limit.since,
                     ),
                 };
-                let wait = wait.min(policy.rate_limit_window - elapsed);
+                let wait = wait.min(window - elapsed);
                 let retry = Retry {
                     attempt: index + 1,
                     max_attempts: 0,
@@ -2156,6 +2178,132 @@ pub fn html_error_message(status: reqwest::StatusCode, url: &str) -> String {
     }
 }
 
+/// Formats an error together with its `std::error::Error::source()` chain,
+/// skipping empty or duplicate trailing messages so wrappers such as
+/// `reqwest`'s `error decoding response body` retain the underlying transport
+/// or framing cause.
+pub(crate) fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = String::new();
+    let mut prev = String::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(err) = current else {
+            break;
+        };
+        let text = err.to_string();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !prev.ends_with(trimmed) {
+            if !out.is_empty() {
+                out.push_str(": ");
+            }
+            out.push_str(trimmed);
+            prev = trimmed.to_owned();
+        }
+        current = err.source();
+    }
+    if out.is_empty() {
+        "unknown stream error".to_owned()
+    } else {
+        out
+    }
+}
+
+fn header_values(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    let mut joined = String::new();
+    for value in headers.get_all(name) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(trimmed);
+    }
+    let excerpt = capped_error_excerpt(&joined, 128);
+    (!excerpt.is_empty()).then_some(excerpt)
+}
+
+/// Safe response and transfer metadata carried across one streaming attempt so
+/// a mid-stream read error logs HTTP framing, encoding, request ID, progress,
+/// and the full underlying error source chain without exposing message content
+/// or credentials.
+pub(crate) struct StreamDiagnostics {
+    host: String,
+    api: &'static str,
+    model: String,
+    status: u16,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    transfer_encoding: Option<String>,
+    content_length: Option<u64>,
+    request_id: Option<String>,
+    started_at: Instant,
+    bytes_read: u64,
+    chunks_read: u64,
+}
+
+impl StreamDiagnostics {
+    pub(crate) fn new(
+        api: &'static str,
+        endpoint: &Endpoint,
+        body: &Value,
+        response: &reqwest::Response,
+    ) -> Self {
+        let headers = response.headers();
+        let request_id = header_values(headers, "x-request-id")
+            .or_else(|| header_values(headers, "request-id"))
+            .or_else(|| header_values(headers, "cf-ray"));
+        Self {
+            host: error_host(&endpoint.base_url),
+            api,
+            model: body["model"].as_str().unwrap_or_default().to_owned(),
+            status: response.status().as_u16(),
+            content_type: header_values(headers, "content-type"),
+            content_encoding: header_values(headers, "content-encoding"),
+            transfer_encoding: header_values(headers, "transfer-encoding"),
+            content_length: response.content_length(),
+            request_id,
+            started_at: Instant::now(),
+            bytes_read: 0,
+            chunks_read: 0,
+        }
+    }
+
+    pub(crate) fn record_chunk(&mut self, len: usize) {
+        self.bytes_read = self.bytes_read.saturating_add(len as u64);
+        self.chunks_read = self.chunks_read.saturating_add(1);
+    }
+
+    pub(crate) fn read_error(&self, prefix: &str, error: reqwest::Error) -> RequestError {
+        let error = error.without_url();
+        let detail = format_error_chain(&error);
+        warn!(
+            host = %self.host,
+            api = self.api,
+            model = %self.model,
+            status = self.status,
+            content_type = self.content_type.as_deref().unwrap_or("-"),
+            content_encoding = self.content_encoding.as_deref().unwrap_or("-"),
+            transfer_encoding = self.transfer_encoding.as_deref().unwrap_or("-"),
+            content_length = self.content_length,
+            request_id = self.request_id.as_deref().unwrap_or("-"),
+            bytes_read = self.bytes_read,
+            chunks_read = self.chunks_read,
+            elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            error = %detail,
+            "model response stream read failed"
+        );
+        RequestError::Retryable {
+            message: format!("{prefix}stream read failed: {detail}"),
+            after: None,
+        }
+    }
+}
+
 pub(crate) async fn read_http_error(
     response: reqwest::Response,
     timeout: Duration,
@@ -2498,6 +2646,7 @@ impl HttpClient {
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
+        let mut diagnostics = StreamDiagnostics::new("responses", self.endpoint(), body, &response);
         let mut body = response.bytes_stream();
         let mut frames = SseFrames::default();
         let mut completion = Completion::default();
@@ -2513,13 +2662,11 @@ impl HttpClient {
             let chunk = match tokio::time::timeout_at(deadline, body.next()).await {
                 Err(_) => return Err(self.retry.stream_timeout_error("", phase)),
                 Ok(None) => break,
-                Ok(Some(Err(error))) => {
-                    return Err(RequestError::Retryable {
-                        message: format!("stream read failed: {error}"),
-                        after: None,
-                    });
+                Ok(Some(Err(error))) => return Err(diagnostics.read_error("", error)),
+                Ok(Some(Ok(chunk))) => {
+                    diagnostics.record_chunk(chunk.len());
+                    chunk
                 }
-                Ok(Some(Ok(chunk))) => chunk,
             };
             frames.push_bounded(&chunk, &mut byte_budget)?;
             while let Some(frame) = frames.next_frame()? {
@@ -5782,5 +5929,104 @@ mod tests {
         assert_eq!(capped_error_excerpt("hello world", 5), "hello...");
         assert_eq!(capped_error_excerpt("a  b", 2), "a...");
         assert_eq!(capped_error_excerpt("абвгдеёж", 4), "абвг...");
+    }
+
+    #[test]
+    fn format_error_chain_preserves_nested_sources_and_skips_duplicate_tails() {
+        #[derive(Debug)]
+        struct Nested {
+            message: &'static str,
+            source: Option<Box<dyn std::error::Error + 'static>>,
+        }
+        impl std::fmt::Display for Nested {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.message)
+            }
+        }
+        impl std::error::Error for Nested {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref()
+            }
+        }
+
+        let single = Nested {
+            message: "connection reset",
+            source: None,
+        };
+        assert_eq!(format_error_chain(&single), "connection reset");
+
+        let chain = Nested {
+            message: "error decoding response body",
+            source: Some(Box::new(Nested {
+                message: "unexpected EOF during chunk size line",
+                source: Some(Box::new(Nested {
+                    message: "unexpected end of file",
+                    source: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&chain),
+            "error decoding response body: unexpected EOF during chunk size line: unexpected end of file"
+        );
+
+        let dedup_and_empty = Nested {
+            message: "error decoding response body",
+            source: Some(Box::new(Nested {
+                message: "  ",
+                source: Some(Box::new(Nested {
+                    message: "body error: unexpected eof",
+                    source: Some(Box::new(Nested {
+                        message: "unexpected eof",
+                        source: None,
+                    })),
+                })),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&dedup_and_empty),
+            "error decoding response body: body error: unexpected eof"
+        );
+
+        let blank = Nested {
+            message: "   ",
+            source: None,
+        };
+        assert_eq!(format_error_chain(&blank), "unknown stream error");
+    }
+
+    #[test]
+    fn header_values_joins_multiple_values_and_sanitizes_control_chars() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            reqwest::header::TRANSFER_ENCODING,
+            reqwest::header::HeaderValue::from_static("   "),
+        );
+        headers.append(
+            reqwest::header::TRANSFER_ENCODING,
+            reqwest::header::HeaderValue::from_static("gzip"),
+        );
+        headers.append(
+            reqwest::header::TRANSFER_ENCODING,
+            reqwest::header::HeaderValue::from_bytes(b"ok\xff").unwrap(),
+        );
+        headers.append(
+            reqwest::header::TRANSFER_ENCODING,
+            reqwest::header::HeaderValue::from_bytes(b"chunked\tfoo").unwrap(),
+        );
+        assert_eq!(
+            header_values(&headers, "transfer-encoding").as_deref(),
+            Some("gzip, chunked foo")
+        );
+        let long_id = "x".repeat(200);
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-request-id"),
+            reqwest::header::HeaderValue::from_str(&long_id).unwrap(),
+        );
+        assert_eq!(
+            header_values(&headers, "x-request-id").as_deref(),
+            Some(format!("{}...", "x".repeat(128)).as_str())
+        );
+        assert_eq!(header_values(&headers, "content-encoding"), None);
     }
 }

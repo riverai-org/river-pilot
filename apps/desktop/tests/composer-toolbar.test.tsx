@@ -140,7 +140,7 @@ describe('Composer top toolbar controls', () => {
     expect(hostButton.title).toContain('ada-workstation-pro');
     expect(hostGlyph.getAttribute('aria-hidden')).toBe('true');
     expect(privacy.getAttribute('aria-label')).toBe('Hosted API · private');
-    expect(privacy.title).toContain('privately');
+    expect(privacy.title).toContain('stay private');
     expect(privacyIcon.getAttribute('aria-hidden')).toBe('true');
     expect(privacyLabel.textContent).toBe('Hosted API · private');
     expect(offerButton.getAttribute('aria-label')).toBe('Free Kimi 3.1 Pro — Try it');
@@ -168,7 +168,7 @@ describe('Composer top toolbar controls', () => {
     expect(getComputedStyle(hostButton).whiteSpace).toBe('nowrap');
   });
 
-  it('renders the trace-shared privacy pill with its accessible label and dot', () => {
+  it('shows only Free in the badge and keeps sharing details accessible', () => {
     mocked.offers = [{ ...offer, enabled: true }];
     act(() =>
       root.render(
@@ -181,10 +181,11 @@ describe('Composer top toolbar controls', () => {
     );
     const pill = container.querySelector<HTMLElement>('.route-privacy-pill')!;
     expect(pill.dataset.privacy).toBe('shared');
-    expect(pill.getAttribute('aria-label')).toBe('Free · traces shared');
+    expect(pill.getAttribute('aria-label')).toBe('Free · Data sharing on');
+    expect(pill.title).toContain('data sharing');
     expect(pill.querySelector('.route-privacy-dot')).not.toBeNull();
     expect(pill.querySelector('.route-privacy-icon')).toBeNull();
-    expect(pill.querySelector('.route-privacy-label')!.textContent).toBe('Free · traces shared');
+    expect(pill.textContent).toBe('Free');
   });
 
   it('clamps the open host menu horizontally inside the composer and viewport', () => {

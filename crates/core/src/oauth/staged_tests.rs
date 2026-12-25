@@ -839,20 +839,43 @@ impl Served {
 
     /// The models a new thread gets from a window and from a shell.
     async fn new_threads(&self) -> [String; 2] {
-        let mut models = [String::new(), String::new()];
-        for (model, human) in models.iter_mut().zip([true, false]) {
-            let input = json!({
-                "title": "New",
-                "cwd": self.root.path().to_str().unwrap(),
-                "humanCreated": human,
-            });
-            let id = uuid::Uuid::new_v4().to_string();
-            let created = crate::workflow::execute(&self.core, &id, "create", input, false)
-                .await
-                .unwrap();
-            *model = created["model"].as_str().unwrap().to_owned();
+        [
+            self.new_thread(true, None).await,
+            self.new_thread(false, None).await,
+        ]
+    }
+
+    /// The model a new thread gets that a `human` creates, or else an agent,
+    /// who names `model`.
+    async fn new_thread(&self, human: bool, model: Option<&str>) -> String {
+        let input = json!({
+            "model": model,
+            "title": "New",
+            "cwd": self.root.path().to_str().unwrap(),
+            "humanCreated": human,
+        });
+        let id = uuid::Uuid::new_v4().to_string();
+        let created = crate::workflow::execute(&self.core, &id, "create", input, false)
+            .await
+            .unwrap();
+        created["model"].as_str().unwrap().to_owned()
+    }
+
+    /// A server started again, with the account signed in as a window leaves
+    /// it, which sets no default. Both serve `model`, and new threads were on
+    /// the server's own provider, if that is `known`.
+    async fn started_beside_an_account(model: &str, known: bool) -> Self {
+        let mut host = Self::new(&[model], &[model]).await;
+        host.sign_in().await;
+        host.patch(json!({"defaultModel": null})).await;
+        if known {
+            assert_eq!(host.new_thread(true, None).await, format!("own/{model}"));
+        } else {
+            host.never_listed().await;
         }
-        models
+        host.host = host.host.restarted().await;
+        assert!(!host.saved_config().default_model_explicit && host.signed_in());
+        host
     }
 
     /// Signs in with a code, as `sign-in code` does.
@@ -1761,6 +1784,123 @@ async fn a_restarted_server_keeps_the_model_it_was_last_on() {
         let now = if down { OWN } else { &theirs };
         assert_eq!(host.new_threads().await[0], now, "linked: {linked}");
     }
+}
+
+/// Where the server's own provider is down after a start, or slower than a
+/// listing waits, a signed-in account gets no new thread of a person's, though
+/// it serves the same model: they stay on the model they were on, and are still
+/// there once that provider is back. An agent who names the default gets what is
+/// served, and so does a person where no model is known.
+#[tokio::test]
+async fn an_account_gets_no_new_thread_for_an_outage_after_a_start() {
+    let model = Config::default().default_model;
+    let own = format!("own/{model}");
+    for (known, down) in [(true, true), (true, false), (false, true)] {
+        let host = Served::started_beside_an_account(&model, known).await;
+        let theirs = host.their(&model);
+        let expected = if known { &own } else { &theirs };
+        let gate = host.own.hold();
+        if down {
+            host.own.set(&[]);
+            gate.release.notify_one();
+        }
+        let gives_up = async {
+            Listing::asked(&gate).await;
+            if !down {
+                let catalog = &host.core.state.catalog;
+                let mut account = host.saved_config();
+                account.providers.retain(|it| it.id != "own");
+                while catalog.recommended(&account, Asking::Known).await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                tokio::time::pause();
+                tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+                tokio::time::resume();
+                gate.release.notify_one();
+            }
+        };
+        let (thread, ()) = tokio::join!(host.new_thread(true, None), gives_up);
+        assert_eq!(thread, *expected, "{known} {down}");
+        assert_eq!(host.new_thread(false, Some(&model)).await, theirs);
+        host.own.set(&[&model]);
+        assert_eq!(host.new_thread(true, None).await, *expected);
+    }
+}
+
+/// Nor where neither answers at first: without a provider, the default would go
+/// to the account if that is back before the server's own provider.
+#[tokio::test]
+async fn an_account_gets_no_new_thread_where_nobody_answered() {
+    let model = Config::default().default_model;
+    let host = Served::started_beside_an_account(&model, true).await;
+    host.own.set(&[]);
+    host.theirs.set(&[]);
+    let thread = host.new_thread(true, None).await;
+    assert_eq!(thread, format!("own/{model}"));
+}
+
+/// Nor in a later outage, where that provider had answered since the start.
+#[tokio::test]
+async fn an_account_gets_no_new_thread_for_a_later_outage() {
+    let model = Config::default().default_model;
+    let host = Served::started_beside_an_account(&model, true).await;
+    let own = format!("own/{model}");
+    assert_eq!(host.new_thread(true, None).await, own);
+    host.own.set(&[]);
+    let config = host.core.state.config.lock().clone();
+    let listed = crate::app::models(&config, &host.core.state.catalog, true).await;
+    assert_eq!(listed.unwrap()["errors"][0]["provider"], "own");
+    assert_eq!(host.new_thread(true, None).await, own);
+}
+
+/// Nor is it known which model new threads were on once the key of its provider
+/// was replaced: then they go to the account in an outage, as ever.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_key_leaves_no_model_to_stay_on() {
+    let model = Config::default().default_model;
+    let host = Served::started_beside_an_account(&model, true).await;
+    let secrets = Arc::new(crate::api_keys::MemorySecrets::default());
+    let theirs = json!(host.presets[0].providers[0].id);
+    let save = |key: &str| {
+        let mut providers = json!(host.saved_config().providers);
+        for provider in providers.as_array_mut().unwrap() {
+            if provider["id"] != theirs {
+                provider["credential"] = json!(format!("token:{key}"));
+            }
+        }
+        let patch = json!({"providers": providers});
+        let path = host.config_file();
+        crate::config::patch_at_keeping_keys_in(&host.core, secrets.clone(), &path, patch).unwrap();
+    };
+    save("first");
+    let own = format!("own/{model}");
+    assert_eq!(host.new_thread(true, None).await, own);
+    host.own.set(&[]);
+    save("second");
+    assert_eq!(host.new_thread(true, None).await, host.their(&model));
+}
+
+/// But it gets them once that provider has answered without the model.
+#[tokio::test]
+async fn an_account_gets_new_threads_after_an_answer_without_the_model() {
+    let model = Config::default().default_model;
+    let host = Served::started_beside_an_account(&model, true).await;
+    host.own.set(&["another"]);
+    assert_eq!(host.new_thread(true, None).await, host.their(&model));
+}
+
+/// And after a sign-in at a window, which moves them there, once every provider
+/// has answered.
+#[tokio::test]
+async fn an_account_gets_new_threads_after_a_sign_in_at_a_window() {
+    let mut host = Served::new(&["own-model"], &["hosted-model"]).await;
+    host.set_up(Value::Null).await;
+    assert_eq!(host.new_threads().await, [OWN, OWN]);
+    host.signs_in_again().await;
+    host.host = host.host.restarted().await;
+    let theirs = host.their("hosted-model");
+    assert_eq!(host.new_threads().await, [&*theirs, &*theirs]);
 }
 
 /// The model a server remembers never replaces one that somebody chose since,

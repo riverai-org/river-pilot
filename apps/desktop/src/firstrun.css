@@ -101,6 +101,15 @@
   line-height: 1.55;
   color: var(--muted);
 }
+.welcome-setup .sharing-switch {
+  display: grid;
+  gap: 14px;
+  justify-items: start;
+}
+.welcome-setup .sharing-switch summary {
+  color: var(--accent);
+  cursor: pointer;
+}
 .first-run .working-folder {
   width: 100%;
   max-width: 440px;

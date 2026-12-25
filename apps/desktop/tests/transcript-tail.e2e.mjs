@@ -56,7 +56,7 @@ const foot = () =>
   });
 
 describe('Transcript tail', () => {
-  it('opens a busy thread whose newest pages fold into a few rows with its newest row on the dock', async () => {
+  it('opens a busy thread whose newest items fold into a few rows with the pane filled and its newest row on the dock', async () => {
     await $('.status-bar').waitForExist();
     const caller = randomUUID();
     const worker = randomUUID();
@@ -103,8 +103,16 @@ describe('Transcript tail', () => {
     );
     await settleFrames(30);
     const opened = await foot();
-    assert.equal(opened.overflows, false, `the newest pages should fold short: ${JSON.stringify(opened)}`);
-    assert.equal(opened.gap, 0, `blank space under the newest row on open: ${JSON.stringify(opened)}`);
+    assert.equal(
+      opened.overflows,
+      true,
+      `older rows should fill the pane: ${JSON.stringify(opened)}`,
+    );
+    assert.equal(
+      opened.gap,
+      0,
+      `blank space under the newest row on open: ${JSON.stringify(opened)}`,
+    );
     assert.equal(opened.latestButton, false);
 
     const composer = $('[aria-label="Message"]');

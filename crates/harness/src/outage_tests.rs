@@ -5,7 +5,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -951,7 +951,7 @@ async fn errors_that_will_not_fix_themselves_fail_at_once() {
 }
 
 #[test]
-fn a_503_is_unavailable_unless_its_body_says_busy_or_final() {
+fn a_503_is_unavailable_unless_its_body_says_final_or_busy_and_not_repeatable() {
     let after = Some(Duration::from_secs(7));
     assert!(matches!(
         status(503, after),
@@ -989,8 +989,17 @@ fn a_503_is_unavailable_unless_its_body_says_busy_or_final() {
             RequestError::Terminal(_)
         ));
     }
+    // A busy 503 that may be repeated is waited out as an outage; one that
+    // may not is a rate limit.
     assert!(matches!(
         classify(StatusCode::SERVICE_UNAVAILABLE, "busy", true),
+        RequestError::Unreachable { .. }
+    ));
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    assert!(matches!(
+        service_error(status, &body("busy", true), "m".into(), None)
+            .unwrap()
+            .unavailable(status, BASE, false),
         RequestError::RateLimited { .. }
     ));
     assert!(matches!(
@@ -1093,4 +1102,320 @@ async fn the_gateway_probe_takes_a_503_for_a_service_still_down() {
             "{code}"
         );
     }
+}
+
+/// What the stand-in for a model service behind a gateway answers a try with.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// The edge's own 503 while it cannot route a request, as the service
+    /// passes it on: its body says nothing of `retryable`, and it asks for
+    /// ten seconds.
+    Edge,
+    /// A 503 `busy` in the service error shape, marked repeatable as a
+    /// service marks one it turned away before sending it on, or unmarked.
+    Busy { marked: bool },
+    /// A 429 `capacity_busy`: the model pool is busy.
+    CapacityBusy,
+    /// The model answers.
+    Answered,
+}
+
+/// Holds the paused clock still while a try is on the wire, from just before
+/// it is sent until the stand-in sees its connection closed. Tokio moves a
+/// paused clock on to the next timer whenever the runtime has nothing to do,
+/// even while a socket's data is still on its way; on macOS a loopback
+/// connect is not ready at once, so the clock would jump to the client's
+/// connect timeout and every try would fail to connect. Tokio does not move
+/// the clock while a blocking task runs, so each try holds one.
+#[derive(Clone, Default)]
+struct OnTheWire {
+    holds: Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<()>>>>,
+    /// A hold that ran out before its exchange ended.
+    lapsed: Arc<AtomicBool>,
+}
+
+impl OnTheWire {
+    /// A try is about to be sent.
+    fn hold(&self) {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        self.holds.lock().unwrap().push(done);
+        let lapsed = self.lapsed.clone();
+        // Bounded in real time, so a try that never reaches the stand-in
+        // fails the test instead of stopping the clock for good.
+        tokio::task::spawn_blocking(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                wait.recv_timeout(Duration::from_secs(10))
+            {
+                lapsed.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// A try's exchange is over: the clock may move once no other is.
+    fn release(&self) {
+        drop(self.holds.lock().unwrap().pop());
+    }
+}
+
+/// A stand-in for the service on the paused clock: each try is answered
+/// with what `script` says for the time since `start`, and ends one of
+/// `wire`'s holds once the client has closed its connection. Keeps when each
+/// try came.
+async fn gateway(
+    start: Instant,
+    script: fn(Duration) -> Answer,
+    wire: OnTheWire,
+) -> (String, Arc<std::sync::Mutex<Vec<Duration>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let tries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = tries.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let at = start.elapsed();
+            kept.lock().unwrap().push(at);
+            let response = move || {
+                const JSON: &str = "content-type: application/json\r\n";
+                const MARK: &str = "x-repeatable: true\r\n";
+                let (status, mark, body) = match script(at) {
+                    Answer::Edge => (
+                        "503 Service Unavailable",
+                        MARK,
+                        r#"{"error":{"message":"Model routing temporarily unavailable","type":"server_error","code":"model_routing_unavailable"}}"#,
+                    ),
+                    Answer::Busy { marked } => (
+                        "503 Service Unavailable",
+                        if marked { MARK } else { "" },
+                        r#"{"error":{"code":"busy","message":"The service is busy; retry shortly","retryable":true,"retry_after_seconds":10}}"#,
+                    ),
+                    Answer::CapacityBusy => (
+                        "429 Too Many Requests",
+                        "",
+                        r#"{"error":{"code":"capacity_busy","message":"Capacity is busy; try again shortly.","retryable":true,"retry_after_seconds":10}}"#,
+                    ),
+                    Answer::Answered => {
+                        let body = concat!(
+                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"ok\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"ok\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+                        );
+                        return format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                };
+                format!(
+                    "HTTP/1.1 {status}\r\nretry-after: 10\r\n{JSON}{mark}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let wire = wire.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 8192];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                let _ = socket.write_all(response().as_bytes()).await;
+                // The rest of the request, then the client's close: it has
+                // read the whole answer.
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut socket, &mut Vec::new()).await;
+                wire.release();
+            });
+        }
+    });
+    (format!("http://{address}/v1"), tries)
+}
+
+/// `threads` turns of one app at once, each one request to the stand-in
+/// as the app sends it: a dialect that names the repeatable header, the
+/// default retries with the thirty-minute outage window, and the account's
+/// one shared backoff.
+/// What each turn ended with, how long they all took, and when each try
+/// came.
+async fn turns(
+    threads: usize,
+    script: fn(Duration) -> Answer,
+) -> (Vec<Result<(), String>>, Duration, Vec<Duration>) {
+    use crate::{
+        AuthScheme, Credential, Endpoint, HttpClient, ResponsesClient, dialect::Dialect,
+        responses::Request,
+    };
+    let start = Instant::now();
+    let wire = OnTheWire::default();
+    let (base_url, tries) = gateway(start, script, wire.clone()).await;
+    let client = HttpClient::new(
+        Endpoint {
+            base_url,
+            auth: AuthScheme::Bearer,
+            credential: Credential::None,
+        },
+        policy(Duration::from_secs(30 * 60)),
+    )
+    .unwrap()
+    .with_dialect(Dialect {
+        repeatable_header: Some("x-repeatable".into()),
+        ..Dialect::default()
+    })
+    .with_backoff(Some(Arc::new(SharedBackoff::new())))
+    .with_preflight(Some(Arc::new({
+        let wire = wire.clone();
+        move || {
+            wire.hold();
+            Ok(())
+        }
+    })));
+    let request = Request {
+        model: "m".into(),
+        instructions: String::new(),
+        input: vec![crate::Item::user_text("go")],
+        tools: Vec::new(),
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        force_tools_none: false,
+        web_search: None,
+    };
+    let results = futures_util::future::join_all((0..threads).map(|_| async {
+        let (sink, mut events) = mpsc::channel(4096);
+        let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let result = client
+            .stream(&request, sink)
+            .await
+            .map(drop)
+            .map_err(|error| format!("{error:#}"));
+        drain.await.unwrap();
+        result
+    }))
+    .await;
+    assert!(
+        !wire.lapsed.load(Ordering::SeqCst),
+        "a try's exchange with the stand-in never ended"
+    );
+    let tries = tries.lock().unwrap().clone();
+    (results, start.elapsed(), tries)
+}
+
+/// Twelve minutes down, past the ten a rate limit is waited out for, then
+/// back: well inside the thirty-minute outage window.
+const DOWN: Duration = Duration::from_secs(12 * 60);
+
+/// One turn against a service down for `DOWN` with `answer`, then back.
+async fn through_outage(script: fn(Duration) -> Answer) {
+    let (results, took, tries) = turns(1, script).await;
+    assert!(
+        results[0].is_ok(),
+        "{:?} after {took:?} and {} tries",
+        results[0],
+        tries.len()
+    );
+    assert!(took >= DOWN, "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_503_is_ridden_out_for_the_whole_outage_window() {
+    through_outage(|at| {
+        if at < DOWN {
+            Answer::Edge
+        } else {
+            Answer::Answered
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_503_that_may_be_repeated_is_ridden_out_for_the_whole_outage_window() {
+    through_outage(|at| {
+        if at < DOWN {
+            Answer::Busy { marked: true }
+        } else {
+            Answer::Answered
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limit_inside_an_outage_does_not_cut_it_short() {
+    // Busy at first, then down, then busy from ten minutes on until back:
+    // every try past ten minutes meets the rate limit. Two threads, so one
+    // also waits on the other's rate limit through the shared gate.
+    let (results, took, tries) = turns(2, |at| match at.as_secs() {
+        0..15 => Answer::CapacityBusy,
+        _ if at >= DOWN => Answer::Answered,
+        600.. => Answer::CapacityBusy,
+        _ => Answer::Edge,
+    })
+    .await;
+    assert!(
+        results.iter().all(Result::is_ok),
+        "{results:?} after {took:?}"
+    );
+    assert!(took >= DOWN, "{took:?}");
+    let limited = Duration::from_secs(600)..DOWN;
+    assert!(
+        tries.iter().any(|at| limited.contains(at)),
+        "no try met the rate limit past ten minutes: {tries:?}"
+    );
+}
+
+/// One turn against a service that refuses with `answer` for longer than
+/// ten minutes: the rate limit's own window ends it.
+async fn refused_for_ten_minutes(script: fn(Duration) -> Answer) {
+    let (results, took, tries) = turns(1, script).await;
+    let error = results[0].as_ref().unwrap_err();
+    assert!(error.contains("rate limited for 10m"), "{error}");
+    assert!(
+        took >= Duration::from_secs(600) && took < Duration::from_secs(600) + MAX_BACKOFF,
+        "{took:?} and {} tries",
+        tries.len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limit_alone_is_waited_out_for_ten_minutes() {
+    refused_for_ten_minutes(|at| {
+        if at < DOWN {
+            Answer::CapacityBusy
+        } else {
+            Answer::Answered
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_503_that_may_not_be_repeated_is_waited_out_for_ten_minutes() {
+    refused_for_ten_minutes(|at| {
+        if at < DOWN {
+            Answer::Busy { marked: false }
+        } else {
+            Answer::Answered
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_threads_of_one_app_wait_out_a_busy_service_together() {
+    fn script(at: Duration) -> Answer {
+        if at < DOWN {
+            Answer::Busy { marked: true }
+        } else {
+            Answer::Answered
+        }
+    }
+    let (alone, _, tries) = turns(1, script).await;
+    assert!(alone[0].is_ok(), "{alone:?}");
+    let alone = tries.iter().filter(|at| **at < DOWN).count();
+    const THREADS: usize = 6;
+    let (results, _, tries) = turns(THREADS, script).await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    // One asks whether the service is back while the others hold: each
+    // thread's first try, then about what one alone sends, not six times
+    // as much.
+    let together = tries.iter().filter(|at| **at < DOWN).count();
+    assert!(
+        together <= THREADS + alone + alone / 2,
+        "{together} tries from {THREADS} threads; one alone made {alone}"
+    );
 }

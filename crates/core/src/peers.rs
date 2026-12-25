@@ -2252,6 +2252,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PLACEMENT_UNDO,
     link::PHONE_QUEUE_AFTER_TURN,
     link::PULL,
+    link::wire::TRANSCRIPT_ROWS,
     link::wire::PEER_TAIL,
     link::wire::SYNC_DIGESTS,
     link::wire::THREAD_HANDOFF,

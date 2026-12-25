@@ -67,6 +67,7 @@ it('follows a running call’s cell as the span holding it opens and closes', as
         items: [call],
         scroller: { current: scroller },
         fail: () => {},
+        showItem: () => {},
       }),
     ),
   );
@@ -105,4 +106,70 @@ it('follows a running call’s cell as the span holding it opens and closes', as
   });
   expect(observed.size).toBe(0);
   expect(count().title).toBe('1 out of view');
+});
+
+it('hands Jump to a call in no rendered span to the transcript, which reads the rows back to it', async () => {
+  const showItem = vi.fn();
+  await act(async () =>
+    root.render(
+      createElement(RunningWork, {
+        thread,
+        items: [call],
+        scroller: { current: scroller },
+        fail: () => {},
+        showItem,
+      }),
+    ),
+  );
+  await act(async () => container.querySelector<HTMLButtonElement>('.running-count')!.click());
+  const jump = [...document.querySelectorAll<HTMLButtonElement>('.running-row button')].find(
+    (button) => button.textContent === 'Jump',
+  )!;
+  await act(async () => jump.click());
+  expect(showItem).toHaveBeenCalledWith('call');
+});
+
+it('opens the span holding a call and shows the call when its items arrive, however late', async () => {
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+    setTimeout(() => callback(performance.now()), 0),
+  );
+  const span = document.createElement('details');
+  span.className = 'work-block';
+  span.dataset.runningCalls = 'call';
+  scroller.append(span);
+  const scrolled = vi.fn();
+  Element.prototype.scrollIntoView = scrolled;
+  const showItem = vi.fn();
+  try {
+    await act(async () =>
+      root.render(
+        createElement(RunningWork, {
+          thread,
+          items: [call],
+          scroller: { current: scroller },
+          fail: () => {},
+          showItem,
+        }),
+      ),
+    );
+    await act(async () => container.querySelector<HTMLButtonElement>('.running-count')!.click());
+    const jump = [...document.querySelectorAll<HTMLButtonElement>('.running-row button')].find(
+      (button) => button.textContent === 'Jump',
+    )!;
+    await act(async () => jump.click());
+    expect(span.open).toBe(true);
+    for (let wait = 0; wait < 200; wait++)
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const cell = document.createElement('div');
+    cell.dataset.callId = 'call';
+    await act(async () => {
+      span.append(cell);
+      await Promise.resolve();
+    });
+    expect(showItem).not.toHaveBeenCalled();
+    expect(scrolled.mock.contexts).toEqual([cell]);
+  } finally {
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    span.remove();
+  }
 });

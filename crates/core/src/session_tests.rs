@@ -7194,6 +7194,25 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             .is_err(),
             "{label} TranscriptPage must be refused for flagged thread"
         );
+        for (from, item) in [(Some(0), None), (None, Some("secret-item-1".to_owned()))] {
+            assert!(
+                crate::session::handle_in_with_policy(
+                    &core,
+                    peer_actor.clone(),
+                    Request::TranscriptRange {
+                        thread_id: private_id.clone(),
+                        from,
+                        through: None,
+                        item,
+                    },
+                    None,
+                    policy.clone(),
+                )
+                .await
+                .is_err(),
+                "{label} TranscriptRange must be refused for flagged thread"
+            );
+        }
         assert!(
             crate::session::handle_in_with_policy(
                 &core,

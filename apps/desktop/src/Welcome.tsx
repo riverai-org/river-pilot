@@ -492,11 +492,7 @@ function Online({
         className="welcome-setup"
         back={online ? back : undefined}
       >
-        <h2>Data sharing</h2>
-        <p className="first-run-what">
-          Your plan with {sharing.name} requires data sharing. You can change this in Settings →
-          Privacy.
-        </p>
+        <h2>Help improve {sharing.name}</h2>
         <SharingSwitch
           key={`${sharing.account}:${sharing.signIn}`}
           offer={sharing}

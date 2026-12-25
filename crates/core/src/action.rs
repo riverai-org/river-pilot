@@ -2534,7 +2534,7 @@ async fn set_model(core: &Core, actor: &Actor, action: Action) -> Result<Value> 
         };
         if thread.privacy_locked && crate::providers::is_trace_shared_model(core, &config, &model) {
             bail!(
-                "This thread is privacy-locked on private wallet credits and cannot revert to a trace-shared provider"
+                "This thread is privacy-locked. Choose a model that doesn’t require data sharing."
             );
         }
         store.record(Some(&id), &record)?;

@@ -101,6 +101,9 @@ tonic = { version = "0.14", default-features = false, features = ["router", "ser
 # `build_settings.rs`, compiled into the tests.
 url = "2"
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+
 [lints.rust]
 warnings = "deny"
 

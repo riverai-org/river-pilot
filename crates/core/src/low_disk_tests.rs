@@ -63,3 +63,165 @@ async fn a_low_disk_shows_one_card_that_follows_the_level_and_goes_once_space_re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn free_space_jitter_near_low_threshold_does_not_flap_or_reprompt_after_dismiss() -> Result<()>
+{
+    let (_root, core) = crate::session_tests::core()?;
+
+    let level = check(&core, space(29 * GIB), Level::Plenty);
+    assert_eq!(level, Level::Low);
+    let shown = notices(&core);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let first_id = shown[0].id.clone();
+
+    // Hovering just above the 30 GiB low mark stays Low until the +10%
+    // recovery band (33 GiB) is cleared, keeping the exact same card.
+    let level = check(&core, space(30 * GIB), level);
+    assert_eq!(level, Level::Low);
+    assert_eq!(notices(&core), shown);
+
+    let level = check(&core, space(33 * GIB - 1), level);
+    assert_eq!(level, Level::Low);
+    assert_eq!(notices(&core), shown);
+
+    let level = check(&core, space(29 * GIB), level);
+    assert_eq!(level, Level::Low);
+    assert_eq!(notices(&core), shown);
+
+    // Dismissing the card stays dismissed across jitter inside the band.
+    crate::errors::dismiss(&core, &first_id)?;
+    assert!(notices(&core).is_empty());
+
+    let level = check(&core, space(31 * GIB), level);
+    assert_eq!(level, Level::Low);
+    assert!(notices(&core).is_empty());
+
+    let level = check(&core, space(29 * GIB), level);
+    assert_eq!(level, Level::Low);
+    assert!(
+        notices(&core).is_empty(),
+        "jitter near the low mark must not re-prompt a dismissed card"
+    );
+
+    // Once free space clears the recovery threshold, state resets to Plenty
+    // so a later real drop below low alerts again.
+    let level = check(&core, space(33 * GIB), level);
+    assert_eq!(level, Level::Plenty);
+    assert!(notices(&core).is_empty());
+
+    let level = check(&core, space(29 * GIB), level);
+    assert_eq!(level, Level::Low);
+    let reopened = notices(&core);
+    assert_eq!(reopened.len(), 1, "{reopened:?}");
+    assert_ne!(reopened[0].id, first_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn free_space_jitter_near_floor_threshold_does_not_flap_and_deescalation_respects_dismiss()
+-> Result<()> {
+    let (_root, core) = crate::session_tests::core()?;
+
+    let level = check(&core, space(4 * GIB), Level::Plenty);
+    assert_eq!(level, Level::Floor);
+    let floor_card = notices(&core);
+    assert_eq!(floor_card.len(), 1, "{floor_card:?}");
+
+    // Hovering just above the 5 GiB floor stays Floor until the +10% recovery
+    // band (5.5 GiB) is cleared, keeping the same card.
+    let level = check(&core, space(5 * GIB), level);
+    assert_eq!(level, Level::Floor);
+    assert_eq!(notices(&core), floor_card);
+
+    let level = check(&core, space(5 * GIB + GIB / 2 - 1), level);
+    assert_eq!(level, Level::Floor);
+    assert_eq!(notices(&core), floor_card);
+
+    // Clearing the floor recovery band while the card is still visible updates
+    // its wording from Floor to Low.
+    let level = check(&core, space(6 * GIB), level);
+    assert_eq!(level, Level::Low);
+    let low_card = notices(&core);
+    assert_eq!(low_card.len(), 1, "{low_card:?}");
+    assert!(
+        low_card[0]
+            .text
+            .contains("6.0 GiB free. Under 5.0 GiB River Pilot stops saving"),
+        "{}",
+        low_card[0].text
+    );
+
+    // Dismissing the Low card still alerts if space escalates to Floor.
+    crate::errors::dismiss(&core, &low_card[0].id)?;
+    assert!(notices(&core).is_empty());
+
+    let level = check(&core, space(4 * GIB), level);
+    assert_eq!(level, Level::Floor);
+    let escalated = notices(&core);
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    assert!(
+        escalated[0]
+            .text
+            .contains("4.0 GiB free, under River Pilot's floor"),
+        "{}",
+        escalated[0].text
+    );
+
+    // Dismissing the Floor card stays dismissed across floor jitter AND when
+    // de-escalating from Floor to Low.
+    crate::errors::dismiss(&core, &escalated[0].id)?;
+    assert!(notices(&core).is_empty());
+
+    let level = check(&core, space(5 * GIB + GIB / 4), level);
+    assert_eq!(level, Level::Floor);
+    assert!(notices(&core).is_empty());
+
+    let level = check(&core, space(10 * GIB), level);
+    assert_eq!(level, Level::Low);
+    assert!(
+        notices(&core).is_empty(),
+        "de-escalating from Floor to Low must not re-show a dismissed card"
+    );
+
+    // Dropping back below the floor after de-escalating alerts again.
+    let level = check(&core, space(4 * GIB), level);
+    assert_eq!(level, Level::Floor);
+    assert_eq!(notices(&core).len(), 1);
+
+    // Direct recovery from Floor to Plenty clears the card once over 33 GiB.
+    let level = check(&core, space(33 * GIB), level);
+    assert_eq!(level, Level::Plenty);
+    assert!(notices(&core).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn small_disk_scales_recovery_hysteresis_with_its_thresholds() -> Result<()> {
+    let (_root, core) = crate::session_tests::core()?;
+    let small = |free: u64| {
+        Ok(Space {
+            free,
+            total: 100 * GIB,
+        })
+    };
+
+    // 100 GiB disk: low = 10 GiB (clears at 11 GiB), floor = 1 GiB (clears at 1.1 GiB).
+    let level = check(&core, small(9 * GIB), Level::Plenty);
+    assert_eq!(level, Level::Low);
+    let shown = notices(&core);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+
+    let level = check(&core, small(10 * GIB + GIB / 2), level);
+    assert_eq!(level, Level::Low);
+    assert_eq!(notices(&core), shown);
+
+    let level = check(&core, small(11 * GIB), level);
+    assert_eq!(level, Level::Plenty);
+    assert!(notices(&core).is_empty());
+
+    // A degenerate zero-total reading must not get stuck in Low.
+    let level = check(&core, Ok(Space { free: 0, total: 0 }), Level::Low);
+    assert_eq!(level, Level::Plenty);
+    Ok(())
+}

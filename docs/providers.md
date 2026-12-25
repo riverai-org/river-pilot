@@ -127,6 +127,11 @@ If you haven’t chosen a model and no provider lists the built-in default,
 River Pilot looks for a provider’s recommended model or another available
 chat model. It doesn’t save that choice to `config.toml`.
 
+If you haven’t chosen a model and the provider that your new threads were on
+doesn’t answer after a restart, another provider that you’ve set up with a key
+may take over, but not an account you’re signed in to. If only the account
+answers, a thread you start stays on the model from before.
+
 These are the starting entries in `config.toml`:
 
 ```toml
@@ -515,8 +520,7 @@ server's own message, which says what to do.
 A request the model never got, or that the service turned away before any
 answer, rides out an outage: DNS, a refused or timed-out connect, a TLS
 handshake, an HTTP 408, and an HTTP 503 the service sends before any answer
-(unless its body says `retryable: false`, or that the service is `busy`,
-which waits as a rate limit does). So does a sign-in server that cannot be
+(unless its body says `retryable: false`), `busy` or not. So does a sign-in server that cannot be
 reached when a signed-in provider's token has to be renewed before the request
 goes out. It is retried with exponential backoff and full jitter (each wait
 picked at random up to 0.5 s doubling to 60 s, and at least any
@@ -527,7 +531,10 @@ four attempts over seconds). A 503 does not prove the model never got the
 request, so a provider may do the work twice; it is meant for a service that
 charges nothing for a request it answers with one. A provider whose preset
 names a `repeatableHeader` has its 503s waited out only when they carry that
-header; its unmarked 503s keep the four attempts of an answered failure.
+header; its unmarked 503s keep the four attempts of an answered failure, or
+wait as a rate limit does when the body says the service is `busy`. A rate
+limit met during an outage does not end the turn before the outage's window
+does, except that a `Retry-After` longer than 600 s still ends it, as before.
 
 The threads using one account share the wait for each model: while one asks
 whether the model is back, the others wait until it gets an answer, fails or

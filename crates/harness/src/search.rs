@@ -15,6 +15,9 @@ mod tests;
 #[cfg(test)]
 #[path = "search_unreadable_tests.rs"]
 mod unreadable_tests;
+#[cfg(all(test, windows))]
+#[path = "search_windows_tests.rs"]
+mod windows_tests;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +133,8 @@ async fn run(cwd: &Path, args: Args, program: &OsStr) -> Result<String> {
         reason = "tool machinery: rg, the agent's search tool, run and cancelled with its turn"
     )]
     let mut command = crate::environment::command(program).await?;
+    #[cfg(windows)]
+    crate::environment::own_group(command.as_std_mut());
     command.args([
         "--no-config",
         "--no-require-git",

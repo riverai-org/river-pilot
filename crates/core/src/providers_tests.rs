@@ -9668,6 +9668,91 @@ async fn a_second_outage_keeps_the_model_of_the_first() {
     assert_eq!(in_use().await.as_deref(), Some("second/other"));
 }
 
+/// Another provider with a key takes over a person's new threads in an outage
+/// after a start, also with an account set up, wherever its key is kept.
+#[tokio::test]
+async fn another_provider_with_a_key_takes_over_in_an_outage() -> anyhow::Result<()> {
+    let model = Config::default().default_model;
+    for typed_key in [false, true] {
+        let first = ModelServer::serving(&[(&model, "vendor")]).await;
+        let second = ModelServer::serving(&[(&model, "vendor")]).await;
+        let mut other = second.provider("second", Api::Responses);
+        if !typed_key {
+            other = keyless(&other);
+        }
+        let mut account = second.provider("account", Api::Responses);
+        account.credential = Credential::Session(crate::oauth::CHATGPT.into());
+        let own = keyless(&first.provider("first", Api::Responses));
+        let config = config_with(vec![own, other, account]);
+        let root = tempfile::tempdir()?;
+        let core = core_in(root.path(), config.clone(), None);
+        let thread = create_on_default(&core, root.path()).await?;
+        assert_eq!(thread, *format!("first/{model}"));
+        drop(first);
+        let core = next_start(core, root.path(), &config).await?;
+        let thread = create_on_default(&core, root.path()).await?;
+        assert_eq!(thread, *format!("second/{model}"), "{typed_key}");
+    }
+    Ok(())
+}
+
+/// A new thread does not stay on a model that its provider has answered without
+/// since the start, though another one hangs, so that the listing has not ended
+/// and the model is still remembered.
+#[tokio::test]
+async fn a_new_thread_does_not_stay_on_a_model_that_is_gone() -> anyhow::Result<()> {
+    let model = Config::default().default_model;
+    let lists = Arc::new(Mutex::new(Some(model.clone())));
+    let listed = lists.clone();
+    let own = ModelServer::respond(move |_| {
+        let (status, data) = match &*listed.lock() {
+            Some(id) => ("200 OK", json!([{"id": id}])),
+            None => ("404 Not Found", json!([])),
+        };
+        let body = json!({"data": data}).to_string();
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let own = keyless(&own.provider("own", Api::Responses));
+    let (open, gate) = tokio::sync::watch::channel(true);
+    let (slow, asked, held) = gated_provider("slow", &["text-embedding-3-small"], gate).await?;
+    let mut account = slow.clone();
+    account.id = "account".into();
+    account.credential = Credential::Session(crate::oauth::CHATGPT.into());
+    let config = config_with(vec![own.clone(), keyless(&slow), account]);
+    let root = tempfile::tempdir()?;
+    let core = core_in(root.path(), config.clone(), None);
+    let on_own = format!("own/{model}");
+    assert_eq!(create_on_default(&core, root.path()).await?, on_own);
+    *lists.lock() = None;
+    open.send_replace(false);
+    let core = next_start(core, root.path(), &config).await?;
+    let catalog = &core.state.catalog;
+    let over = Deadline::At(tokio::time::Instant::now() + Duration::from_millis(300));
+    let start = crate::app::list_models_until(&config, catalog, ListMode::Cached, over).await?;
+    assert_eq!(start["errors"].as_array().map(Vec::len), Some(2));
+    assert_eq!(catalog.remembered(&config), Some(on_own));
+    *lists.lock() = Some("text-embedding-3-small".into());
+    let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+    let hangs = async {
+        eventually("only the other one hangs", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) > before
+                && catalog.known_models(&own).is_some()
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::sleep(HANGING_WAIT).await;
+        tokio::time::resume();
+    };
+    let (thread, ()) = tokio::join!(create_on_default(&core, root.path()), hangs);
+    assert_eq!(thread?, *model);
+    held.abort();
+    Ok(())
+}
+
 /// What a provider listed before proves nothing once it has answered without
 /// it, also to settings that are only supposed, whose listings are not kept.
 #[tokio::test]

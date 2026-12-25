@@ -30,6 +30,14 @@ workflow.
 Failure copy is action-oriented: it tells you the next command or Settings pane
 to use. Skipping optional GitHub CLI setup leaves River Pilot usable.
 
+## Data sharing
+
+If your provider asks you to share conversations, review its notice before
+opting in. Choose **Set up later** to leave sharing off, or change your choice
+in **Settings → Privacy**. Some free models require sharing.
+
+[Compare the previous and current data sharing prompts](assets/data-sharing.png)
+
 ## CLI quickstart
 
 To use a hosted account, run the `sign-in code` command that `river-pilot-daemon

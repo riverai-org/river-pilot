@@ -415,6 +415,7 @@ it('activates and clears CSS spinners cleanly across React spinner consumers wit
             items: [runningItem],
             scroller: { current: scroller },
             fail: () => {},
+            showItem: () => {},
           }),
           createElement(
             LiveTasks.Provider,

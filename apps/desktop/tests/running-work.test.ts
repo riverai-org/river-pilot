@@ -35,6 +35,7 @@ describe('Running tool calls', () => {
           items: [tool('build', 'Build'), tool('test', 'Test')],
           scroller: { current: null },
           fail: () => {},
+          showItem: () => {},
         }),
       );
     expect(render(['build', 'test'])).toContain('2 tools running');
@@ -46,6 +47,7 @@ describe('Running tool calls', () => {
         items: [tool('build', 'Build'), tool('test', 'Test')],
         scroller: { current: null },
         fail: () => {},
+        showItem: () => {},
       }),
     );
     expect(waiting).toContain('Waiting on 2 tools');

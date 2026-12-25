@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Actions, DaemonCapabilities, Files } from '../src/hooks';
 import { Inbox } from '../src/Inbox';
 import type { Item, NeedsHuman, Thread, Warp } from '../src/types';
@@ -131,6 +131,125 @@ it('groups what threads declared, waiting first, and leaves checks that only fai
     ),
   ).toEqual([['wanted', 'asked'], ['todo'], ['choice']]);
   expect(selected()).toBe('wanted');
+});
+
+it('lists each group by priority, keeps ties where first shown and moves a reprioritized row once', async () => {
+  const later = need('later', 'decision');
+  const soon = need('soon', 'decision', { priority: 'p2' });
+  const now = need('now', 'decision', { priority: 'p0' });
+  const also = need('also', 'decision', { priority: 'p2' });
+  await render([
+    later,
+    soon,
+    wanted,
+    now,
+    also,
+    need('chore', 'decision', { declaredKind: 'action' }),
+  ]);
+  expect(rows()).toEqual(['wanted', 'chore', 'now', 'soon', 'also', 'later']);
+  await press('ArrowDown');
+  await press('ArrowDown');
+  expect(selected()).toBe('now');
+  // Raised to p0, `later` goes after the p0 row already there, and the selection stays.
+  const raised = { ...later, priority: 'p0' as const, version: 'v2' };
+  await render([also, now, raised, wanted, soon]);
+  expect(rows()).toEqual(['wanted', 'now', 'later', 'soon', 'also']);
+  expect(selected()).toBe('now');
+  await render([soon, wanted, raised, also, now]);
+  expect(rows()).toEqual(['wanted', 'now', 'later', 'soon', 'also']);
+});
+
+describe('the row the Inbox shows', () => {
+  const port = need('port', 'decision', {
+    priority: 'p2',
+    question: {
+      id: 'port-item',
+      threadId: 'owner',
+      kind: 'question',
+      state: 'pending',
+      text: 'Which port?',
+      request: {
+        id: 'port-item',
+        question: true,
+        blocking: false,
+        questions: [{ id: 'port-item', question: 'Which port?', options: ['8080', '9090'] }],
+      },
+    },
+  });
+  const other = need('other', 'decision', { priority: 'p3' });
+  const first = need('first', 'decision', { priority: 'p1' });
+  const urgent = need('urgent', 'decision', { priority: 'p0' });
+  const raised = (needs: NeedsHuman[], id: string, priority: NeedsHuman['priority']) =>
+    needs.map((each) => (each.id === id ? { ...each, priority, version: `${priority}` } : each));
+  const show = async (needs: NeedsHuman[]) => {
+    await render(needs);
+    return needs;
+  };
+
+  // Each case ends with `port` shown, picked or not; then its answer is begun, a board update
+  // raises a row above it and a new p0 decision arrives, and it must stay with what was typed.
+  it.each([
+    { when: 'on first showing, nothing picked', start: [port, other], change: show },
+    {
+      when: 'after a priority change sorts a row above it',
+      start: [port, other],
+      change: (held: NeedsHuman[]) => show(raised(held, 'other', 'p1')),
+    },
+    {
+      when: 'after a more urgent row arrives above it',
+      start: [port, other],
+      change: (held: NeedsHuman[]) => show([urgent, ...held]),
+    },
+    {
+      when: 'as the next row, once the shown row is dismissed and Dismissed unfolds',
+      start: [first, port, other],
+      change: async (held: NeedsHuman[]) => {
+        const now = await show(held.map((each) => ({ ...each, dismissed: each === first })));
+        await click(container.querySelector('.inbox-dismissed .section-toggle'));
+        return now;
+      },
+    },
+    {
+      when: 'as the next row, once the shown row is answered as a more urgent one arrives',
+      start: [first, port, other],
+      change: (held: NeedsHuman[]) => show([urgent, ...held.filter((each) => each !== first)]),
+    },
+    {
+      when: 'as the next row, once a kind filter hides the shown row',
+      start: [wanted, port, other],
+      change: async (held: NeedsHuman[]) => {
+        await click(container.querySelector('.inbox-filter [data-kind="decision"]'));
+        return held;
+      },
+    },
+    {
+      when: 'as the row before, once the picked last row leaves',
+      start: [port, other],
+      change: async (held: NeedsHuman[]) => {
+        await press('ArrowDown');
+        expect(selected()).toBe('other');
+        return show(held.filter((each) => each !== other));
+      },
+    },
+  ])('keeps it by key $when', async ({ start, change }) => {
+    const held = await change(await show(start));
+    expect(selected()).toBe('port');
+    const field = detail()!.querySelector<HTMLTextAreaElement>('textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        field,
+        'Half an answer',
+      );
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    field.focus();
+    await show([need('newest', 'decision', { priority: 'p0' }), ...raised(held, 'other', 'p0')]);
+    expect(rows().indexOf('port')).toBeGreaterThan(0);
+    expect(selected()).toBe('port');
+    expect(detail()!.querySelector('textarea')).toBe(field);
+    expect(field.value).toBe('Half an answer');
+    expect(document.activeElement).toBe(field);
+  });
 });
 
 it('shows a need without the citation markers it was declared with', async () => {

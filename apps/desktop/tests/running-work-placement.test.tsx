@@ -55,6 +55,7 @@ async function openAt(top: number) {
         items: tools,
         scroller: { current: null },
         fail: () => {},
+        showItem: () => {},
       }),
     ),
   );

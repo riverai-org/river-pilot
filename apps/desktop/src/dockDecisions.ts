@@ -1,5 +1,6 @@
 import { createContext, useMemo } from 'react';
 import { linkedThread } from './needNavigation';
+import { byUrgency } from './needOrder';
 import type { Item, NeedsHuman, Thread, Warp } from './types';
 
 /** The warps and each thread's warp, for naming the warp a decision is about. */
@@ -38,9 +39,10 @@ export interface DockDecision {
 }
 
 /**
- * A thread's open decisions, oldest first: each question that does not pause
- * the thread and still waits, from the transcript or, for one asked before
- * the loaded pages, from Needs you. `held` are answered on this Mac already.
+ * A thread's open decisions, most urgent first (`byUrgency`), then oldest
+ * first: each question that does not pause the thread and still waits, from
+ * the transcript or, for one asked before the loaded pages, from Needs you.
+ * `held` are answered on this Mac already.
  */
 export function openDecisions(
   threadId: string,
@@ -60,9 +62,14 @@ export function openDecisions(
     }
   return [...open.values()]
     .filter((item) => !held.has(item.id))
-    .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0) || (a.at ?? '').localeCompare(b.at ?? ''))
-    .map((item) => {
-      const need = briefs.get(item.id);
+    .map((item) => ({ item, need: briefs.get(item.id) }))
+    .sort(
+      (a, b) =>
+        byUrgency(a.need, b.need) ||
+        (a.item.seq ?? 0) - (b.item.seq ?? 0) ||
+        (a.item.at ?? '').localeCompare(b.item.at ?? ''),
+    )
+    .map(({ item, need }) => {
       const about = need && linkedThread(need.url);
       const warp =
         about && about !== threadId && Object.hasOwn(directory.warpOf, about)

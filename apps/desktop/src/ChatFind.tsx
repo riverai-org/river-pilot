@@ -69,6 +69,7 @@ export const ChatFind = memo(function ChatFind({
   overSheet = false,
   targetKey,
   onOpenChange,
+  onSearch,
 }: {
   threadId: string;
   viewport: RefObject<HTMLElement | null>;
@@ -81,9 +82,15 @@ export const ChatFind = memo(function ChatFind({
   overSheet?: boolean;
   targetKey?: string;
   onOpenChange?: (open: boolean) => void;
+  /** Told whether the bar is open with a query, so the transcript can load what it has not. */
+  onSearch?: (searching: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const searching = open && !!query;
+  useEffect(() => {
+    onSearch?.(searching);
+  }, [onSearch, searching]);
   const [options, setOptions] = useState(savedOptions);
   const [result, setResult] = useState<{
     pattern: RegExp;

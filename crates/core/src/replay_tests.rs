@@ -245,6 +245,12 @@ fn requests() -> Vec<Request> {
             allow_stale: false,
             lean: false,
         },
+        Request::TranscriptRange {
+            thread_id: "t".into(),
+            from: Some(1),
+            through: None,
+            item: None,
+        },
         Request::ItemsSince {
             thread_id: "t".into(),
             after_seq: 0,
@@ -534,6 +540,9 @@ fn every_request_replays_as_it_did_but_methods_that_only_read() {
                 Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. } | Action::SetWaiting { .. },
         } = request
         {
+            assert!(now, "{request:?} must be replay-safe");
+        } else if let Request::TranscriptRange { .. } = request {
+            // It postdates the baseline and only reads.
             assert!(now, "{request:?} must be replay-safe");
         } else if replay_safe_before(request) != now {
             changed.push(request.clone());

@@ -125,7 +125,14 @@ describe('Large transcript responsiveness', () => {
     }
     const foldedNodes = await count('.messages *');
     await fold(true);
-    await browser.waitUntil(async () => (await count('.messages .work-content')) > 0);
+    // An opened span reads its events, so it is expanded once none still says it is loading;
+    // a read landing later would be counted below as typing's mutations.
+    await browser.waitUntil(
+      async () =>
+        (await count('.messages .work-content')) > 0 &&
+        (await count('.messages .work-content > [role="status"]')) === 0,
+      { timeout: 30_000, timeoutMsg: 'the opened spans never finished reading their events' },
+    );
     const expandedNodes = await count('.messages *');
     await fold(false);
     const collapsedNodes = await count('.messages *');

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { isControlItem, markDeleted, wasDeleted } from './state';
-import type { TurnEntry } from './transcriptView';
+import { type TurnEntry, keepWhole } from './transcriptView';
 import type {
   Item,
   PullRequest,
@@ -112,6 +112,20 @@ function itemKey(key: string): { threadId: string; id: string } {
   return { threadId, id };
 }
 
+/** The entries of a thread's held rows by item id, read once per batch. */
+const entryIndex = new WeakMap<ReadonlyMap<number, TurnEntry[]>, Map<string, TurnEntry>>();
+function heldEntries(thread: ReadonlyMap<number, TurnEntry[]> | undefined) {
+  if (!thread?.size) return undefined;
+  let index = entryIndex.get(thread);
+  if (!index) {
+    index = new Map();
+    for (const entries of thread.values())
+      for (const entry of entries) if (entry.kind !== 'work') index.set(entry.id, entry);
+    entryIndex.set(thread, index);
+  }
+  return index;
+}
+
 function turnKey(key: string): { threadId: string; seq: number } {
   const [threadId, seq] = JSON.parse(key) as [string, number];
   return { threadId, seq };
@@ -174,13 +188,16 @@ export function pruneHeld(held: Map<string, number>, rows: Rows, maxEntries = HE
 /**
  * Folds `batch` into `rows`, copying only the maps it touches. With `held`,
  * the seq last applied per row, an entry no newer than its row's is skipped:
- * the log is seq-ordered, so an older entry is a replay.
+ * the log is seq-ordered, so an older entry is a replay. With `floors`, a
+ * `turns` row of a thread older than its floor that is not held is skipped:
+ * it belongs to a page not read yet (`rowsStore.floorTurns`).
  */
 export function applyBatch(
   rows: Rows,
   batch: Batch,
   held?: Map<string, number>,
   maxHeld = HELD_MAX_ENTRIES,
+  floors?: ReadonlyMap<string, number>,
 ): { rows: Rows; changes: Changes } {
   const changes: Changes = {
     threads: [],
@@ -200,7 +217,16 @@ export function applyBatch(
   const copied = new Map<string, Map<number, TurnEntry[]>>();
   let touchedThreads: Set<string> | undefined;
   for (const { tbl, key, thread, seq, row } of batch.entries) {
-    if (tbl === 'turns' && !rows.turns.has(turnKey(key).threadId)) continue;
+    if (tbl === 'turns') {
+      const at = turnKey(key);
+      const shown = rows.turns.get(at.threadId);
+      if (!shown) continue;
+      // A row reaching into the range read, as a refold that moved items across
+      // its floor writes, is taken whole with the rows it replaces.
+      const floor = floors?.get(at.threadId);
+      const through = (row as { through?: number } | null)?.through ?? at.seq;
+      if (floor !== undefined && through < floor && !shown.has(at.seq)) continue;
+    }
     if (held && tbl !== 'events') {
       const at = `${tbl}\0${key}`;
       if ((held.get(at) ?? -Infinity) >= seq) continue;
@@ -319,8 +345,10 @@ export function applyBatch(
           copied.set(at.threadId, thread);
           turns.set(at.threadId, thread);
         }
-        if (row) thread.set(at.seq, (row.body as { entries: TurnEntry[] }).entries);
-        else thread.delete(at.seq);
+        if (row) {
+          const entries = (row.body as { entries: TurnEntry[] }).entries;
+          thread.set(at.seq, keepWhole(entries, heldEntries(rows.turns.get(at.threadId))));
+        } else thread.delete(at.seq);
         break;
       }
     }
@@ -692,7 +720,25 @@ let current = emptyRows;
 const subscribers = new Set<() => void>();
 const changeListeners = new Set<Listener>();
 const held = new Map<string, number>();
+const floors = new Map<string, number>();
+/**
+ * The tail's `turns` entries below the floor of a thread whose page read is
+ * in flight (`readingTurns`), kept to lay over that page when it lands.
+ */
+const reading = new Map<string, Entry[]>();
 let resets = 0;
+
+/** Keeps a tail entry for a page read in flight, rather than drop it below its thread's floor. */
+function deferred(entry: Entry): boolean {
+  if (entry.tbl !== 'turns') return false;
+  const { threadId, seq } = turnKey(entry.key);
+  const kept = reading.get(threadId);
+  const through = (entry.row as { through?: number } | null)?.through ?? seq;
+  if (!kept || through >= (floors.get(threadId) ?? -Infinity)) return false;
+  if (current.turns.get(threadId)?.has(seq)) return false;
+  kept.push(entry);
+  return true;
+}
 
 /** The app's one row store, fed by `river-pilot-rows`. */
 export const rowsStore = {
@@ -703,6 +749,8 @@ export const rowsStore = {
   reset(batch: Batch) {
     held.clear();
     pruneFloor.delete(held);
+    floors.clear();
+    reading.clear();
     resets += 1;
     const { rows, changes: applied } = applyBatch(emptyRows, batch, held);
     const changes = { ...applied, everything: true };
@@ -712,7 +760,16 @@ export const rowsStore = {
     return changes;
   },
   apply(batch: Batch) {
-    const { rows, changes } = applyBatch(current, batch, held);
+    const entries = reading.size
+      ? batch.entries.filter((entry) => !deferred(entry))
+      : batch.entries;
+    const { rows, changes } = applyBatch(
+      current,
+      { ...batch, entries },
+      held,
+      HELD_MAX_ENTRIES,
+      floors,
+    );
     current = rows;
     subscribers.forEach((subscriber) => subscriber());
     changeListeners.forEach((listener) => listener(changes));
@@ -727,8 +784,68 @@ export const rowsStore = {
     current = { ...current, turns: new Map(current.turns).set(threadId, new Map()) };
     subscribers.forEach((subscriber) => subscriber());
   },
+  /**
+   * Takes `threadId`'s `turns` rows from the tail only where they reach row
+   * seq `floor`, besides the rows held: a thread read by page whole holds its
+   * older rows once a page reads them whole, not as a fold sends them cut.
+   */
+  floorTurns(threadId: string, floor: number) {
+    floors.set(threadId, floor);
+  },
+  /** A page of `threadId`'s rows is being read: tail rows below its floor wait for it. */
+  readingTurns(threadId: string) {
+    if (!reading.has(threadId)) reading.set(threadId, []);
+  },
+  /**
+   * The page read for `threadId` landed: `entries`, read at log seq `asOf`,
+   * join the store with the floor lowered to `floor`, replacing rows held at
+   * the same seq, and so do the tail rows that waited for it and are newer
+   * than it. A read that failed lands with
+   * no entries and the floor it had.
+   */
+  settleTurns(threadId: string, entries: Entry[], floor: number, asOf: number) {
+    const waited = reading.get(threadId) ?? [];
+    reading.delete(threadId);
+    floors.set(threadId, floor);
+    // A page read at the seq a row already holds may still be newer: a
+    // running reply's text moves no log seq. It replaces that row; a row the
+    // tail holds at a later seq stays.
+    for (const entry of entries) {
+      const at = `${entry.tbl}\0${entry.key}`;
+      if (held.get(at) === entry.seq) held.delete(at);
+    }
+    // The page first, so the newer rows keep its whole strings (`keepWhole`).
+    if (entries.length) this.apply({ entries, through: 0 });
+    // A row the tail sent since the page was read, at the page's key or at
+    // another a refold moved the item to, keeps the page's whole strings
+    // where it holds the same item writes.
+    const whole = new Map(
+      entries.flatMap((entry) =>
+        ((entry.row?.body as { entries?: TurnEntry[] } | undefined)?.entries ?? []).flatMap(
+          (turn) => (turn.kind === 'work' ? [] : [[turn.id, turn] as const]),
+        ),
+      ),
+    );
+    const rows = current.turns.get(threadId);
+    if (whole.size && rows) {
+      let next: Map<number, TurnEntry[]> | undefined;
+      for (const [seq, shown] of rows) {
+        const kept = keepWhole(shown, whole);
+        if (kept.some((turn, index) => turn !== shown[index]))
+          (next ??= new Map(rows)).set(seq, kept);
+      }
+      if (next) {
+        current = { ...current, turns: new Map(current.turns).set(threadId, next) };
+        subscribers.forEach((subscriber) => subscriber());
+      }
+    }
+    const newer = waited.filter((entry) => entry.seq > asOf);
+    if (newer.length) this.apply({ entries: newer, through: 0 });
+  },
   /** Stops holding `threadId`'s `turns` rows and drops them, with the seqs they were held at. */
   releaseTurns(threadId: string) {
+    floors.delete(threadId);
+    reading.delete(threadId);
     if (!current.turns.has(threadId)) return;
     for (const at of [...held.keys()])
       if (at.startsWith('turns\0') && turnKey(at.slice(6)).threadId === threadId) held.delete(at);

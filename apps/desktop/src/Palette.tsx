@@ -1018,7 +1018,7 @@ export function Palette({
                 : 'Loading models…'
               : (blocked ??
                 (needsSharing
-                  ? 'Share your model traces to use this model for free'
+                  ? 'Turn on data sharing to use this model for free'
                   : '↑↓ select · Enter apply · Esc cancel'))}
           </small>
           <button
@@ -1053,10 +1053,7 @@ export function Palette({
           <button
             type="button"
             disabled={busy || !highlighted || !!blocked || needsSharing}
-            title={
-              blocked ??
-              (needsSharing ? 'Check the box to share your model traces first' : undefined)
-            }
+            title={blocked ?? (needsSharing ? 'Turn on data sharing to continue' : undefined)}
             onClick={() => {
               void apply();
             }}

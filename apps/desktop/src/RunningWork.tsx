@@ -31,11 +31,14 @@ export function RunningWork({
   items,
   scroller,
   fail,
+  showItem,
 }: {
   thread: Thread;
   items: Item[];
   scroller: RefObject<HTMLElement | null>;
   fail(error: unknown): void;
+  /** Shows a call the transcript has not rendered at all, reading the rows back to it. */
+  showItem(id: string): void;
 }) {
   const calls = runningCalls(thread, items);
   const titles = useContext(ThreadTitles);
@@ -68,7 +71,7 @@ export function RunningWork({
   const hidden = calls.filter((item) => !visible.has(item.id)).length;
   const jump = (id: string) => {
     setOpen(false);
-    void revealCall(scroller.current, id);
+    revealCall(scroller.current, id, showItem);
   };
   return (
     <span className="running-work" ref={root}>
@@ -174,27 +177,44 @@ function usePlacement(
   return place;
 }
 
-/** Scrolls a tool call's cell into view, expanding a folded work block first. */
-async function revealCall(scroller: HTMLElement | null, id: string) {
+/**
+ * Scrolls a tool call's cell into view. A folded span holding the call opens,
+ * and the cell is shown when its items arrive, however long a span read from
+ * turn rows takes; closing the span stops the wait. A call in no rendered
+ * span, older than the rows read, goes to `showItem`.
+ */
+function revealCall(scroller: HTMLElement | null, id: string, showItem: (id: string) => void) {
   if (!scroller) return;
-  const selector = `[data-call-id="${CSS.escape(id)}"]`;
-  let cell = scroller.querySelector<HTMLElement>(selector);
-  if (!cell) {
-    const block = scroller.querySelector<HTMLDetailsElement>(
-      `.work-block[data-running-calls~="${CSS.escape(id)}"]`,
-    );
-    if (!block) return;
-    block.open = true;
-    for (let frame = 0; frame < 10 && !cell; frame++) {
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      cell = scroller.querySelector<HTMLElement>(selector);
+  const find = () => scroller.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(id)}"]`);
+  const show = (cell: HTMLElement) => {
+    for (let details = cell.closest('details:not([open])'); details;) {
+      (details as HTMLDetailsElement).open = true;
+      details = details.parentElement?.closest('details:not([open])') ?? null;
     }
-  }
-  for (let details = cell?.closest('details:not([open])'); details;) {
-    (details as HTMLDetailsElement).open = true;
-    details = details.parentElement?.closest('details:not([open])') ?? null;
-  }
-  cell?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    cell.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  };
+  const cell = find();
+  if (cell) return show(cell);
+  const block = scroller.querySelector<HTMLDetailsElement>(
+    `.work-block[data-running-calls~="${CSS.escape(id)}"]`,
+  );
+  if (!block) return showItem(id);
+  const observer = new MutationObserver(() => {
+    const cell = find();
+    if (!cell) return;
+    stop();
+    show(cell);
+  });
+  const closed = () => {
+    if (!block.open) stop();
+  };
+  const stop = () => {
+    observer.disconnect();
+    block.removeEventListener('toggle', closed);
+  };
+  observer.observe(block, { childList: true, subtree: true });
+  block.open = true;
+  block.addEventListener('toggle', closed);
 }
 
 /**

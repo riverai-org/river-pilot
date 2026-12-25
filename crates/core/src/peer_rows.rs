@@ -305,6 +305,10 @@ async fn peer_turns(core: &Core, host: &str, parsed: TurnsArgs, args: Value) -> 
     let Some(thread) = parsed.thread_id else {
         bail!("a peer's turns are read one thread at a time");
     };
+    ensure!(
+        !parsed.full,
+        "{host}'s thread {thread}: whole turns are read from the thread's own host, not from this host's copy of its rows"
+    );
     let rows = rows(core, host).await?;
     let now = chrono::Utc::now().timestamp_millis();
     let (before, limit_rows) = (parsed.before, parsed.limit_rows.unwrap_or(usize::MAX));

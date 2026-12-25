@@ -25,9 +25,9 @@ use crate::{
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
-        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamEvent, StreamPhase, Usage,
-        format_http_error, http_client_awaiting_headers, read_http_error, retry_after,
-        with_retries_with,
+        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamDiagnostics, StreamEvent,
+        StreamPhase, Usage, format_http_error, http_client_awaiting_headers, read_http_error,
+        retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -776,6 +776,8 @@ impl InteractionsClient {
         let routing = Routing::observe(self.endpoint(), body, response.headers())
             .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
+        let mut diagnostics =
+            StreamDiagnostics::new("interactions", self.endpoint(), body, &response);
         let mut stream = response.bytes_stream();
         let mut frames = SseFrames::default();
         let mut state = Steps::default();
@@ -804,8 +806,8 @@ impl InteractionsClient {
                 .await
                 .map_err(|_| stalled())?;
             let Some(chunk) = chunk else { break };
-            let chunk =
-                chunk.map_err(|error| retryable(format!("Gemini stream read failed: {error}")))?;
+            let chunk = chunk.map_err(|error| diagnostics.read_error("Gemini ", error))?;
+            diagnostics.record_chunk(chunk.len());
             frames.push_bounded(&chunk, &mut byte_budget)?;
             while let Some(frame) = frames.next_frame()? {
                 let data = frame

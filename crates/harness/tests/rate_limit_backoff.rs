@@ -483,11 +483,12 @@ async fn account_rpm_cap_honors_retry_after_and_shares_backoff_across_parallel_a
     );
 }
 
-/// Per-pod / replica capacity refusal (`503 busy`, `Retry-After: 0`) retries
-/// past the normal 2-attempt budget using `rate_limit_window` with
-/// `BusyScope::Service` across all 4 wire APIs.
+/// Per-pod / replica capacity refusal (`503 busy`, `Retry-After: 0`) from a
+/// service that names no repeatable header, so every 503 may be repeated:
+/// retried past the normal 2-attempt budget as an outage, within the outage
+/// window, across all 4 wire APIs.
 #[tokio::test]
-async fn per_pod_busy_503_retries_past_attempt_budget_with_service_scope_on_all_clients() {
+async fn per_pod_busy_503_retries_past_attempt_budget_as_an_outage_on_all_clients() {
     for api in ["responses", "messages", "interactions", "chat"] {
         let calls = Arc::new(AtomicUsize::new(0));
         let api_owned = api.to_owned();
@@ -549,9 +550,9 @@ async fn per_pod_busy_503_retries_past_attempt_budget_with_service_scope_on_all_
         assert_eq!(retries.len(), 5, "{api}: {retries:?}");
         assert!(retries.iter().all(|retry| {
             retry.max_attempts == 0
-                && retry.rate_limited_since.is_some()
+                && retry.unreachable_since.is_some()
                 && retry.provider.as_deref() == Some("Example")
-                && retry.busy_scope == Some(BusyScope::Service)
+                && retry.busy_scope.is_none()
         }));
     }
 }

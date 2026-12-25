@@ -233,7 +233,7 @@ fn hidden_reasoning_keeps_its_range_and_timing_but_only_visible_work_counts() {
 }
 
 #[test]
-fn a_prompt_starts_a_row_and_a_notice_does_not() {
+fn a_prompt_starts_a_row_and_a_notice_or_a_thread_to_thread_request_does_not() {
     let request = item(
         "request",
         "user",
@@ -251,7 +251,7 @@ fn a_prompt_starts_a_row_and_a_notice_does_not() {
     );
     let answer = item("answer", "user", json!({"answerTo": "question"}));
     for (item, wanted) in [
-        (&request, Class::Prompt),
+        (&request, Class::Work),
         (&answer, Class::Prompt),
         (&resumed, Class::Work),
         (&notice, Class::Work),
@@ -277,9 +277,16 @@ fn a_prompt_starts_a_row_and_a_notice_does_not() {
         rows.iter()
             .map(|row| (row.seq, row.through, row.items))
             .collect::<Vec<_>>(),
-        [(1, 5, 5), (6, 7, 2), (8, 8, 1)]
+        [(1, 7, 7), (8, 8, 1)]
     );
-    assert_eq!(entries(&rows[1])[1]["request"]["id"], "q");
+    let first = entries(&rows[0]);
+    assert_eq!(first.last().unwrap()["request"]["id"], "q");
+    assert!(
+        first
+            .iter()
+            .all(|entry| entry["id"] != "request" || entry["kind"] == "work"),
+        "the request folds into work: {first:?}"
+    );
 }
 
 #[test]
@@ -415,4 +422,87 @@ fn an_assistant_item_that_said_nothing_is_counted_and_not_shown() {
         pairs(&[("user", "ask"), ("work", "call"), ("assistant", "done")])
     );
     assert_eq!(entries(&rows[0])[1]["events"], 1);
+}
+
+#[test]
+fn a_request_from_another_thread_folds_and_a_created_plan_shows_as_its_card() {
+    let request = item(
+        "q",
+        "user",
+        json!({"text": "Digest", "message": {"type": "request", "text": "Digest"}}),
+    );
+    assert_eq!(class(&request), Class::Work);
+    let older = item("o", "user", json!({"text": "Digest", "from": "worker"}));
+    assert_eq!(class(&older), Class::Work, "a request from before messages");
+    let output = json!({"id": "plan-1", "title": "Plan", "summary": "S", "text": "x".repeat(4000)});
+    let plan = item(
+        "p",
+        "tool",
+        json!({"tool": {"name": "create_plan", "arguments": {}, "output": output.to_string()}}),
+    );
+    assert_eq!(class(&plan), Class::Entry);
+    let card: Value = serde_json::from_str(
+        crate::turns::entry(plan.clone(), 3)["tool"]["output"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        card,
+        json!({"id": "plan-1", "title": "Plan", "summary": "S"})
+    );
+    let forked = {
+        let mut forked = plan.clone();
+        forked["originThreadId"] = json!("other");
+        forked
+    };
+    assert_eq!(class(&forked), Class::Work);
+    assert_eq!(
+        class(&tool("t", "create_plan")),
+        Class::Work,
+        "a failed or odd output is work"
+    );
+}
+
+#[test]
+fn a_whole_entry_keeps_a_running_reply_s_text_so_far_and_a_row_does_not() {
+    let running = item(
+        "r",
+        "assistant",
+        json!({"state": "running", "text": "So far"}),
+    );
+    assert_eq!(
+        crate::turns::full_entry(running.clone(), 1)["text"],
+        "So far"
+    );
+    assert_eq!(crate::turns::entry(running, 1)["text"], "");
+}
+
+#[test]
+fn a_work_entry_carries_the_videos_its_calls_attached() {
+    let call = |id: &str, path: &str, media: &str| {
+        item(
+            id,
+            "tool",
+            json!({"tool": {"name": "record", "arguments": {}}, "attachments": [{"path": path, "name": path, "mediaType": media}]}),
+        )
+    };
+    let rows = fold(
+        &[
+            prompt("p"),
+            call("a", "/a.mp4", "video/mp4"),
+            call("b", "/b.png", "image/png"),
+            call("c", "/a.mp4", "video/mp4"),
+            said("r", "Done"),
+        ],
+        0,
+    );
+    let work = entries(&rows[0])
+        .into_iter()
+        .find(|entry| entry["kind"] == "work")
+        .unwrap();
+    assert_eq!(
+        work["videos"],
+        json!([{"path": "/a.mp4", "name": "/a.mp4", "mediaType": "video/mp4"}])
+    );
 }

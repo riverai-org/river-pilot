@@ -65,7 +65,7 @@ function providerForModel(
  * preset capabilities, loaded wallets, and active sharing state (no hardcoded
  * provider IDs):
  * - `<Provider> · private` for wallet-backed providers and any `privacyLocked` thread.
- * - `Free · traces shared` ONLY when the active session provider has trace sharing
+ * - `Free · Data sharing on` ONLY when the active session provider has trace sharing
  *   explicitly enabled (`sharing.enabled === true`), leaving staff with sharing off,
  *   future private non-sharing plans, and BYOK providers untouched.
  */
@@ -88,8 +88,7 @@ export function routePrivacyFor(
       kind: 'private',
       label: `${providerLabel} · private`,
       locked: true,
-      title:
-        'This thread is running privately on wallet credits and will not revert to a trace-shared provider.',
+      title: 'This thread will stay private. Usage is billed to your wallet.',
     };
   }
   const preset = provider?.preset
@@ -110,17 +109,17 @@ export function routePrivacyFor(
     if (sharing?.enabled) {
       return {
         kind: 'shared',
-        label: 'Free · traces shared',
+        label: 'Free · Data sharing on',
         locked: false,
         title:
-          'Free tier with trace sharing enabled. Prompts and responses are shared according to your data-sharing setting.',
+          'You’re using a free model with data sharing on. Your messages and the model’s responses are shared with the provider.',
       };
     }
   }
   return null;
 }
 
-/** Subtle composer/status pill distinguishing `Free · traces shared` vs `<Wallet> · private`. */
+/** Keep the composer compact; the tooltip and status bar explain sharing. */
 export function RoutePrivacyIndicator({
   thread,
   config,
@@ -173,7 +172,7 @@ export function RoutePrivacyIndicator({
           />
         </svg>
       )}
-      <span className="route-privacy-label">{info.label}</span>
+      <span className="route-privacy-label">{info.kind === 'shared' ? 'Free' : info.label}</span>
     </span>
   );
 }

@@ -4,10 +4,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ThreadChat } from '../src/ThreadChat';
 import { loadCompose } from '../src/compose';
+import { DaemonCapabilities } from '../src/hooks';
 import { outboxSnapshot } from '../src/outbox';
 import { rowsStore } from '../src/rows';
 import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
 import { defaultConfig, type Item, type Thread } from '../src/types';
+import { resetTurnPaging } from '../src/useTurns';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -84,6 +86,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  resetTurnPaging();
   container.remove();
   rowsStore.reset({ entries: [], through: 0, generation: 'test' });
   native.listeners.clear();
@@ -260,4 +263,150 @@ it('keeps an acknowledged send and Working indicator visible after its user-item
   expect(outboxSnapshot(threadId)).toEqual([]);
   expect(container.querySelectorAll('.message.user')).toHaveLength(1);
   expect(container.textContent).toContain('Follow up while page stalls');
+});
+
+it('keeps an acknowledged send visible while the first rows of a thread shown from its rows are read', async () => {
+  let sentSubmissionId = '';
+  const firstRows = deferred<unknown>();
+  native.invoke.mockImplementation(async (command, args) => {
+    if (command === 'launch_committed') return true;
+    if (command === 'compose_load') return { drafts: [], pending: [], answers: [] };
+    if (command === 'compose_save_draft') return null;
+    if (command === 'pull') return firstRows.promise;
+    if (command === 'compose_send') {
+      const message = args?.message as {
+        id: string;
+        threadId: string;
+        prompt: string;
+        skills: unknown[];
+        attachments: unknown[];
+        delivery: string;
+      };
+      sentSubmissionId = message.id;
+      emitNative('river-pilot-compose', {
+        kind: 'outbox',
+        pending: [
+          {
+            id: message.id,
+            host: '',
+            threadId: message.threadId,
+            prompt: message.prompt,
+            skills: message.skills,
+            attachments: message.attachments,
+            delivery: message.delivery,
+            createdAt: '2026-12-05T22:45:00Z',
+            state: 'delivering',
+          },
+        ],
+        answers: [],
+      });
+      return null;
+    }
+    return null;
+  });
+  await loadCompose();
+  const threadId = 'rows-first-read';
+  const baseThread: Thread = {
+    id: threadId,
+    title: 'Coordinator',
+    cwd: '/tmp',
+    model: '',
+    effort: '',
+    window: 0,
+    contextWindow: null,
+    instructions: '',
+    placement: 'active',
+    hold: '',
+    position: 0,
+    draft: 'Sent while the rows load',
+    document: '',
+    scroll: 0,
+    status: 'idle',
+    unread: false,
+    untitled: false,
+    queuePaused: false,
+    warp: null,
+  };
+  const transcripts = createTranscriptCache(vi.fn());
+  const renderChat = (current: Thread) =>
+    act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pull', 'transcript_rows']}>
+          <ThreadChat
+            thread={current}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => current)}
+            fail={vi.fn()}
+            fork={vi.fn(async () => {})}
+            config={defaultConfig}
+            openPalette={vi.fn()}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+  await renderChat(baseThread);
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+  });
+  expect(sentSubmissionId).not.toBe('');
+
+  const userItem: Item = {
+    id: sentSubmissionId,
+    threadId,
+    kind: 'user',
+    state: 'complete',
+    text: 'Sent while the rows load',
+    message: { type: 'text', text: 'Sent while the rows load' },
+    seq: 2,
+  };
+  await act(async () => {
+    emitNative('river-pilot-compose', { kind: 'delivered', id: sentSubmissionId, threadId });
+    const changes = rowsStore.apply({
+      entries: [
+        {
+          tbl: 'items',
+          key: JSON.stringify([threadId, sentSubmissionId]),
+          thread: threadId,
+          seq: 1,
+          row: { id: sentSubmissionId, body: userItem },
+        },
+      ],
+      through: 1,
+    });
+    transcripts.applyRows(changes);
+  });
+  await renderChat({ ...baseThread, draft: '', status: 'running' });
+  // The rows are not read yet, so the transcript shows nothing of its own:
+  // the send is the only copy on screen.
+  expect(outboxSnapshot(threadId)).toHaveLength(1);
+  expect(container.querySelectorAll('.message.user')).toHaveLength(1);
+
+  await act(async () => {
+    firstRows.resolve({
+      entries: [
+        {
+          seq: 1,
+          tbl: 'turns',
+          key: JSON.stringify([threadId, 2]),
+          row: {
+            thread_id: threadId,
+            seq: 2,
+            through: 2,
+            items: 1,
+            shown: 1,
+            body: { entries: [{ ...userItem, threadId: undefined }] },
+          },
+        },
+      ],
+      before: null,
+      related: [],
+    });
+    await firstRows.promise;
+  });
+  expect(outboxSnapshot(threadId)).toEqual([]);
+  expect(container.querySelectorAll('.message.user')).toHaveLength(1);
+  expect(container.textContent).toContain('Sent while the rows load');
 });

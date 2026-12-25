@@ -833,9 +833,16 @@ pub(crate) fn image_preview_data_url(img: image::DynamicImage) -> Option<String>
     clippy::disallowed_types,
     reason = "run to completion: bounded 5s video poster child (ffmpeg / qlmanage), killed and reaped on timeout"
 )]
-fn run_poster_helper_with_deadline(program: &str, args: &[&str], deadline: Duration) -> bool {
+pub(crate) fn run_poster_helper_with_deadline(
+    program: &str,
+    args: &[&str],
+    deadline: Duration,
+) -> bool {
     river_pilot_harness::environment::may_spawn();
-    let Ok(mut child) = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    river_pilot_harness::environment::own_group(&mut command);
+    let Ok(mut child) = command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

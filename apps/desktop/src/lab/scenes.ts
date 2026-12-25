@@ -130,15 +130,15 @@ const exampleSharing = {
   enabled: false,
   version: 2,
   revision: 0,
-  title: 'Share your model traces with Example',
+  title: 'Share my conversations with Example',
   disclosure:
-    'Example’s free models in River Pilot are available while you share your model traces with Example.\n\nWhat is shared: the requests River Pilot sends to Example’s free models and the models’ responses, including your messages and the files and tool output in your conversations. Text that looks like a secret, such as a password or an API key, is removed before a trace is stored; other information, including personal information, is kept as sent.\n\nHow it is used: to improve Example’s models and River Pilot, including training and evaluating models. Data already used to train a model cannot be removed from it.\n\nDon’t use free models on code or data you aren’t allowed to share with Example.\n\nYou can stop sharing at any time in River Pilot’s settings. Sharing stops with your next request, and so does access to the free models.',
+    'Use Example’s models for free by sharing your conversations with us. This includes your messages, model responses, files and tool outputs sent to free models. We use this data to improve River Pilot.\n\nWhat is shared: the requests River Pilot sends to Example’s free models and the models’ responses, including your messages and the files and tool output in your conversations. Text that looks like a secret, such as a password or an API key, is removed before the data is stored; other information, including personal information, is kept as sent.\n\nHow it is used: to improve Example’s models and River Pilot, including training and evaluating models. Data already used to train a model cannot be removed from it.\n\nDon’t use free models on code or data you aren’t allowed to share with Example.\n\nYou can stop sharing at any time in River Pilot’s settings. Sharing stops with your next request, and so does access to the free models.',
   policyUrl: 'https://example.com/privacy',
   asked: false,
   promotion: {
     title: 'Free Kimi 3.1 Pro',
     label: 'Launch offer',
-    text: 'Use Kimi 3.1 Pro for free while you share your model traces. Usage limits and terms apply.',
+    text: 'Use Kimi 3.1 Pro for free with data sharing on. Usage limits and terms apply.',
     models: ['kimi-3.1-pro'],
   },
 };

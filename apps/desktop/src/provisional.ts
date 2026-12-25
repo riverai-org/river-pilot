@@ -228,6 +228,15 @@ export const unconfirmed = (ids: readonly (string | null | undefined)[]) =>
 export const confirmedAction = (action: Action, signal: AbortSignal) =>
   confirmedAll(threadsNamed('act', { action }), signal);
 
+const TESTING = import.meta.env.VITE_DESKTOP_TEST === '1';
+
+declare global {
+  interface Window {
+    /** Under test, every call `hostInvoke` sent, in order. */
+    __riverPilotInvokes?: { command: string; args?: InvokeArgs }[];
+  }
+}
+
 /**
  * `invoke`, for every call that can name a thread: one naming a thread its
  * host has not confirmed (held or dead) is not sent, and fails with
@@ -239,6 +248,7 @@ export function hostInvoke<T>(
 ): Promise<T> {
   const thread = heldThread(command, rest[0]);
   if (thread !== undefined) return Promise.reject(new NotCreated(thread));
+  if (TESTING) (window.__riverPilotInvokes ??= []).push({ command, args: rest[0] });
   return invoke<T>(command, ...rest);
 }
 

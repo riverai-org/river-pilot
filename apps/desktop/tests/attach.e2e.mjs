@@ -26,6 +26,20 @@ const message = () => $('[aria-label="Message"]');
 const chip = () => $('.host-chip');
 const control = process.env.RIVER_PILOT_TEST_LINK_CONTROL;
 
+/** Whether an element matching `selector` that contains `text` is on screen. */
+const shown = (selector, text) =>
+  browser.execute(
+    (selector, text) =>
+      [...document.querySelectorAll(selector)].some(
+        (element) => element.textContent.includes(text) && element.getClientRects().length > 0,
+      ),
+    selector,
+    text,
+  );
+
+const threadStatus = async (id) =>
+  (await invoke('snapshot')).threads.find((thread) => thread.id === id)?.status;
+
 async function waitForAttach(state, timeout = 30_000) {
   await browser.waitUntil(async () => (await attachState()).state === state, {
     timeout,
@@ -265,11 +279,10 @@ describe('attached to a local river-pilot-daemon', () => {
     await invoke('act', {
       action: { action: 'send', id: coldIdleId, prompt: 'bad wifi fixture turns-1' },
     });
-    await browser.waitUntil(
-      async () =>
-        (await invoke('snapshot')).threads.find((t) => t.id === coldIdleId)?.status === 'idle',
-      { timeout: 30_000, timeoutMsg: 'cold idle thread never finished initial turn' },
-    );
+    await browser.waitUntil(async () => (await threadStatus(coldIdleId)) === 'idle', {
+      timeout: 30_000,
+      timeoutMsg: 'cold idle thread never finished initial turn',
+    });
 
     await invoke('workflow', {
       threadId: midTurnId,
@@ -321,9 +334,7 @@ describe('attached to a local river-pilot-daemon', () => {
       // Release the resumed turn on the restarted daemon so it settles to `idle`.
       await browser.waitUntil(
         async () => {
-          const snap = await invoke('snapshot');
-          const status = snap.threads.find((t) => t.id === midTurnId)?.status;
-          if (status === 'idle') return true;
+          if ((await threadStatus(midTurnId)) === 'idle') return true;
           await fetch(gate, { method: 'POST' });
           return false;
         },
@@ -332,16 +343,28 @@ describe('attached to a local river-pilot-daemon', () => {
       await $('button[aria-label="Stop"]').waitForExist({ reverse: true, timeout: 15_000 });
       await send('still here after mid-turn restart?');
 
-      // Switch to an uncached idle thread (`Advisor after restart`) while bulk data is held:
-      // Send must be enabled immediately from the daemon's turn state, never gated on `history.loaded`.
+      // Switch to an uncached idle thread (`Advisor after restart`) while the data lane is held.
+      // It paints from its turn rows, which the control lane carries, and Send must be enabled
+      // from the daemon's turn state, never gated on the held items.
+      // A turn can go idle before the background fold includes its reply, and the fold's
+      // catch-up rides the data lane: wait for the reply in the rows before holding it.
+      await browser.waitUntil(
+        async () => {
+          const page = await invoke('pull', { call: 'turns', args: { threadId: coldIdleId } });
+          return page.entries.some(({ row }) =>
+            row.body.entries.some((item) => item.kind === 'assistant' && item.state === 'complete'),
+          );
+        },
+        { timeout: 30_000, timeoutMsg: "the cold thread's reply never reached its turns" },
+      );
       await writeFile(join(control, 'stall-data'), '');
       try {
         await $(`[data-thread="${coldIdleId}"] .thread-select`).click();
-        await browser.waitUntil(
-          async () => (await $('.messages').getAttribute('data-history-loaded')) === 'false',
-          { timeout: 10_000 },
-        );
-        await message().setValue('send immediately after restart');
+        await browser.waitUntil(() => shown('.message.assistant', 'Reply to turns-1.'), {
+          timeout: 30_000,
+          timeoutMsg: 'the cold thread never painted from its rows while the data lane was held',
+        });
+        await message().setValue('bad wifi fixture turns-2');
         assert.equal(
           await $('button[aria-label="Send"]').isEnabled(),
           true,
@@ -355,6 +378,16 @@ describe('attached to a local river-pilot-daemon', () => {
       } finally {
         await rm(join(control, 'stall-data'), { force: true });
       }
+      // The message sent with the data lane held reaches the restarted daemon, and its turn
+      // runs to the end: the reply shows and the thread settles to idle.
+      await browser.waitUntil(() => shown('.message.assistant', 'Reply to turns-2.'), {
+        timeout: 30_000,
+        timeoutMsg: 'the turn sent after the restart never replied',
+      });
+      await browser.waitUntil(async () => (await threadStatus(coldIdleId)) === 'idle', {
+        timeout: 30_000,
+        timeoutMsg: 'the turn sent after the restart never settled to idle',
+      });
     } finally {
       daemon.kill('SIGTERM');
     }

@@ -74,7 +74,8 @@ of open decisions; click it to open the list. A lone decision starts open,
 without taking the keyboard, unless you folded the dock over it. Each row is one decision: its priority
 and its question, and the warp of the thread it names (`about`) when that
 thread is in one. A decision that names no thread shows no warp: the window
-does not guess what a decision or a reply is about. The list shows four
+does not guess what a decision or a reply is about. Rows run by priority, `p0`
+first and those without one last, each priority in the order asked. The list shows four
 closed rows and scrolls for the rest. Click a row to open it to its context
 and its card; a lone decision shows open. Only you close an open row: it
 stays open, with what you typed, when more decisions arrive. The **×** on a

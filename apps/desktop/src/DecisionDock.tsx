@@ -53,7 +53,7 @@ export const DecisionDock = memo(function DecisionDock({
   fail,
 }: {
   threadId: string;
-  /** The thread's open decisions, oldest first. */
+  /** The thread's open decisions, most urgent first, then oldest first (`openDecisions`). */
   decisions: readonly DockDecision[];
   /** A decision a link asked for: the dock and its row open. */
   reveal?: string;
@@ -86,6 +86,8 @@ export const DecisionDock = memo(function DecisionDock({
   }
   if (!decisions.length && !folded) setFolded(true);
   const opened = decisions.find((each) => each.item.id === chosen)?.item.id;
+  // The rows in order: a reordered list fits again, since another row may now end the first four.
+  const rowOrder = JSON.stringify(decisions.map(({ item }) => item.id));
   const list = useRef<HTMLUListElement>(null);
   const [overflow, setOverflow] = useState({ moreBelow: false, answerBelow: false });
   useLayoutEffect(() => {
@@ -118,7 +120,7 @@ export const DecisionDock = memo(function DecisionDock({
       element.removeEventListener('scroll', updateOverflow);
       observer.disconnect();
     };
-  }, [folded, opened, decisions.length]);
+  }, [folded, opened, rowOrder]);
   useLayoutEffect(() => {
     const row = list.current && rowOf(list.current, revealed);
     answerControl(row)?.focus({ preventScroll: true });

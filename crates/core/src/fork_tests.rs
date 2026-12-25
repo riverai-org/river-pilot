@@ -1657,6 +1657,7 @@ async fn a_turn_fold_made_while_copying_is_invalidated_when_the_fork_completes()
             before: None,
             limit_bytes: None,
             limit_rows: None,
+            full: false,
         },
     )?;
     assert_eq!(mid_copy["entries"].as_array().unwrap().len(), 0);
@@ -1701,6 +1702,7 @@ async fn a_turn_fold_made_while_copying_is_invalidated_when_the_fork_completes()
                 before: None,
                 limit_bytes: None,
                 limit_rows: None,
+                full: false,
             },
         )?;
         let serialized = after.to_string();
@@ -5362,5 +5364,129 @@ fn materializing_a_fork_keeps_a_heard_reply_heard() -> Result<()> {
         "a silent turn after materializing does not repeat the reply"
     );
     assert_eq!(turn(&mut store, Some("Done again"))?, 1);
+    Ok(())
+}
+
+/// A fork's rows fold the items it inherits from its parent. Reading them
+/// whole, reading a span of their work, and finding one by id must reach
+/// those items in the parent, as `turns` and `transcript_page` do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forks_whole_rows_spans_and_item_reads_reach_the_items_it_inherits() -> Result<()> {
+    use anyhow::Context as _;
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let a = create(&mut store, root.path().to_str().unwrap())?;
+    let long = "inherited prose. ".repeat(200);
+    store.event(&json!({"kind":"modelItem","threadId":a,"item":{"type":"message","id":"pre-msg","role":"user","content":[{"type":"input_text","text":long}]}}))?;
+    store.event(&json!({"kind":"item","threadId":a,"item":{"id":"pre-msg","threadId":a,"kind":"user","text":long,"state":"complete","message":{"type":"text","text":long}}}))?;
+    store.event(&json!({
+        "kind": "modelItem",
+        "threadId": a,
+        "item": {"type": "function_call", "call_id": "pre-tool", "name": "bash", "arguments": "{}"}
+    }))?;
+    store.event(&json!({
+        "kind": "item",
+        "threadId": a,
+        "item": {
+            "id": "pre-tool",
+            "threadId": a,
+            "kind": "tool",
+            "state": "complete",
+            "text": "done",
+            "tool": {"name": "bash", "arguments": {}, "output": "done"}
+        }
+    }))?;
+    store.event(&json!({"kind":"item","threadId":a,"item":{"id":"pre-reply","threadId":a,"kind":"assistant","text":"Answer","reply":true,"state":"complete"}}))?;
+    store.event(&json!({
+        "kind": "compaction",
+        "threadId": a,
+        "items": [river_pilot_harness::Item::user_text("summary")]
+    }))?;
+    message(&mut store, &a, "post-msg")?;
+    let b = store.fork(&a, None)?;
+    let state = State::new(
+        Install {
+            root: root.path().to_owned(),
+            resource_dir: root.path().to_owned(),
+            system_config_dir: root.path().to_owned(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?;
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(Recorder::default()),
+        Arc::new(NoopPlatform),
+    );
+    crate::projector::tail(&core, crate::log::Seq(0))?;
+    crate::turn_rows::fold(&core, &b.id, || {})?;
+
+    let page = crate::sync::turns(
+        &core,
+        crate::sync::TurnsArgs {
+            thread_id: Some(b.id.clone()),
+            thread_ids: Vec::new(),
+            before: None,
+            limit_bytes: None,
+            limit_rows: None,
+            full: true,
+        },
+    )?;
+    let entries: Vec<Value> = page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| {
+            entry["row"]["body"]["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let asked = entries
+        .iter()
+        .find(|entry| entry["id"] == "pre-msg")
+        .context("the inherited prompt is a row entry")?;
+    assert_eq!(
+        asked["text"],
+        json!(long),
+        "the inherited prompt reads whole"
+    );
+    assert!(asked["textBytes"].is_null());
+    assert_eq!(
+        page["latestReplyId"],
+        json!("pre-reply"),
+        "the latest reply a fork inherits is the one it pages back to"
+    );
+    let work = entries
+        .iter()
+        .find(|entry| entry["kind"] == "work")
+        .context("the inherited call is work")?;
+
+    let store = core.state.store.lock();
+    let range = store.transcript_range(
+        &b.id,
+        work["seq"].as_i64().unwrap(),
+        work["through"].as_i64(),
+    )?;
+    let ids: Vec<&str> = range["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"pre-tool"),
+        "a span reads the call it inherits: {ids:?}"
+    );
+    let call = &range["items"][ids.iter().position(|id| *id == "pre-tool").unwrap()];
+    assert_eq!(call["threadId"], json!(b.id));
+    assert_eq!(call["originThreadId"], json!(a));
+    assert_eq!(call["tool"]["output"], json!("done"));
+
+    let found = store.transcript_item(&b.id, "pre-tool")?;
+    assert_eq!(found["items"][0]["seq"], work["seq"]);
     Ok(())
 }

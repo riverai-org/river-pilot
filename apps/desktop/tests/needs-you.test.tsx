@@ -3,7 +3,7 @@ import { setHostsForTest } from '../src/hosts';
 import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Actions, DaemonCapabilities, Files } from '../src/hooks';
 import { NeedsYou, openNeeds, threadNeedCounts, threadNeeds } from '../src/NeedsYou';
@@ -682,6 +682,139 @@ it('forgets a need that left, so it comes back after the rows shown meanwhile', 
   expect(ids()).toEqual(['one', 'three', 'four']);
   await render([decision('two'), decision('one'), decision('three'), decision('four')]);
   expect(ids()).toEqual(['one', 'three', 'four', 'two']);
+});
+
+const prioritized = (id: string, priority?: NeedsHuman['priority']): NeedsHuman => ({
+  ...need('decision'),
+  id,
+  title: id,
+  priority,
+});
+const cards = () => [...container.querySelectorAll<HTMLLIElement>('.needs-group > ul > li')];
+const cardIds = () => cards().map((row) => row.dataset.needId);
+
+it('orders cards by priority, p0 first and one without a priority last, behind what pauses a thread', async () => {
+  await render([
+    prioritized('none'),
+    prioritized('p3', 'p3'),
+    { ...need('approval'), id: 'approval' },
+    prioritized('p1', 'p1'),
+    prioritized('p0', 'p0'),
+    prioritized('p2', 'p2'),
+    { ...need('question'), id: 'question' },
+  ]);
+  expect(cardIds()).toEqual(['approval', 'question', 'p0', 'p1', 'p2', 'p3', 'none']);
+});
+
+it('keeps cards of one priority where they were first shown and puts a new one after them', async () => {
+  await render([prioritized('a', 'p1'), prioritized('b', 'p2'), prioritized('c', 'p1')]);
+  expect(cardIds()).toEqual(['a', 'c', 'b']);
+  const [a, c, b] = cards();
+  await render([
+    prioritized('d', 'p1'),
+    prioritized('e'),
+    prioritized('c', 'p1'),
+    prioritized('urgent', 'p0'),
+    prioritized('b', 'p2'),
+    prioritized('a', 'p1'),
+  ]);
+  expect(cardIds()).toEqual(['urgent', 'a', 'c', 'd', 'b', 'e']);
+  expect(cards()[1]).toBe(a);
+  expect(cards()[2]).toBe(c);
+  expect(cards()[4]).toBe(b);
+});
+
+it('moves a card whose priority changes to its new priority once, then keeps it there', async () => {
+  await render([
+    prioritized('a', 'p1'),
+    prioritized('b', 'p2'),
+    prioritized('c', 'p2'),
+    prioritized('d', 'p1'),
+  ]);
+  expect(cardIds()).toEqual(['a', 'd', 'b', 'c']);
+  const moved = cards()[3];
+  // A board update raises c to p1: it goes after the cards already there, as a new p1 card would.
+  const raised = { ...prioritized('c', 'p1'), version: 'v2' };
+  await render([prioritized('a', 'p1'), prioritized('b', 'p2'), raised, prioritized('d', 'p1')]);
+  expect(cardIds()).toEqual(['a', 'd', 'c', 'b']);
+  expect(cards()[2]).toBe(moved);
+  // Refreshes in another order and a new card of its priority leave it there.
+  for (const needs of [
+    [prioritized('d', 'p1'), raised, prioritized('b', 'p2'), prioritized('a', 'p1')],
+    [
+      prioritized('e', 'p1'),
+      prioritized('d', 'p1'),
+      raised,
+      prioritized('b', 'p2'),
+      prioritized('a', 'p1'),
+    ],
+  ])
+    await render(needs);
+  expect(cardIds()).toEqual(['a', 'd', 'c', 'e', 'b']);
+  expect(cards()[2]).toBe(moved);
+  // Lowered to p3, it goes after the p2 card.
+  await render([
+    { ...raised, priority: 'p3', version: 'v3' },
+    prioritized('e', 'p1'),
+    prioritized('d', 'p1'),
+    prioritized('b', 'p2'),
+    prioritized('a', 'p1'),
+  ]);
+  expect(cardIds()).toEqual(['a', 'd', 'e', 'b', 'c']);
+  expect(cards()[4]).toBe(moved);
+});
+
+describe('a card being answered on Needs you', () => {
+  const port: NeedsHuman = { ...decisionQuestion(), id: 'port', priority: 'p2' };
+  const other = prioritized('other', 'p3');
+  const first = prioritized('first', 'p1');
+  const raised = (needs: NeedsHuman[]) =>
+    needs.map((each) =>
+      each.id === 'other' ? { ...each, priority: 'p0' as const, version: 'v2' } : each,
+    );
+
+  // Each case changes the list around `port` while its answer is being typed, then a board update
+  // raises a card above it and a new p0 card arrives; it keeps its card, what was typed and focus.
+  it.each([
+    { when: 'as it first shows', start: [port, other], change: (held: NeedsHuman[]) => held },
+    {
+      when: 'after a priority change sorts a card above it',
+      start: [port, other],
+      change: raised,
+    },
+    {
+      when: 'after a more urgent card arrives above it',
+      start: [port, other],
+      change: (held: NeedsHuman[]) => [prioritized('urgent', 'p0'), ...held],
+    },
+    {
+      when: 'after a card above it is dismissed',
+      start: [first, port, other],
+      change: (held: NeedsHuman[]) => held.map((each) => ({ ...each, dismissed: each === first })),
+    },
+  ])('keeps it $when', async ({ start, change }) => {
+    await render(start);
+    const card = () => container.querySelector<HTMLLIElement>('[data-need-id="port"]')!;
+    const row = card();
+    await act(async () => row.querySelector('summary')!.click());
+    const field = row.querySelector<HTMLTextAreaElement>('textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        field,
+        'Half an answer',
+      );
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    field.focus();
+    const held = change(start);
+    await render(held);
+    await render([prioritized('newest', 'p0'), ...raised(held)]);
+    expect(cardIds().indexOf('port')).toBeGreaterThan(0);
+    expect(card()).toBe(row);
+    expect(row.querySelector('textarea')).toBe(field);
+    expect(field.value).toBe('Half an answer');
+    expect(document.activeElement).toBe(field);
+  });
 });
 
 it('keeps a redeclared decision in its row with a clean card for the new question', async () => {

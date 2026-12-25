@@ -58,12 +58,16 @@ pub(crate) const ITEMS_MOVED: &str = "
             INSERT INTO items_moved(thread_id,moves) VALUES(OLD.thread_id,1)
                 ON CONFLICT(thread_id) DO UPDATE SET moves=moves+1; END;
 
-    -- Older folds counted hidden thoughts. Invalidate only the positions
-    -- once, leaving the projector to refold live threads and readers to
-    -- refold retired threads on demand.
+    -- Older folds counted hidden thoughts, showed thread-to-thread requests
+    -- and folded created plans into work. Invalidate only the positions
+    -- once per change, leaving the projector to refold live threads and
+    -- readers to refold retired threads on demand.
     UPDATE turns_through SET generation=''
         WHERE NOT EXISTS(SELECT 1 FROM maintenance WHERE task='turns_visible_events');
-    INSERT OR IGNORE INTO maintenance(task,through,done) VALUES('turns_visible_events',0,1);";
+    INSERT OR IGNORE INTO maintenance(task,through,done) VALUES('turns_visible_events',0,1);
+    UPDATE turns_through SET generation=''
+        WHERE NOT EXISTS(SELECT 1 FROM maintenance WHERE task='turns_shown_like_updates');
+    INSERT OR IGNORE INTO maintenance(task,through,done) VALUES('turns_shown_like_updates',0,1);";
 
 /// What a fold read its thread at: the log's head and the thread's
 /// `items_moved.moves`.
@@ -417,14 +421,20 @@ fn refold(conn: &Connection, thread: &str, from: i64) -> Result<Vec<Change>> {
     }
     {
         let mut read = conn.prepare_cached(
-            "SELECT seq, id, iif(json_valid(body),json_remove(body,'$.tool.output'),'null')
+            // A created document's output is its card (`turns::created_document`).
+            "SELECT seq, id, iif(json_valid(body),
+                    iif(json_extract(body,'$.tool.name') IN ('create_plan','create_brief'),
+                        body,json_remove(body,'$.tool.output')),'null')
                 FROM items WHERE thread_id=?1 AND seq>=?2 ORDER BY seq",
         )?;
         let mut items = read.query(params![thread, from])?;
         while let Some(row) = items.next()? {
             let (seq, id, body): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            let item = serde_json::from_str(&body)
+            let mut item = serde_json::from_str(&body)
                 .with_context(|| format!("decoding item {id} of thread {thread}"))?;
+            // A notification stored without its needs shows the ones it declared,
+            // as every read of it does, so a refold keeps them.
+            crate::store::with_needs(conn, thread, &mut item)?;
             rows.extend(fold.push(seq, item));
         }
     }

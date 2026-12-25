@@ -170,7 +170,7 @@ export class Superseded extends Error {}
  * `wanted` says it no longer matters.
  */
 export async function findTranscriptItem(
-  transcripts: Pick<TranscriptCache, 'get' | 'ensure' | 'earlier' | 'subscribe'>,
+  transcripts: Pick<TranscriptCache, 'get' | 'ensure' | 'earlier' | 'subscribe' | 'item'>,
   threadId: string,
   itemId: string,
   wanted: () => boolean = () => true,
@@ -179,13 +179,23 @@ export async function findTranscriptItem(
   try {
     if (!wanted()) throw new Superseded();
     // Reads the first page again when an earlier read of it failed.
-    await transcripts.ensure(threadId);
+    if (!transcripts.get(threadId).rows) await transcripts.ensure(threadId);
     let stalled = false;
     for (;;) {
       if (!wanted()) throw new Superseded();
       const state = transcripts.get(threadId);
       const found = state.items.find((item) => item.id === itemId);
       if (found) return found;
+      // A thread shown from its rows, even one that became so while a page
+      // was read, is read by item, not by page.
+      if (state.rows) {
+        await transcripts.item(threadId, itemId);
+        if (!wanted()) throw new Superseded();
+        const read = transcripts.get(threadId);
+        // A reread while the item was read voids what it read: read it again.
+        if (read.epoch !== state.epoch) continue;
+        return read.items.find((item) => item.id === itemId);
+      }
       if (state.loaded && state.before === null) return undefined;
       if (!state.loaded && state.error) throw new Error(state.error);
       const before = state.before;

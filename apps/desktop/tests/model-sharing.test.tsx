@@ -68,7 +68,7 @@ const offer = (overrides: Partial<SharingOffer> = {}): SharingOffer => ({
   enabled: false,
   version: 3,
   revision: base,
-  title: 'Share your model traces with Hosted',
+  title: 'Share my conversations with Hosted',
   disclosure: 'Free models are available while you share.\n\nWhat is shared: your requests.',
   policyUrl: 'https://hosted.example/privacy',
   asked: false,
@@ -194,7 +194,7 @@ it('asks for the data sharing a model needs, unchecked, and turns it on only whe
   expect(ask()!.querySelector('.setup-offer-text')?.textContent).toBe(
     'Use Kimi for free while you share. Limits apply. How sharing works',
   );
-  expect(ask()!.querySelector('label')?.textContent).toBe('Share your model traces with Hosted');
+  expect(ask()!.querySelector('label')?.textContent).toBe('Share my conversations with Hosted');
   // How sharing works opens the rest under the line.
   expect(ask()!.querySelector('.model-sharing-more')).toBeNull();
   await act(async () => ask()!.querySelector<HTMLButtonElement>('.model-sharing-how')!.click());
@@ -213,7 +213,7 @@ it('asks for the data sharing a model needs, unchecked, and turns it on only whe
   // Unchecked, Apply is shut: the model is offered only with the sharing on.
   expect(apply().disabled).toBe(true);
   expect(container.querySelector('.palette-hint')?.textContent).toBe(
-    'Share your model traces to use this model for free',
+    'Turn on data sharing to use this model for free',
   );
 
   await act(async () => box().click());

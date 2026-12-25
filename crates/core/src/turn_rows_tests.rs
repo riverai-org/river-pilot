@@ -1137,3 +1137,46 @@ async fn folds_and_deletes_of_a_large_thread() -> Result<()> {
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_notification_stored_without_its_needs_folds_with_the_ones_it_declared() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let after = backfill(&core)?;
+    let id = thread(&core, "Alerts")?;
+    let declared = serde_json::from_value::<crate::needs_human::DeclaredNeed>(json!({
+        "kind": "decision",
+        "url": "thread:other",
+        "title": "Choose direction",
+        "question": "Choose direction",
+        "blocked_on": "Choose an option or provide details"
+    }))?;
+    write(
+        &core,
+        &id,
+        "alert",
+        "assistant",
+        json!({"text": "One decision", "notification": true}),
+    )?;
+    core.state
+        .store
+        .lock()
+        .declare_needs(&id, Some("alert"), std::slice::from_ref(&declared))?;
+    write(&core, &id, "later", "assistant", json!({"text": "Done"}))?;
+    caught_up(&core, after)?;
+    let entries: Vec<Value> = rows(&core, &id)?
+        .iter()
+        .flat_map(|row| {
+            serde_json::from_str::<Value>(&row.body).map_or_else(
+                |_| Vec::new(),
+                |body| body["entries"].as_array().cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let alert = entries
+        .iter()
+        .find(|entry| entry["id"] == "alert")
+        .context("the notification is a row entry")?;
+    assert_eq!(alert["needs"], json!([declared]));
+    Ok(())
+}

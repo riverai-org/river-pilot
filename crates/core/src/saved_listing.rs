@@ -64,10 +64,8 @@ impl InUse {
     /// an account to sign in to.
     pub fn of(config: &Config, model: String) -> Option<Self> {
         let (provider, _) = crate::provider::split(&config.providers, &model)?;
-        let person =
-            |account| account == crate::oauth::CHATGPT || config.sign_ins.contains_key(account);
         if matches!(provider.credential, Credential::Token(_))
-            || provider.account().is_some_and(person)
+            || crate::providers::on_sign_in(config, provider)
         {
             return None;
         }
