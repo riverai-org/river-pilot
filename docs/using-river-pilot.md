@@ -766,6 +766,24 @@ macOS versions show the environment, which the core still matches. **Cancel**
 changes nothing. The composer shows "Stopping…" until the core answers the
 kill.
 
+## Token budget for a warp
+
+**Edit warp…** in a warp's menu has a **Token budget** box: the most tokens
+the warp's threads may use in all. Empty means no limit. Once set, the warp's
+header shows what its threads have used next to the limit.
+
+The model call that reaches the limit stops every working thread in the warp,
+and no thread in it calls a model again until you raise the budget. A
+Needs-you card says so. A call already under way when the limit is reached
+finishes and is counted, so a warp can end slightly over. Raise the budget and
+the threads it stopped continue from where they were; clear the box and the
+count goes with the limit.
+
+Only you can set or raise a budget. An agent in the warp cannot change it, move
+a thread out of the warp, or dissolve it. The count covers model calls made on
+this computer, compaction included, since the budget was set. A warp owned by a
+shared host takes no budget from here.
+
 ## Stop All Threads and automatic resume
 
 **River Pilot ▸ Stop All Threads…** (⌘⇧.) stops every running turn and pauses

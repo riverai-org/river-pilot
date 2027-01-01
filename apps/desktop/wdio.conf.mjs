@@ -78,6 +78,7 @@ export const config = {
         './tests/watch-and-delegate.e2e.mjs',
         './tests/warp-activity.e2e.mjs',
         './tests/warp-dialog.e2e.mjs',
+        './tests/warp-budget.e2e.mjs',
         './tests/retired-sidebar.e2e.mjs',
         './tests/file-drop.e2e.mjs',
         './tests/theme-colors.e2e.mjs',

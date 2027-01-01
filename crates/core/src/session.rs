@@ -1601,6 +1601,7 @@ pub const EVENTS: &[&str] = &[
     "river-pilot-daily",
     "river-pilot-error",
     "river-pilot-notices",
+    crate::warp_budget::EVENT,
     crate::provider_billing::VERSION_EVENT,
     "river-pilot-chatgpt",
     crate::peers::HOST_MODELS_CHANGED,
@@ -5902,6 +5903,7 @@ async fn snapshot(core: &Core, requester: &Actor, policy: &CallPolicy) -> Result
         };
         snapshot["warps"] = json!(warps);
         snapshot["dissolvedWarps"] = json!(reader.dissolved_warps()?);
+        snapshot["warpBudgets"] = json!(reader.warp_budgets()?);
         snapshot["welcome"] = reader.welcome()?;
         if matches!(requester, Actor::Peer(_)) {
             let (generation, mut seqs) = reader.retired_change_seqs()?;

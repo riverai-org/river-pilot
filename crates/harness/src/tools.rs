@@ -321,6 +321,12 @@ pub trait Host: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Why the thread may send no model call now, asked before each one. The
+    /// turn fails with the reason instead of sending the call.
+    fn model_call_refusal(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Saved thread instructions, refreshed before each model call. None keeps the session's instructions.
     fn thread_instructions(&self) -> Result<Option<String>> {
         Ok(None)

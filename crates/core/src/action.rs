@@ -147,6 +147,13 @@ pub enum Action {
         color: Option<u8>,
         #[serde(default, rename = "standingOrders")]
         standing_orders: Option<String>,
+        /// The warp's token budget (`warp_budget`); 0 takes it away.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "tokenBudget"
+        )]
+        token_budget: Option<u64>,
     },
     /// A read of memory, or a change to it, made by the user.
     Memory {
@@ -867,6 +874,9 @@ pub(crate) fn move_or_assign(
     let mut st = c.state.store.lock();
     let auth = crate::team_sharing::WarpWriteAuth::for_actor(c, &st, a);
     let op = pos.map_or("assign_warp", |_| "move_thread");
+    if matches!(a, Actor::Agent(_) | Actor::OnBehalf { .. }) {
+        st.keep_in_budgeted_warp(id, w)?;
+    }
     st.with_journal_actor(a.journal_actor(), |st| {
         st.atomically(op, |st| {
             let in_w = |m: &String| {
@@ -1703,8 +1713,12 @@ pub(crate) async fn dispatch_with_receipt(
             name,
             color,
             standing_orders,
+            token_budget,
         } => {
             if let Some(host) = shared_warp_host(core, &warp) {
+                if token_budget.is_some() {
+                    bail!("A warp owned by a shared host takes no budget from here");
+                }
                 if standing_orders.is_some() {
                     crate::warps::require_warp_orders_support(core, [host.as_str()])?;
                 }
@@ -1717,6 +1731,7 @@ pub(crate) async fn dispatch_with_receipt(
                             name,
                             color,
                             standing_orders,
+                            token_budget,
                         },
                     },
                 )
@@ -1763,8 +1778,9 @@ pub(crate) async fn dispatch_with_receipt(
                 let mut visited = std::collections::HashSet::new();
                 crate::warps::require_mesh_supports_warp_orders(core, &mut visited).await?;
             }
-            let warp = {
+            let (old_name, warp) = {
                 let mut store = state.store.lock();
+                let old_name = store.warp(&warp)?.name;
                 let mut updated = store.update_warp(&warp, name.as_deref(), color)?;
                 if let Some(orders) = standing_orders.as_deref() {
                     if !orders.trim().is_empty() {
@@ -1772,9 +1788,20 @@ pub(crate) async fn dispatch_with_receipt(
                     }
                     updated = store.set_warp_standing_orders(&updated.id, orders)?;
                 }
-                updated
+                if let Some(tokens) = token_budget {
+                    store.set_warp_budget(&updated.id, (tokens > 0).then_some(tokens))?;
+                    updated = store.warp(&updated.id)?;
+                }
+                (old_name, updated)
             };
+            if old_name != warp.name {
+                crate::warp_budget::renamed(core, &warp.id, &old_name)?;
+            }
             crate::warps::emit_warps(core)?;
+            if token_budget.is_some() {
+                crate::warp_budget::changed(core, &warp.id)?;
+                crate::warp_budget::announce(core)?;
+            }
             json!(warp)
         }
         Action::Memory { op } => crate::memory::execute(core, op)?,

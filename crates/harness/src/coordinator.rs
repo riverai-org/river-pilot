@@ -3067,6 +3067,16 @@ impl Loop {
         self.heartbeat_call = false;
         self.wake = false;
         self.awaiting = None;
+        let refusal = match self.host.model_call_refusal() {
+            Ok(refusal) => refusal,
+            Err(error) => Some(format!(
+                "Checking whether this thread may call the model: {error:#}"
+            )),
+        };
+        if let Some(reason) = refusal {
+            self.failed(reason).await?;
+            return Ok(());
+        }
         if let Err(error) = self.refresh_context().await {
             self.failed(format!(
                 "Refreshing workspace and thread instructions: {error:#}"

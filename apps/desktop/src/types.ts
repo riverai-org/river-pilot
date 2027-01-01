@@ -175,6 +175,14 @@ export interface Warp {
   sharedHost?: string;
   /** Lane-wide standing orders inherited live by every thread in this warp. */
   standingOrders?: string;
+  /** The warp's token budget on its host, when it has one. */
+  budget?: WarpBudget;
+}
+
+/** The most tokens a warp's threads may use in all, and what they have used. */
+export interface WarpBudget {
+  limit: number;
+  used: number;
 }
 
 /** `user`, or the ID of the thread that wrote it. */
@@ -2252,7 +2260,14 @@ export type Action =
   | { action: 'move_thread'; id: string; position: number; warp: string | null }
   | { action: 'move_warp'; warp: string; placement: Thread['placement']; before: string | null }
   | { action: 'create_warp'; name: string; threads: string[]; color?: number }
-  | { action: 'update_warp'; warp: string; name?: string; color?: number }
+  | {
+      action: 'update_warp';
+      warp: string;
+      name?: string;
+      color?: number;
+      /** 0 takes the budget away. */
+      tokenBudget?: number;
+    }
   | { action: 'daily'; op: DailyOp }
   | { action: 'memory'; op: MemoryOp }
   | { action: 'assign_warp'; id: string; warp: string | null }

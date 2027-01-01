@@ -4811,6 +4811,7 @@ async fn shared_host_cannot_trigger_menu_actions_or_modify_personal_warps() -> R
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     shared_thread.warp = Some(shared_warp.id.clone());
     crate::replica::apply_snapshot(
@@ -4952,6 +4953,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     crate::replica::apply_snapshot(
         &core,
@@ -5004,6 +5006,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             name: Some("Renamed Team".into()),
             color: None,
             standing_orders: None,
+            token_budget: None,
         },
     )
     .await?;
@@ -5184,6 +5187,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     crate::replica::apply(
         &core,
@@ -5298,6 +5302,7 @@ async fn shared_host_dissolution_tombstone_and_retrust_warp_reconciliation() -> 
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     let gone_warp = crate::warps::Warp {
         id: "55555555-5555-4555-8555-555555555555".into(),
@@ -5306,6 +5311,7 @@ async fn shared_host_dissolution_tombstone_and_retrust_warp_reconciliation() -> 
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     let tid = thread(&remote_core, "Shared thread")?;
     let mut shared_thread = remote_core.state.store.lock().thread(&tid)?;
@@ -7207,6 +7213,7 @@ async fn shared_host_reconciles_personal_to_shared_warps_and_preserves_personal_
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     let mixed_warp = core.state.store.lock().create_warp("Mixed Warp")?;
     let empty_personal_warp = core.state.store.lock().create_warp("Empty Personal")?;

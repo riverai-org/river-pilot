@@ -218,6 +218,9 @@ mod needs_human_tests;
 pub mod staff;
 #[cfg(test)]
 mod staff_tests;
+pub mod warp_budget;
+#[cfg(test)]
+mod warp_budget_tests;
 // Network namespaces are Linux's.
 #[cfg(test)]
 mod form_tests;

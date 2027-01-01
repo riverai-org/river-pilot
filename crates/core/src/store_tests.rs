@@ -7108,6 +7108,7 @@ fn warp(id: &str, name: &str) -> crate::warps::Warp {
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     }
 }
 

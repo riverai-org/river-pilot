@@ -88,6 +88,8 @@ pub const LOCAL: &[&str] = &[
     // Local ledger of externally shared artifacts and crash-safe revocation tombstones (`crate::artifact_shares`).
     "artifact_shares",
     // Local-only, non-secret share provider state (owner bindings, remote IDs, revision watermarks; never secrets/tokens).
+    // A warp's token budget and its count are this host's alone (`warp_budget.rs`).
+    "warp_budgets",
     "share_provider_state",
     // Receipts of the commands this host ran, so a repeat runs nothing.
     "command_receipts",

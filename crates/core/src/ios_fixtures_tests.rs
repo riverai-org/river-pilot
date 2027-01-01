@@ -150,6 +150,7 @@ fn populate(store: &mut Store) -> Result<()> {
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     })?;
     for (id, title) in [
         (SHIP, "River Pilot iOS: first-class native client"),
@@ -272,6 +273,7 @@ fn sidebar_order_fixture() -> Result<Value> {
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     })?;
     for (id, title) in [(SHIP, "A"), (REVIEW, "A-child"), (JANITOR, "B"), (c, "C")] {
         let mut thread = owner.create(id, title, workspace())?;
@@ -569,6 +571,7 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
                     style: Default::default(),
                     shared_host: None,
                     standing_orders: None,
+                    budget: None,
                 }
             ])
         ),

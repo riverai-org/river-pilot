@@ -154,6 +154,7 @@ use crate::{
     model::{Delegation, Placement, Role, Status, Thread},
     queue::{Delivery, QueueState},
     store::{Store, rows},
+    warp_budget::WarpBudget,
 };
 
 const COLORS: u8 = 14;
@@ -259,6 +260,10 @@ pub struct Warp {
         rename = "standingOrders"
     )]
     pub standing_orders: Option<String>,
+    /// The warp's token budget on this host (`warp_budget`). Read from its own
+    /// table, whatever a stored body or a peer's copy says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<WarpBudget>,
 }
 
 impl Warp {
@@ -398,30 +403,34 @@ pub enum SendKind {
 impl Store {
     pub fn warps(&self) -> Result<Vec<Warp>> {
         let mut query = self.conn.prepare(
-            "SELECT w.body, s.host_id FROM warps w LEFT JOIN shared_warps s ON s.warp_id = w.id ORDER BY w.rowid",
+            "SELECT w.body, s.host_id, b.token_limit, b.used FROM warps w LEFT JOIN shared_warps s ON s.warp_id = w.id LEFT JOIN warp_budgets b ON b.warp_id = w.id ORDER BY w.rowid",
         )?;
         query
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    warp_budget(row)?,
+                ))
             })?
             .map(|row| {
-                let (body, shared_host) = row?;
-                owned_warp(&body, shared_host)
+                let (body, shared_host, budget) = row?;
+                owned_warp(&body, shared_host, budget)
             })
             .collect()
     }
 
     pub fn warp(&self, id: &str) -> Result<Warp> {
-        let (body, shared_host): (String, Option<String>) = self
+        let (body, shared_host, budget): (String, Option<String>, _) = self
             .conn
             .query_row(
-                "SELECT w.body, s.host_id FROM warps w LEFT JOIN shared_warps s ON s.warp_id = w.id WHERE w.id=?1",
+                "SELECT w.body, s.host_id, b.token_limit, b.used FROM warps w LEFT JOIN shared_warps s ON s.warp_id = w.id LEFT JOIN warp_budgets b ON b.warp_id = w.id WHERE w.id=?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, warp_budget(row)?)),
             )
             .optional()?
             .with_context(|| format!("Warp not found: {id}"))?;
-        owned_warp(&body, shared_host)
+        owned_warp(&body, shared_host, budget)
     }
 
     /// The warp a tool argument names: its id, else its unique name, else its
@@ -484,6 +493,7 @@ impl Store {
             style: crate::style::WarpStyle::default(),
             shared_host: None,
             standing_orders: None,
+            budget: None,
         })
     }
 
@@ -1281,11 +1291,21 @@ fn append_family(
     }
 }
 
+/// The budget columns of a row `Store::warps` reads, when the warp has one.
+fn warp_budget(row: &rusqlite::Row) -> rusqlite::Result<Option<WarpBudget>> {
+    let (limit, used): (Option<i64>, Option<i64>) = (row.get(2)?, row.get(3)?);
+    Ok(limit.zip(used).map(|(limit, used)| WarpBudget {
+        limit: limit.unsigned_abs(),
+        used: used.unsigned_abs(),
+    }))
+}
+
 /// A warp as `warps` stores it: its body, owned by the shared daemon
 /// `shared_host` names when `shared_warps` lists it, else by the one its
 /// body names, if any.
-fn owned_warp(body: &str, shared_host: Option<String>) -> Result<Warp> {
+fn owned_warp(body: &str, shared_host: Option<String>, budget: Option<WarpBudget>) -> Result<Warp> {
     let mut warp: Warp = serde_json::from_str(body).context("decoding warp")?;
+    warp.budget = budget;
     if shared_host.is_some() {
         warp.shared_host = shared_host;
     }
@@ -1817,6 +1837,7 @@ fn summary(thread: &Thread) -> Value {
 fn dissolve(conn: &rusqlite::Connection, warps: &[&str], members: &mut [Thread]) -> Result<()> {
     for warp in warps {
         conn.execute("DELETE FROM warps WHERE id=?1", [warp])?;
+        conn.execute("DELETE FROM warp_budgets WHERE warp_id=?1", [warp])?;
         conn.execute("INSERT OR IGNORE INTO dissolved_warps VALUES(?1)", [warp])?;
     }
     for thread in members {
@@ -1838,6 +1859,7 @@ pub fn emit_warps(core: &Core) -> Result<()> {
         let store = core.state.store.lock();
         (store.warps()?, store.dissolved_warps()?)
     };
+    crate::warp_budget::withdraw_stale(core, &warps);
     core.emit("river-pilot-warps", &warps)?;
     core.emit(DISSOLVED_WARPS, &dissolved)?;
     Ok(())
@@ -2296,6 +2318,7 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
                     bail!("Cannot dissolve a warp owned by a shared host from a personal thread");
                 }
                 let warp = resolved.id;
+                store.keep_budgeted_warp(&warp)?;
                 let threads = store
                     .with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
                         store.delete_warp(&warp)
@@ -2338,6 +2361,7 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
             let threads = {
                 let g = crate::team_sharing::rpcs::lock_share_mutations();
                 let mut store = state.store.lock();
+                store.keep_in_budgeted_warp(&id, warp.as_deref())?;
                 store.with_journal_actor(JournalActor::Thread(caller.to_owned()), |s| match warp
                     .as_deref()
                 {
@@ -2420,6 +2444,7 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
                     if !parent.delegate {
                         bail!("Only a thread that acts for the user can spawn into a new warp");
                     }
+                    state.store.lock().keep_in_budgeted_warp(caller, None)?;
                     let warp = {
                         let mut store = state.store.lock();
                         store.refuse_taken_warp_name(&name)?;
@@ -2445,6 +2470,10 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
                         "Only a thread that acts for the user can spawn into another warp; this thread does not act for the user"
                     );
                 }
+                state
+                    .store
+                    .lock()
+                    .keep_in_budgeted_warp(caller, Some(&warp))?;
                 if relationship == SpawnRelationship::Child {
                     bail!(
                         "A delegated child must share its parent's warp; use relationship: top_level to spawn into another warp"

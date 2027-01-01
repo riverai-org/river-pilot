@@ -1629,6 +1629,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS shared_warps(warp_id TEXT PRIMARY KEY, host_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS shared_dissolved_warps(warp_id TEXT PRIMARY KEY, host_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS dissolved_warps(id TEXT PRIMARY KEY);
+            -- A target's token budget and its count, on this host alone (`warp_budget`).
+            CREATE TABLE IF NOT EXISTS warp_budgets(warp_id TEXT PRIMARY KEY, token_limit INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, stopped TEXT NOT NULL DEFAULT '[]');
             CREATE TABLE IF NOT EXISTS kill_receipts(thread_id TEXT NOT NULL, kill TEXT NOT NULL, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), state TEXT NOT NULL DEFAULT 'pending', error TEXT, PRIMARY KEY(thread_id,kill));
             CREATE TABLE IF NOT EXISTS command_receipts(command TEXT PRIMARY KEY, author TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', error TEXT, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')));
             CREATE TABLE IF NOT EXISTS placement_undos(seq INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, expires_at TEXT NOT NULL, body TEXT NOT NULL, journal_id INTEGER NOT NULL DEFAULT 0);

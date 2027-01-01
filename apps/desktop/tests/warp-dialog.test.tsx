@@ -79,6 +79,31 @@ it('prefers an unused default color and lets existing warps select any swatch', 
   });
 });
 
+it('sends a token budget only when it changed, and an emptied one takes it away', async () => {
+  const warp = { id: 'warp', name: 'Night shift', color: 0, budget: { limit: 5000, used: 1200 } };
+  const field = () => container.querySelector<HTMLInputElement>('.warp-budget input')!;
+  const fill = (value: string) =>
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        field(),
+        value,
+      );
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  const sent = { action: 'update_warp', warp: warp.id, name: warp.name, color: 0 };
+  act(() => root.render(<WarpDialog target={{ warp }} warps={[warp]} close={close} />));
+  expect(field().value).toBe('5000');
+  expect(container.textContent).toContain('1,200 used');
+  await save();
+  expect(backendAct).toHaveBeenLastCalledWith(sent);
+  fill('9000');
+  await save();
+  expect(backendAct).toHaveBeenLastCalledWith({ ...sent, tokenBudget: 9000 });
+  fill('');
+  await save();
+  expect(backendAct).toHaveBeenLastCalledWith({ ...sent, tokenBudget: 0 });
+});
+
 it('blocks duplicate submission and cancellation while saving, and preserves failed input for retry', async () => {
   let reject!: (error: Error) => void;
   vi.mocked(backendAct).mockImplementationOnce(

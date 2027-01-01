@@ -3846,6 +3846,10 @@ impl Host for RiverPilotHost {
         )))
     }
 
+    fn model_call_refusal(&self) -> Result<Option<String>> {
+        crate::warp_budget::refusal(&self.core, &self.thread_id)
+    }
+
     fn thread_instructions(&self) -> Result<Option<String>> {
         if self.external_team {
             return Ok(Some(String::new()));
@@ -4662,6 +4666,18 @@ pub(crate) async fn forward_with(
     finish_session(&core, &thread_id, session, epoch, &mut live).await;
 }
 
+/// Counts a model call against the budget of the thread's warp, if it has one.
+fn spend_warp(core: &Core, thread_id: &str, tokens: u64) {
+    if let Err(error) = crate::warp_budget::spend(core, thread_id, tokens) {
+        crate::errors::internal(
+            core,
+            Some(thread_id),
+            "Counting a model call against its warp's token budget",
+            &error,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_events(
     core: Core,
@@ -5012,7 +5028,10 @@ async fn forward_events(
                 drop(store);
                 let _ = receipt.send(recorded);
             }
-            Event::CompactionCall(call) => emit(&core, &thread_id, compaction_call(*call)),
+            Event::CompactionCall(call) => {
+                spend_warp(&core, &thread_id, call.usage.total_tokens);
+                emit(&core, &thread_id, compaction_call(*call));
+            }
             Event::ToolCall { .. } | Event::ToolResult { .. } => {}
             Event::Effect(effect) => emit(
                 &core,
@@ -5070,6 +5089,7 @@ async fn forward_events(
                 }
             }
             Event::Usage(usage) => {
+                spend_warp(&core, &thread_id, usage.total_tokens);
                 emit(
                     &core,
                     &thread_id,

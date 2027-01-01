@@ -1209,6 +1209,12 @@ const server = createServer((req, res) => {
       res.end();
       return;
     }
+    // Works without end, one short read at a time, until its warp's budget stops it.
+    if (/warp budget fixture|token budget was raised/.test(prompt)) {
+      sse(res, [...callEvents('read_file', { path: 'README.md' }), completed()]);
+      res.end();
+      return;
+    }
     if (prompt.includes('warp lead fixture')) {
       const done = outputs.filter((output) => !output.includes('still running'));
       const helper = done[0] && JSON.parse(done[0]).id;

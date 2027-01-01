@@ -44,6 +44,7 @@ export function WarpDialog({
       [...WARP_COLORS.keys()].find((color) => !warps.some((warp) => warp.color === color)) ??
       0,
   );
+  const [budget, setBudget] = useState(editing?.budget ? String(editing.budget.limit) : '');
   /** Sent and under way: the dialog waits for it. Before, while `waiting`, it can still be dismissed. */
   const [saving, setSaving] = useState(false);
   const { waiting, run } = useAfterConfirmed();
@@ -73,7 +74,15 @@ export function WarpDialog({
           setError('');
           const action: Action =
             'warp' in target
-              ? { action: 'update_warp', warp: target.warp.id, name: name.trim(), color }
+              ? {
+                  action: 'update_warp',
+                  warp: target.warp.id,
+                  name: name.trim(),
+                  color,
+                  ...(Number(budget) !== (target.warp.budget?.limit ?? 0) && {
+                    tokenBudget: Number(budget),
+                  }),
+                }
               : { action: 'create_warp', name: name.trim(), color, threads: [target.thread.id] };
           // A thread still being created joins its warp once its host has it.
           void run(threadsNamed('act', { action }), async () => {
@@ -118,6 +127,24 @@ export function WarpDialog({
               </label>
             ))}
           </fieldset>
+          {editing && !editing.sharedHost && (
+            <label className="warp-budget">
+              Token budget
+              <input
+                type="number"
+                min={1}
+                max={Number.MAX_SAFE_INTEGER}
+                step={1}
+                placeholder="No limit"
+                value={budget}
+                onChange={(event) => setBudget(event.target.value)}
+              />
+              <small>
+                {editing.budget ? `${editing.budget.used.toLocaleString()} used. ` : ''}
+                At the limit, every thread in this warp stops until you raise it.
+              </small>
+            </label>
+          )}
         </fieldset>
         {error && <p role="alert">{error}</p>}
         <div className="warp-dialog-actions">

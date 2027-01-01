@@ -2814,6 +2814,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     let w_both = crate::warps::Warp {
         id: "22222222-2222-4222-8222-222222222222".into(),
@@ -2822,6 +2823,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         style: Default::default(),
         shared_host: None,
         standing_orders: None,
+        budget: None,
     };
     // Also replicate a shared-host thread onto P in "active" placement so a
     // valid personal-warp MoveWarp shifts it during reorder_warp.

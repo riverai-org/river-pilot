@@ -1012,6 +1012,7 @@ async fn shared_warp_standing_orders_update_rejects_older_shared_daemon() -> Res
                 name: None,
                 color: None,
                 standing_orders: Some("Enforce team policy".into()),
+                token_budget: None,
             },
         },
         None,

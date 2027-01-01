@@ -514,6 +514,7 @@ import { FIND_IN_CHAT, findFieldFocused } from './ChatFind';
 import { OfflineHosts } from './OfflineHosts';
 import { RepoUrls } from './githubRepositories';
 import {
+  type WarpBudget,
   defaultConfig,
   type Action,
   type ActivityEvent,
@@ -758,7 +759,16 @@ export function App() {
   );
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   useLayoutEffect(() => followTurnsTrim(transcripts), [transcripts]);
-  const [warps, setWarps] = useState<Warp[]>([]);
+  const [warpRows, setWarps] = useState<Warp[]>([]);
+  const [warpBudgets, setWarpBudgets] = useState<Record<string, WarpBudget>>({});
+  const warps = useMemo(
+    () =>
+      warpRows.map((warp) => {
+        const budget = warpBudgets[warp.id];
+        return budget ? { ...warp, budget } : warp;
+      }),
+    [warpRows, warpBudgets],
+  );
   const [closable, setClosable] = useState<ReadonlySet<string>>(() => new Set());
   /** Groups whose quiet threads the user unfolded, by warp ID, or '' for threads outside any warp. */
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
@@ -4517,6 +4527,9 @@ export function App() {
       );
       stops.push(
         await listen<NeedsYouNotice[]>('river-pilot-notices', ({ payload }) => setNotices(payload)),
+        await listen<Record<string, WarpBudget>>('river-pilot-warp-budgets', ({ payload }) =>
+          setWarpBudgets(payload),
+        ),
       );
       // What the app raises from now on, then what it raised before this listened.
       stops.push(
@@ -4639,6 +4652,7 @@ export function App() {
             welcome: WelcomeState;
             project: Project | null;
             notices?: NeedsYouNotice[];
+            warpBudgets?: Record<string, WarpBudget>;
             warps: Warp[];
             /** As at bootstrap: a daemon upgraded across a reconnect names them now. */
             closableTables?: string[];
@@ -4686,6 +4700,7 @@ export function App() {
         showRows(rowsStore.get());
         if (configsHeard === configsBefore) setConfig(mergeConfig(snapshot.config));
         setNotices(snapshot.notices ?? []);
+        setWarpBudgets(snapshot.warpBudgets ?? {});
         if (snapshot.project) setLaunched(snapshot.project);
         setWelcome(snapshot.welcome);
         if (!needsHeard) needsHuman = snapshot.needsHuman ?? needsHuman;
@@ -4723,6 +4738,7 @@ export function App() {
               error: string | null;
               /** Absent from a daemon that predates Needs-you notices. */
               notices?: NeedsYouNotice[];
+              warpBudgets?: Record<string, WarpBudget>;
               home: string;
               /** The tables whose rows make an unused thread used; absent from a
                * daemon from before them, whose window then follows none. */
@@ -4832,6 +4848,7 @@ export function App() {
         if (snapshot.project) setLaunched(snapshot.project);
         if (snapshot.error) reportUnscoped(snapshot.error);
         setNotices(snapshot.notices ?? []);
+        setWarpBudgets(snapshot.warpBudgets ?? {});
         setResolvedControls((current) =>
           pruneResolvedControls(current, needsHuman ?? snapshot.needsHuman ?? []),
         );
@@ -7814,6 +7831,24 @@ function branchNeeds(
   return total;
 }
 
+const BUDGET_COUNT = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+
+/** What a warp's threads have used of its token budget. */
+function WarpBudgetCount({ budget }: { budget: WarpBudget }) {
+  const spent = budget.used >= budget.limit;
+  const said = `${budget.used.toLocaleString()} of ${budget.limit.toLocaleString()} tokens used${spent ? ', threads stopped' : ''}`;
+  return (
+    <span
+      className="warp-budget-used"
+      data-spent={spent || undefined}
+      title={said}
+      aria-label={said}
+    >
+      {BUDGET_COUNT.format(budget.used)} / {BUDGET_COUNT.format(budget.limit)}
+    </span>
+  );
+}
+
 const WarpHeader = memo(function WarpHeader({
   warp,
   placement,
@@ -7922,6 +7957,7 @@ const WarpHeader = memo(function WarpHeader({
           }}
         />
       )}
+      {warp.budget && <WarpBudgetCount budget={warp.budget} />}
       <WarpSummary
         name={warp.name}
         activity={activity}
