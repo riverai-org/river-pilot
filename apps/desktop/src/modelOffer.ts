@@ -1,4 +1,5 @@
-import type { ModelOffer } from './types';
+import { useEffect, useState } from 'react';
+import type { ModelOffer, ModelOption } from './types';
 
 /** What the model picker shows of a model's offer. */
 export interface OfferView {
@@ -46,14 +47,58 @@ export function offerView(
     return undefined;
   const ends = promoEndsAtMs !== undefined && endsOn(promoEndsAtMs, now);
   const join = (...parts: (string | false | undefined)[]) => parts.filter(Boolean).join(' · ');
+  const same = (a?: string, b?: string) => a?.trim().toLowerCase() === b?.toLowerCase();
   return {
     badge: badge ?? (isPromo ? 'Promo' : isFree ? 'Free' : undefined),
-    note: join(ends, !isFree && billing.note),
+    // The badge stands beside it: what the service's own badge says is not said again.
+    note: join(ends, !isFree && !same(badge, billing.note) && billing.note),
     details: join(
       offerLabel,
       ends,
       offer.requiresTraceSharing && 'Requires data sharing',
-      !isFree && billing.details,
+      !isFree && !same(offerLabel, billing.details) && billing.details,
     ),
   };
+}
+
+/**
+ * Whether a model costs nothing to use at `now`: its service badges it Free, or a sign-in's
+ * offer lists it (`listed`) and its own terms are not paid, unknown or expired. `isFree` only
+ * says that its use counts toward no limit: a free model may lack it.
+ */
+export function isFreeModel(
+  offer: ModelOffer | null | undefined,
+  listed: boolean,
+  now: number,
+): boolean {
+  const view = offerView(offer, now);
+  if (view?.badge === 'Free') return true;
+  if (!listed) return false;
+  return offer === undefined || (!!view && (offer?.isFree || offer?.billingMode !== 'payg'));
+}
+
+/**
+ * The time to read `models`' offers at, which moves on once a promotion among them has ended, so
+ * what shows an offer drops it then without anything else changing. Looked at as
+ * a list arrives and each half minute, which also holds over a computer's sleep.
+ */
+export function useOfferTime(models: readonly ModelOption[] | undefined): number {
+  const [now, setNow] = useState(() => Date.now());
+  const timed = models?.some((model) => model.offer?.promoEndsAtMs);
+  useEffect(() => {
+    if (!timed) return;
+    const look = () =>
+      setNow((was) => {
+        const at = Date.now();
+        const ended = models?.some(({ offer }) => {
+          const ends = offer?.promoEndsAtMs;
+          return ends !== undefined && ends > was && ends <= at;
+        });
+        return ended ? at : was;
+      });
+    look();
+    const timer = setInterval(look, 30_000);
+    return () => clearInterval(timer);
+  }, [timed, models]);
+  return now;
 }

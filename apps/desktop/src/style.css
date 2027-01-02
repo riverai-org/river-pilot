@@ -8070,9 +8070,24 @@ body,
   flex-shrink: 0;
   max-width: 40%;
 }
+/* As tall as its rows, which are few: the composer's list scrolls only in a window too short
+   for them. */
 .quick-model ul[role='listbox'] {
   height: auto;
-  max-height: min(290px, 55vh);
+  max-height: none;
+  overflow: visible;
+}
+/* The composer's list in two sections while an offer runs: its models, and the rest. */
+.quick-model ul[role='listbox'] li.palette-group {
+  padding: 6px 8px 2px;
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+}
+.quick-model ul[role='listbox'] li.palette-group:not(:first-child) {
+  margin-top: 6px;
 }
 .quick-model li[role='option'] {
   justify-content: flex-start;
@@ -10018,7 +10033,7 @@ body,
 .browser-frame {
   flex: 1;
   min-height: 0;
-  /* The page's picture, seen only while the page itself gives way to a menu or dialog. */
+  /* The page's picture, seen only while the page itself gives way (`BrowserPage.tsx`). */
   background-repeat: no-repeat;
   background-position: top left;
   background-size: 100% auto;

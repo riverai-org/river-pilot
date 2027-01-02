@@ -7,9 +7,9 @@
 <p align="center">A desktop harness for teams of coding agents that keep working while you're away.</p>
 
 <p align="center">
-  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot.dmg"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-macos-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-macos-light.svg" /><img alt="Download River Pilot for macOS" src="docs/assets/download-macos-light.svg" width="184" height="50" /></picture></a>
-  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.deb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-linux-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-linux-light.svg" /><img alt="Download River Pilot for Linux (x86_64 .deb)" src="docs/assets/download-linux-light.svg" width="184" height="50" /></picture></a>
-  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64-setup.exe"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-windows-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-windows-light.svg" /><img alt="Download River Pilot for Windows" src="docs/assets/download-windows-light.svg" width="184" height="50" /></picture></a>
+  <a href="https://river.ai/downloads/river-pilot/latest/River-Pilot.dmg"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-macos-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-macos-light.svg" /><img alt="Download River Pilot for macOS" src="docs/assets/download-macos-light.svg" width="184" height="50" /></picture></a>
+  <a href="https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-x86_64.deb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-linux-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-linux-light.svg" /><img alt="Download River Pilot for Linux (x86_64 .deb)" src="docs/assets/download-linux-light.svg" width="184" height="50" /></picture></a>
+  <a href="https://river.ai/downloads/river-pilot/latest/River-Pilot-windows-x86_64-setup.exe"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-windows-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-windows-light.svg" /><img alt="Download River Pilot for Windows" src="docs/assets/download-windows-light.svg" width="184" height="50" /></picture></a>
   <a href="https://github.com/riverai-org/river-pilot/releases/download/river-pilot-android/latest/river-pilot-android.apk"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-android-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-android-light.svg" /><img alt="Download River Pilot for Android" src="docs/assets/download-android-light.svg" width="184" height="50" /></picture></a>
 </p>
 
@@ -92,9 +92,9 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
 
 | Platform | Download | Other ways to install |
 | :-- | :-- | :-- |
-| **macOS**<br><sub>Apple silicon, macOS 14 or newer</sub> | **[River-Pilot.dmg](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot.dmg)** | [`install.sh`](docs/install.md#from-a-terminal) from a terminal |
-| **Windows**<br><sub>Windows 10 or 11, x86_64 (Windows 11 on ARM64 through emulation)</sub> | **[Installer (.exe)](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64-setup.exe)** | [.msi](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64.msi) · [.zip](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64.zip) · [PowerShell](docs/install.md#from-powershell) |
-| **Linux**<br><sub>glibc 2.35 and WebKitGTK 4.1 or newer</sub> | x86_64: **[.deb](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.deb)** · **[.rpm](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.rpm)**<br>ARM64: **[.deb](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.deb)** · **[.rpm](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.rpm)** | [`install.sh`](docs/install.md#rootless-per-user-install-installsh): no root, updates itself |
+| **macOS**<br><sub>Apple silicon, macOS 14 or newer</sub> | **[River-Pilot.dmg](https://river.ai/downloads/river-pilot/latest/River-Pilot.dmg)** | [`install.sh`](docs/install.md#from-a-terminal) from a terminal |
+| **Windows**<br><sub>Windows 10 or 11, x86_64 (Windows 11 on ARM64 through emulation)</sub> | **[Installer (.exe)](https://river.ai/downloads/river-pilot/latest/River-Pilot-windows-x86_64-setup.exe)** | [.msi](https://river.ai/downloads/river-pilot/latest/River-Pilot-windows-x86_64.msi) · [.zip](https://river.ai/downloads/river-pilot/latest/River-Pilot-windows-x86_64.zip) · [PowerShell](docs/install.md#from-powershell) |
+| **Linux**<br><sub>glibc 2.35 and WebKitGTK 4.1 or newer</sub> | x86_64: **[.deb](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-x86_64.deb)** · **[.rpm](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-x86_64.rpm)**<br>ARM64: **[.deb](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-aarch64.deb)** · **[.rpm](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-aarch64.rpm)** | [`install.sh`](docs/install.md#rootless-per-user-install-installsh): no root, updates itself |
 | **Android**<br><sub>Android 8 or newer</sub> | **[river-pilot-android.apk](https://github.com/riverai-org/river-pilot/releases/download/river-pilot-android/latest/river-pilot-android.apk)** | [Pair it with your computer](docs/use-river-pilot-from-your-phone.md) |
 | **iPhone** | TestFlight | [Build it with Xcode](apps/ios/README.md) |
 
@@ -105,9 +105,9 @@ each platform's requirements, how to verify a download, and what Windows
 SmartScreen shows for an installer that is not Authenticode-signed. Every
 build is on the [Releases page](https://github.com/riverai-org/river-pilot/releases).
 
-**Install scripts.** Both check the release's signature, so install `minisign`
-first; on macOS and Windows a signed-in GitHub CLI also works. The install
-guide lists each system's packages.
+**Install scripts.** Both check the release's signature. On Windows that needs
+nothing installed first. On macOS and Linux install `minisign`; on macOS a
+signed-in GitHub CLI also works. The install guide lists each system's packages.
 
 ```sh
 # macOS, a Linux desktop, or a Linux server without one (installs the daemon)

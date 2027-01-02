@@ -201,6 +201,18 @@ it('keeps the offer beside a search result’s provider, and the keyboard on the
   expect(active()).not.toBe(first);
 });
 
+it('says how use is paid for once when the service’s own words already do', () => {
+  const paid = offer({ billingMode: 'payg' });
+  const words = offerView(paid, NOW)!.note;
+  const view = offerView({ ...paid, badge: words, offerLabel: words }, NOW)!;
+  expect(view).toEqual({ badge: words, note: '', details: words });
+  // A badge that says something else leaves it beside the name, and the day it ends stays.
+  expect(offerView({ ...paid, badge: 'New' }, NOW)!.note).toBe(words);
+  expect(offerView({ ...paid, badge: words, promoEndsAtMs: JAN_28 }, NOW)!.note).toBe(
+    `Ends ${day(JAN_28)}`,
+  );
+});
+
 it('marks offers in the composer’s list, whose choice is still one click', async () => {
   await open(new DOMRect(), 'hosted/promo');
   expect(shown('promo').slice(0, 2)).toEqual(['Promo', `Ends ${day(soon)}`]);

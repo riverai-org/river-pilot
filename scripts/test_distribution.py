@@ -7,11 +7,13 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 # Run directly, the scripts folder is on the path; imported as
@@ -65,6 +67,16 @@ fi
 printf '%s\\n' "$*" > "$HOME/linux-installer-args"
 [ -n "${FAKE_DAEMON_FAILS:-}" ] || touch "$HOME/daemon-active"
 """
+
+
+def windows_program(*, signed):
+    """A PE32+ header, its certificate table given a size as signtool leaves it."""
+    program = bytearray(b"windows app executable".ljust(512, b"\0"))
+    if signed:
+        struct.pack_into("<I", program, 0x3C, 64)
+        struct.pack_into("<H", program, 64 + 24, 0x20B)
+        struct.pack_into("<II", program, 64 + 24 + 112 + 4 * 8, 480, 32)
+    return bytes(program)
 
 
 class DistributionTests(unittest.TestCase):
@@ -134,9 +146,8 @@ class DistributionTests(unittest.TestCase):
         icons.mkdir(parents=True)
         (icons / "icon.icns").write_bytes(b"icns")
         shutil.copytree(SCRIPTS / "dmg", self.script_root / "scripts" / "dmg")
-        shutil.copyfile(
-            SCRIPTS / "release.sh", self.script_root / "scripts" / "release.sh"
-        )
+        for name in ("release.sh", "unsigned-windows-files.py"):
+            shutil.copyfile(SCRIPTS / name, self.script_root / "scripts" / name)
         wire = self.script_root / "crates" / "core" / "src" / "link" / "wire.rs"
         wire.parent.mkdir(parents=True)
         shutil.copyfile(SCRIPTS.parent / "crates" / "core" / "src" / "link" / "wire.rs", wire)
@@ -201,13 +212,13 @@ class DistributionTests(unittest.TestCase):
             ).decode()
             + "\n"
         )
-        # The scripts read XDG_*, RIVER_PILOT_*, and AUTO_RELEASE_MAIN; a runner's own
+        # The scripts read XDG_*, RIVER_PILOT_*, AUTO_RELEASE_MAIN, and WINDOWS_SIGNING; a runner's own
         # (including river-pilot.yml's workflow env) must not leak into these tests.
         inherited = {
             key: value
             for key, value in os.environ.items()
             if not key.startswith(("XDG_", "RIVER_PILOT_"))
-            and key not in ("AUTO_RELEASE_MAIN", "GH_TOKEN", "GITHUB_TOKEN")
+            and key not in ("AUTO_RELEASE_MAIN", "WINDOWS_SIGNING", "GH_TOKEN", "GITHUB_TOKEN")
         }
         self.env = {
             **inherited,
@@ -711,6 +722,36 @@ class DistributionTests(unittest.TestCase):
         )
         assert self.state()["latest"] == "river-pilot/260928-22222222"
         assert "moving latest release from withdrawn river-pilot/260930-bbbbbbbb back to complete ancestor river-pilot/260928-22222222" in result.stdout
+
+    def test_windows_signing_never_moves_latest_to_an_unsigned_ancestor(self):
+        self.env.pop("WINDOWS_ASSETS", None)
+        self.add_linux_desktop("x86_64")
+        self.add_linux_desktop("aarch64")
+        for signed in (False, True):
+            with self.subTest(signed=signed):
+                self.save({"calls": [], "releases": {}, "next_asset": 0})
+                self.seed_complete_release("river-pilot/260928-22222222", "c" * 40)
+                self.seed_complete_release(
+                    "river-pilot/260930-bbbbbbbb", "b" * 40, make_latest=True
+                )
+                installer = next(
+                    asset["id"]
+                    for asset in self.state()["releases"]["river-pilot/260928-22222222"]["assets"]
+                    if asset["name"] == "River-Pilot-windows-x86_64-setup.exe"
+                )
+                (self.root / f"asset-{installer}").write_bytes(windows_program(signed=signed))
+                result = self.run_script(
+                    "scripts/release.sh",
+                    expected=0 if signed else 1,
+                    WINDOWS_SIGNING="true",
+                    MOCK_COMPARISONS=json.dumps({"b" * 40: "behind", "c" * 40: "ahead"}),
+                    MOCK_AHEAD_BY=json.dumps({"c" * 40: 2}),
+                )
+                if signed:
+                    assert self.state()["latest"] == "river-pilot/260928-22222222"
+                else:
+                    assert self.state()["latest"] == "river-pilot/260930-bbbbbbbb"
+                    assert "its installer is not signed" in result.stderr
 
     def test_rollback_to_partial_release_fails_if_no_complete_ancestor_can_replace_withdrawn_latest(
         self,
@@ -1614,6 +1655,40 @@ class DistributionTests(unittest.TestCase):
         assert self.asset_bytes("River-Pilot.app.tar.gz") == archive
         assert not self.state()["releases"][TAG]["draft"]
 
+    def test_windows_signing_refuses_unsigned_files_fresh_or_left_in_a_draft(self):
+        self.add_windows_desktop()
+        fresh = self.run_script("scripts/release.sh", expected=1, WINDOWS_SIGNING="true")
+        # A retry that built no Windows files finds the first attempt's in the draft.
+        self.env.pop("WINDOWS_ASSETS")
+        retry = self.run_script("scripts/release.sh", expected=1, WINDOWS_SIGNING="true")
+        for result in (fresh, retry):
+            for name in ("-setup.exe", ".msi", ".zip", ".tar.gz: River Pilot/river-pilot.exe"):
+                assert f"River-Pilot-windows-x86_64{name}" in result.stderr
+        assert self.state()["releases"][TAG]["draft"]
+        assert "river-pilot/latest" not in self.state()["releases"]
+
+    def test_windows_signing_refuses_to_promote_an_unsigned_public_release(self):
+        self.seed_channel()
+        channel = self.state()["releases"]["river-pilot/latest"]["body"]
+        self.add_windows_desktop()
+        self.run_script("scripts/release.sh", expected=1, FAIL_PROMOTION="1")
+        assert not self.state()["releases"][TAG]["draft"]
+        # Even when the retry brings a signed build: the public files stay as they are.
+        self.add_windows_desktop(signed=True)
+        refused = self.run_script("scripts/release.sh", expected=1, WINDOWS_SIGNING="true")
+        assert "switch Windows signing off first" in refused.stderr
+        assert self.state()["releases"]["river-pilot/latest"]["body"] == channel
+        # Switched off, a rollback to such a build goes through.
+        self.run_script("scripts/release.sh")
+        promoted = json.loads(self.state()["releases"]["river-pilot/latest"]["body"])
+        assert promoted["build_id"] == BUILD_ID
+
+    def test_windows_signing_publishes_signed_files(self):
+        self.add_windows_desktop(signed=True)
+        self.run_script("scripts/release.sh", WINDOWS_SIGNING="true")
+        assert not self.state()["releases"][TAG]["draft"]
+        assert "windows-x86_64" in json.loads(self.asset_bytes("latest.json"))["platforms"]
+
     def test_publish_can_deliberately_promote_an_older_commit(self):
         self.seed_channel("991231-ffffffff")
         self.run_script("scripts/release.sh")
@@ -1793,7 +1868,9 @@ class DistributionTests(unittest.TestCase):
         ) as archive:
             archive.add(bundle, arcname="River Pilot")
 
-    def add_windows_desktop(self):
+    def add_windows_desktop(self, *, signed=False):
+        program = windows_program(signed=signed)
+        installer_signature = "\x05DigitalSignature".encode("utf-16-le") if signed else b""
         windows_assets = self.root / "windows"
         if windows_assets.exists():
             shutil.rmtree(windows_assets)
@@ -1802,17 +1879,17 @@ class DistributionTests(unittest.TestCase):
         if bundle.exists():
             shutil.rmtree(bundle)
         bundle.mkdir(parents=True)
-        (bundle / "river-pilot.exe").write_bytes(b"windows app executable")
+        (bundle / "river-pilot.exe").write_bytes(program)
         with tarfile.open(
             windows_assets / "River-Pilot-windows-x86_64.tar.gz", "w:gz"
         ) as archive:
             archive.add(bundle, arcname="River Pilot")
-        for name in (
-            "River-Pilot-windows-x86_64-setup.exe",
-            "River-Pilot-windows-x86_64.msi",
-            "River-Pilot-windows-x86_64.zip",
-        ):
-            (windows_assets / name).write_bytes(f"windows asset {name}".encode())
+        (windows_assets / "River-Pilot-windows-x86_64-setup.exe").write_bytes(program)
+        (windows_assets / "River-Pilot-windows-x86_64.msi").write_bytes(
+            b"windows asset msi" + installer_signature
+        )
+        with zipfile.ZipFile(windows_assets / "River-Pilot-windows-x86_64.zip", "w") as archive:
+            archive.writestr("River Pilot/river-pilot.exe", program)
         self.env["WINDOWS_ASSETS"] = str(windows_assets)
 
     def add_all_desktops(self):

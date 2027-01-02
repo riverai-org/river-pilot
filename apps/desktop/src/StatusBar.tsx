@@ -12,7 +12,8 @@ import { HostChip, manageHosts } from './HostChip';
 import { HostsBlock } from './HostsBlock';
 import { fileHost, hostEpoch, hostOf, hostReady, useHosts } from './hosts';
 import { linkReturns } from './linkEpoch';
-import { useAsksHost, useModelChanges } from './model-catalog';
+import { useAsksHost, useLoadedModels, useModelChanges } from './model-catalog';
+import { useOfferTime } from './modelOffer';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { groupLead } from './providerGroups';
 import { usePresets } from './ProviderSettings';
@@ -557,10 +558,14 @@ export function StatusBar({
   const presets = usePresets(() => {});
   const sharingOffers = useSharingOffers();
   const walletSnapshot = useWalletSnapshot();
+  const models = useLoadedModels(config)?.models;
+  const now = useOfferTime(models);
   const routePrivacy = useMemo(
     () =>
-      linkedHost ? null : routePrivacyFor(thread, config, sharingOffers, walletSnapshot, presets),
-    [linkedHost, thread, config, sharingOffers, walletSnapshot, presets],
+      linkedHost
+        ? null
+        : routePrivacyFor(thread, config, sharingOffers, walletSnapshot, presets, models, now),
+    [linkedHost, thread, config, sharingOffers, walletSnapshot, presets, models, now],
   );
   const unreachable = useStatusUnreachable();
   const activity = useMemo(() => liveActivityCounts(threads), [threads]);

@@ -191,7 +191,15 @@ export function OfferTiles({ preset }: { preset: ProviderPreset }) {
 }
 
 /** Whose offer it is: its service's logo, else its mark and name. */
-export function OfferBrand({ preset, offer }: { preset: ProviderPreset; offer: Offer }) {
+export function OfferBrand({
+  preset,
+  offer,
+  square,
+}: {
+  preset: ProviderPreset;
+  offer: Offer;
+  square?: boolean;
+}) {
   return offer.logo ? (
     <svg className="how-promo-logo" viewBox={offer.logo.viewBox} aria-label={preset.name}>
       <path d={offer.logo.path} />
@@ -199,7 +207,7 @@ export function OfferBrand({ preset, offer }: { preset: ProviderPreset; offer: O
   ) : (
     <span className="how-promo-brand">
       {preset.icon && (
-        <svg viewBox="0 3.5 24 17" aria-hidden="true">
+        <svg viewBox={square ? '0 0 24 24' : '0 3.5 24 17'} aria-hidden="true">
           <path d={preset.icon} />
         </svg>
       )}
@@ -213,16 +221,26 @@ function OfferPicture({ preset, offer }: { preset: ProviderPreset; offer: Offer 
   // them, each in its own ground where it gives one.
   if (offer.cards && offer.cards.length > 1) {
     return (
-      <div className="how-promo-fan">
-        {offer.cards.map((card) => (
-          <OfferCard
-            key={card.headline.join(' ')}
-            preset={preset}
-            offer={{ ...offer, ground: card.ground?.length ? card.ground : offer.ground }}
-            lines={card.headline}
-            even
-          />
-        ))}
+      <div className="how-promo-fan" data-layout={offer.cards.length >= 4 ? 'grid' : undefined}>
+        {offer.cards.map((card) => {
+          // A card for a model with a brand of its own wears that brand's name and mark, not
+          // the service's logo.
+          const own = card.brand && card.icon;
+          return (
+            <OfferCard
+              key={card.headline.join(' ')}
+              preset={own ? { ...preset, name: card.brand!, icon: card.icon } : preset}
+              offer={{
+                ...offer,
+                ground: card.ground?.length ? card.ground : offer.ground,
+                logo: own ? undefined : offer.logo,
+              }}
+              lines={card.headline}
+              square={!!own}
+              even
+            />
+          );
+        })}
       </div>
     );
   }
@@ -245,11 +263,14 @@ function OfferCard({
   offer,
   lines,
   even,
+  square,
 }: {
   preset: ProviderPreset;
   offer: Offer;
   lines: string[];
   even?: boolean;
+  /** Its mark fills a square, as a model's own brand's does, not the service's wide one. */
+  square?: boolean;
 }) {
   const ground = offer.ground?.length ? offer.ground : undefined;
   const [first, ...rest] = lines;
@@ -262,7 +283,7 @@ function OfferCard({
     >
       <OfferTiles preset={preset} />
       <div className="how-promo-top">
-        <OfferBrand preset={preset} offer={offer} />
+        <OfferBrand preset={preset} offer={offer} square={square} />
         <span className="setup-offer-badge">{offer.badge}</span>
       </div>
       <div className="how-promo-type">

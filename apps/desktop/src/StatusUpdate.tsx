@@ -166,7 +166,10 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
   if (status && staged) {
     const sequence = restart.sequence;
     const ours = sequence?.key === key ? sequence : null;
-    const error = !sequence && restart.failure?.key === key ? restart.failure.error : null;
+    // The window's own restart that failed, or the installer's, which reopened this build.
+    const notInstalled = status.failed === 'install' ? failure.shown : null;
+    const failed = restart.failure?.key === key ? restart.failure : notInstalled;
+    const error = sequence ? null : failed?.error;
     const channel = (staged.channel ?? 'release') === 'main' ? 'Main' : 'Release';
     const stagedAt = staged.stagedAt
       ? ` · staged ${new Date(staged.stagedAt * 1000).toLocaleString()}`
@@ -241,6 +244,7 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
             title="Dismiss"
             onClick={() => {
               restart.clearFailure();
+              if (notInstalled) failure.dismiss();
             }}
           >
             <Icon name="close" />

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
 import { DaemonCapabilities } from '../src/hooks';
 import { HowItWorks, SetupPresets } from '../src/HowItWorks';
-import { resetLaunchOffersForTest } from '../src/launchOffer';
+import { resetLaunchOffersForTest, useLaunchOffers } from '../src/launchOffer';
 import type { ProviderPreset } from '../src/types';
 
 vi.mock('../src/api', () => ({ backend: vi.fn() }));
@@ -164,4 +164,91 @@ it('fans a card for each model only while the service offers them all', async ()
   // No list from the service: no card promises a model.
   await again({ shown: true });
   expect(fanned()).toBe(0);
+});
+
+it('runs a promotion only while the service offers every model it names', async () => {
+  const promoted: ProviderPreset = {
+    ...hosted,
+    icon: 'M3 4h18v6H3Z',
+    offer: {
+      ...offer,
+      tagline: 'Open models on Hosted',
+      modelNames: [
+        { id: 'lab/one', name: 'One' },
+        { id: 'big/a', name: 'Alpha' },
+        { id: 'big/b', name: 'Beta' },
+        { id: 'big/c', name: 'Gamma' },
+      ],
+      cards: [{ model: 'lab/one', headline: ['Free One'] }, { headline: ['Free hosting'] }],
+      liveCards: [
+        { model: 'big/a', brand: 'A', icon: 'M2 2h20v20H2Z', headline: ['Free Alpha'] },
+        { model: 'big/b', brand: 'B', icon: 'M4 4h16v16H4Z', headline: ['Free Beta'] },
+        { model: 'big/c', headline: ['Free Gamma'] },
+      ],
+      live: [{ models: ['big/a', 'big/b', 'big/c'], tagline: 'Free big models on Hosted' }],
+    },
+  };
+  const cards = () => [...container.querySelectorAll<HTMLElement>('.how-promo-fan > .how-promo')];
+  const lines = () => cards().map((card) => card.querySelector('.how-promo-type')!.textContent);
+  const again = async (models: string[]) => {
+    resetLaunchOffersForTest();
+    act(() => root.unmount());
+    root = createRoot(container);
+    vi.mocked(backend).mockResolvedValue({ shown: true, models });
+    await show([promoted]);
+  };
+
+  // Every model of the promotion offered: its models' cards, and no other model's, under
+  // its own heading; a card for no model always shows. A card with a brand wears that
+  // brand's name and mark, on a square; one without, the service's.
+  await again(['lab/one', 'big/a', 'big/b', 'big/c']);
+  expect(lines()).toEqual(['Free hosting', 'Free Alpha', 'Free Beta', 'Free Gamma']);
+  expect(showing()).toBe('Free big models on Hosted');
+  expect(cards().map((card) => card.querySelector('.how-promo-brand')!.textContent)).toEqual([
+    'Hosted',
+    'A',
+    'B',
+    'Hosted',
+  ]);
+  expect(
+    cards().map((card) => card.querySelector('.how-promo-brand svg')!.getAttribute('viewBox')),
+  ).toEqual(['0 3.5 24 17', '0 0 24 24', '0 0 24 24', '0 3.5 24 17']);
+  expect(cards()[1].querySelector('.how-promo-brand path')!.getAttribute('d')).toBe(
+    'M2 2h20v20H2Z',
+  );
+
+  await again(['big/c', 'lab/one', 'big/a', 'big/b']);
+  expect(lines()).toEqual(['Free hosting', 'Free Gamma', 'Free Alpha', 'Free Beta']);
+  function Promotion() {
+    const offers = useLaunchOffers([promoted]);
+    const card = offers.card(promoted);
+    return (
+      <div title={offers.shown(promoted)?.title}>
+        <strong>{card?.title}</strong>
+        {card?.models?.map((model) => (
+          <span key={model.name}>{model.name}</span>
+        ))}
+      </div>
+    );
+  }
+  await act(async () =>
+    root.render(
+      <DaemonCapabilities value={capabilities}>
+        <Promotion />
+      </DaemonCapabilities>,
+    ),
+  );
+  expect(container.querySelector('div')!.title).toBe('Free Gamma');
+  expect(container.querySelector('strong')!.textContent).toBe('Free Gamma + Alpha + Beta');
+  expect([...container.querySelectorAll('span')].map((line) => line.textContent)).toEqual([
+    'Gamma',
+    'Alpha',
+    'Beta',
+  ]);
+
+  // One of its models missing: no promotion. The offer is as it was without one, with the
+  // cards of whatever the service does offer and its own heading.
+  await again(['lab/one', 'big/a', 'big/b']);
+  expect(lines()).toEqual(['Free One', 'Free hosting', 'Free Alpha', 'Free Beta']);
+  expect(showing()).toBe('Open models on Hosted');
 });

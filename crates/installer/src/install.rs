@@ -1282,6 +1282,13 @@ pub fn activate(
             && bundle::installed(&app).as_ref() == Some(&transaction.from.id);
         if app_intact {
             state.transaction = None;
+            // The old build opens again: its window says why it is not the new one.
+            if cfg!(windows) {
+                state.error = Some(format!(
+                    "River Pilot {} was not installed: {error:#}",
+                    transaction.to.id
+                ));
+            }
             locked.save(state)?;
         }
         return Err(error);

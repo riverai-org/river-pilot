@@ -515,11 +515,13 @@ struct CancelToolArgs {
 struct CompactArgs {}
 
 /// `T`'s JSON Schema as a tool's parameters: subschemas inline rather than
-/// behind `$ref`, and an `Option` field typed as its value without the `null`
-/// schemars adds (`drop_null`); schemars already leaves it out of `required`.
-/// The generator's own keys are dropped too: `$schema`, `title`, and the
-/// type's doc comment as a top-level `description` (the tool's description is
-/// `Spec::description`).
+/// behind `$ref`, an `Option` field typed as its value without the `null`
+/// schemars adds (`drop_null`; schemars already leaves it out of `required`),
+/// and `oneOf`/`anyOf` unions made only of string constants collapsed into a
+/// plain string `enum` with variant descriptions kept in `description`
+/// (`flatten_string_enums`). The generator's own keys are dropped too:
+/// `$schema`, `title`, and the type's doc comment as a top-level `description`
+/// (the tool's description is `Spec::description`).
 pub fn parameters_of<T: JsonSchema>() -> Value {
     let schema = SchemaSettings::draft2020_12()
         .with(|settings| settings.inline_subschemas = true)
@@ -532,6 +534,7 @@ pub fn parameters_of<T: JsonSchema>() -> Value {
         }
     }
     drop_null(&mut value);
+    flatten_string_enums(&mut value);
     value
 }
 
@@ -655,6 +658,115 @@ fn drop_option_null(schema: &mut Value) {
         _ => {
             object.insert("anyOf".to_owned(), Value::Array(std::mem::take(&mut kept)));
         }
+    }
+}
+
+/// Annotation keys allowed on an arm collapsed into a string `enum`.
+const ARM_ANNOTATIONS: [&str; 4] = ["description", "title", "deprecated", "examples"];
+
+/// Collapses any `oneOf` or `anyOf` made only of string constants (or string
+/// `enum` lists, which schemars emits alongside documented `const` variants)
+/// into `{"type": "string", "enum": [...]}` and folds variant descriptions into
+/// `description`. Schemas that mix constants with other types or constraints
+/// stay as they are.
+fn flatten_string_enums(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    for key in SUBSCHEMA {
+        if let Some(sub) = object.get_mut(key) {
+            flatten_string_enums(sub);
+        }
+    }
+    for key in SUBSCHEMAS {
+        match object.get_mut(key) {
+            Some(Value::Array(subs)) => subs.iter_mut().for_each(flatten_string_enums),
+            Some(Value::Object(subs)) => subs.values_mut().for_each(flatten_string_enums),
+            _ => {}
+        }
+    }
+    collapse_string_union(object);
+}
+
+fn collapse_string_union(object: &mut serde_json::Map<String, Value>) {
+    let key = match (object.contains_key("oneOf"), object.contains_key("anyOf")) {
+        (true, false) => "oneOf",
+        (false, true) => "anyOf",
+        _ => return,
+    };
+    let is_str = |m: &serde_json::Map<String, Value>| {
+        m.get("type").and_then(Value::as_str) == Some("string")
+    };
+    let outer_ok = object
+        .keys()
+        .all(|k| k == key || (k == "type" && is_str(object)) || ANNOTATIONS.contains(&k.as_str()));
+    let Some(Value::Array(arms)) = outer_ok.then(|| object.get(key)).flatten() else {
+        return;
+    };
+    if arms.is_empty() {
+        return;
+    }
+    let (mut values, mut notes) = (Vec::<String>::new(), Vec::<String>::new());
+    for arm in arms {
+        let Some(arm) = arm.as_object() else {
+            return;
+        };
+        if !arm.keys().all(|k| {
+            matches!(k.as_str(), "const" | "enum")
+                || (k == "type" && is_str(arm))
+                || ARM_ANNOTATIONS.contains(&k.as_str())
+        }) {
+            return;
+        }
+        let arm_values: Vec<&str> = match (arm.get("const"), arm.get("enum")) {
+            (Some(Value::String(s)), None) => vec![s.as_str()],
+            (None, Some(Value::Array(items))) if !items.is_empty() => {
+                let Some(ss) = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+                    return;
+                };
+                ss
+            }
+            _ => return,
+        };
+        for s in &arm_values {
+            if !values.iter().any(|existing| existing == s) {
+                values.push((*s).to_owned());
+            } else if key == "oneOf" {
+                return;
+            }
+        }
+        let parts: Vec<String> = ["title", "description"]
+            .into_iter()
+            .filter_map(|k| arm.get(k)?.as_str())
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            let note = parts.join(": ");
+            notes.push(match arm_values.as_slice() {
+                [single] => format!("{single}: {note}"),
+                _ => note,
+            });
+        }
+    }
+    object.remove(key);
+    object.insert("type".to_owned(), json!("string"));
+    object.insert(
+        "enum".to_owned(),
+        Value::Array(values.into_iter().map(Value::String).collect()),
+    );
+    if !notes.is_empty() {
+        let joined = notes.join("\n");
+        let desc = object
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || joined.clone(),
+                |existing| format!("{existing}\n{joined}"),
+            );
+        object.insert("description".to_owned(), Value::String(desc));
     }
 }
 
@@ -1662,6 +1774,106 @@ mod tests {
         let mut described = json!({"description": "d", "anyOf": [{"type": "object", "description": "inner"}, {"type": "null"}]});
         drop_option_null(&mut described);
         assert_eq!(described, json!({"type": "object", "description": "d"}));
+    }
+
+    #[derive(JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    #[expect(dead_code)]
+    enum DocumentedChoice {
+        /// First choice, across
+        /// two lines.
+        Alpha,
+        /// Second choice.
+        Beta,
+    }
+
+    #[derive(JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    #[expect(dead_code)]
+    enum PartiallyDocumented {
+        Plain,
+        Other,
+        /// Only documented variant.
+        Special,
+    }
+
+    #[derive(JsonSchema)]
+    #[serde(untagged)]
+    #[expect(dead_code)]
+    enum MixedChoice {
+        Named(DocumentedChoice),
+        Count(u32),
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code)]
+    struct EnumProbe {
+        /// Pick one or more.
+        list: Vec<DocumentedChoice>,
+        /// Optional level.
+        optional: Option<DocumentedChoice>,
+        partial: PartiallyDocumented,
+        mixed: MixedChoice,
+        nullable_items: Vec<Option<DocumentedChoice>>,
+    }
+
+    #[test]
+    fn string_constant_unions_flatten_into_enum_and_leave_mixed_schemas_unchanged() {
+        let schema = parameters_of::<EnumProbe>();
+        let props = &schema["properties"];
+
+        // Vec<DocumentedChoice>: oneOf of const arms collapses into enum on items.
+        let items = &props["list"]["items"];
+        assert_eq!(items["type"], "string");
+        assert_eq!(items["enum"], json!(["alpha", "beta"]));
+        assert!(items.get("oneOf").is_none(), "{items}");
+        assert!(items.get("anyOf").is_none(), "{items}");
+        assert_eq!(
+            items["description"],
+            "alpha: First choice, across two lines.\nbeta: Second choice."
+        );
+
+        // Option<DocumentedChoice>: drop_null drops null, then anyOf collapses while keeping outer description.
+        let optional = &props["optional"];
+        assert_eq!(optional["type"], "string");
+        assert_eq!(optional["enum"], json!(["alpha", "beta"]));
+        assert!(optional.get("anyOf").is_none(), "{optional}");
+        assert_eq!(
+            optional["description"],
+            "Optional level.\nalpha: First choice, across two lines.\nbeta: Second choice."
+        );
+
+        // PartiallyDocumented: schemars emits enum arm + const arm; both merge into one enum.
+        let partial = &props["partial"];
+        assert_eq!(partial["type"], "string");
+        assert_eq!(partial["enum"], json!(["plain", "other", "special"]));
+        assert!(partial.get("oneOf").is_none(), "{partial}");
+        assert_eq!(partial["description"], "special: Only documented variant.");
+
+        // MixedChoice (string constants + integer) stays a union and is NOT flattened to enum.
+        let mixed = &props["mixed"];
+        assert!(mixed.get("anyOf").is_some(), "{mixed}");
+        assert!(mixed.get("enum").is_none(), "{mixed}");
+
+        // Vec<Option<DocumentedChoice>> intentionally retains null, so it stays mixed.
+        let nullable = &props["nullable_items"]["items"];
+        assert!(nullable.get("anyOf").is_some(), "{nullable}");
+        assert!(nullable.get("enum").is_none(), "{nullable}");
+
+        // Direct checks on tricky mixed schemas: const + integer, const + constrained string,
+        // non-string const, duplicate const in oneOf, and outer constraint alongside oneOf.
+        for unchanged in [
+            json!({"oneOf": [{"type": "string", "const": "auto"}, {"type": "integer"}]}),
+            json!({"anyOf": [{"type": "string", "const": "auto"}, {"type": "string", "minLength": 5}]}),
+            json!({"oneOf": [{"const": "a"}, {"const": 1}]}),
+            json!({"oneOf": [{"type": "string", "const": "a"}, {"type": "string", "const": "a"}]}),
+            json!({"pattern": "^[a-z]+$", "oneOf": [{"type": "string", "const": "a"}]}),
+            json!({"oneOf": [{"type": "string", "const": "a", "minLength": 2}]}),
+        ] {
+            let mut probe = unchanged.clone();
+            flatten_string_enums(&mut probe);
+            assert_eq!(probe, unchanged, "mixed schema must stay unchanged");
+        }
     }
 
     #[cfg(unix)]

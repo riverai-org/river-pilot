@@ -1276,9 +1276,10 @@ export function App() {
   // sheet over the conversation. A sheet never touches the stored widths or
   // the panes' own settings, so a wider window shows what the user left.
   const layout = useLayoutMode();
+  // Another thread's pane is a new one, which knows nothing of a slide under way.
   useLayoutEffect(() => {
     settleLayoutMotion();
-  }, [layout]);
+  }, [layout, selected]);
   const appRoot = useRef<HTMLDivElement>(null);
   const appContentMenu = useRef<ContentContextMenuHandle>(null);
   const workspaceFindRef = useRef<WorkspaceFindHandle>(null);

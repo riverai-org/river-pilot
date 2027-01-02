@@ -82,7 +82,7 @@ function recordAffectsCover(record: MutationRecord, layout: Element | null): boo
   if (record.type === 'attributes') {
     const target = record.target;
     if (!(target instanceof Element)) return false;
-    if (target === layout) return true;
+    if (target === layout || record.attributeName === 'data-sliding') return true;
     if (record.attributeName === 'hidden') {
       return hasOverlay(target) || target.closest(MENU_ELEMENTS) !== null;
     }
@@ -139,7 +139,7 @@ export function covered(box: DOMRect): boolean {
 /**
  * A web page in the workspace pane. The page itself is a native webview the host lays over
  * this panel's frame; this is its address bar and the frame. The page is shown only while its
- * tab is the one on screen and nothing of the window's lies over the pane.
+ * tab is the one on screen, its pane is not sliding in and nothing of the window's lies over it.
  */
 export function BrowserPage({
   tab,
@@ -161,7 +161,7 @@ export function BrowserPage({
   const [loading, setLoading] = useState(false);
   /** Where the page can step, once its host says; a page with no address has nowhere to. */
   const [steps, setSteps] = useState<PageSteps>();
-  /** A picture of the page, shown in its place while something of the window's lies over it. */
+  /** A picture of the page, shown in its place while the page itself gives way. */
   const [picture, setPicture] = useState<string>();
   /** Whether the host has a page for this tab, which a new address then navigates. */
   const opened = useRef(false);
@@ -218,6 +218,7 @@ export function BrowserPage({
       browserCall('browser_hide', id).catch((error: unknown) => latest.current.fail(error));
       return;
     }
+    let ended = false;
     let queued = 0;
     let onScreen = false;
     let asked = '';
@@ -237,7 +238,10 @@ export function BrowserPage({
       queued = 0;
       const box = frame.current?.getBoundingClientRect();
       if (!box) return;
-      const hide = covered(box) || box.width < 1 || box.height < 1;
+      // A pane slides in without the page: a native view would not move with it, nor be cut off
+      // at the window's edge.
+      const sliding = frame.current!.closest('[data-sliding]') !== null;
+      const hide = sliding || covered(box) || box.width < 1 || box.height < 1;
       onScreen = !hide;
       // The same ask as the last is not made again: the frame is looked at often.
       const url = latest.current.url;
@@ -279,7 +283,11 @@ export function BrowserPage({
     const queue = () => {
       queued ||= requestAnimationFrame(sync);
     };
-    sync();
+    // The pane that shows this tab is marked as sliding only once this has run (`moving` in
+    // `layoutMotion.ts`), and before the next microtask.
+    queueMicrotask(() => {
+      if (!ended) sync();
+    });
     // The pointer moving in the window after a pause has usually come back from the page.
     const pointer = () => {
       const now = performance.now();
@@ -307,7 +315,7 @@ export function BrowserPage({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['hidden', 'open', 'data-state', 'data-side'],
+      attributeFilter: ['hidden', 'open', 'data-state', 'data-side', 'data-sliding'],
     });
     if (layout) covers.observe(layout, { attributes: true });
     const onToggle = (event: Event) => {
@@ -320,6 +328,7 @@ export function BrowserPage({
     // A popover already in the document opens and closes without changing it.
     window.document.addEventListener('toggle', onToggle, true);
     return () => {
+      ended = true;
       window.document.removeEventListener('toggle', onToggle, true);
       clearTimeout(resized);
       window.removeEventListener('mousemove', pointer);

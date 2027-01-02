@@ -252,14 +252,19 @@ export function modelParts(
 export function modelName(id: string): string {
   const name = id.replace(/^(?:deepseek-ai|zai-org|moonshotai|meta-llama|Qwen)\//i, '');
   const match = name.match(
-    /^(claude|gpt|gemini|glm|deepseek|kimi|llama|qwen|grok|mistral|muse)[- ]?((?:[a-z]+-)*v?\d[\w.:-]*)$/i,
+    /^(claude|gpt|gemini|glm|deepseek|kimi|llama|qwen|grok|mistral|muse)[- ]?((?:[a-z]+-)*[a-z]?\d[\w.:-]*)$/i,
   );
   if (!match) return id;
   const family = match[1].toLowerCase();
   const brand =
     ({ gpt: 'GPT', glm: 'GLM', deepseek: 'DeepSeek' } as Record<string, string>)[family] ??
     family[0].toUpperCase() + family.slice(1);
-  const parts = match[2].replace(/(\d)-(\d)(?=-|$)/, '$1.$2').split('-');
+  // A version that repeats its family's initial (`Kimi-K3.1`) reads without it.
+  const initial = new RegExp(`^${family[0]}(?=\\d)`, 'i');
+  const parts = match[2]
+    .replace(initial, '')
+    .replace(/(\d)-(\d)(?=-|$)/, '$1.$2')
+    .split('-');
   const version = parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ');
   return brand + (family === 'gpt' ? '-' : ' ') + version;
 }

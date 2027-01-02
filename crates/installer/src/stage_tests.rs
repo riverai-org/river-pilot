@@ -2834,3 +2834,53 @@ fn a_copys_state_never_names_another_app() {
     crate::state::write_json(&paths.state(), &state).unwrap();
     assert_eq!(crate::state::read(&paths).unwrap().app, Some(app));
 }
+
+/// Holds a file of the app open as Windows on ARM's x64 translation service
+/// holds a program that just exited: the app's folder cannot be renamed.
+#[cfg(windows)]
+fn hold(app: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(app.join("river-pilot.exe"))
+        .unwrap();
+    std::fs::rename(app, app.with_extension("aside"))
+        .expect_err("a held file blocks its folder's rename");
+    held
+}
+
+#[cfg(windows)]
+#[test]
+fn an_update_waits_for_a_program_windows_still_holds() {
+    let setup = Setup::new();
+    setup.stage_by_hand(NEWER, Channel::Release, Some(INSTALLED));
+    let locked = Locked::require(&setup.paths, std::time::Duration::ZERO).unwrap();
+    let mut state = locked.load().unwrap();
+    let held = hold(&setup.app);
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(held);
+    });
+    let transaction = install::activate(&locked, &mut state, &setup.machine, true).unwrap();
+    holder.join().unwrap();
+    assert_eq!(transaction.unwrap().to, build(NEWER, Channel::Release));
+    assert_eq!(setup.app_build(), NEWER);
+    assert_eq!(setup.state().error, None);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_update_that_cannot_move_the_app_keeps_it_and_says_why() {
+    let setup = Setup::new();
+    setup.stage_by_hand(NEWER, Channel::Release, Some(INSTALLED));
+    let locked = Locked::require(&setup.paths, std::time::Duration::ZERO).unwrap();
+    let mut state = locked.load().unwrap();
+    let held = hold(&setup.app);
+    install::activate(&locked, &mut state, &setup.machine, true).unwrap_err();
+    drop(held);
+    assert_eq!(setup.app_build(), INSTALLED);
+    let state = setup.state();
+    assert!(state.transaction.is_none() && state.staged.is_some());
+    assert!(state.error.unwrap().contains("was not installed"));
+}

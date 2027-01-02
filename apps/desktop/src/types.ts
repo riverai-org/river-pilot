@@ -1573,7 +1573,16 @@ export interface Offer {
    * where it gives one, ground. Unset, the one card `headline` and `ground` draw. A card that
    * names a `model` shows only while the service's answer offers that model.
    */
-  cards?: { model?: string; headline: string[]; ground?: string[] }[];
+  cards?: {
+    model?: string;
+    /** The model's own brand and its mark, a path on a 24-unit square. Unset, the service's. */
+    brand?: string;
+    icon?: string;
+    headline: string[];
+    ground?: string[];
+  }[];
+  /** Extra artwork kept separate for windows that can fan only two cards. */
+  liveCards?: Offer['cards'];
   /** The models an account gets there; `free` marks those the offer gives at no cost. */
   models?: { name: string; free?: boolean }[];
   /** Display names for IDs in the service's answer. Feature the first if offered. */
@@ -1587,6 +1596,11 @@ export interface Offer {
   url?: string;
   /** What setup's card says while the offer is off or not known yet, with no badge. */
   off?: { title: string; text: string };
+  /**
+   * Promotions its service may run: the first whose `models` the service's answer all offers
+   * leads with those models, shows only their cards, and says its own `tagline` and `serves`.
+   */
+  live?: { models: string[]; tagline?: string; serves?: string }[];
 }
 
 /** A way to add providers, offered in Settings. */

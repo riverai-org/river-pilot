@@ -1402,6 +1402,24 @@ fn retry_windows_sharing_with<T>(
     }
 }
 
+/// Retry schedule for moving a whole app folder: every 100 ms for ten seconds.
+/// Windows refuses the move while any program in the folder is held, and
+/// Windows on ARM's x64 translation service (`XtaCache`) holds River Pilot's
+/// for some seconds after it exits.
+#[cfg(windows)]
+const FOLDER_MOVE_RETRY_DELAYS_MS: [u64; 100] = [100; 100];
+
+/// Moves an app folder, waiting out what still holds a file in it.
+#[cfg(windows)]
+pub(crate) fn move_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_windows_sharing_with(&FOLDER_MOVE_RETRY_DELAYS_MS, || std::fs::rename(from, to))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn move_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 #[cfg(windows)]
 fn retry_windows_sharing<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     retry_windows_sharing_with(&WINDOWS_RETRY_DELAYS_MS, op)

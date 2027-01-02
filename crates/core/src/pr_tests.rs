@@ -2370,3 +2370,367 @@ async fn failed_subprocess_captures_scrubbed_stdout_without_exposing_it() {
         }
     ));
 }
+
+fn check_log_snapshot(state: CheckState) -> Snapshot {
+    let mut snap = snapshot();
+    snap.url = "https://github.com/acme/repo/pull/7".into();
+    snap.checks = vec![Check {
+        name: "CI / test".into(),
+        state,
+        link: "https://github.com/acme/repo/actions/runs/999/job/42".into(),
+        required: true,
+    }];
+    snap
+}
+
+#[tokio::test]
+async fn check_log_finished_run_keeps_gh_run_view_behavior_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<Vec<String>>::new()));
+    let calls_ref = calls.clone();
+    let big_log = format!("{}TAIL_MARKER", "a".repeat(25_000));
+    let expected_log = big_log.clone();
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            calls_ref
+                .lock()
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            if args.first() == Some(&"run") && args.get(1) == Some(&"view") {
+                return Ok(expected_log.clone());
+            }
+            anyhow::bail!("unexpected fallback call: {args:?}")
+        })),
+    );
+
+    let out = crate::pr::check_log(
+        &crate::machine::Machine,
+        &cwd,
+        &check_log_snapshot(CheckState::Failed),
+        "CI / test",
+    )
+    .await
+    .expect("finished run succeeds via gh run view");
+    assert!(out.starts_with("[first "), "{out}");
+    assert!(out.ends_with("TAIL_MARKER"), "{out}");
+    let body = out.split_once('\n').unwrap().1;
+    assert_eq!(body.len(), 20_000);
+    let recorded = calls.lock();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0],
+        vec![
+            "run",
+            "view",
+            "-R",
+            "acme/repo",
+            "--job",
+            "42",
+            "--log-failed"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn check_log_falls_back_to_job_logs_api_while_run_is_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<Vec<String>>::new()));
+    let calls_ref = calls.clone();
+    let noise_before = "2026-12-31T18:00:01.0000000Z checkout line\n".repeat(100);
+    let big_step_body = "2026-12-31T18:01:00.0000000Z PASS test_ok\n".repeat(700);
+    let big_cleanup = "2026-12-31T18:02:01.0000000Z cleanup line\n".repeat(700);
+    let raw_job_log = format!(
+        "\u{feff}2026-12-31T18:00:00.0000000Z Set up job\r\n\
+         2026-12-31T18:00:00.5000000Z ##[group]Run actions/checkout@v4\r\n\
+         {noise_before}\
+         2026-12-31T18:00:02.0000000Z ##[endgroup]\r\n\
+         2026-12-31T18:00:03.0000000Z ##[group]Run cargo test\r\n\
+         2026-12-31T18:00:03.1000000Z \x1b[36;1mcargo test\x1b[0m\r\n\
+         2026-12-31T18:00:03.2000000Z ##[endgroup]\r\n\
+         {big_step_body}\
+         2026-12-31T18:01:59.0000000Z ─── \x1b[31mFAIL\x1b[0m \x1b]8;;https://example.com\x07crate::broken\x1b]8;;\x07\x07\x08\r\n\
+         2026-12-31T18:01:59.5000000Z ##[error]Process completed with exit code 1.\r\n\
+         2026-12-31T18:02:00.0000000Z ##[group]Run always-upload\r\n\
+         2026-12-31T18:02:00.1000000Z uploaded report\r\n\
+         2026-12-31T18:02:00.5000000Z Post job cleanup.\r\n\
+         {big_cleanup}\
+         2026-12-31T18:02:05.0000000Z Cleaning up orphan processes\r\n"
+    );
+
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            calls_ref
+                .lock()
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            if args.first() == Some(&"run") {
+                let stderr =
+                    "run 999 is still in progress; logs will be available when it is complete";
+                return Err(anyhow::Error::new(crate::workflow::CommandFailure::failed(
+                    stderr.into(),
+                    stderr.into(),
+                )));
+            }
+            if args
+                == [
+                    "api",
+                    "--allow-escape-sequences",
+                    "repos/acme/repo/actions/jobs/42/logs",
+                ]
+            {
+                return Ok(raw_job_log.clone());
+            }
+            anyhow::bail!("unexpected gh args: {args:?}")
+        })),
+    );
+
+    let out = crate::pr::check_log(
+        &crate::machine::Machine,
+        &cwd,
+        &check_log_snapshot(CheckState::Failed),
+        "CI / test",
+    )
+    .await
+    .expect("fallback fetches failed step log while run still runs");
+
+    assert!(out.starts_with("[first "), "{out}");
+    let body = out.split_once('\n').unwrap().1;
+    assert!(body.len() <= 20_000, "len={}", body.len());
+    assert!(body.contains("─── FAIL crate::broken"), "{body}");
+    assert!(
+        body.contains("##[error]Process completed with exit code 1."),
+        "{body}"
+    );
+    assert!(
+        !body.contains("checkout line"),
+        "must drop prior setup step"
+    );
+    assert!(
+        !body.contains("uploaded report"),
+        "must drop later passing step"
+    );
+    assert!(
+        !body.contains("Post job cleanup."),
+        "must drop post-job cleanup"
+    );
+    assert!(!body.contains('\x1b'), "must strip ANSI escapes");
+    assert!(!body.contains('\r'), "must strip carriage returns");
+    assert!(!body.contains('\u{feff}'), "must strip UTF-8 BOM");
+    assert!(
+        !body
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t'),
+        "must strip terminal control characters"
+    );
+
+    let recorded = calls.lock();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1],
+        vec![
+            "api",
+            "--allow-escape-sequences",
+            "repos/acme/repo/actions/jobs/42/logs"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn check_log_fallback_retries_without_allow_escape_sequences_on_older_gh() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let _guard = TestGhGuard(cwd.clone());
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd,
+        Some(std::sync::Arc::new(move |args| {
+            match args {
+            ["run", "view", ..] => {
+                let s = "run 999 is still in progress; logs will be available when it is complete";
+                Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed(s.into(), s.into()),
+                ))
+            }
+            ["api", "--allow-escape-sequences", _] => {
+                let s = "unknown flag: --allow-escape-sequences";
+                Err(anyhow::Error::new(
+                    crate::workflow::CommandFailure::failed(s.into(), s.into()),
+                ))
+            }
+            ["api", "repos/acme/repo/actions/jobs/42/logs"] => Ok(
+                "2026-12-31T18:00:00Z ##[group]Run test\n2026-12-31T18:00:01Z \x1b[31mboom\x1b[0m\n2026-12-31T18:00:02Z ##[error]Process completed with exit code 1.\n"
+                    .into(),
+            ),
+            _ => anyhow::bail!("unexpected gh args: {args:?}"),
+        }
+        })),
+    );
+
+    let out = crate::pr::check_log(
+        &crate::machine::Machine,
+        &cwd,
+        &check_log_snapshot(CheckState::Failed),
+        "CI / test",
+    )
+    .await
+    .expect("older gh retry succeeds");
+    assert!(out.contains("boom") && !out.contains('\x1b'), "{out}");
+}
+
+#[tokio::test]
+async fn check_log_reports_clear_message_when_job_is_still_running_and_skips_unrelated_fallback() {
+    // 1. gh run view reports the job itself is still in progress -> clear message, no API fallback.
+    let dir1 = tempfile::tempdir().unwrap();
+    let cwd1 = dir1.path().to_string_lossy().into_owned();
+    let _g1 = TestGhGuard(cwd1.clone());
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd1,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"run") {
+                let s = "job 42 is still in progress; logs will be available when it is complete";
+                return Err(anyhow::Error::new(crate::workflow::CommandFailure::failed(
+                    s.into(),
+                    s.into(),
+                )));
+            }
+            anyhow::bail!("must not call gh api when gh already reports job in progress: {args:?}")
+        })),
+    );
+    let err1 = crate::pr::check_log(
+        &crate::machine::Machine,
+        &cwd1,
+        &check_log_snapshot(CheckState::Pending),
+        "CI / test",
+    )
+    .await
+    .expect_err("running job must report clear error");
+    let msg1 = err1.to_string();
+    assert!(
+        msg1.contains("CI / test") && msg1.contains("42") && msg1.contains("still running"),
+        "{msg1}"
+    );
+
+    // 2. gh run view reports run in progress, job logs 404 (BlobNotFound), and job status is in_progress.
+    let dir2 = tempfile::tempdir().unwrap();
+    let cwd2 = dir2.path().to_string_lossy().into_owned();
+    let _g2 = TestGhGuard(cwd2.clone());
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd2,
+        Some(std::sync::Arc::new(move |args| match args {
+            ["run", "view", ..] => {
+                let s = "run 999 is still in progress; logs will be available when it is complete";
+                Err(anyhow::Error::new(crate::workflow::CommandFailure::failed(
+                    s.into(),
+                    s.into(),
+                )))
+            }
+            [
+                "api",
+                "--allow-escape-sequences",
+                "repos/acme/repo/actions/jobs/42/logs",
+            ] => Err(anyhow::Error::new(
+                crate::workflow::CommandFailure::failed_with_stdout(
+                    "gh: HTTP 404".into(),
+                    "gh: HTTP 404".into(),
+                    "<Error><Code>BlobNotFound</Code></Error>".into(),
+                ),
+            )),
+            ["api", "repos/acme/repo/actions/jobs/42"] => {
+                Ok(json!({"id": 42, "status": "in_progress"}).to_string())
+            }
+            _ => anyhow::bail!("unexpected gh args: {args:?}"),
+        })),
+    );
+    let err2 = crate::pr::check_log(
+        &crate::machine::Machine,
+        &cwd2,
+        &check_log_snapshot(CheckState::Failed),
+        "CI / test",
+    )
+    .await
+    .expect_err("running job returning 404 must report clear still-running error");
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.contains("CI / test") && msg2.contains("42") && msg2.contains("still running"),
+        "{msg2}"
+    );
+
+    // 3. Unrelated gh run view failure does NOT fall back to the jobs API.
+    let dir3 = tempfile::tempdir().unwrap();
+    let cwd3 = dir3.path().to_string_lossy().into_owned();
+    let _g3 = TestGhGuard(cwd3.clone());
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd3,
+        Some(std::sync::Arc::new(move |args| {
+            if args.first() == Some(&"run") {
+                let s = "gh: Resource not accessible by integration (HTTP 403)";
+                return Err(anyhow::Error::new(crate::workflow::CommandFailure::failed(
+                    s.into(),
+                    s.into(),
+                )));
+            }
+            anyhow::bail!("must not fall back on unrelated error: {args:?}")
+        })),
+    );
+    let err3 = crate::pr::check_log(
+        &crate::machine::Machine,
+        &cwd3,
+        &check_log_snapshot(CheckState::Failed),
+        "CI / test",
+    )
+    .await
+    .expect_err("403 must propagate directly");
+    assert!(err3.to_string().contains("403"), "{err3:#}");
+
+    // 4. Redirected signed log storage URLs on fallback errors are redacted (including path tokens).
+    let dir4 = tempfile::tempdir().unwrap();
+    let cwd4 = dir4.path().to_string_lossy().into_owned();
+    let _g4 = TestGhGuard(cwd4.clone());
+    crate::workflow::set_test_gh_for_cwd(
+        &cwd4,
+        Some(std::sync::Arc::new(move |args| match args {
+            ["run", "view", ..] => {
+                let s = "run 999 is still in progress; logs will be available when it is complete";
+                Err(anyhow::Error::new(crate::workflow::CommandFailure::failed(
+                    s.into(),
+                    s.into(),
+                )))
+            }
+            [
+                "api",
+                "--allow-escape-sequences",
+                "repos/acme/repo/actions/jobs/42/logs",
+            ] => {
+                let s = "gh: HTTP 503 (https://pipelinesghubeus13.actions.githubusercontent.com/SecretScaleUnitToken1234567890/0000/_apis/pipelines/1/runs/9/signedlogcontent?urlSignature=SecretSig)";
+                Err(anyhow::Error::new(crate::workflow::CommandFailure::failed(
+                    s.into(),
+                    s.into(),
+                )))
+            }
+            _ => anyhow::bail!("unexpected gh args: {args:?}"),
+        })),
+    );
+    let err4 = crate::pr::check_log(
+        &crate::machine::Machine,
+        &cwd4,
+        &check_log_snapshot(CheckState::Failed),
+        "CI / test",
+    )
+    .await
+    .expect_err("fallback 503 must fail with redacted URL");
+    let msg4 = format!("{err4:#}");
+    assert!(
+        msg4.contains("503") && msg4.contains("[redacted signed URL]"),
+        "{msg4}"
+    );
+    for leaked in [
+        "pipelinesghubeus13",
+        "SecretScaleUnitToken1234567890",
+        "SecretSig",
+    ] {
+        assert!(!msg4.contains(leaked), "must not leak {leaked}: {msg4}");
+    }
+}

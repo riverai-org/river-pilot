@@ -3002,7 +3002,12 @@ impl Link {
                 if receiver.is_remote_shared() || !wanted(&line, Audience::Peer) {
                     return None;
                 }
-                let (fork_completion, peer_supports_flags, peer_supported_flags) = {
+                let (
+                    fork_completion,
+                    peer_supports_flags,
+                    peer_supported_flags,
+                    peer_supports_warp_orders,
+                ) = {
                     let caps = receiver.control.capabilities.lock();
                     if crate::github_cli::health_frame(&line)
                         && !caps.iter().any(|c| c == crate::github_cli::METHOD)
@@ -3015,12 +3020,16 @@ impl Link {
                         caps.iter()
                             .any(|capability| capability == super::THREAD_FLAGS),
                         super::supported_flags(&caps),
+                        caps.iter().any(|capability| {
+                            capability == crate::warps::WARP_STANDING_ORDERS_CAPABILITY
+                        }),
                     )
                 };
                 let line = super::serve::for_peer(line, || fork_completion)?;
                 let line = flag_filter.filter(line, peer_supports_flags, &peer_supported_flags)?;
-                // A personal peer takes none of a shared daemon's warps.
-                let line = super::serve::strip_shared_warps(line);
+                // A personal peer takes none of a shared daemon's warps, and older
+                // peers without `warp-standing-orders` must not receive ordered warps.
+                let line = filter_outbound_warps(line, peer_supports_warp_orders);
                 let encoded = super::serve::data_line_plain(&line)?;
                 if receiver.peer_uses_fallback_events.load(Ordering::Acquire)
                     && let Some(fb) = crate::flavor::current().installer.fallback_remote_daemon
@@ -9385,5 +9394,36 @@ while IFS= read -r _; do :; done
             vec![("connected", Some("down")), ("reconnecting", None)],
             "stale data=down snapshot must never be delivered after control transitions to reconnecting"
         );
+    }
+
+    #[test]
+    fn outbound_warp_filter_strips_ordered_warps_for_older_peers_only() {
+        let frame: Arc<str> = serde_json::to_string(&Frame::Event {
+            event: "river-pilot-warps".into(),
+            payload: json!([
+                {"id": "w-plain", "name": "Plain"},
+                {"id": "w-ordered", "name": "Ordered", "standingOrders": "Keep it short"}
+            ]),
+            from: None,
+        })
+        .unwrap()
+        .into();
+
+        let older = filter_outbound_warps(frame.clone(), false);
+        assert!(older.contains("w-plain"));
+        assert!(!older.contains("w-ordered"));
+
+        let newer = filter_outbound_warps(frame, true);
+        assert!(newer.contains("w-plain"));
+        assert!(newer.contains("w-ordered"));
+    }
+}
+
+fn filter_outbound_warps(line: Arc<str>, peer_supports_warp_orders: bool) -> Arc<str> {
+    let line = super::serve::strip_shared_warps(line);
+    if !peer_supports_warp_orders {
+        super::serve::strip_ordered_warps(line)
+    } else {
+        line
     }
 }

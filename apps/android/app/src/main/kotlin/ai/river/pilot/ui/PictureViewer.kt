@@ -24,6 +24,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -103,60 +104,64 @@ internal fun PictureViewer(
         properties =
             DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        var controls by remember { mutableStateOf(true) }
-        Box(
-            Modifier.fillMaxSize().background(Color.Black).testTag("picture-whole").semantics(
-                mergeDescendants = true
+        // This window inherits the selection of the message behind it, and Compose throws when a
+        // long press or double tap starts a selection across two windows.
+        DisableSelection {
+            var controls by remember { mutableStateOf(true) }
+            Box(
+                Modifier.fillMaxSize().background(Color.Black).testTag("picture-whole").semantics(
+                    mergeDescendants = true
+                ) {
+                    if (bitmap != null) contentDescription = label
+                },
+                contentAlignment = Alignment.Center,
             ) {
-                if (bitmap != null) contentDescription = label
-            },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (bitmap != null) {
-                ZoomablePicture(bitmap, original) { controls = !controls }
-            } else if (retry == null) CircularProgressIndicator(color = Color.White)
-            val saveScope = rememberCoroutineScope()
-            val saveStatus = remember(original) { mutableStateOf(SaveStatus.Idle) }
-            if (controls || retry != null) {
-                Row(
-                    Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (original != null)
-                        SavePictureButton(original, filename, saveScope, saveStatus)
-                    PictureButton(
-                        rememberVectorPainter(Icons.Filled.Close),
-                        stringResource(R.string.picture_close),
-                        onClick = onDismiss,
-                    )
-                }
-                Column(
-                    Modifier.align(Alignment.BottomCenter)
-                        .safeDrawingPadding()
-                        .padding(horizontal = 24.dp, vertical = 18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    if (retry != null)
-                        TextButton(onClick = retry) {
-                            Text(stringResource(R.string.picture_retry), color = Color.White)
-                        }
-                    if (saveStatus.value == SaveStatus.Failed)
-                        Text(
-                            stringResource(R.string.picture_save_failed),
-                            Modifier.background(Color.Black).padding(8.dp).semantics {
-                                liveRegion = LiveRegionMode.Polite
-                            },
-                            color = Color.White,
+                if (bitmap != null) {
+                    ZoomablePicture(bitmap, original) { controls = !controls }
+                } else if (retry == null) CircularProgressIndicator(color = Color.White)
+                val saveScope = rememberCoroutineScope()
+                val saveStatus = remember(original) { mutableStateOf(SaveStatus.Idle) }
+                if (controls || retry != null) {
+                    Row(
+                        Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (original != null)
+                            SavePictureButton(original, filename, saveScope, saveStatus)
+                        PictureButton(
+                            rememberVectorPainter(Icons.Filled.Close),
+                            stringResource(R.string.picture_close),
+                            onClick = onDismiss,
                         )
-                    Text(
-                        label,
-                        Modifier.background(Color.Black.copy(alpha = .6f), CircleShape)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    }
+                    Column(
+                        Modifier.align(Alignment.BottomCenter)
+                            .safeDrawingPadding()
+                            .padding(horizontal = 24.dp, vertical = 18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (retry != null)
+                            TextButton(onClick = retry) {
+                                Text(stringResource(R.string.picture_retry), color = Color.White)
+                            }
+                        if (saveStatus.value == SaveStatus.Failed)
+                            Text(
+                                stringResource(R.string.picture_save_failed),
+                                Modifier.background(Color.Black).padding(8.dp).semantics {
+                                    liveRegion = LiveRegionMode.Polite
+                                },
+                                color = Color.White,
+                            )
+                        Text(
+                            label,
+                            Modifier.background(Color.Black.copy(alpha = .6f), CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

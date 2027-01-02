@@ -1,8 +1,7 @@
 <#
 .SYNOPSIS
-Signs Windows River Pilot executables and installers with Azure Artifact Signing
-when Azure signing parameters are configured; cleanly no-ops when all signing
-parameters are unset, and fails closed on partial configuration or hash mismatch.
+Signs Windows River Pilot executables and installers with Azure Artifact Signing,
+through the Azure CLI's login. Fails without all three signing parameters.
 #>
 [CmdletBinding()]
 param(
@@ -17,20 +16,29 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Fail closed if signing is partially configured; only no-op when ALL three
-# signing parameters are unset.
-$configuredCount = @(
-    (-not [string]::IsNullOrWhiteSpace($Endpoint)),
-    (-not [string]::IsNullOrWhiteSpace($CodeSigningAccountName)),
-    (-not [string]::IsNullOrWhiteSpace($CertificateProfileName))
-) | Where-Object { $_ } | Measure-Object | Select-Object -ExpandProperty Count
+$missing = @(
+    if ([string]::IsNullOrWhiteSpace($Endpoint)) { "WINDOWS_AZURE_SIGN_ENDPOINT" }
+    if ([string]::IsNullOrWhiteSpace($CodeSigningAccountName)) { "WINDOWS_AZURE_SIGN_ACCOUNT" }
+    if ([string]::IsNullOrWhiteSpace($CertificateProfileName)) { "WINDOWS_AZURE_SIGN_PROFILE" }
+)
+if ($missing.Count -gt 0) { throw "Signing needs $($missing -join ', ')" }
 
-if ($configuredCount -eq 0) {
-    Write-Host "Azure Artifact Signing is not configured; skipping Windows Authenticode signing (artifacts remain minisign-signed, SHA256SUMS-verified, and SLSA-attested)."
-    exit 0
-}
-if ($configuredCount -ne 3) {
-    throw "Partial Azure Artifact Signing configuration detected: set all three of WINDOWS_AZURE_SIGN_ENDPOINT, WINDOWS_AZURE_SIGN_ACCOUNT, and WINDOWS_AZURE_SIGN_PROFILE (or leave all three unset)."
+# A release makes about 30 signatures, each a call to Azure and one to the timestamp
+# server, and nothing can add Windows files to it later: ride out a short outage.
+function Invoke-WithRetry {
+    param([string]$What, [scriptblock]$Action)
+    $pauses = @(5, 20)
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            & $Action
+            return
+        }
+        catch {
+            if ($attempt -gt $pauses.Count) { throw }
+            Write-Warning "$What failed (attempt $attempt of $($pauses.Count + 1)): $_"
+            Start-Sleep -Seconds $pauses[$attempt - 1]
+        }
+    }
 }
 
 # Pinned Microsoft.Trusted.Signing.Client 1.0.60 digests.
@@ -114,15 +122,18 @@ function Ensure-SigningDlib {
     New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
     # Use a .zip extension so Windows PowerShell 5.1's Expand-Archive accepts it.
     $zipPath = Join-Path $cacheRoot "Microsoft.Trusted.Signing.Client.$PinnedClientVersion.zip"
-    Invoke-WebRequest `
-        -Uri "https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client/$PinnedClientVersion" `
-        -OutFile $zipPath `
-        -UseBasicParsing
+    Invoke-WithRetry "Downloading Microsoft.Trusted.Signing.Client" {
+        Invoke-WebRequest `
+            -Uri "https://www.nuget.org/api/v2/package/Microsoft.Trusted.Signing.Client/$PinnedClientVersion" `
+            -OutFile $zipPath `
+            -TimeoutSec 120 `
+            -UseBasicParsing
 
-    $actualNupkgHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualNupkgHash -ne $PinnedNupkgSha256) {
-        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
-        throw "Microsoft.Trusted.Signing.Client $PinnedClientVersion SHA-256 mismatch: expected $PinnedNupkgSha256, got $actualNupkgHash"
+        $actualNupkgHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualNupkgHash -ne $PinnedNupkgSha256) {
+            Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+            throw "Microsoft.Trusted.Signing.Client $PinnedClientVersion SHA-256 mismatch: expected $PinnedNupkgSha256, got $actualNupkgHash"
+        }
     }
 
     if (Test-Path -LiteralPath $extractDir) {
@@ -152,18 +163,27 @@ try {
         Endpoint               = $Endpoint
         CodeSigningAccountName = $CodeSigningAccountName
         CertificateProfileName = $CertificateProfileName
+        # Every login the client knows but the Azure CLI's: it would try these too, and
+        # GitHub's runners, being Azure VMs, may offer an identity that is not ours.
+        ExcludeCredentials     = @(
+            "Environment", "WorkloadIdentity", "ManagedIdentity", "SharedTokenCache", "VisualStudio",
+            "VisualStudioCode", "AzurePowerShell", "AzureDeveloperCli", "InteractiveBrowser"
+        ) | ForEach-Object { "${_}Credential" }
     } | ConvertTo-Json -Depth 3
     [System.IO.File]::WriteAllText($metadataPath, $metadataJson, (New-Object System.Text.UTF8Encoding($false)))
 
     foreach ($artifact in $resolvedPaths) {
         Write-Host "Signing Windows artifact: $artifact"
-        & $signTool sign /v /debug /fd SHA256 /tr $TimestampServer /td SHA256 /dlib $dlibPath /dmdf $metadataPath $artifact
-        if ($LASTEXITCODE -ne 0) {
-            throw "signtool sign failed with exit code $LASTEXITCODE for $artifact"
-        }
-        & $signTool verify /pa /v $artifact
-        if ($LASTEXITCODE -ne 0) {
-            throw "signtool verify failed with exit code $LASTEXITCODE for $artifact"
+        # Signing again replaces a signature that got no timestamp.
+        Invoke-WithRetry "Signing $artifact" {
+            & $signTool sign /v /debug /fd SHA256 /tr $TimestampServer /td SHA256 /dlib $dlibPath /dmdf $metadataPath $artifact
+            if ($LASTEXITCODE -ne 0) {
+                throw "signtool sign failed with exit code $LASTEXITCODE for $artifact"
+            }
+            & $signTool verify /pa /v $artifact
+            if ($LASTEXITCODE -ne 0) {
+                throw "signtool verify failed with exit code $LASTEXITCODE for $artifact"
+            }
         }
     }
 }

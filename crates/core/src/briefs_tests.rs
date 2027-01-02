@@ -1173,6 +1173,9 @@ fn html_briefs_survive_legacy_client_edits_and_rolled_back_daemon_renames() -> R
     let matched = store.plans_matching(&id[..8])?;
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0]["html"], raw_html);
+    let upper_matched = store.plans_matching(&id.to_ascii_uppercase())?;
+    assert_eq!(upper_matched.len(), 1);
+    assert_eq!(upper_matched[0]["html"], raw_html);
 
     // Subsequent title-only rename on the upgraded daemon re-persists `html`.
     let renamed_again = store.update_note(

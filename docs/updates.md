@@ -167,7 +167,10 @@ fails, so nothing is typed that the restart would lose.
 ## Installing and rolling back
 
 **Restart** hands off to `river-pilot-installer apply`, which outlives the app. It
-waits for River Pilot to quit and swaps the bundles with one atomic rename. It runs
+waits for River Pilot to quit and swaps the bundles with one atomic rename. On
+Windows it moves the folders instead and waits up to 10 seconds for a program
+that Windows still holds; if that is not enough, the installed build opens
+again and the update control says **Restart failed**, with the reason. It runs
 `river-pilot --river-pilot-launch-check`, then relaunches. The new build records each
 launch in `~/.local/state/river-pilot/installer-ai.river.pilot/health.json`, and records health
 once its update controls load. If the build cannot load, quits first, or is not

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { backend } from '../src/api';
 import { HostSegment } from '../src/HostSegment';
 import { ModelOfferPill } from '../src/ProviderSharing';
 import { RoutePrivacyIndicator } from '../src/ProviderWallet';
@@ -13,6 +14,10 @@ const mocked = vi.hoisted(() => ({
   offers: [] as SharingOffer[],
 }));
 
+vi.mock('../src/api', async (original) => ({
+  ...(await original<typeof import('../src/api')>()),
+  backend: vi.fn(async () => undefined),
+}));
 vi.mock('../src/sharingOffers', () => ({
   useSharingOffers: () => mocked.offers,
   useProviderSharing: () => mocked.offers,
@@ -169,15 +174,20 @@ describe('Composer top toolbar controls', () => {
 
   it('shows only Free in the badge and keeps sharing details accessible', () => {
     mocked.offers = [{ ...offer, enabled: true }];
-    act(() =>
-      root.render(
-        <RoutePrivacyIndicator
-          thread={{ ...thread, privacyLocked: false }}
-          config={config}
-          linked={false}
-        />,
-      ),
-    );
+    const choose = (model: string) =>
+      act(() =>
+        root.render(
+          <RoutePrivacyIndicator
+            thread={{ ...thread, model, privacyLocked: false }}
+            config={config}
+            linked={false}
+          />,
+        ),
+      );
+    // A model the offer does not cover is shared too, but is not called free.
+    choose(thread.model);
+    expect(container.querySelector('.route-privacy-pill')?.textContent).toBe('Data sharing on');
+    choose('hosted/kimi-3.1-pro');
     const pill = container.querySelector<HTMLElement>('.route-privacy-pill')!;
     expect(pill.dataset.privacy).toBe('shared');
     expect(pill.getAttribute('aria-label')).toBe('Free · Data sharing on');
@@ -185,6 +195,84 @@ describe('Composer top toolbar controls', () => {
     expect(pill.querySelector('.route-privacy-dot')).not.toBeNull();
     expect(pill.querySelector('.route-privacy-icon')).toBeNull();
     expect(pill.textContent).toBe('Free');
+  });
+
+  it('goes by the model’s own terms before the model menu has opened', async () => {
+    mocked.offers = [{ ...offer, enabled: true }];
+    vi.mocked(backend).mockImplementation(async (method: string) =>
+      method === 'models'
+        ? {
+            models: [
+              { id: 'hosted/kimi-3.1-pro', billingMode: 'payg' as const },
+              { id: 'hosted/badged', badge: 'Free', billingMode: 'included' as const },
+            ].map(({ id, ...terms }) => ({
+              id,
+              provider: 'hosted',
+              api: 'responses',
+              offer: { requiresTraceSharing: false, isFree: false, isPromo: false, ...terms },
+            })),
+            errors: [],
+          }
+        : undefined,
+    );
+    const shown = async (model: string) => {
+      await act(async () =>
+        root.render(
+          <RoutePrivacyIndicator
+            thread={{ ...thread, model, privacyLocked: false }}
+            // Give this catalog its own cache key.
+            config={{
+              ...config,
+              providers: config.providers.map((p) => ({ ...p, name: `${p.name} terms` })),
+            }}
+          />,
+        ),
+      );
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+      return container.querySelector('.route-privacy-pill')?.textContent;
+    };
+    expect(await shown('hosted/kimi-3.1-pro')).toBeUndefined();
+    expect(await shown('hosted/badged')).toBe('Free');
+  });
+
+  it('drops Free once the model’s promotion ends, with nothing else changing', async () => {
+    vi.useFakeTimers();
+    try {
+      mocked.offers = [{ ...offer, enabled: true }];
+      const id = 'hosted/promoted';
+      const ends = Date.now() + 60_000;
+      const models = [
+        {
+          id,
+          provider: 'hosted',
+          api: 'responses',
+          offer: {
+            badge: 'Free',
+            billingMode: 'included',
+            requiresTraceSharing: true,
+            isFree: false,
+            isPromo: true,
+            promoEndsAtMs: ends,
+          },
+        },
+      ];
+      vi.mocked(backend).mockImplementation(async (method: string) =>
+        method === 'models' ? { models, errors: [] } : undefined,
+      );
+      const timed = {
+        ...config,
+        providers: config.providers.map((p) => ({ ...p, name: `${p.name} timed` })),
+      };
+      const open = { ...thread, model: id, privacyLocked: false };
+      await act(async () => root.render(<RoutePrivacyIndicator thread={open} config={timed} />));
+      const pill = () => container.querySelector('.route-privacy-pill')?.textContent;
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(pill()).toBe('Free');
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(pill()).toBe('Data sharing on');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('clamps the open host menu horizontally inside the composer and viewport', () => {

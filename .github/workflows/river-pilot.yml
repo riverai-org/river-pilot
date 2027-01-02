@@ -57,6 +57,10 @@ env:
   # channel also publishes the release channel for the exact same commit.
   # Flip to "false" to return to tag/dispatch-only release publication.
   AUTO_RELEASE_MAIN: "true"
+  # The one switch for Windows signing (docs/releasing.md). The release job reads
+  # this, not the release-mode output: re-run alone, it would get the answer from
+  # before the switch.
+  WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING == 'on' }}
 
 jobs:
   # The Linux checks run as seven parts at once, a matrix, the Rust tests the
@@ -558,6 +562,7 @@ jobs:
       mode: ${{ steps.mode.outputs.mode }}
       auto_release: ${{ steps.mode.outputs.auto_release }}
       publishes_release: ${{ steps.mode.outputs.publishes_release }}
+      windows_signing: ${{ env.WINDOWS_SIGNING }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -938,8 +943,8 @@ jobs:
   # publish without blocking. Runs with `contents: read` only (zero OIDC or
   # signing credentials exposed to npm/Cargo build scripts); artifacts are
   # minisign-signed, SHA256SUMS-verified, and SLSA-attested by `macos-release`.
-  # Optional Azure Artifact Signing belongs in a separate post-build signing job
-  # once Entra OIDC is provisioned.
+  # With Windows signing on, its files stay out of the release: windows-sign
+  # packages the same programs again, signed.
   windows-desktop-release:
     name: Windows desktop release build (x86_64)
     needs: release-mode
@@ -1030,6 +1035,7 @@ jobs:
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           $stage = Join-Path $env:RUNNER_TEMP "river-pilot-desktop-windows"
           $primary = Join-Path $stage "primary"
+          $payload = Join-Path $env:RUNNER_TEMP "river-pilot-windows-payload"
           New-Item -ItemType Directory -Force -Path $primary | Out-Null
           $metaRaw = ((python scripts/build-metadata.py --channel $env:RIVER_PILOT_CHANNEL) | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($metaRaw)) { throw "scripts/build-metadata.py failed" }
@@ -1042,7 +1048,7 @@ jobs:
             $env:RIVER_PILOT_BUILD_TIMESTAMP = [string]$meta.build_timestamp
           }
 
-          pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel $env:RIVER_PILOT_CHANNEL -OutDir $primary -SkipFrontendBuild
+          pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel $env:RIVER_PILOT_CHANNEL -OutDir $primary -PayloadOutDir (Join-Path $payload "primary") -SkipFrontendBuild
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir $primary
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1064,7 +1070,7 @@ jobs:
             if ($null -ne $relMeta.PSObject.Properties["build_timestamp"]) {
               $env:RIVER_PILOT_BUILD_TIMESTAMP = [string]$relMeta.build_timestamp
             }
-            pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel release -OutDir $rel -SkipFrontendBuild
+            pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel release -OutDir $rel -PayloadOutDir (Join-Path $payload "release") -SkipFrontendBuild
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir $rel
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1081,10 +1087,195 @@ jobs:
           }
 
       - name: Share the Windows build with the release job
+        if: needs.release-mode.outputs.windows_signing != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: river-pilot-desktop-windows-x86_64
           path: ${{ runner.temp }}/river-pilot-desktop-windows
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Share the compiled programs with the signing job
+        if: needs.release-mode.outputs.windows_signing == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-windows-payload
+          path: ${{ runner.temp }}/river-pilot-windows-payload
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Stops before windows-sign when a setting is missing, or when its environment is
+  # missing or admits more than main and release-* tags: naming a missing
+  # environment creates an open one.
+  windows-signing-environment:
+    name: Windows signing environment
+    needs: release-mode
+    if: ${{ !cancelled() && needs.release-mode.outputs.windows_signing == 'true' && (needs.release-mode.outputs.mode == 'publish' || needs.release-mode.outputs.mode == 'validate') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Check that no signing setting is missing
+        env:
+          WINDOWS_AZURE_SIGN_PUBLISHER: ${{ vars.WINDOWS_AZURE_SIGN_PUBLISHER }}
+          WINDOWS_AZURE_SIGN_TENANT_ID: ${{ vars.WINDOWS_AZURE_SIGN_TENANT_ID }}
+          WINDOWS_AZURE_SIGN_CLIENT_ID: ${{ vars.WINDOWS_AZURE_SIGN_CLIENT_ID }}
+          WINDOWS_AZURE_SIGN_ENDPOINT: ${{ vars.WINDOWS_AZURE_SIGN_ENDPOINT }}
+          WINDOWS_AZURE_SIGN_ACCOUNT: ${{ vars.WINDOWS_AZURE_SIGN_ACCOUNT }}
+          WINDOWS_AZURE_SIGN_PROFILE: ${{ vars.WINDOWS_AZURE_SIGN_PROFILE }}
+        run: |
+          missing=()
+          for name in WINDOWS_AZURE_SIGN_{PUBLISHER,TENANT_ID,CLIENT_ID,ENDPOINT,ACCOUNT,PROFILE}; do
+            [[ "${!name:-}" =~ [^[:space:]] ]] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::WINDOWS_SIGNING is on, but these repository variables are missing: ${missing[*]} (docs/releasing.md)"
+            exit 1
+          fi
+
+      - name: Check who the environment admits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          environment="repos/$GITHUB_REPOSITORY/environments/windows-signing"
+          limited=$(gh api "$environment" --jq '.deployment_branch_policy.custom_branch_policies')
+          admits=$(gh api "$environment/deployment-branch-policies" --jq '[.branch_policies[] | "\(.type) \(.name)"] | sort | join(", ")')
+          if [ "$limited" != true ] || [ "$admits" != "branch main, tag release-*" ]; then
+            echo "::error::windows-signing must admit only branch main and release-* tags, but admits: ${admits:-anything} (docs/releasing.md)"
+            exit 1
+          fi
+
+  # Signs the Windows programs and installers with Azure Artifact Signing. It is
+  # the only Windows job that can: it compiles nothing and runs no package
+  # install scripts, so a compromised build dependency cannot reach the
+  # certificate. When it or a check around it fails, the run fails and the
+  # release goes out without Windows files, which keeps Windows desktops on the
+  # build they have. It never falls back to unsigned files.
+  windows-sign:
+    name: Windows signing (x86_64)
+    needs: [release-mode, windows-desktop-release, windows-signing-environment]
+    if: ${{ !cancelled() && needs.windows-signing-environment.result == 'success' && needs.windows-desktop-release.result == 'success' }}
+    # The signing identity trusts this environment alone. Not `release`: jobs
+    # there run package install scripts and may ask for identity tokens too.
+    environment: windows-signing
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Check signing eligibility
+        shell: bash
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || { echo "Signed revision must be an ancestor of origin/main" >&2; exit 1; }
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install the pinned Tauri CLI
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgMgr = ((node -p '(require("./package.json").packageManager || "pnpm@10").replace(/\+.*/, "")') | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pkgMgr)) { throw "resolving packageManager failed" }
+          npx --yes $pkgMgr install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
+
+      - name: Fetch the compiled programs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-pilot-windows-payload
+          path: ${{ runner.temp }}/river-pilot-windows-payload
+
+      - name: Sign in to Azure
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3
+        with:
+          client-id: ${{ vars.WINDOWS_AZURE_SIGN_CLIENT_ID }}
+          tenant-id: ${{ vars.WINDOWS_AZURE_SIGN_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign and package
+        shell: pwsh
+        env:
+          AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
+          WINDOWS_AZURE_SIGN_ENDPOINT: ${{ vars.WINDOWS_AZURE_SIGN_ENDPOINT }}
+          WINDOWS_AZURE_SIGN_ACCOUNT: ${{ vars.WINDOWS_AZURE_SIGN_ACCOUNT }}
+          WINDOWS_AZURE_SIGN_PROFILE: ${{ vars.WINDOWS_AZURE_SIGN_PROFILE }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          # GitHub's login assertion lasts minutes. Trade it now for the hour-long
+          # signing token, which the Azure CLI then hands to every signature.
+          az account get-access-token --resource https://codesigning.azure.net --output none
+          if ($LASTEXITCODE -ne 0) { throw "Azure refused a signing token" }
+          $payloads = python scripts/windows-release-builds.py "$env:RUNNER_TEMP\river-pilot-windows-payload" payload --channel $env:RIVER_PILOT_CHANNEL --auto-release $env:AUTO_RELEASE
+          if ($LASTEXITCODE -ne 0) { throw "the compiled programs are not the ones to sign" }
+          foreach ($build in $payloads | ConvertFrom-Json) {
+            $out = "$env:RUNNER_TEMP\river-pilot-windows-signed\$($build.name)"
+            pwsh -NoProfile -File scripts/package-windows-app.ps1 -PayloadDir $build.path -OutDir $out -Sign
+            if ($LASTEXITCODE -ne 0) { throw "signing the $($build.name) build failed" }
+            @{ commit = $build.commit; version = $build.version } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out "build.json")
+          }
+
+      - name: Share the signed build with the check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-windows-signed
+          path: ${{ runner.temp }}/river-pilot-windows-signed
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Installs and runs the signed files without any right to sign, and only then
+  # hands them to the release job.
+  windows-signed-check:
+    name: Windows signature check (x86_64)
+    needs: [release-mode, windows-sign]
+    if: ${{ !cancelled() && needs.windows-sign.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch the signed build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-pilot-windows-signed
+          path: ${{ runner.temp }}/river-pilot-windows-signed
+
+      - name: Check every signature, install, run and uninstall
+        shell: pwsh
+        env:
+          AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
+          PUBLISHER: ${{ vars.WINDOWS_AZURE_SIGN_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signed = python scripts/windows-release-builds.py "$env:RUNNER_TEMP\river-pilot-windows-signed" signed --channel $env:RIVER_PILOT_CHANNEL --auto-release $env:AUTO_RELEASE
+          if ($LASTEXITCODE -ne 0) { throw "the signed files are not the ones to release" }
+          foreach ($build in $signed | ConvertFrom-Json) {
+            pwsh -NoProfile -File scripts/verify-windows-signatures.ps1 -ArtifactsDir $build.path -ExpectedSigner $env:PUBLISHER
+            if ($LASTEXITCODE -ne 0) { throw "signature check of the $($build.name) build failed" }
+            pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir $build.path
+            if ($LASTEXITCODE -ne 0) { throw "smoke test of the $($build.name) build failed" }
+          }
+
+      - name: Share the Windows build with the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-desktop-windows-x86_64-signed
+          path: ${{ runner.temp }}/river-pilot-windows-signed
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -1223,12 +1414,12 @@ jobs:
           compression-level: 0
 
   # Bundles the Linux desktops with the macOS job's build, signs, notarizes,
-  # and validates or publishes them. It waits for both: the Linux desktop
-  # builds as they end, passed, failed or skipped, and the macOS build,
-  # which must pass.
+  # and validates or publishes them. It waits for all: the Linux and Windows
+  # desktop builds as they end, passed, failed or skipped, and the macOS
+  # build, which must pass.
   macos-release:
     name: macOS release
-    needs: [release-mode, macos, linux-desktop-release, windows-desktop-release]
+    needs: [release-mode, macos, linux-desktop-release, windows-desktop-release, windows-signed-check]
     if: ${{ !cancelled() && needs.release-mode.result == 'success' && needs.release-mode.outputs.mode != 'skip' && needs.macos.result == 'success' }}
     # Serialize every job that publishes the release channel (a push to main
     # with AUTO_RELEASE_MAIN, a release-* tag, or a Publish dispatch on
@@ -1441,12 +1632,15 @@ jobs:
               "${AUTO_RELEASE_DEB_VERSION:-}" "${AUTO_RELEASE_RPM_VERSION:-}" "${AUTO_RELEASE_RPM_RELEASE:-}"
           fi
 
+      # With Windows signing on, only a build that passed the signature check. A
+      # re-run still holds the artifacts of the attempts before it, so the unsigned
+      # build has another name.
       - name: Fetch the Windows desktop build
-        if: env.RELEASE_MODE != 'unsigned'
+        if: env.RELEASE_MODE != 'unsigned' && (env.WINDOWS_SIGNING != 'true' || needs.windows-signed-check.result == 'success')
         continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: river-pilot-desktop-windows-x86_64
+          name: river-pilot-desktop-windows-x86_64${{ env.WINDOWS_SIGNING == 'true' && '-signed' || '' }}
           path: ${{ runner.temp }}/river-pilot-desktop-windows
 
       - name: Verify the Windows desktop build

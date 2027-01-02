@@ -9,6 +9,7 @@ import {
   type ProviderConfig,
   type ProviderLimits,
   type ProviderPreset,
+  type ModelOffer,
   type ProviderWallet,
   type ProviderWalletsList,
   type SharingOffer,
@@ -317,6 +318,12 @@ describe('providerWallets pure helpers', () => {
         title: 'Share traces',
         disclosure: 'Shared',
         asked: true,
+        promotion: {
+          title: 'Free Kimi 3.1 Pro',
+          label: 'Launch offer',
+          text: 'Use it for free while you share.',
+          models: ['kimi-3.1-pro'],
+        },
       },
     ];
     const sharedOff: SharingOffer[] = [{ ...sharedOn[0], enabled: false }];
@@ -324,6 +331,40 @@ describe('providerWallets pure helpers', () => {
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, sharedOn)?.label).toBe(
       'Free · Data sharing on',
     );
+    // Sharing is the account's, free is the model's: one that is paid for is never called free.
+    const terms = (offer: Partial<ModelOffer>): ModelOffer => ({
+      requiresTraceSharing: false,
+      billingMode: 'included_with_payg',
+      isFree: false,
+      isPromo: false,
+      ...offer,
+    });
+    const shown = (model: string, offer?: ModelOffer) =>
+      routePrivacyFor(
+        { model: `hosted/${model}` },
+        config,
+        sharedOn,
+        undefined,
+        undefined,
+        offer && [{ id: `hosted/${model}`, model, provider: 'hosted', api: 'responses', offer }],
+      );
+    // Paid use is not shared, unless the model is offered only for sharing.
+    const paid = terms({ badge: 'Pay as you go', billingMode: 'payg' });
+    expect(shown('claude-opus-5-5', paid)).toBeNull();
+    expect(shown('claude-opus-5-5', { ...paid, requiresTraceSharing: true })).toMatchObject({
+      kind: 'shared',
+      label: 'Data sharing on',
+    });
+    // Nor does it lose the word that it is shared while its terms are unknown, or not free.
+    for (const other of [undefined, terms({}), { ...paid, promoEndsAtMs: 1 }]) {
+      const info = shown('claude-opus-5-5', other);
+      expect(info).toMatchObject({ kind: 'shared', label: 'Data sharing on' });
+      expect(info?.free).toBeFalsy();
+    }
+    // Free by the offer, by its service's own badge, or both; its own paid terms win over the offer.
+    expect(shown('kimi-3.1-pro', terms({ badge: 'Free' }))?.free).toBe(true);
+    expect(shown('claude-opus-5-6', terms({ badge: 'Free' }))?.free).toBe(true);
+    expect(shown('kimi-3.1-pro', terms({ billingMode: 'payg' }))).toBeNull();
     // Staff / non-sharing hosted account sees NO trace-shared label.
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, sharedOff)).toBeNull();
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, [])).toBeNull();

@@ -19,6 +19,7 @@ it('finds a catalog entry by display name or exact reference without changing it
     expect(rankModels(models, query, [])[0]?.model.id).toBe(id);
   }
   expect(modelName('deepseek-ai/DeepSeek-V4.1-Flash')).toBe('DeepSeek V4.1 Flash');
+  expect(modelName('moonshotai/Kimi-K3.1-Pro')).toBe('Kimi 3.1 Pro');
   expect(modelName('private/model-5-2')).toBe('private/model-5-2');
 });
 

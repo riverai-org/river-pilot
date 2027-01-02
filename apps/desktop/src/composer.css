@@ -78,16 +78,23 @@
   display: none;
   flex-shrink: 0;
 }
+/* "Free" says it alone; its dot is only what is left of it where the pill has no room for
+   the word. */
+.composer-controls .route-privacy-pill[data-privacy='shared'] .route-privacy-dot {
+  display: none;
+}
 .composer-controls .route-privacy-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Wide enough for an offer that names three models; it still gives way, and cuts its title
+   short, before the controls beside it do. */
 .composer-controls .composer-offer {
-  flex: 0 1 auto;
+  flex: 0 10 auto;
   min-width: 0;
-  max-width: min(240px, 44%);
+  max-width: min(360px, 52%);
 }
 .composer-controls .composer-offer + .context-anchor {
   margin-left: 0;
@@ -167,6 +174,11 @@
     display: none;
   }
   .composer-controls:has(.host-menu-anchor, .composer-offer)
+    .route-privacy-pill[data-privacy='shared']
+    .route-privacy-dot {
+    display: block;
+  }
+  .composer-controls:has(.host-menu-anchor, .composer-offer)
     .route-privacy-pill[data-privacy='private']
     .route-privacy-icon {
     display: block;
@@ -213,6 +225,9 @@
   .composer-controls .route-privacy-label,
   .composer-controls .route-privacy-pill[data-privacy='private'] .route-privacy-dot {
     display: none;
+  }
+  .composer-controls .route-privacy-pill[data-privacy='shared'] .route-privacy-dot {
+    display: block;
   }
   .composer-controls .route-privacy-pill[data-privacy='private'] .route-privacy-icon {
     display: block;

@@ -9,9 +9,8 @@ installing each of them and your first run. To build River Pilot yourself, see
 
 River Pilot runs on an Apple silicon Mac with macOS 14 or newer.
 
-Download **`River-Pilot.dmg`** from the
-[latest release](https://github.com/riverai-org/river-pilot/releases/latest), open
-it, and drag River Pilot to Applications. `River-Pilot-macOS.zip` on the same page holds
+Download **[`River-Pilot.dmg`](https://river.ai/downloads/river-pilot/latest/River-Pilot.dmg)**, open
+it, and drag River Pilot to Applications. [`River-Pilot-macOS.zip`](https://river.ai/downloads/river-pilot/latest/River-Pilot-macOS.zip) holds
 the same signed and notarized app. Every build is on the
 [Releases page](https://github.com/riverai-org/river-pilot/releases).
 
@@ -51,15 +50,15 @@ latest release ([Updates](updates.md)).
 River Pilot runs on 64-bit Windows 10 and Windows 11 (x86_64 natively, and
 Windows 11 ARM64 through Prism emulation).
 
-Download one of the Windows x86_64 artifacts from the
-[latest release](https://github.com/riverai-org/river-pilot/releases/latest):
+Download one of the Windows x86_64 artifacts (also listed on the
+[latest release](https://github.com/riverai-org/river-pilot/releases/latest)):
 
-- **`River-Pilot-windows-x86_64-setup.exe`** — per-user NSIS installer
+- **[`River-Pilot-windows-x86_64-setup.exe`](https://river.ai/downloads/river-pilot/latest/River-Pilot-windows-x86_64-setup.exe)** — per-user NSIS installer
   (installs to `%LOCALAPPDATA%\River Pilot` with Start Menu and uninstaller
   entries, no administrator elevation required).
-- **`River-Pilot-windows-x86_64.msi`** — WiX MSI installer for enterprise
+- **[`River-Pilot-windows-x86_64.msi`](https://river.ai/downloads/river-pilot/latest/River-Pilot-windows-x86_64.msi)** — WiX MSI installer for enterprise
   deployment.
-- **`River-Pilot-windows-x86_64.zip`** — portable bundle containing
+- **[`River-Pilot-windows-x86_64.zip`](https://river.ai/downloads/river-pilot/latest/River-Pilot-windows-x86_64.zip)** — portable bundle containing
   `river-pilot.exe`, `river-pilot-daemon.exe`, `river-pilot-installer.exe`, and
   `THIRD-PARTY-NOTICES.txt`.
 
@@ -79,11 +78,11 @@ not encrypted. Agent commands run inside Win32 Job Objects via PowerShell
 
 ### From PowerShell
 
-`install.ps1` downloads the latest release, verifies `SHA256SUMS` and
-verifies the release's cryptographic signature (via `minisign` against the
-pinned updater public key, `winget install jedisct1.minisign`, or authenticated
-GitHub CLI `gh attestation verify`), installs River Pilot, and adds
-`%LOCALAPPDATA%\River Pilot` to your user `PATH`:
+`install.ps1` downloads the latest release, checks it against `SHA256SUMS` and
+its signature against the pinned updater public key, installs River Pilot, and
+adds `%LOCALAPPDATA%\River Pilot` to your user `PATH`. It needs nothing
+installed first: without `minisign`, it checks the signature with a pinned copy
+of the official one, which it deletes afterwards.
 
 ```powershell
 irm https://raw.githubusercontent.com/riverai-org/river-pilot/main/install.ps1 | iex
@@ -105,16 +104,16 @@ not ship WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`) in standard repositories
 
 ### Native `.deb` and `.rpm` packages
 
-Download the package for your architecture (`x86_64` or `aarch64`) from the
+Download the package for your architecture (`x86_64` or `aarch64`) — also listed on the
 [latest release](https://github.com/riverai-org/river-pilot/releases/latest):
 
-- **Debian / Ubuntu** (`River-Pilot-linux-x86_64.deb`, `River-Pilot-linux-aarch64.deb`):
+- **Debian / Ubuntu** ([`River-Pilot-linux-x86_64.deb`](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-x86_64.deb), [`River-Pilot-linux-aarch64.deb`](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-aarch64.deb)):
 
   ```sh
   sudo apt install ./River-Pilot-linux-x86_64.deb
   ```
 
-- **Fedora / RHEL 10 / Rocky 10 / AlmaLinux 10** (`River-Pilot-linux-x86_64.rpm`, `River-Pilot-linux-aarch64.rpm`):
+- **Fedora / RHEL 10 / Rocky 10 / AlmaLinux 10** ([`River-Pilot-linux-x86_64.rpm`](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-x86_64.rpm), [`River-Pilot-linux-aarch64.rpm`](https://river.ai/downloads/river-pilot/latest/River-Pilot-linux-aarch64.rpm)):
 
   On **AlmaLinux 10** or **Rocky Linux 10**, enable CRB and EPEL 10 first so `webkit2gtk4.1` is available:
 

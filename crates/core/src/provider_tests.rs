@@ -66,6 +66,93 @@ fn hosted_signin_preset_parses_with_offer_and_oauth() {
     assert!(hosted.oauth.is_some());
 }
 
+/// What a preset says of itself stands beside its offer, whose models its
+/// service changes after a build ships: it names none of them.
+#[test]
+fn a_description_names_no_model_its_offer_may_drop() {
+    let mut offers = 0;
+    for preset in presets() {
+        let Some(offer) = &preset.offer else {
+            continue;
+        };
+        offers += 1;
+        for model in &offer.model_names {
+            assert!(
+                !preset.description.contains(&model.name),
+                "{}: {} may leave the offer",
+                preset.id,
+                model.name
+            );
+        }
+    }
+    assert!(offers > 0, "no preset has an offer");
+}
+
+/// A promotion an offer's service may switch on is one the preset can show
+/// whole: a name and a card for each of its models, each card under a brand
+/// with a mark.
+#[test]
+fn a_live_promotion_has_a_name_and_a_branded_card_for_each_model() {
+    let mut promotions = 0;
+    for (file, raw) in FILES.iter().copied() {
+        let preset = parse(file, raw).unwrap();
+        let Some(offer) = &preset.offer else {
+            continue;
+        };
+        if !offer.live.is_empty() {
+            let answer = presets_answer(std::slice::from_ref(&preset), |_| false).unwrap();
+            let wire = &answer[0]["offer"];
+            // A pre-promotion window only reads cards, even when every model is offered.
+            assert!(
+                wire["cards"]
+                    .as_array()
+                    .is_none_or(|cards| cards.len() <= 2)
+            );
+            assert_eq!(
+                wire["liveCards"],
+                serde_json::to_value(&offer.live_cards).unwrap()
+            );
+        }
+        for live in &offer.live {
+            promotions += 1;
+            assert!(!live.models.is_empty(), "{file}: a promotion names models");
+            for model in &live.models {
+                assert!(
+                    offer.model_names.iter().any(|name| &name.id == model),
+                    "{file}: no name for {model}"
+                );
+                let card = offer
+                    .live_cards
+                    .iter()
+                    .find(|card| card.model.as_ref() == Some(model))
+                    .unwrap_or_else(|| panic!("{file}: no card for {model}"));
+                assert!(
+                    card.brand.is_some() && card.icon.is_some(),
+                    "{file}: {model}"
+                );
+            }
+        }
+    }
+    assert!(promotions > 0, "no preset has a live promotion to check");
+}
+
+/// An offer card's brand and mark come together, and the mark is held to
+/// the same grid as a preset's icon.
+#[test]
+fn an_offer_card_is_refused_with_half_a_brand_or_a_mark_off_the_grid() {
+    let (file, raw) = FILES
+        .iter()
+        .copied()
+        .find(|(file, raw)| parse(file, raw).is_ok_and(|preset| preset.offer.is_some()))
+        .expect("a preset with an offer");
+    let with = |card: &str| format!("{raw}\n[[offer.cards]]\nheadline = [\"Free\"]\n{card}\n");
+    assert!(parse(file, &with("brand = \"Lab\"\nicon = \"M2 2h20v20H2Z\"")).is_ok());
+    let error = |card: &str| parse(file, &with(card)).expect_err(card).to_string();
+    assert!(error("brand = \"Lab\"").contains("together"));
+    assert!(error("icon = \"M2 2h20v20H2Z\"").contains("together"));
+    assert!(error("brand = \"Lab\"\nicon = \"M2 2h40\"").contains("icon"));
+}
+
 /// A preset can be offered as an experiment: clients get `experimental`,
 /// which Settings and `sign-in` show, only from a preset that says so.
 #[test]

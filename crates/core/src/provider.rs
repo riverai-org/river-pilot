@@ -560,6 +560,13 @@ pub struct OfferCard {
     /// only while the service offers that model. Unset, it always shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The model's own brand, by name, with its mark as one SVG path on a
+    /// 24-unit square: the card wears them in place of the service's. Both
+    /// unset, the service's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub headline: Vec<String>,
     /// Its ground's stops; unset, the offer's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -608,6 +615,9 @@ pub struct Offer {
     /// draw. Unset, that one card.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<OfferCard>,
+    /// Keep promotion artwork out of `cards`: older windows can fan only two cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_cards: Vec<OfferCard>,
     /// The models an account gets there, by name, as the offer shows them;
     /// `free` marks those the offer gives at no cost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -630,6 +640,26 @@ pub struct Offer {
     /// words and no badge. Unset, setup shows the sign-in as a plain button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off: Option<OfferOff>,
+    /// Promotions the service may run after a build ships, each shown only
+    /// while its answer offers every model the promotion names: the first
+    /// that does leads with those models and says its own words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<OfferLive>,
+}
+
+/// One promotion an offer's service may switch on (`Offer::live`): the
+/// models it gives, as the service's answer names them, and the words the
+/// offer says in place of its own while it runs.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OfferLive {
+    pub models: Vec<String>,
+    /// In place of the offer's `tagline`; unset, the offer's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tagline: String,
+    /// In place of the offer's `serves`; unset, the offer's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub serves: String,
 }
 
 /// An offer's card without the offer (`Offer::off`).
@@ -1218,6 +1248,21 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
             url.scheme() == "https",
             "presets/{file}.toml: offer.url must be https"
         );
+    }
+    for card in preset
+        .offer
+        .iter()
+        .flat_map(|offer| offer.cards.iter().chain(&offer.live_cards))
+    {
+        ensure!(
+            card.brand.is_some() == card.icon.is_some(),
+            "presets/{file}.toml: an offer card names its brand and its icon together"
+        );
+        if let Some(icon) = &card.icon {
+            path_data(icon).with_context(|| {
+                format!("presets/{file}.toml: an offer card's icon is not a path on the 24×24 grid")
+            })?;
+        }
     }
     for id in &preset.native_pdf_providers {
         ensure!(

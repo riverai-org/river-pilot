@@ -1848,7 +1848,7 @@ const ComposerControls = memo(function ComposerControls({
         config={config}
         current={model}
         linked={!!modelHost}
-        open={(chosen) => openPalette(chosen)}
+        open={() => openPalette(undefined, composerBox.current?.getBoundingClientRect())}
       />
       {/* Once the details load, also with only a replica's while the owner is
         offline and no reading is kept: the ring is the way to the skills list. */}

@@ -2908,7 +2908,10 @@ impl Store {
                 &self.conn,
                 &format!("SELECT body FROM artifacts WHERE id=?1 AND {LIVE_ARTIFACT_PREDICATE}"),
                 [lower],
-            );
+            )?
+            .into_iter()
+            .map(|item| self.restore_brief_html(item))
+            .collect();
         }
         let pattern = format!("{}%", id.to_ascii_lowercase());
         rows(

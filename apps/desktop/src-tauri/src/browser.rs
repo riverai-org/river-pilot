@@ -27,8 +27,8 @@ use parking_lot::Mutex;
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, Runtime, Url, Webview,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent, Runtime,
+    Url, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
     ipc::Invoke,
     plugin::Plugin,
     webview::{NewWindowResponse, PageLoadEvent, PageLoadPayload, PermissionResponse},
@@ -649,23 +649,37 @@ fn tell(app: &AppHandle, window: &str, change: PageChange) {
     }
 }
 
+/// Where a page over `frame` of a window goes, and how large it is: the window's content starts
+/// at `origin` on a display of `scale`. In points, as macOS lays windows out, kept to that
+/// display's whole pixels. Pixels would be read at the scale of the display the page was last
+/// on, which is not the window's once the window has moved to another.
+fn placement(
+    origin: PhysicalPosition<i32>,
+    scale: f64,
+    frame: Frame,
+) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    let pixels = |length: f64| (length * scale).round();
+    (
+        LogicalPosition::new(
+            (f64::from(origin.x) + pixels(frame.x)) / scale,
+            (f64::from(origin.y) + pixels(frame.y)) / scale,
+        ),
+        LogicalSize::new(
+            pixels(frame.width).max(1.0) / scale,
+            pixels(frame.height).max(1.0) / scale,
+        ),
+    )
+}
+
 /// Lays `page` over `frame` of the main window.
 fn place(app: &AppHandle, window: &str, page: &WebviewWindow, frame: Frame) -> Result<(), String> {
     let main = parent(app, window)?;
     let scale = main.scale_factor().map_err(|error| error.to_string())?;
     let origin = main.inner_position().map_err(|error| error.to_string())?;
-    let physical = |length: f64| (length * scale).round();
-    page.set_size(PhysicalSize::new(
-        physical(frame.width).max(1.0) as u32,
-        physical(frame.height).max(1.0) as u32,
-    ))
-    .and_then(|()| {
-        page.set_position(PhysicalPosition::new(
-            origin.x + physical(frame.x) as i32,
-            origin.y + physical(frame.y) as i32,
-        ))
-    })
-    .map_err(|error| error.to_string())
+    let (position, size) = placement(origin, scale, frame);
+    page.set_size(size)
+        .and_then(|()| page.set_position(position))
+        .map_err(|error| error.to_string())
 }
 
 /// Puts `page` on screen above the main window. A window taken off screen stops being its
@@ -1470,6 +1484,31 @@ mod tests {
         assert_eq!(super::owner(&other), "window-7");
         assert_eq!(super::owner("browser-main"), "main");
         assert_eq!(super::owner("window-7"), "window-7");
+    }
+
+    #[test]
+    fn a_page_last_on_a_display_of_another_scale_is_laid_over_its_frame() {
+        let frame = Frame {
+            x: 900.0,
+            y: 84.5,
+            width: 420.0,
+            height: 700.0,
+        };
+        // The window's content starts 100 points in and 50 down, whatever its display's scale.
+        for (window, origin) in [(1.0, (100, 50)), (2.0, (200, 100))] {
+            let (position, size) = super::placement(origin.into(), window, frame);
+            let top = if window == 1.0 { 135.0 } else { 134.5 };
+            for page in [1.0, 2.0] {
+                // The page's window reads what it is given at the scale it has itself.
+                let position = tauri::Position::from(position).to_logical::<f64>(page);
+                let size = tauri::Size::from(size).to_logical::<f64>(page);
+                assert_eq!(
+                    (position.x, position.y, size.width, size.height),
+                    (1000.0, top, 420.0, 700.0),
+                    "a window at {window}x, its page at {page}x"
+                );
+            }
+        }
     }
 
     const FRAME: Frame = Frame {

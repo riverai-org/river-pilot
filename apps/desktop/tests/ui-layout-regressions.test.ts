@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
+import { relative, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 
 let styles: HTMLStyleElement[] = [];
@@ -123,4 +124,280 @@ it('bounds decision dock context height and keeps the scroll cue in the header o
   expect(style.maxHeight).not.toBe('none');
   expect(style.overflowY).toBe('auto');
   expect(getComputedStyle(hint).position).not.toBe('absolute');
+});
+
+const STRUCTURAL_INDEX_PSEUDO =
+  /:(?:nth-child|nth-last-child|nth-of-type|nth-last-of-type|first-child|last-child|only-child|first-of-type|last-of-type|only-of-type)\b/i;
+
+/** Strips CSS comments outside string literals, preserving string contents verbatim. */
+function stripCssComments(css: string): string {
+  let out = '';
+  let quote = '';
+  for (let index = 0; index < css.length; index++) {
+    const char = css[index];
+    if (quote) {
+      out += char;
+      if (char === '\\' && index + 1 < css.length) out += css[++index];
+      else if (char === quote) quote = '';
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      out += char;
+      continue;
+    }
+    if (char === '/' && css[index + 1] === '*') {
+      const end = css.indexOf('*/', index + 2);
+      if (end === -1) break;
+      const prev = out.at(-1) ?? '';
+      const next = css[end + 2] ?? '';
+      if (/[a-zA-Z0-9_-]/.test(prev) && /[a-zA-Z0-9_-]/.test(next)) out += ' ';
+      index = end + 1;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+/** Splits `text` on top-level `delimiter` characters outside parens, brackets, and quotes. */
+function splitTopLevel(text: string, isDelimiter: (char: string) => boolean): string[] {
+  const parts: string[] = [];
+  let depthParen = 0;
+  let depthBracket = 0;
+  let quote = '';
+  let start = 0;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quote) {
+      if (char === '\\') index++;
+      else if (char === quote) quote = '';
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '(') depthParen++;
+    else if (char === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (char === '[') depthBracket++;
+    else if (char === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (depthParen === 0 && depthBracket === 0 && isDelimiter(char)) {
+      const piece = text.slice(start, index).trim();
+      if (piece) parts.push(piece);
+      start = index + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+interface CompoundSummary {
+  qualified: boolean;
+  expensive: boolean;
+}
+
+/** Summarizes a single compound selector, including nested `:is()` / `:where()` / `:not()` lists. */
+function inspectCompound(compound: string): CompoundSummary {
+  let depthParen = 0;
+  let depthBracket = 0;
+  let quote = '';
+  let top = '';
+  let hasAttr = false;
+  let nestedQualified = false;
+  let nestedSubjectExpensive = false;
+  let nestedAncestorExpensive = false;
+  let pseudoName = '';
+  let pseudoStart = -1;
+
+  for (let index = 0; index < compound.length; index++) {
+    const char = compound[index];
+    if (quote) {
+      if (char === '\\') index++;
+      else if (char === quote) quote = '';
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '[') {
+      if (depthParen === 0 && depthBracket === 0) hasAttr = true;
+      depthBracket++;
+      continue;
+    }
+    if (char === ']') {
+      depthBracket = Math.max(0, depthBracket - 1);
+      continue;
+    }
+    if (depthBracket > 0) continue;
+    if (char === '(') {
+      if (depthParen === 0) {
+        const match = /:([a-zA-Z-]+)$/.exec(top);
+        pseudoName = match ? match[1].toLowerCase() : '';
+        pseudoStart = index + 1;
+      }
+      depthParen++;
+      continue;
+    }
+    if (char === ')') {
+      depthParen = Math.max(0, depthParen - 1);
+      if (depthParen === 0 && pseudoStart !== -1) {
+        const arg = compound.slice(pseudoStart, index).trim();
+        if (pseudoName === 'is' || pseudoName === 'where' || pseudoName === 'not') {
+          const branches = splitTopLevel(arg, (c) => c === ',');
+          if (
+            (pseudoName === 'is' || pseudoName === 'where') &&
+            branches.length > 0 &&
+            branches.every((branch) => branchQualified(branch))
+          ) {
+            nestedQualified = true;
+          }
+          for (const branch of branches) {
+            const parts = splitTopLevel(branch, (c) => /[\s>+~]/.test(c));
+            const subject = parts.at(-1);
+            if (parts.slice(0, -1).some((part) => inspectCompound(part).expensive)) {
+              nestedAncestorExpensive = true;
+            }
+            if (subject && inspectCompound(subject).expensive) {
+              nestedSubjectExpensive = true;
+            }
+          }
+        }
+        pseudoName = '';
+        pseudoStart = -1;
+      }
+      continue;
+    }
+    if (depthParen === 0) top += char;
+  }
+
+  const beforePseudo = top.replace(/:[^\s.#*]+/g, '');
+  const hasTypeOrClassOrId = /[a-zA-Z0-9_-]/.test(beforePseudo.replace(/\*/g, ''));
+  const qualified = hasAttr || hasTypeOrClassOrId || nestedQualified;
+  const universal = beforePseudo.includes('*');
+  const structural = STRUCTURAL_INDEX_PSEUDO.test(top);
+  return {
+    qualified,
+    expensive:
+      (!qualified && (universal || structural || nestedSubjectExpensive)) ||
+      nestedAncestorExpensive,
+  };
+}
+
+/** Whether a selector branch's subject (rightmost) compound carries a type/class/id/attr qualifier. */
+function branchQualified(selector: string): boolean {
+  const compounds = splitTopLevel(selector, (char) => /[\s>+~]/.test(char));
+  const subject = compounds.at(-1);
+  return subject ? inspectCompound(subject).qualified : false;
+}
+
+/** Whether any compound selector in `selector` is unqualified universal or structural. */
+function selectorHasExpensiveCompound(selector: string): boolean {
+  const compounds = splitTopLevel(selector, (char) => /[\s>+~]/.test(char));
+  return compounds.some((compound) => inspectCompound(compound).expensive);
+}
+
+/** Extracts every `:has(...)` argument in CSS source outside comments and string literals. */
+function findExpensiveHasSelectors(css: string): string[] {
+  const clean = stripCssComments(css);
+  const hits: string[] = [];
+  let quote = '';
+  for (let index = 0; index < clean.length; index++) {
+    const char = clean[index];
+    if (quote) {
+      if (char === '\\') index++;
+      else if (char === quote) quote = '';
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char !== ':' || !/^:has\(/i.test(clean.slice(index, index + 5))) continue;
+    const open = index + 5;
+    let depth = 1;
+    let innerQuote = '';
+    let close = -1;
+    for (let cursor = open; cursor < clean.length; cursor++) {
+      const innerChar = clean[cursor];
+      if (innerQuote) {
+        if (innerChar === '\\') cursor++;
+        else if (innerChar === innerQuote) innerQuote = '';
+        continue;
+      }
+      if (innerChar === '"' || innerChar === "'") {
+        innerQuote = innerChar;
+        continue;
+      }
+      if (innerChar === '(') depth++;
+      else if (innerChar === ')' && --depth === 0) {
+        close = cursor;
+        break;
+      }
+    }
+    if (close === -1) continue;
+    const inner = clean.slice(open, close).trim();
+    const selectors = splitTopLevel(inner, (c) => c === ',');
+    if (selectors.some((selector) => selectorHasExpensiveCompound(selector))) {
+      hits.push(`:has(${inner})`);
+    }
+    index = close;
+  }
+  return hits;
+}
+
+it('forbids unqualified universal or structural :has() selectors across desktop stylesheets', () => {
+  // Verify the structural checker catches the WebKit O(N^2) invalidation class
+  // (including nested :is/:where/:not) while ignoring strings/comments and permitting
+  // qualified structural selectors and non-structural state checks.
+  expect(findExpensiveHasSelectors('.fan:has(> :nth-child(4)) { display: grid; }')).toHaveLength(1);
+  expect(findExpensiveHasSelectors('.box:has(> *) { color: red; }')).toHaveLength(1);
+  expect(findExpensiveHasSelectors('.list:has(:first-child) { gap: 0; }')).toHaveLength(1);
+  expect(
+    findExpensiveHasSelectors('.fan:has(> :is(:nth-child(4))) { display: grid; }'),
+  ).toHaveLength(1);
+  expect(findExpensiveHasSelectors('.fan:has(> :where(*)) { display: grid; }')).toHaveLength(1);
+  expect(
+    findExpensiveHasSelectors('.fan:has(> :not(:nth-child(4))) { display: grid; }'),
+  ).toHaveLength(1);
+  expect(
+    findExpensiveHasSelectors('.fan:has(> :is(.card, :nth-child(4))) { display: grid; }'),
+  ).toHaveLength(1);
+  expect(
+    findExpensiveHasSelectors('.fan:has(> .card:is(:first-child > .sub)) { display: grid; }'),
+  ).toHaveLength(1);
+  expect(findExpensiveHasSelectors('.fan:has(> *, > :first-child) { gap: 0; }')).toHaveLength(1);
+  expect(
+    findExpensiveHasSelectors('.a { content: "/*"; } .fan:has(> :nth-child(4)) { display: grid; }'),
+  ).toHaveLength(1);
+  expect(findExpensiveHasSelectors('.a { content: ":has(> *)"; }')).toEqual([]);
+  expect(findExpensiveHasSelectors('.a:has(.foo/*note*/:nth-child(4)) { gap: 0; }')).toEqual([]);
+  expect(findExpensiveHasSelectors('.list:has(> .card:not(:first-child)) { gap: 0; }')).toEqual([]);
+  expect(
+    findExpensiveHasSelectors('.list:has(> .card:is(:first-child, :last-child)) { gap: 0; }'),
+  ).toEqual([]);
+  expect(
+    findExpensiveHasSelectors('.fan:has(> :is(.card, .promo):nth-child(4)) { display: grid; }'),
+  ).toEqual([]);
+  expect(
+    findExpensiveHasSelectors(
+      'ul:not(:has(> .palette-group:nth-child(4 of .palette-group))) { gap: 0; }',
+    ),
+  ).toEqual([]);
+  expect(findExpensiveHasSelectors('.tab:not(:has(> :focus-visible)) { display: none; }')).toEqual(
+    [],
+  );
+
+  const desktopRoot = resolve(import.meta.dirname, '..');
+  const files = globSync(resolve(desktopRoot, 'src/**/*.css')).sort();
+  expect(files.length).toBeGreaterThan(0);
+  const violations: string[] = [];
+  for (const file of files) {
+    const css = readFileSync(file, 'utf8');
+    const rel = relative(desktopRoot, file);
+    for (const hit of findExpensiveHasSelectors(css)) violations.push(`${rel}: ${hit}`);
+  }
+  expect(violations).toEqual([]);
 });

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
 import {
@@ -226,6 +227,86 @@ it('lists recently used models first, checks the current one and switches with o
     ),
   );
   expect(names().slice(0, 2)).toEqual(['claude-opus-5', 'gpt-5.5']);
+});
+
+it('keeps the composer’s list below the title bar and above the composer at every window size', () => {
+  const bar = document.createElement('div');
+  bar.className = 'title-bar';
+  bar.getBoundingClientRect = () => new DOMRect(0, 0, 420, 36);
+  document.body.append(bar);
+  /** A CSS length in px, in a window `height` tall. */
+  const px = (length: string, height: number) =>
+    Function(
+      'min',
+      'max',
+      'clamp',
+      `return ${length.replaceAll('100vh', String(height)).replaceAll('px', '')}`,
+    )(Math.min, Math.max, (low: number, value: number, high: number) =>
+      Math.max(low, Math.min(value, high)),
+    ) as number;
+  // The window's height, and how far down it the composer starts.
+  for (const [height, composer] of [
+    [1200, 980],
+    [800, 600],
+    [620, 419],
+    [400, 199],
+    [320, 120],
+  ]) {
+    // The markup, since jsdom's styles drop the lengths it cannot parse.
+    const markup = renderToStaticMarkup(
+      <Palette
+        config={defaultConfig}
+        current="gpt-5.5"
+        currentEffort="high"
+        currentWindow={null}
+        recent={[]}
+        anchor={new DOMRect(40, composer, 340, 140)}
+        choose={choose}
+        close={close}
+      />,
+    );
+    const style = (name: string) => markup.match(new RegExp(`[";]${name}:([^;"]+)`))![1];
+    const foot = height - px(style('bottom'), height);
+    const room = px(style('max-height'), height);
+    expect(foot - room).toBeGreaterThanOrEqual(36);
+    expect(foot).toBeLessThanOrEqual(height);
+    // It stands clear of the composer while there is room, and is never too short to use.
+    expect(room).toBeGreaterThanOrEqual(164);
+    if (composer > 260) expect(foot).toBeLessThanOrEqual(composer);
+  }
+  bar.remove();
+});
+
+it('keeps an exact quick-search match selectable past eight matching favorites', async () => {
+  const favorites = Array.from({ length: 8 }, (_, i) => `gpt-5-variant-${i}`);
+  localStorage.setItem('river-pilot-favorite-models', JSON.stringify(favorites));
+  vi.mocked(backend).mockResolvedValue({
+    models: [...favorites, 'gpt-5'].map((id) => ({ id, provider: 'openai', api: 'responses' })),
+    errors: [],
+  });
+  await act(async () =>
+    root.render(
+      <Palette
+        key="quick-exact"
+        config={{ ...defaultConfig, models: {} }}
+        current="gpt-5-variant-0"
+        currentEffort="high"
+        currentWindow={null}
+        recent={[]}
+        anchor={new DOMRect()}
+        choose={choose}
+        close={close}
+      />,
+    ),
+  );
+  await search('gpt-5');
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(8);
+  await act(async () => {
+    container
+      .querySelector('input')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+  expect(choose.mock.calls[0][0]).toBe('gpt-5');
 });
 
 it('offers an older model used last, and none before it is used', async () => {

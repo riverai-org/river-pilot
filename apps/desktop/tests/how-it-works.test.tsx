@@ -280,3 +280,53 @@ it('can be hidden, stays hidden from then on, and can be had back', async () => 
   localStorage.clear();
   container.remove();
 });
+
+it('marks the promo card fan as a grid only when four or more cards render', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const makeCards = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({ headline: [`Free card ${index + 1}`] }));
+  const renderCount = (count: number) =>
+    act(async () =>
+      root.render(
+        <DaemonCapabilities value={['provider_offer']}>
+          <SetupPresets
+            value={[
+              preset('hosted', 'Hosted', {
+                connect: 'sign-in',
+                signIn: 'hosted',
+                firstRun: true,
+                offer: {
+                  badge: 'Launch offer',
+                  title: 'Free tokens',
+                  text: 'Sign in for free tokens.',
+                  cards: makeCards(count),
+                },
+              }),
+            ]}
+          >
+            <HowItWorks />
+          </SetupPresets>
+        </DaemonCapabilities>,
+      ),
+    );
+
+  for (const [count, expected] of [
+    [2, null],
+    [3, null],
+    [4, 'grid'],
+    [5, 'grid'],
+    [3, null],
+  ] as const) {
+    await renderCount(count);
+    const fan = container.querySelector<HTMLElement>('.how-promo-fan');
+    expect(fan).not.toBeNull();
+    expect(fan!.querySelectorAll(':scope > .how-promo')).toHaveLength(count);
+    expect(fan!.getAttribute('data-layout')).toBe(expected);
+  }
+
+  await act(async () => root.unmount());
+  container.remove();
+});

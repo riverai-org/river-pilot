@@ -1801,39 +1801,285 @@ pub async fn check_log(
         .split("/job/")
         .nth(1)
         .and_then(|rest| rest.split(['?', '#', '/']).next())
-        .filter(|job| !job.is_empty())
+        .filter(|job| !job.is_empty() && job.bytes().all(|b| b.is_ascii_digit()))
     else {
         bail!(
             "{name} is not a GitHub Actions job; read its log at {}",
             check.link
         );
     };
-    let log = gh_on(
-        machine,
-        &Operation::new(),
-        cwd,
-        &[
-            "run",
-            "view",
-            "-R",
-            &format!("{}/{}", repo.owner, repo.name),
-            "--job",
-            job,
-            "--log-failed",
-        ],
+    let operation = Operation::new();
+    let repo_slug = format!("{}/{}", repo.owner, repo.name);
+    let args = [
+        "run",
+        "view",
+        "-R",
+        &repo_slug,
+        "--job",
+        job,
+        "--log-failed",
+    ];
+    let log = match gh_on(machine, &operation, cwd, &args).await {
+        Ok(log) => log,
+        Err(err)
+            if crate::workflow::command_says(&err, |s| in_progress_subject(s) == Some("job")) =>
+        {
+            bail!("{}", job_still_running_msg(name, job));
+        }
+        Err(err)
+            if crate::workflow::command_says(&err, |s| in_progress_subject(s) == Some("run")) =>
+        {
+            fetch_job_log_fallback(machine, &operation, cwd, &repo, job, name, &check.state).await?
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(truncate_log(&log))
+}
+
+const CHECK_LOG_MAX_BYTES: usize = 20_000;
+
+fn job_still_running_msg(name: &str, job: &str) -> String {
+    format!(
+        "Check {name:?} (job {job}) is still running; its log will be available once the job finishes."
     )
-    .await?;
-    const MAX: usize = 20_000;
-    if log.len() <= MAX {
-        return Ok(log);
+}
+
+fn truncate_log(log: &str) -> String {
+    if log.len() <= CHECK_LOG_MAX_BYTES {
+        return log.to_owned();
     }
-    let start = log.len() - MAX;
+    let start = log.len() - CHECK_LOG_MAX_BYTES;
     let start = (start..log.len())
         .find(|i| log.is_char_boundary(*i))
         .unwrap_or(start);
-    Ok(format!(
-        "[first {} characters omitted]\n{}",
-        start,
-        &log[start..]
-    ))
+    format!("[first {} characters omitted]\n{}", start, &log[start..])
+}
+
+/// Identifies whether a `gh run view` error says the `"run"` or `"job"` itself
+/// is still in progress.
+fn in_progress_subject(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("is still in progress")?;
+    lower[..idx]
+        .split_whitespace()
+        .rev()
+        .take(2)
+        .find_map(|w| match w {
+            "job" => Some("job"),
+            "run" => Some("run"),
+            _ => None,
+        })
+}
+
+async fn fetch_job_log_fallback(
+    machine: &Machine,
+    operation: &Operation,
+    cwd: &str,
+    repo: &Repo,
+    job: &str,
+    name: &str,
+    check_state: &CheckState,
+) -> Result<String> {
+    let logs_path = format!("repos/{}/{}/actions/jobs/{job}/logs", repo.owner, repo.name);
+    let mut raw = gh_on(
+        machine,
+        operation,
+        cwd,
+        &["api", "--allow-escape-sequences", &logs_path],
+    )
+    .await;
+    if let Err(err) = &raw
+        && crate::workflow::command_says(err, |s| {
+            let s = s.to_ascii_lowercase();
+            s.contains("unknown flag") && s.contains("--allow-escape-sequences")
+        })
+    {
+        raw = gh_on(machine, operation, cwd, &["api", &logs_path]).await;
+    }
+    let still_running = || async {
+        if *check_state == CheckState::Pending {
+            return true;
+        }
+        let job_path = format!("repos/{}/{}/actions/jobs/{job}", repo.owner, repo.name);
+        gh_on(machine, operation, cwd, &["api", &job_path])
+            .await
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["status"].as_str().map(|st| st != "completed"))
+            .unwrap_or(false)
+    };
+    let raw = match raw {
+        Ok(raw) if raw.trim().is_empty() && still_running().await => {
+            bail!("{}", job_still_running_msg(name, job));
+        }
+        Ok(raw) => raw,
+        Err(err) => {
+            let is_404 = crate::workflow::command_output(&err, |stdout, stderr| {
+                stderr_http_status(stderr) == Some(404)
+                    || stderr.contains("HTTP 404")
+                    || stdout.is_some_and(|b| b.contains("BlobNotFound"))
+            });
+            if is_404 && still_running().await {
+                bail!("{}", job_still_running_msg(name, job));
+            }
+            let formatted = format!("{err:#}");
+            let redacted = redact_signed_urls(&formatted);
+            if redacted != formatted {
+                bail!("{redacted}");
+            }
+            return Err(err);
+        }
+    };
+    Ok(extract_failed_step_log(&strip_terminal_controls(&raw)))
+}
+
+fn redact_signed_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((pos, scheme_len)) = find_http_url(rest) {
+        out.push_str(&rest[..pos]);
+        let url_start = &rest[pos..];
+        let after_scheme = &url_start[scheme_len..];
+        let end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']'))
+            .map_or(url_start.len(), |i| scheme_len + i);
+        let url = &url_start[..end];
+        let authority = url[scheme_len..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let host = host_port.split(':').next().unwrap_or_default();
+        let lower_host = host.to_ascii_lowercase();
+        if lower_host == "github.com" || lower_host.ends_with(".github.com") {
+            out.push_str(&crate::credentials::scrub(url));
+        } else {
+            out.push_str("[redacted signed URL]");
+        }
+        rest = &url_start[end..];
+    }
+    out.push_str(rest);
+    crate::credentials::scrub(&out)
+}
+
+fn find_http_url(text: &str) -> Option<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    ["https://", "http://"]
+        .into_iter()
+        .filter_map(|s| lower.find(s).map(|i| (i, s.len())))
+        .min_by_key(|(i, _)| *i)
+}
+
+fn skip_seq(
+    bytes: &[u8],
+    i: &mut usize,
+    mid: std::ops::RangeInclusive<u8>,
+    end: std::ops::RangeInclusive<u8>,
+) {
+    while *i < bytes.len() && mid.contains(&bytes[*i]) {
+        *i += 1;
+    }
+    if *i < bytes.len() && end.contains(&bytes[*i]) {
+        *i += 1;
+    }
+}
+
+/// Strips ANSI/VT escape sequences, UTF-8 BOM, carriage returns, and other
+/// terminal control characters while keeping newlines, tabs, and Unicode text.
+pub(crate) fn strip_terminal_controls(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\x1b' => {
+                i += 1;
+                match bytes.get(i).copied() {
+                    Some(b'[') => {
+                        i += 1;
+                        skip_seq(bytes, &mut i, 0x20..=0x3f, 0x40..=0x7e);
+                    }
+                    Some(k @ (b']' | b'P' | b'X' | b'^' | b'_')) => {
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != b'\n' {
+                            if k == b']' && bytes[i] == b'\x07' {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i..].starts_with(b"\x1b\\") {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    Some(0x20..=0x7e) => skip_seq(bytes, &mut i, 0x20..=0x2f, 0x30..=0x7e),
+                    _ => {}
+                }
+            }
+            b'\n' | b'\t' | 0x20..=0x7e => {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            0x00..=0x1f | 0x7f => i += 1,
+            _ => {
+                let Some(ch) = raw[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+                if ch == '\u{009b}' {
+                    skip_seq(bytes, &mut i, 0x20..=0x3f, 0x40..=0x7e);
+                } else if ch != '\u{feff}' && !ch.is_control() {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the failed step section(s) from a single-job Actions log so setup
+/// noise and trailing post-job cleanup do not crowd out the failure.
+pub(crate) fn extract_failed_step_log(cleaned: &str) -> String {
+    let mut sections: Vec<(Vec<&str>, bool, bool)> = Vec::new();
+    for line in cleaned.lines() {
+        let body = match line.split_once(' ') {
+            Some((p, rest))
+                if p.len() >= 20
+                    && p.ends_with('Z')
+                    && p.as_bytes().get(4) == Some(&b'-')
+                    && p.as_bytes().get(10) == Some(&b'T') =>
+            {
+                rest
+            }
+            _ => line,
+        };
+        let is_post = body == "Post job cleanup." || body.starts_with("##[group]Post Run ");
+        if is_post || body.starts_with("##[group]Run ") || sections.is_empty() {
+            sections.push((Vec::new(), false, is_post));
+        }
+        let cur = sections.last_mut().expect("non-empty sections");
+        cur.1 |= body.starts_with("##[error]");
+        cur.0.push(line);
+    }
+    let has_main_error = sections.iter().any(|s| s.1 && !s.2);
+    let has_any_error = has_main_error || sections.iter().any(|s| s.1);
+    let chosen: Vec<&str> = if has_any_error {
+        sections
+            .iter()
+            .filter(|s| s.1 && (!has_main_error || !s.2))
+            .flat_map(|s| s.0.iter().copied())
+            .collect()
+    } else {
+        sections
+            .iter()
+            .take_while(|s| !s.2)
+            .flat_map(|s| s.0.iter().copied())
+            .collect()
+    };
+    if chosen.is_empty() {
+        cleaned.to_owned()
+    } else {
+        chosen.join("\n")
+    }
 }

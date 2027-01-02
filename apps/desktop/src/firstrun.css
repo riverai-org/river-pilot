@@ -1089,7 +1089,7 @@
 }
 .setup-offer-free {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   margin: 0 0 4px;
   padding: 0;
   list-style: none;
@@ -1098,8 +1098,8 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  font-size: 17px;
-  font-weight: 650;
+  font-size: 15px;
+  font-weight: 600;
   line-height: 1.25;
   letter-spacing: -0.01em;
 }
@@ -1334,6 +1334,111 @@
   bottom: auto;
   transform: perspective(2600px) rotateX(7deg) rotateY(11deg) rotateZ(-1deg);
 }
+/* A partial promotion can leave more cards than fit in the fan. Marked in markup
+   (`data-layout='grid'`), not `:has(> :nth-child(4))`, which triggers document-wide
+   WebKit invalidation on large sibling insertions (such as long highlighted code blocks). */
+.how-promo-fan[data-layout='grid'] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: 1fr;
+  gap: 2%;
+}
+.how-promo-fan[data-layout='grid'] > .how-promo {
+  position: relative;
+  inset: auto;
+  width: auto;
+  min-height: 0;
+  aspect-ratio: auto;
+  transform: none;
+  padding: 2.5cqw;
+}
+.how-promo-fan[data-layout='grid'] .how-promo-headline {
+  font-size: 8cqw;
+}
+.how-promo-fan[data-layout='grid'] .setup-offer-badge {
+  display: none;
+}
+/* Three cards: upright, side by side, alike. The middle one stands straight and a little
+   higher, and the two beside it lean from their inner bottom corners. Each lies over the edge
+   of the one before it, left to right; an edge holds nothing, so no card's mark or words are
+   covered. None wears the offer's
+   label: the slide's words say it. What is on a card is sized from the card's own width, which
+   is the container its type measures, and its words stop shrinking where they would be too small
+   to read. */
+.how-promo-fan .how-promo:first-child:nth-last-child(3),
+.how-promo-fan .how-promo:first-child:nth-last-child(3) ~ .how-promo {
+  --fan-card: 31cqw;
+  --fan-left: 6.6cqw;
+  --fan-step: 27.9cqw;
+  --fan-top: calc(50cqh - var(--fan-card) * 4 / 3 / 2);
+  left: var(--fan-left);
+  right: auto;
+  top: var(--fan-top);
+  bottom: auto;
+  z-index: 0;
+  width: var(--fan-card);
+  aspect-ratio: 3 / 4;
+  padding: 2.8cqw 3.6cqw 3.2cqw;
+  border-radius: 2.2cqw;
+  transform: rotate(-3.5deg);
+  /* Each lies over the one before it, and is seen to: its shadow falls on that one. */
+  box-shadow:
+    0 1.4cqw 3.2cqw -0.8cqw #0009,
+    0 0.3cqw 0.8cqw -0.3cqw #0004,
+    inset 0 1px 0 #ffffff57,
+    inset 0 0 0 1px #ffffff1a;
+  transform-origin: 100% 100%;
+}
+.how-promo-fan .how-promo:first-child:nth-last-child(3) + .how-promo {
+  left: calc(var(--fan-left) + var(--fan-step));
+  top: calc(var(--fan-top) - 2cqw);
+  z-index: 1;
+  transform: none;
+}
+.how-promo-fan .how-promo:first-child:nth-last-child(3) + .how-promo + .how-promo {
+  left: calc(var(--fan-left) + var(--fan-step) * 2);
+  z-index: 2;
+  transform: rotate(3.5deg);
+  transform-origin: 0 100%;
+}
+/* In a narrow frame the cards take its whole width, so words at their smallest size still fit
+   on their lines. */
+@container (max-width: 360px) {
+  .how-promo-fan .how-promo:first-child:nth-last-child(3),
+  .how-promo-fan .how-promo:first-child:nth-last-child(3) ~ .how-promo {
+    --fan-card: 35cqw;
+    --fan-left: 2.5cqw;
+    --fan-step: 30cqw;
+    padding: 2.8cqw 3cqw 3.2cqw;
+  }
+}
+.how-promo-fan .how-promo:first-child:nth-last-child(3) ~ .how-promo .setup-offer-badge,
+.how-promo-fan .how-promo:first-child:nth-last-child(3) .setup-offer-badge {
+  display: none;
+}
+:is(
+    .how-promo-fan .how-promo:first-child:nth-last-child(3),
+    .how-promo-fan .how-promo:first-child:nth-last-child(3) ~ .how-promo
+  )
+  .how-promo-headline {
+  font-size: max(13px, 12.6cqw);
+}
+:is(
+    .how-promo-fan .how-promo:first-child:nth-last-child(3),
+    .how-promo-fan .how-promo:first-child:nth-last-child(3) ~ .how-promo
+  )
+  .how-promo-brand {
+  font-size: max(11px, 8.4cqw);
+  gap: 3.6cqw;
+}
+:is(
+    .how-promo-fan .how-promo:first-child:nth-last-child(3),
+    .how-promo-fan .how-promo:first-child:nth-last-child(3) ~ .how-promo
+  )
+  .how-promo-brand
+  svg {
+  width: 12cqw;
+}
 .how-promo-fan .how-promo:not(:last-child) .setup-offer-badge {
   visibility: hidden;
 }
@@ -1353,6 +1458,13 @@
 .how-promo-fan .how-promo-headline {
   font-size: 5.4cqw;
   line-height: 1.08;
+  /* The ink is a background, drawn no further than the box: room for a descender. */
+  padding-bottom: 0.2em;
+  margin-bottom: -0.2em;
+}
+/* Small type on a dark card is its mark's brightest stop throughout, not fading to its last. */
+.how-promo-fan .how-promo[data-dark-light] .how-promo-headline {
+  --offer-ink: linear-gradient(var(--offer-m0), var(--offer-m0));
 }
 .how-promo-fan .setup-offer-badge {
   padding: 0.64cqw 1.4cqw;

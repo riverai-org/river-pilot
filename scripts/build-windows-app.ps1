@@ -20,11 +20,16 @@ param(
     [string]$IconPrefix = "icons",
     [string]$FrontendExtensionRel = "",
     [string]$FrontendOutDir = "",
+    # Also leaves the compiled programs here, for package-windows-app.ps1 to sign
+    # and package in another job.
+    [string]$PayloadOutDir = "",
     [switch]$SkipFrontendBuild
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "windows-tauri-config.ps1")
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -117,17 +122,6 @@ try {
     else {
         $wixVersion = "0.0.1"
     }
-
-    # Check signing env consistency up front (fail closed on partial config).
-    $signConfiguredCount = @(
-        (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_AZURE_SIGN_ENDPOINT)),
-        (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_AZURE_SIGN_ACCOUNT)),
-        (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_AZURE_SIGN_PROFILE))
-    ) | Where-Object { $_ } | Measure-Object | Select-Object -ExpandProperty Count
-    if ($signConfiguredCount -ne 0 -and $signConfiguredCount -ne 3) {
-        throw "Partial Azure Artifact Signing configuration detected: set all three WINDOWS_AZURE_SIGN_* env vars or leave all three unset."
-    }
-    $signingEnabled = ($signConfiguredCount -eq 3)
 
     Write-Host "Building $ProductName for Windows x86_64 -- build $buildId ($version, WiX ProductVersion $wixVersion)"
 
@@ -318,75 +312,15 @@ try {
         $bundleJsonText = $bundleJsonObj | ConvertTo-Json -Depth 4
         Write-Utf8NoBom -Path $bundleJsonPath -Content $bundleJsonText
 
-        # Optional Authenticode signing of companion binaries before packaging.
-        $signScript = Join-Path $PSScriptRoot "sign-windows-artifacts.ps1"
-        if ($signingEnabled) {
-            & $signScript -Paths @($stagedDaemon, $stagedInstaller)
-            if ($LASTEXITCODE -ne 0) { throw "signing companion binaries failed" }
-        }
+        Write-Utf8NoBom -Path (Join-Path $resourcesDir "packaging.json") -Content (@{ wix_version = $wixVersion } | ConvertTo-Json)
 
-        # Build Tauri desktop binary + NSIS (.exe) and WiX (.msi) installers with
-        # absolute resource and icon paths (on the workspace drive) and optional
-        # Tauri signCommand so wrapper desktop crates depending on `river-pilot`
+        # Compile the desktop with absolute resource and icon paths (on the
+        # workspace drive) so wrapper desktop crates depending on `river-pilot`
         # resolve TAURI_CONFIG identically from both crates.
         $overrideConfig = Join-Path $stageDir "tauri.windows.override.json"
-        $resourcesMap = [ordered]@{
-            $stagedDaemon    = $daemonExeName
-            $stagedInstaller = $installerExeName
-            $noticesPath     = "THIRD-PARTY-NOTICES.txt"
-            $bundleJsonPath  = "bundle.json"
-        }
-        $iconDir = (Resolve-Path -LiteralPath (Join-Path $tauriDir $IconPrefix)).Path
-        # Pictures and words from scripts/windows-installer (render.sh, hooks.nsh).
-        $artDir = Join-Path $PSScriptRoot "windows-installer"
-        # WiX takes a bitmap here; the repository holds the smaller PNG.
-        $msiDialog = Join-Path $stageDir "msi-dialog.bmp"
-        Add-Type -AssemblyName System.Drawing
-        $picture = [System.Drawing.Image]::FromFile((Join-Path $artDir "msi-dialog.png"))
-        try { $picture.Save($msiDialog, [System.Drawing.Imaging.ImageFormat]::Bmp) }
-        finally { $picture.Dispose() }
-        $appIcon = Join-Path $iconDir "icon.ico"
-        $notice = Select-String -LiteralPath (Join-Path $repoRoot "NOTICE") -Pattern '^Copyright (\d{4} .+)$' | Select-Object -First 1
-        if ($null -eq $notice) { throw "NOTICE has no copyright line" }
-        $windowsBundle = [ordered]@{
-            wix  = [ordered]@{
-                version         = $wixVersion
-                bannerPath      = (Join-Path $artDir "msi-banner.bmp")
-                dialogImagePath = $msiDialog
-            }
-            nsis = [ordered]@{
-                installerIcon   = $appIcon
-                uninstallerIcon = $appIcon
-                headerImage     = (Join-Path $artDir "header.bmp")
-                sidebarImage    = (Join-Path $artDir "sidebar.bmp")
-                installerHooks  = (Join-Path $artDir "hooks.nsh")
-            }
-        }
-        if ($signingEnabled) {
-            $pwshBin = (Get-Command pwsh -ErrorAction SilentlyContinue)
-            $shellCmd = if ($null -ne $pwshBin) { $pwshBin.Source } else { "powershell.exe" }
-            $windowsBundle["signCommand"] = [ordered]@{
-                cmd  = $shellCmd
-                args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $signScript, "-Paths", "%1")
-            }
-        }
-        $overrideJson = [ordered]@{
-            version = $version
-            bundle  = [ordered]@{
-                icon      = @(
-                    (Join-Path $iconDir "32x32.png"),
-                    (Join-Path $iconDir "128x128.png"),
-                    (Join-Path $iconDir "128x128@2x.png"),
-                    (Join-Path $iconDir "icon.icns"),
-                    $appIcon
-                )
-                resources = $resourcesMap
-                # NSIS shows this under each page, in place of its own name.
-                copyright = "$([char]0xA9) $($notice.Matches[0].Groups[1].Value)"
-                windows   = $windowsBundle
-            }
-        } | ConvertTo-Json -Depth 8
-        Write-Utf8NoBom -Path $overrideConfig -Content $overrideJson
+        Write-WindowsTauriConfig -Path $overrideConfig -Version $version `
+            -IconDir (Resolve-Path -LiteralPath (Join-Path $tauriDir $IconPrefix)).Path `
+            -ResourcesDir $resourcesDir -CompanionExeNames @($daemonExeName, $installerExeName)
 
         Push-Location $tauriDir
         try {
@@ -398,12 +332,12 @@ try {
             # crate depends on another workspace Tauri library crate so both
             # build.rs scripts do not race `tauri-build::copy_resources` on
             # Windows; dependencies were already pre-built in parallel above.
-            $tauriArgs = @("build", "--bundles", "nsis,msi", "--config", $overrideConfig, "--", "--locked")
+            $tauriArgs = @("build", "--no-bundle", "--config", $overrideConfig, "--", "--locked")
             if ($workspaceTauriLibDeps.Count -gt 0) {
                 $tauriArgs += @("-j", "1")
             }
             & $tauriCli @tauriArgs
-            if ($LASTEXITCODE -ne 0) { throw "tauri build --bundles nsis,msi failed" }
+            if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
         }
         finally {
             Pop-Location
@@ -414,55 +348,17 @@ try {
             throw "Expected desktop binary missing: $desktopExe"
         }
 
-        $nsisDir = Join-Path $cargoTargetDir "release\bundle\nsis"
-        $msiDir = Join-Path $cargoTargetDir "release\bundle\msi"
-        $nsisBuilt = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        $msiBuilt = Get-ChildItem -Path $msiDir -Filter "*.msi" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($null -eq $nsisBuilt) { throw "NSIS installer not found in $nsisDir" }
-        if ($null -eq $msiBuilt) { throw "MSI installer not found in $msiDir" }
+        Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $resourcesDir $ExeName)
 
-        $outSetupExe = Join-Path $outPath "$ArtifactPrefix-windows-x86_64-setup.exe"
-        $outMsi = Join-Path $outPath "$ArtifactPrefix-windows-x86_64.msi"
-        $outZip = Join-Path $outPath "$ArtifactPrefix-windows-x86_64.zip"
-        $outTarGz = Join-Path $outPath "$ArtifactPrefix-windows-x86_64.tar.gz"
-
-        Copy-Item -LiteralPath $nsisBuilt.FullName -Destination $outSetupExe -Force
-        Copy-Item -LiteralPath $msiBuilt.FullName -Destination $outMsi -Force
-
-        # Build the installable Windows bundle directory (`$ProductName\...`)
-        # matching `crates/installer/src/bundle.rs` (`unpack` -> `$ProductName`,
-        # `executable` -> `$ProductName\$ExeName`, `read_version` -> `bundle.json`).
-        $portableRoot = Join-Path $stageDir "portable"
-        $portableBundle = Join-Path $portableRoot $ProductName
-        New-Item -ItemType Directory -Force -Path $portableBundle | Out-Null
-        Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $portableBundle $ExeName)
-        Copy-Item -LiteralPath $stagedDaemon -Destination (Join-Path $portableBundle $daemonExeName)
-        Copy-Item -LiteralPath $stagedInstaller -Destination (Join-Path $portableBundle $installerExeName)
-        Copy-Item -LiteralPath $noticesPath -Destination (Join-Path $portableBundle "THIRD-PARTY-NOTICES.txt")
-        Copy-Item -LiteralPath $bundleJsonPath -Destination (Join-Path $portableBundle "bundle.json")
-
-        # Ensure the portable/updater desktop executable is Authenticode-signed and
-        # verified even if Tauri signed an intermediate copy during bundling.
-        if ($signingEnabled) {
-            & $signScript -Paths @((Join-Path $portableBundle $ExeName))
-            if ($LASTEXITCODE -ne 0) { throw "signing portable $ExeName failed" }
+        if (-not [string]::IsNullOrWhiteSpace($PayloadOutDir)) {
+            New-Item -ItemType Directory -Force -Path $PayloadOutDir | Out-Null
+            Copy-Item -Path (Join-Path $resourcesDir "*") -Destination $PayloadOutDir -Force
         }
 
-        if (Test-Path -LiteralPath $outZip) { Remove-Item -LiteralPath $outZip -Force }
-        Compress-Archive -LiteralPath $portableBundle -DestinationPath $outZip -CompressionLevel Optimal
-
-        if (Test-Path -LiteralPath $outTarGz) { Remove-Item -LiteralPath $outTarGz -Force }
-        # Use Windows' built-in bsdtar (System32\tar.exe) so drive letters (`D:\...`)
-        # are never misinterpreted as remote hosts by Git for Windows' GNU tar.
-        $sysTar = Join-Path $env:SystemRoot "System32\tar.exe"
-        if (-not (Test-Path -LiteralPath $sysTar)) {
-            throw "Windows built-in tar.exe not found at $sysTar"
-        }
-        & $sysTar -czf $outTarGz -C $portableRoot $ProductName
-        if ($LASTEXITCODE -ne 0) { throw "creating $outTarGz failed" }
-
-        Write-Host "Produced Windows x86_64 release artifacts in ${outPath}:"
-        Get-ChildItem -LiteralPath $outPath | Format-Table Name, Length -AutoSize
+        & (Join-Path $PSScriptRoot "package-windows-app.ps1") -PayloadDir $resourcesDir -OutDir $outPath `
+            -ProductName $ProductName -ArtifactPrefix $ArtifactPrefix -ExeName $ExeName `
+            -DaemonBinName $DaemonBinName -InstallerBinName $InstallerBinName `
+            -TauriDirRel $TauriDirRel -CargoManifestRel $CargoManifestRel -IconPrefix $IconPrefix
     }
     finally {
         if ($null -eq $prevNoticesEnv) {

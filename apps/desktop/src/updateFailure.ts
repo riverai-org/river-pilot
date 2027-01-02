@@ -52,15 +52,21 @@ export function backgroundFailure(status: UpdateStatus | null): Failure | null {
  * rather than blinking it away. `checksPassed` counts the checks the window
  * saw end without a failure, counted per status as it arrives: one that
  * passed ends the dismissal even when the next check's failure lands in
- * the same render.
+ * the same render. So does `installing`, a build being installed: should it
+ * fail the same way, the window that opens next says so.
  */
-export function useBackgroundFailure(status: UpdateStatus | null, checksPassed: number) {
+export function useBackgroundFailure(
+  status: UpdateStatus | null,
+  checksPassed: number,
+  installing: boolean,
+) {
   const failure = backgroundFailure(status);
   const [dismissed, setDismissed] = useState(readDismissed);
   /** The last settled failure, which a check under way leaves on screen. */
   const [last, setLast] = useState(failure);
   /** The checks seen to pass that this has taken into account. */
   const [seen, setSeen] = useState(checksPassed);
+  if (installing && dismissed !== null) setDismissed(null);
   if (status && !hostRunning(status)) {
     if (last?.key !== failure?.key) setLast(failure);
     // Another failure ends the dismissal of the one before, so that one,

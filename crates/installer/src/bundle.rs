@@ -1193,6 +1193,7 @@ where
 /// On Windows, uses a recoverable 3-rename sequence backed by deterministic
 /// [`swap_backup_path`] and [`recover_interrupted_swap`] so interruption or
 /// failure at any rename never loses the installed app or rollback bundle.
+/// Each rename waits up to ten seconds for a program Windows still holds.
 pub fn swap(staged: &Path, app: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1201,7 +1202,7 @@ pub fn swap(staged: &Path, app: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        swap_three_step_with(staged, app, |from, to| std::fs::rename(from, to))
+        swap_three_step_with(staged, app, crate::state::move_folder)
     }
 }
 

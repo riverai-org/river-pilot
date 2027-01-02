@@ -4,9 +4,10 @@
 //! launcher in `~/.local/bin`. Each is rewritten only when it changed.
 
 use std::{
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -33,6 +34,9 @@ fn heal_timer_name() -> &'static str {
 /// this app's executable as the installer quotes it, as one written before
 /// the line was does.
 const OWN_LAUNCHER: &str = "# Written by river-pilot-installer, which keeps it current.";
+const ICON_CACHE_FILE: &str = "icon-theme.cache";
+const ICON_CACHE_TOOLS: [&str; 2] = ["gtk-update-icon-cache", "gtk4-update-icon-cache"];
+const ICON_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Schedules the heal and writes the app's menu entry and launcher for the
 /// app the state names.
@@ -81,11 +85,7 @@ pub fn ensure(paths: &Paths) -> Result<()> {
         }
         set_mode(&path, mode)?;
     }
-    let icon = app.join("icon.png");
-    let installed = icon_path(&paths.home);
-    if icon.is_file() && fs_err::read(&icon).ok() != fs_err::read(&installed).ok() {
-        write_atomic(&installed, &fs_err::read(&icon)?)?;
-    }
+    install_icon(&app, &paths.home)?;
     Ok(())
 }
 
@@ -175,11 +175,278 @@ WantedBy=timers.target
     ]
 }
 
+fn icon_theme(home: &Path) -> PathBuf {
+    home.join(".local/share/icons/hicolor")
+}
+
 fn icon_path(home: &Path) -> PathBuf {
     let bundle_id = crate::flavor::current().bundle_id;
-    home.join(format!(
-        ".local/share/icons/hicolor/256x256/apps/{bundle_id}.png"
-    ))
+    icon_theme(home).join(format!("256x256/apps/{bundle_id}.png"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconCacheRefresh {
+    Rebuilt,
+    Unavailable,
+}
+
+fn install_icon(app: &Path, home: &Path) -> Result<()> {
+    install_icon_with(app, home, index_icons)
+}
+
+fn install_icon_with(
+    app: &Path,
+    home: &Path,
+    mut index: impl FnMut(&Path) -> IconCacheRefresh,
+) -> Result<()> {
+    let icon = app.join("icon.png");
+    if !icon.is_file() {
+        return Ok(());
+    }
+    let installed = icon_path(home);
+    let bytes = fs_err::read(&icon)?;
+    let wrote = if fs_err::read(&installed).ok().as_deref() != Some(bytes.as_slice()) {
+        write_atomic(&installed, &bytes)?;
+        true
+    } else {
+        false
+    };
+    refresh_icon_theme(&icon_theme(home), &installed, wrote, &mut index);
+    Ok(())
+}
+
+/// Ensures GTK / GNOME sees `installed` inside `theme` (`~/.local/share/icons/hicolor`).
+///
+/// When `icon-theme.cache` already exists and GTK still treats it as current
+/// (`theme.st_mtime <= cache.st_mtime` in whole seconds), rebuilds it when the
+/// PNG was just written or the cache does not postdate the PNG. If no cache
+/// tool is installed or rebuilding fails, bumps `theme`'s mtime past `cache`
+/// so GTK ignores the stale cache and scans the directory instead.
+///
+/// When `icon-theme.cache` does not exist, never creates one (creating a
+/// user-level cache breaks other apps that drop icons under `hicolor` without
+/// running `gtk-update-icon-cache`). Instead bumps `theme`'s mtime per the
+/// Freedesktop Icon Theme Specification so a running desktop rescans.
+fn refresh_icon_theme(
+    theme: &Path,
+    installed: &Path,
+    wrote: bool,
+    index: &mut impl FnMut(&Path) -> IconCacheRefresh,
+) {
+    let installed_mtime = modified(installed);
+    let theme_mtime = modified(theme);
+    let cache = theme.join(ICON_CACHE_FILE);
+    match fs_err::metadata(&cache) {
+        Ok(meta) => {
+            let cache_mtime = meta.modified().ok();
+            let gtk_ignores_cache = whole_seconds_gt(theme_mtime, cache_mtime);
+            let needs_refresh = if wrote {
+                true
+            } else if gtk_ignores_cache {
+                !mtime_covers(theme_mtime, installed_mtime)
+            } else {
+                !cache_covers(cache_mtime, installed_mtime)
+            };
+            if !needs_refresh {
+                return;
+            }
+            if index(theme) == IconCacheRefresh::Rebuilt {
+                ensure_rebuilt_theme_mtime_changed(theme, &cache, theme_mtime, installed_mtime);
+            } else {
+                bump_theme_mtime(theme, theme_mtime, installed_mtime, cache_mtime);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if wrote || !mtime_covers(theme_mtime, installed_mtime) {
+                bump_theme_mtime(theme, theme_mtime, installed_mtime, None);
+            }
+        }
+        Err(error) => {
+            if wrote {
+                warn!(
+                    cache = %cache.display(),
+                    %error,
+                    "could not inspect the icon cache; updating the icon theme directory timestamp instead"
+                );
+            }
+            if wrote || !mtime_covers(theme_mtime, installed_mtime) {
+                bump_theme_mtime(theme, theme_mtime, installed_mtime, None);
+            }
+        }
+    }
+}
+
+/// Rebuilds an existing `icon-theme.cache` in `theme`, trying GTK 3's tool
+/// first and GTK 4's tool if that binary is absent. Returns `Unavailable`
+/// quietly when neither tool is installed so the caller can fall back to
+/// bumping the theme directory timestamp without log noise.
+fn index_icons(theme: &Path) -> IconCacheRefresh {
+    index_icons_with_tools(theme, &ICON_CACHE_TOOLS)
+}
+
+fn index_icons_with_tools(theme: &Path, tools: &[&str]) -> IconCacheRefresh {
+    for tool in tools {
+        let mut command = river_pilot_process::Grouped::new(tool);
+        command
+            .args(["--quiet", "--force", "--ignore-theme-index"])
+            .arg(theme);
+        match process::finish_grouped(command, ICON_CACHE_TIMEOUT) {
+            Ok(output) if output.status.success() => return IconCacheRefresh::Rebuilt,
+            Ok(output) => {
+                warn!(
+                    tool,
+                    theme = %theme.display(),
+                    status = %output.status,
+                    stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                    "icon cache refresh failed; falling back to updating the theme directory timestamp"
+                );
+                return IconCacheRefresh::Unavailable;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == ErrorKind::NotFound) => {}
+            Err(error) => {
+                warn!(
+                    tool,
+                    theme = %theme.display(),
+                    error = format!("{error:#}"),
+                    "could not refresh the icon cache; falling back to updating the theme directory timestamp"
+                );
+                return IconCacheRefresh::Unavailable;
+            }
+        }
+    }
+    IconCacheRefresh::Unavailable
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs_err::metadata(path).ok()?.modified().ok()
+}
+
+fn whole_seconds(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+/// GTK compares `st_mtime` in whole seconds (`time_t`) when deciding whether a
+/// theme directory changed (`rescan_if_needed`) or invalidated
+/// `icon-theme.cache` (`st_mtime > cache_st.st_mtime`).
+fn whole_seconds_gt(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
+    match (a.and_then(whole_seconds), b.and_then(whole_seconds)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+fn next_whole_second(time: SystemTime) -> Option<SystemTime> {
+    let secs = whole_seconds(time)?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs.checked_add(1)?))
+}
+
+fn mtime_covers(newer: Option<SystemTime>, older: Option<SystemTime>) -> bool {
+    matches!((newer, older), (Some(newer), Some(older)) if newer >= older)
+}
+
+fn cache_covers(cache: Option<SystemTime>, installed: Option<SystemTime>) -> bool {
+    matches!((cache, installed), (Some(cache), Some(installed)) if cache > installed)
+}
+
+/// After a successful cache rebuild, ensures `theme`'s whole-second mtime
+/// advanced past `previous_theme_mtime` so a running GTK/GNOME desktop's
+/// `rescan_if_needed()` actually reloads the rebuilt cache, while keeping
+/// `cache`'s mtime at least as new as `theme` (valid) and strictly newer than
+/// `installed_mtime` (fresh on the next launch).
+///
+/// Updates `cache` before `theme` so a concurrent reader never observes
+/// `theme.st_mtime > cache.st_mtime` and discards the freshly built cache.
+fn ensure_rebuilt_theme_mtime_changed(
+    theme: &Path,
+    cache: &Path,
+    previous_theme_mtime: Option<SystemTime>,
+    installed_mtime: Option<SystemTime>,
+) {
+    let after_theme_mtime = modified(theme);
+    let after_cache_mtime = modified(cache);
+    let theme_changed = whole_seconds_gt(after_theme_mtime, previous_theme_mtime);
+    let cache_valid_and_fresh = !whole_seconds_gt(after_theme_mtime, after_cache_mtime)
+        && cache_covers(after_cache_mtime, installed_mtime);
+    if theme_changed && cache_valid_and_fresh {
+        return;
+    }
+
+    let mut target = SystemTime::now();
+    if let Some(cache_mtime) = after_cache_mtime {
+        target = target.max(cache_mtime);
+    }
+    if let Some(installed) = installed_mtime
+        && target <= installed
+    {
+        target = next_whole_second(installed).unwrap_or(installed);
+    }
+    for floor in [previous_theme_mtime, after_theme_mtime]
+        .into_iter()
+        .flatten()
+    {
+        if !whole_seconds_gt(Some(target), Some(floor))
+            && let Some(next) = next_whole_second(floor)
+        {
+            target = target.max(next);
+        }
+    }
+
+    if let Err(error) =
+        fs_err::File::open(cache).and_then(|file| file.into_file().set_modified(target))
+    {
+        warn!(
+            cache = %cache.display(),
+            %error,
+            "could not update the rebuilt icon cache timestamp; falling back to updating the theme directory timestamp"
+        );
+        bump_theme_mtime(
+            theme,
+            after_theme_mtime.or(previous_theme_mtime),
+            installed_mtime,
+            after_cache_mtime,
+        );
+        return;
+    }
+    if let Err(error) =
+        fs_err::File::open(theme).and_then(|dir| dir.into_file().set_modified(target))
+    {
+        warn!(
+            theme = %theme.display(),
+            %error,
+            "could not update the icon theme directory timestamp; the desktop may keep its old River Pilot icon"
+        );
+    }
+}
+
+fn bump_theme_mtime(
+    theme: &Path,
+    theme_mtime: Option<SystemTime>,
+    installed_mtime: Option<SystemTime>,
+    cache_mtime: Option<SystemTime>,
+) {
+    let mut target = SystemTime::now();
+    if let Some(installed) = installed_mtime {
+        target = target.max(installed);
+    }
+    for floor in [theme_mtime, cache_mtime].into_iter().flatten() {
+        if !whole_seconds_gt(Some(target), Some(floor))
+            && let Some(next) = next_whole_second(floor)
+        {
+            target = target.max(next);
+        }
+    }
+    if let Err(error) =
+        fs_err::File::open(theme).and_then(|dir| dir.into_file().set_modified(target))
+    {
+        warn!(
+            theme = %theme.display(),
+            %error,
+            "could not update the icon theme directory timestamp; the desktop may keep its old River Pilot icon"
+        );
+    }
 }
 
 /// The app's menu entry, which also registers it for `river-pilot://` links
@@ -636,5 +903,379 @@ mod tests {
     #[test]
     fn exec_arguments_escape_what_the_spec_reserves() {
         assert_eq!(desktop_quote("/a b/$x\"y"), "\"/a b/\\$x\\\"y\"");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    /// Minimal valid 1×1 PNG so `gtk-update-icon-cache` indexes it when present.
+    #[cfg(target_os = "linux")]
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_refreshes_a_stale_icon_cache_even_when_the_png_is_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::app(home.path().to_owned());
+        let app = paths.default_app();
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), TINY_PNG).unwrap();
+
+        let installed = icon_path(home.path());
+        fs_err::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs_err::write(&installed, TINY_PNG).unwrap();
+
+        let theme = icon_theme(home.path());
+        let cache = theme.join(ICON_CACHE_FILE);
+        fs_err::write(&cache, b"stale-cache").unwrap();
+
+        let now = SystemTime::now();
+        let installed_mtime = now - Duration::from_secs(10);
+        let stale_dir = now - Duration::from_secs(60);
+        let stale_cache = now - Duration::from_secs(59);
+        set_mtime(&installed, installed_mtime);
+        set_mtime(&cache, stale_cache);
+        set_mtime(&theme, stale_dir);
+
+        ensure(&paths).unwrap();
+
+        let cache_after = modified(&cache).unwrap();
+        let theme_after = modified(&theme).unwrap();
+        let cache_rebuilt = cache_after > installed_mtime;
+        let cache_invalidated = whole_seconds_gt(Some(theme_after), Some(cache_after))
+            && theme_after >= installed_mtime;
+        assert!(
+            cache_rebuilt || cache_invalidated,
+            "stale icon cache was neither rebuilt nor invalidated (installed={installed_mtime:?}, cache={cache_after:?}, theme={theme_after:?})"
+        );
+        if cache_rebuilt {
+            assert_ne!(fs_err::read(&cache).unwrap(), b"stale-cache");
+        }
+
+        // Second launch is a stat-only no-op.
+        ensure(&paths).unwrap();
+        assert_eq!(modified(&cache).unwrap(), cache_after);
+        assert_eq!(modified(&theme).unwrap(), theme_after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_bumps_hicolor_mtime_without_creating_a_cache_when_none_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::app(home.path().to_owned());
+        let app = paths.default_app();
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), TINY_PNG).unwrap();
+
+        let installed = icon_path(home.path());
+        fs_err::create_dir_all(installed.parent().unwrap()).unwrap();
+        let theme = icon_theme(home.path());
+        let old_dir = SystemTime::now() - Duration::from_secs(60);
+        set_mtime(&theme, old_dir);
+
+        ensure(&paths).unwrap();
+
+        assert_eq!(fs_err::read(&installed).unwrap(), TINY_PNG);
+        assert!(
+            !theme.join(ICON_CACHE_FILE).exists(),
+            "must never create icon-theme.cache where none existed"
+        );
+        let installed_mtime = modified(&installed).unwrap();
+        let theme_after = modified(&theme).unwrap();
+        assert!(
+            whole_seconds_gt(Some(theme_after), Some(old_dir)),
+            "hicolor mtime must advance in whole seconds (old={old_dir:?}, after={theme_after:?})"
+        );
+        assert!(theme_after >= installed_mtime);
+
+        // Second launch is a no-op and leaves the mtime untouched.
+        ensure(&paths).unwrap();
+        assert_eq!(modified(&theme).unwrap(), theme_after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_icon_cache_rebuilds_once_even_when_the_png_is_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("bundle");
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), TINY_PNG).unwrap();
+
+        let installed = icon_path(home.path());
+        fs_err::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs_err::write(&installed, TINY_PNG).unwrap();
+
+        let theme = icon_theme(home.path());
+        let cache = theme.join(ICON_CACHE_FILE);
+        fs_err::write(&cache, b"stale").unwrap();
+        let installed_mtime = modified(&installed).unwrap();
+        set_mtime(&cache, installed_mtime - Duration::from_secs(30));
+        set_mtime(&theme, installed_mtime - Duration::from_secs(31));
+
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            install_icon_with(&app, home.path(), |dir| {
+                calls.push(dir.to_owned());
+                set_mtime(
+                    &dir.join(ICON_CACHE_FILE),
+                    installed_mtime + Duration::from_secs(1),
+                );
+                set_mtime(dir, installed_mtime + Duration::from_secs(1));
+                IconCacheRefresh::Rebuilt
+            })
+            .unwrap();
+        }
+        assert_eq!(calls, [theme]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_second_icon_cache_rebuild_advances_theme_mtime_and_keeps_cache_valid() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("bundle");
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), TINY_PNG).unwrap();
+
+        let installed = icon_path(home.path());
+        fs_err::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs_err::write(&installed, TINY_PNG).unwrap();
+
+        let theme = icon_theme(home.path());
+        let cache = theme.join(ICON_CACHE_FILE);
+        fs_err::write(&cache, b"stale").unwrap();
+
+        // Pin theme, stale cache, and installed PNG inside the current whole
+        // second, and simulate `gtk-update-icon-cache` finishing in that same
+        // whole second (which leaves `hicolor`'s whole-second mtime unchanged).
+        let base = UNIX_EPOCH + Duration::from_secs(whole_seconds(SystemTime::now()).unwrap());
+        let stale_dir = base;
+        let stale_cache = base + Duration::from_millis(100);
+        let installed_mtime = base + Duration::from_millis(500);
+        set_mtime(&installed, installed_mtime);
+        set_mtime(&cache, stale_cache);
+        set_mtime(&theme, stale_dir);
+
+        let mut calls = 0;
+        install_icon_with(&app, home.path(), |dir| {
+            calls += 1;
+            set_mtime(
+                &dir.join(ICON_CACHE_FILE),
+                base + Duration::from_millis(600),
+            );
+            set_mtime(dir, stale_dir);
+            IconCacheRefresh::Rebuilt
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+
+        let theme_after = modified(&theme).unwrap();
+        let cache_after = modified(&cache).unwrap();
+        assert!(
+            whole_seconds_gt(Some(theme_after), Some(stale_dir)),
+            "theme mtime must advance in whole seconds so GTK rescans (before={stale_dir:?}, after={theme_after:?})"
+        );
+        assert!(
+            !whole_seconds_gt(Some(theme_after), Some(cache_after)),
+            "rebuilt cache must stay valid relative to theme mtime (theme={theme_after:?}, cache={cache_after:?})"
+        );
+        assert!(
+            cache_after > installed_mtime,
+            "rebuilt cache must postdate the installed icon (installed={installed_mtime:?}, cache={cache_after:?})"
+        );
+
+        // Second launch is a stat-only no-op.
+        install_icon_with(&app, home.path(), |_| {
+            calls += 1;
+            IconCacheRefresh::Rebuilt
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(modified(&cache).unwrap(), cache_after);
+        assert_eq!(modified(&theme).unwrap(), theme_after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_icon_cache_tool_falls_back_to_bumping_theme_mtime_once() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("bundle");
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), TINY_PNG).unwrap();
+
+        let installed = icon_path(home.path());
+        fs_err::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs_err::write(&installed, TINY_PNG).unwrap();
+
+        let theme = icon_theme(home.path());
+        let cache = theme.join(ICON_CACHE_FILE);
+        fs_err::write(&cache, b"stale").unwrap();
+        // Pin both the stale cache and the installed PNG inside the current
+        // whole second so the fallback must advance `theme` past `cache`'s
+        // whole second even when `SystemTime::now()` shares that second.
+        let base = UNIX_EPOCH + Duration::from_secs(whole_seconds(SystemTime::now()).unwrap());
+        let stale_cache = base + Duration::from_millis(100);
+        let installed_mtime = base + Duration::from_millis(500);
+        set_mtime(&installed, installed_mtime);
+        set_mtime(&cache, stale_cache);
+        set_mtime(&theme, stale_cache);
+
+        let mut calls = 0;
+        install_icon_with(&app, home.path(), |_| {
+            calls += 1;
+            IconCacheRefresh::Unavailable
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+
+        let theme_after = modified(&theme).unwrap();
+        assert!(
+            whole_seconds_gt(Some(theme_after), Some(stale_cache)),
+            "theme mtime must strictly exceed stale cache in whole seconds (cache={stale_cache:?}, theme={theme_after:?})"
+        );
+        assert!(theme_after >= installed_mtime);
+
+        // Second launch sees GTK already ignores the stale cache and is a no-op.
+        install_icon_with(&app, home.path(), |_| {
+            calls += 1;
+            IconCacheRefresh::Unavailable
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(modified(&theme).unwrap(), theme_after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absent_icon_cache_with_unchanged_png_bumps_stale_theme_mtime_once() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("bundle");
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), TINY_PNG).unwrap();
+
+        let installed = icon_path(home.path());
+        fs_err::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs_err::write(&installed, TINY_PNG).unwrap();
+
+        let theme = icon_theme(home.path());
+        let installed_mtime = modified(&installed).unwrap();
+        let old_dir = installed_mtime - Duration::from_secs(60);
+        set_mtime(&theme, old_dir);
+
+        let mut calls = 0;
+        install_icon_with(&app, home.path(), |_| {
+            calls += 1;
+            IconCacheRefresh::Rebuilt
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert!(!theme.join(ICON_CACHE_FILE).exists());
+        let theme_after = modified(&theme).unwrap();
+        assert!(whole_seconds_gt(Some(theme_after), Some(old_dir)));
+        assert!(theme_after >= installed_mtime);
+
+        // Second launch is a no-op.
+        install_icon_with(&app, home.path(), |_| {
+            calls += 1;
+            IconCacheRefresh::Rebuilt
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert_eq!(modified(&theme).unwrap(), theme_after);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_icon_cache_is_rebuilt_when_the_png_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("bundle");
+        fs_err::create_dir_all(&app).unwrap();
+        fs_err::write(app.join("icon.png"), b"new-icon").unwrap();
+
+        let installed = icon_path(home.path());
+        fs_err::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs_err::write(&installed, b"old-icon").unwrap();
+
+        let theme = icon_theme(home.path());
+        let cache = theme.join(ICON_CACHE_FILE);
+        fs_err::write(&cache, b"fresh-for-old-icon").unwrap();
+        let old_mtime = modified(&installed).unwrap() - Duration::from_secs(30);
+        set_mtime(&installed, old_mtime);
+        set_mtime(&cache, old_mtime + Duration::from_secs(10));
+        set_mtime(&theme, old_mtime + Duration::from_secs(10));
+
+        let mut calls = 0;
+        install_icon_with(&app, home.path(), |_| {
+            calls += 1;
+            IconCacheRefresh::Rebuilt
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(fs_err::read(&installed).unwrap(), b"new-icon");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn index_icons_falls_back_across_tools_and_handles_missing_and_failing_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let theme = dir.path().join("hicolor");
+        fs_err::create_dir_all(&theme).unwrap();
+
+        let missing = dir.path().join("no-such-tool");
+        let missing_str = missing.to_str().unwrap();
+        assert_eq!(
+            index_icons_with_tools(&theme, &[missing_str]),
+            IconCacheRefresh::Unavailable
+        );
+
+        let args_log = dir.path().join("args.txt");
+        let ok_tool = dir.path().join("ok-cache-tool");
+        crate::fixture::executable(
+            &ok_tool,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                args_log.display()
+            ),
+        );
+        let ok_str = ok_tool.to_str().unwrap();
+        assert_eq!(
+            index_icons_with_tools(&theme, &[missing_str, ok_str]),
+            IconCacheRefresh::Rebuilt
+        );
+        assert_eq!(
+            fs_err::read_to_string(&args_log).unwrap(),
+            format!(
+                "--quiet\n--force\n--ignore-theme-index\n{}\n",
+                theme.display()
+            )
+        );
+
+        // When the first tool exists and fails, do not invoke the fallback tool.
+        let fail_tool = dir.path().join("fail-cache-tool");
+        crate::fixture::executable(&fail_tool, "#!/bin/sh\necho boom >&2\nexit 1\n");
+        let second_marker = dir.path().join("second-ran");
+        let second_tool = dir.path().join("second-tool");
+        crate::fixture::executable(
+            &second_tool,
+            format!("#!/bin/sh\ntouch '{}'\n", second_marker.display()),
+        );
+        assert_eq!(
+            index_icons_with_tools(
+                &theme,
+                &[fail_tool.to_str().unwrap(), second_tool.to_str().unwrap()]
+            ),
+            IconCacheRefresh::Unavailable
+        );
+        assert!(!second_marker.exists());
     }
 }

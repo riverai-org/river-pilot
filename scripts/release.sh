@@ -1343,6 +1343,23 @@ for file in \
   ${windows_downloads[@]+"${windows_downloads[@]}"}; do
   publish_signed "$file" copy_desktop_asset
 done
+# While Windows signing is on, nothing unsigned is published or promoted: neither
+# files left in a draft nor a release that was public before signing was on.
+if [ "${WINDOWS_SIGNING:-false}" = true ]; then
+  windows_files=()
+  for file in ${desktop_archives[@]+"${desktop_archives[@]}"} ${windows_downloads[@]+"${windows_downloads[@]}"}; do
+    case "$file" in */River-Pilot-windows-*) windows_files+=("$file") ;; esac
+  done
+  unsigned=$(python3 scripts/unsigned-windows-files.py ${windows_files[@]+"${windows_files[@]}"}) || {
+    printf 'Refusing to publish or promote %s: Windows signing is on, but these files are not signed:\n%s\n' "$tag" "$unsigned" >&2
+    if jq -e '.draft' "$out/release.json" > /dev/null; then
+      echo "Delete the draft release and run it again." >&2
+    else
+      echo "It is already public. To promote it anyway, switch Windows signing off first (docs/releasing.md)." >&2
+    fi
+    exit 1
+  }
+fi
 refresh_release
 asset_url() {
   jq -er --arg name "$1" '.assets[] | select(.name == $name and .state == "uploaded") | .url' "$out/release.json"
@@ -1555,6 +1572,13 @@ update_latest_release() {
   ' "$out/all-releases.json")
 
   if [ -n "$best_tag" ]; then
+    if [ "${WINDOWS_SIGNING:-false}" = true ]; then
+      retry_gh_download "$best_tag" "$out/ancestor" --pattern River-Pilot-windows-x86_64-setup.exe
+      python3 scripts/unsigned-windows-files.py "$out/ancestor/River-Pilot-windows-x86_64-setup.exe" > /dev/null || {
+        echo "Refusing to make $best_tag the latest release in place of withdrawn $current_latest_tag: Windows signing is on, and its installer is not signed. To do it anyway, switch Windows signing off first (docs/releasing.md)." >&2
+        exit 1
+      }
+    fi
     echo "::notice::$tag is missing ${missing_latest_downloads[*]}; moving latest release from withdrawn $current_latest_tag back to complete ancestor $best_tag"
     retry_gh_cmd "$best_tag" release edit "$best_tag" --repo "$GITHUB_REPOSITORY" --latest
     return

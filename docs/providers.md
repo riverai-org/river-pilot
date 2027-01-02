@@ -171,7 +171,10 @@ At first run, the **Connect a provider** step offers a **Sign in to …** button
 for each sign-in preset marked `firstRun`, then your own providers under a
 line that says **More**, and chooses neither for you. A sign-in that comes with
 a launch offer shows as a card that lists each model the offer gives at no
-cost. Your own providers are:
+cost. A preset can also hold a promotion its service switches on later
+(`[[offer.live]]`): while the service's answer offers every model the
+promotion names, setup leads with those models, each on a card under its own
+brand, and goes back to the standing offer when it does not. Your own providers are:
 
 - what River Pilot found on this computer, as in **Add provider**;
 - a button each for **ChatGPT**, **Claude** (the Anthropic preset) and
@@ -324,7 +327,10 @@ made takes its own `efforts` for every model.
 The composer names the thread's model and reasoning effort; the context
 window follows only when you chose one other than the model's default.
 Click it for a short list: the five models you used last, the thread's own
-first and checked, or the latest models while you have used none. Clicking
+first and checked, or the latest models while you have used none. While a
+sign-in's offer runs, the models it is for stay above them under **Free**,
+with four of the rest under **Recent**; the offer's chip on the composer opens this
+list. A model its service badges **Free** stands under **Free** too. Clicking
 one switches the thread at once, and dragging the slider under them sets
 the effort. The list stays open so you can set both, and closes on Escape
 or a click outside it. **All** opens the full model picker (`⌘/`), where

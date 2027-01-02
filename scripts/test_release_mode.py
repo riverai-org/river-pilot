@@ -9,9 +9,12 @@ Android dispatch without release, on a release-* tag published.
 """
 
 import itertools
+import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -149,7 +152,7 @@ class ReleaseModeTests(unittest.TestCase):
         # release job, which bundles and signs, waits for the Linux and Windows
         # desktop builds too, and for the macOS build to pass.
         self.assertIn(
-            "    needs: [release-mode, macos, linux-desktop-release, windows-desktop-release]\n",
+            "    needs: [release-mode, macos, linux-desktop-release, windows-desktop-release, windows-signed-check]\n",
             river_pilot,
         )
         self.assertIn("needs.release-mode.result == 'success'", river_pilot)
@@ -163,6 +166,241 @@ class ReleaseModeTests(unittest.TestCase):
                 if "startsWith(github.ref, 'refs/tags/release-')" in line:
                     with self.subTest(workflow=name, line=line.strip()):
                         self.assertIn("github.event_name == 'push'", line)
+
+    def test_unsigned_windows_files_cannot_reach_a_release_once_signing_is_on(self):
+        jobs = yaml.safe_load((WORKFLOWS / "river-pilot.yml").read_text())["jobs"]
+        signing = "needs.release-mode.outputs.windows_signing"
+
+        def uploads(job):
+            return {
+                step["with"]["name"]: step.get("if")
+                for step in jobs[job].get("steps", [])
+                if step.get("uses", "").startswith("actions/upload-artifact@")
+            }
+
+        fetch = next(
+            step
+            for step in jobs["macos-release"]["steps"]
+            if step.get("name") == "Fetch the Windows desktop build"
+        )
+        unsigned = "river-pilot-desktop-windows-x86_64"
+        # The release job reads the signed name, and only after this run's check:
+        # a re-run still holds what the attempts before it uploaded.
+        self.assertEqual(
+            fetch["with"]["name"],
+            f"{unsigned}${{{{ env.WINDOWS_SIGNING == 'true' && '-signed' || '' }}}}",
+        )
+        self.assertIn(
+            "(env.WINDOWS_SIGNING != 'true' || needs.windows-signed-check.result == 'success')",
+            fetch["if"],
+        )
+        # Re-run alone, the release job must see signing as it is now, not the
+        # release-mode job's answer from an earlier attempt.
+        self.assertNotIn("WINDOWS_SIGNING", jobs["macos-release"]["env"])
+        self.assertNotIn(signing, str(jobs["macos-release"]))
+        self.assertEqual(uploads("windows-desktop-release")[unsigned], f"{signing} != 'true'")
+        self.assertIn(f"{unsigned}-signed", uploads("windows-signed-check"))
+        for job in jobs:
+            if job != "windows-signed-check":
+                self.assertNotIn(f"{unsigned}-signed", uploads(job))
+        self.assertIn(f"{signing} == 'true'", jobs["windows-signing-environment"]["if"])
+        self.assertIn(
+            "needs.windows-signing-environment.result == 'success'", jobs["windows-sign"]["if"]
+        )
+        for job in ("windows-signing-environment", "windows-sign", "windows-signed-check"):
+            self.assertNotIn("continue-on-error", jobs[job])
+
+    def test_only_the_windows_signing_job_can_sign(self):
+        workflow = yaml.safe_load((WORKFLOWS / "river-pilot.yml").read_text())
+        jobs = workflow["jobs"]
+        # Azure trusts the environment, whichever job or workflow names it.
+        self.assertEqual(
+            [
+                (path.name, name)
+                for path in sorted(WORKFLOWS.glob("*.yml"))
+                for name, job in yaml.safe_load(path.read_text())["jobs"].items()
+                if "windows-signing" in str(job.get("environment"))
+            ],
+            [("river-pilot.yml", "windows-sign")],
+        )
+        self.assertEqual(
+            jobs["windows-sign"]["permissions"], {"contents": "read", "id-token": "write"}
+        )
+        # The signing job compiles nothing and runs no install scripts.
+        commands = "\n".join(step.get("run", "") for step in jobs["windows-sign"]["steps"])
+        self.assertNotIn("build-windows-app.ps1", commands)
+        self.assertIn("install --frozen-lockfile --ignore-scripts", commands)
+
+    def test_windows_signing_names_every_missing_setting_before_it_signs(self):
+        jobs = yaml.safe_load((WORKFLOWS / "river-pilot.yml").read_text())["jobs"]
+        step, _ = jobs["windows-signing-environment"]["steps"]
+        names = [
+            f"WINDOWS_AZURE_SIGN_{name}"
+            for name in ("PUBLISHER", "TENANT_ID", "CLIENT_ID", "ENDPOINT", "ACCOUNT", "PROFILE")
+        ]
+        self.assertEqual(step["env"], {name: f"${{{{ vars.{name} }}}}" for name in names})
+        # Nothing the signing jobs read may escape this check.
+        used = set(re.findall(r"vars\.(\w+)", f"{jobs['windows-sign']} {jobs['windows-signed-check']}"))
+        self.assertEqual(used, set(names))
+        for absent in ([], *([name] for name in names), names[1:3], names):
+            with self.subTest(absent=absent):
+                ran = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+                    env={**os.environ, **{name: " " if name in absent else "set" for name in names}},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ran.returncode, 1 if absent else 0, ran.stdout + ran.stderr)
+                self.assertEqual([name for name in names if name in ran.stdout], absent)
+
+    def test_windows_signing_takes_exactly_the_builds_of_this_release(self):
+        # A repository of its own: the version comes from its one commit.
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (repo / "scripts").mkdir()
+        for name in ("windows-release-builds.py", "build-metadata.py"):
+            shutil.copy(ROOT / "scripts" / name, repo / "scripts")
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(
+            ["git", "-C", repo, *identity, "commit", "-q", "--allow-empty", "-m", "t"], check=True
+        )
+        script = repo / "scripts" / "windows-release-builds.py"
+
+        def metadata(channel):
+            printed = subprocess.run(
+                [sys.executable, repo / "scripts" / "build-metadata.py", "--channel", channel],
+                capture_output=True,
+                check=True,
+                text=True,
+            )
+            return json.loads(printed.stdout)
+
+        known = {channel: metadata(channel) for channel in ("main", "release")}
+
+        def write(root, stage, channels):
+            for name, channel in channels.items():
+                build, meta = root / name, known[channel]
+                build.mkdir(parents=True)
+                if stage == "payload":
+                    files = [
+                        "river-pilot.exe",
+                        "river-pilot-daemon.exe",
+                        "river-pilot-installer.exe",
+                        "THIRD-PARTY-NOTICES.txt",
+                        "packaging.json",
+                    ]
+                    source = "bundle.json"
+                    identity = {"commit_sha": meta["commit_sha"], "RiverPilotVersion": meta["version"]}
+                else:
+                    files = [
+                        f"River-Pilot-windows-x86_64{end}"
+                        for end in ("-setup.exe", ".msi", ".zip", ".tar.gz")
+                    ]
+                    source = "build.json"
+                    identity = {"commit": meta["commit_sha"], "version": meta["version"]}
+                for file in files:
+                    (build / file).write_text("x")
+                (build / source).write_text(json.dumps(identity))
+
+        def edit(file, key, value):
+            file.write_text(json.dumps({**json.loads(file.read_text()), key: value}))
+
+        both = {"primary": "main", "release": "release"}
+        # What to spoil in a push to main's two builds, and what the refusal must name.
+        cases = [
+            ("untouched", lambda root: root, None),
+            ("no release build", lambda root: shutil.rmtree(root / "release"), "missing release"),
+            ("no builds", lambda root: [shutil.rmtree(root / name) for name in both], "missing primary, release"),
+            ("an extra build", lambda root: (root / "other").mkdir(), "unexpected other"),
+            ("a stray file", lambda root: (root / "other.exe").write_text("x"), "unexpected other.exe"),
+            ("an extra program", lambda root: (root / "release" / "other.exe").write_text("x"), "unexpected other.exe"),
+            ("an extra folder in a build", lambda root: (root / "primary" / "more").mkdir(), "unexpected more"),
+            ("builds swapped", lambda root: [
+                (root / "primary").rename(root / "tmp"),
+                (root / "release").rename(root / "primary"),
+                (root / "tmp").rename(root / "release"),
+            ], "The primary build is"),
+        ]
+        for stage, program, source, commit_key in (
+            ("payload", "river-pilot-daemon.exe", "bundle.json", "commit_sha"),
+            ("signed", "River-Pilot-windows-x86_64.msi", "build.json", "commit"),
+        ):
+            for name, spoil, refusal in [
+                *cases,
+                ("a missing file", lambda root, file=program: (root / "primary" / file).unlink(), f"missing {program}"),
+                ("another commit", lambda root, file=source, key=commit_key: edit(root / "release" / file, key, "0" * 40), "0" * 40),
+            ]:
+                with self.subTest(stage=stage, case=name), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp) / "builds"
+                    write(root, stage, both)
+                    spoil(root)
+                    ran = subprocess.run(
+                        [sys.executable, script, root, stage, "--channel", "main", "--auto-release", "true"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if refusal:
+                        self.assertEqual((ran.returncode, ran.stdout), (1, ""), ran.stderr)
+                        self.assertIn(refusal, ran.stderr)
+                    else:
+                        self.assertEqual(ran.returncode, 0, ran.stderr)
+                        self.assertEqual(
+                            [(build["name"], build["version"]) for build in json.loads(ran.stdout)],
+                            [(name, known[channel]["version"]) for name, channel in both.items()],
+                        )
+            # A tag or a dispatch publishes one channel: a second build is one too many.
+            for channels, expected in (({"primary": "release"}, 0), (both, 1)):
+                with self.subTest(stage=stage, channels=channels), tempfile.TemporaryDirectory() as tmp:
+                    write(Path(tmp), stage, channels)
+                    ran = subprocess.run(
+                        [sys.executable, script, tmp, stage, "--channel", "release", "--auto-release", "false"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(ran.returncode, expected, ran.stderr)
+        # Both jobs that touch signed files ask it, and look at nothing else.
+        jobs = yaml.safe_load((WORKFLOWS / "river-pilot.yml").read_text())["jobs"]
+        for job, stage in (("windows-sign", "payload"), ("windows-signed-check", "signed")):
+            commands = "\n".join(step.get("run", "") for step in jobs[job]["steps"])
+            self.assertRegex(commands, rf"windows-release-builds\.py \S+ {stage} ")
+            self.assertNotIn("Get-ChildItem", commands)
+
+    def test_windows_signing_needs_its_environment_limited_to_main_and_release_tags(self):
+        jobs = yaml.safe_load((WORKFLOWS / "river-pilot.yml").read_text())["jobs"]
+        _, step = jobs["windows-signing-environment"]["steps"]
+        main, tags = {"type": "branch", "name": "main"}, {"type": "tag", "name": "release-*"}
+        cases = [
+            ("limited", True, [tags, main], 0),
+            ("no limits", None, [], 1),
+            ("limits off", False, [main, tags], 1),
+            ("another branch", True, [main, {"type": "branch", "name": "*"}, tags], 1),
+            ("a branch named like the tags", True, [main, {**tags, "type": "branch"}], 1),
+            ("missing", None, None, 1),
+        ]
+        for name, limited, policies, expected in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                gh = Path(tmp) / "gh"
+                environment = {"deployment_branch_policy": None if limited is None else {"custom_branch_policies": limited}}
+                (Path(tmp) / "environment").write_text(json.dumps(environment))
+                (Path(tmp) / "policies").write_text(json.dumps({"branch_policies": policies}))
+                gh.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"[ {int(policies is None)} = 0 ] || {{ echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }}\n"
+                    f"file={tmp}/environment; case $2 in */deployment-branch-policies) file={tmp}/policies ;; esac\n"
+                    'jq -r "$4" "$file"\n'
+                )
+                gh.chmod(0o755)
+                ran = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+                    env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ran.returncode, expected, ran.stdout + ran.stderr)
 
     def test_auto_release_main_knob_and_release_mode_outputs(self):
         workflow = yaml.safe_load((WORKFLOWS / "river-pilot.yml").read_text())
@@ -239,8 +477,12 @@ class ReleaseModeTests(unittest.TestCase):
 
         # Run the actual release-mode step script across every trigger and knob state.
         mode_job = workflow["jobs"]["release-mode"]
+        outputs = dict(mode_job["outputs"])
+        self.assertEqual(outputs.pop("windows_signing"), "${{ env.WINDOWS_SIGNING }}")
+        # One variable switches Windows signing, whatever the others hold.
+        self.assertEqual(workflow["env"]["WINDOWS_SIGNING"], "${{ vars.WINDOWS_SIGNING == 'on' }}")
         self.assertEqual(
-            mode_job["outputs"],
+            outputs,
             {
                 "mode": "${{ steps.mode.outputs.mode }}",
                 "auto_release": "${{ steps.mode.outputs.auto_release }}",
@@ -319,7 +561,9 @@ class ReleaseModeTests(unittest.TestCase):
                 self.assertEqual(perms.get("id-token"), "write")
                 self.assertEqual(perms.get("attestations"), "write")
             else:
-                self.assertNotIn("id-token", perms, name)
+                # The Windows signing job's token signs in to Azure; it attests nothing.
+                if name != "windows-sign":
+                    self.assertNotIn("id-token", perms, name)
                 self.assertNotIn("attestations", perms, name)
         release_steps = river_pilot["jobs"]["macos-release"]["steps"]
         by_name = {step["name"]: step for step in release_steps if "name" in step}

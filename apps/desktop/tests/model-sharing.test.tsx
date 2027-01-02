@@ -332,6 +332,27 @@ it('goes by a model’s own offer, where it has one, over the sharing offer’s 
   expect(await badges(null)).toEqual([]);
 });
 
+it.each([
+  [terms({ isFree: true, billingMode: 'included' }), true],
+  [terms({}), true],
+  [terms({ badge: 'Launch week', isFree: true, billingMode: 'payg' }), true],
+  [terms({ billingMode: 'payg' }), false],
+  [terms({ isFree: true, promoEndsAtMs: 1 }), false],
+  [null, false],
+] as const)('checks the quick Free section against model terms %j', async (own, free) => {
+  host([offer()], undefined, own);
+  await act(async () => refreshSharing());
+  await openMenu(new DOMRect(), {
+    ...config,
+    providers: config.providers.map((p) =>
+      p.id === 'hosted' ? { ...p, name: `Quick ${JSON.stringify(own)}` } : p,
+    ),
+  });
+  expect(container.querySelector('#model-options .palette-group')?.textContent).toBe(
+    free ? 'Free' : undefined,
+  );
+});
+
 it('says nothing of a model’s terms once they may have changed, until it lists them again', async () => {
   host([offer({ enabled: true, asked: true })], undefined, terms({ badge: 'Free' }));
   await act(async () => refreshSharing());
@@ -385,10 +406,126 @@ it('lists the free models in the order the offer names them, not alphabetically'
   expect(nonPromoted.every((row) => !row.querySelector('.model-free'))).toBe(true);
 });
 
+it('keeps an unused older offer in Free and limits Recent to four models', async () => {
+  host([offer({ promotion: { ...offer().promotion!, models: ['sample-1'] } })]);
+  const answered = vi.mocked(backend).getMockImplementation()!;
+  const models = ['sample-1', 'sample-2', 'a', 'b', 'c', 'd'].map((name) => ({
+    id: `hosted/${name}`,
+    provider: 'hosted',
+    api: 'responses',
+  }));
+  vi.mocked(backend).mockImplementation(async (method, params) =>
+    method === 'models'
+      ? { ...MODELS, models: [...MODELS.models, ...models] }
+      : answered(method, params),
+  );
+  await act(async () => refreshSharing());
+  // Give the expanded catalog its own cache key.
+  await openMenu(new DOMRect(), {
+    ...config,
+    providers: config.providers.map((p) => (p.id === 'hosted' ? { ...p, name: 'Sample' } : p)),
+  });
+  const rows = container.querySelectorAll('#model-options [role="option"]');
+  expect(rows[0].querySelector('strong')?.textContent).toContain('sample-1');
+  expect(rows[0].querySelector('.model-free')).not.toBeNull();
+  expect(rows).toHaveLength(5);
+});
+
+it.each(['included', 'included_with_payg'] as const)(
+  'lists %s models badged Free under Free though their use counts toward a limit',
+  async (billingMode) => {
+    const kimi = 'moonshotai/Kimi-K3.1-Pro';
+    const deepseek = 'deepseek-ai/DeepSeek-V4.1-Flash-1214';
+    const free = terms({ badge: 'Free', billingMode });
+    const used = ['gpt-5.5', ...['a', 'b', 'c', 'd', 'e'].map((name) => `hosted/${name}`)];
+    const models = [
+      ...used.map((id) => ({ id, provider: id === 'gpt-5.5' ? 'openai' : 'hosted' })),
+      // A later version, which makes the free one an older model.
+      { id: 'hosted/later', model: deepseek.replace('4.1', '4.2'), provider: 'hosted' },
+      ...[deepseek, kimi].map((model) => ({
+        id: `hosted/${model}`,
+        model,
+        provider: 'hosted',
+        offer: free,
+      })),
+    ].map((model) => ({ ...model, api: 'responses' }));
+    const sections = async (promoted: string[], history: string[]) => {
+      host([offer({ promotion: { ...offer().promotion!, models: promoted } })]);
+      const answered = vi.mocked(backend).getMockImplementation()!;
+      vi.mocked(backend).mockImplementation(async (method, params) =>
+        method === 'models' ? { models, errors: [] } : answered(method, params),
+      );
+      await act(async () => refreshSharing());
+      await act(async () =>
+        root.render(
+          <Palette
+            key={`${promoted.length} ${history.length}`}
+            anchor={new DOMRect()}
+            // Give this catalog its own cache key.
+            config={{
+              ...config,
+              providers: config.providers.map((p) =>
+                p.id === 'hosted' ? { ...p, name: billingMode } : p,
+              ),
+            }}
+            current="gpt-5.5"
+            currentEffort="high"
+            currentWindow={null}
+            recent={[]}
+            used={history}
+            choose={choose}
+            close={vi.fn()}
+          />,
+        ),
+      );
+      await settle();
+      const found: Record<string, string[]> = {};
+      let heading = '';
+      for (const item of container.querySelectorAll('#model-options > li'))
+        if (item.classList.contains('palette-group')) found[(heading = item.textContent!)] = [];
+        else (found[heading] ??= []).push(item.querySelector('strong')!.title);
+      return found;
+    };
+    const both = [`hosted/${kimi}`, `hosted/${deepseek}`];
+    const one = await sections([kimi, deepseek], ['gpt-5.5']);
+    expect(Object.keys(one)).toEqual(['Free', 'Recent']);
+    expect(one.Free).toEqual(both);
+    expect(await sections([kimi, deepseek], used)).toEqual({
+      Free: both,
+      Recent: used.slice(0, 4),
+    });
+    // The service's badge is enough for a model that the offer does not list.
+    expect((await sections([kimi], used)).Free).toEqual(both);
+
+    await pick('Kimi 3.1 Pro');
+    expect(choose).not.toHaveBeenCalled();
+    expect(box().checked).toBe(false);
+  },
+);
+
+it("keeps an offer's models in a section of their own in the composer's list", async () => {
+  const sections = () =>
+    [...container.querySelectorAll('#model-options > li')].map((item) =>
+      item.classList.contains('palette-group')
+        ? `[${item.textContent}]`
+        : item.querySelector('strong')!.textContent,
+    );
+  host([offer({ promotion: { ...offer().promotion!, models: ['other', 'kimi'] } })]);
+  await act(async () => refreshSharing());
+  // The thread's own model is the only one used, yet the offer's models lead, in its order.
+  await openMenu(new DOMRect());
+  expect(sections()).toEqual(['[Free]', 'hosted/other', 'hosted/kimi', '[Recent]', 'GPT-5.5']);
+  // No offer: one list, with no headings.
+  host([offer({ promotion: undefined })]);
+  await act(async () => refreshSharing());
+  await openMenu(new DOMRect());
+  expect(sections().filter((line) => line?.startsWith('['))).toEqual([]);
+});
+
 const chip = () => container.querySelector<HTMLButtonElement>('.composer-offer .model-offer-pill');
 
 /** The composer's chip, with the model menu open on its model when `menu`. */
-async function composer(open: (model: string) => void, menu: boolean, current = 'gpt-5.5') {
+async function composer(open: () => void, menu: boolean, current = 'gpt-5.5') {
   await act(async () =>
     root.render(
       <>
@@ -413,7 +550,7 @@ async function composer(open: (model: string) => void, menu: boolean, current = 
   await settle();
 }
 
-it('offers the promotion as a chip on the composer, gone once the model menu opens', async () => {
+it('dismisses the composer promotion on click before the model menu renders', async () => {
   host([offer()]);
   await act(async () => refreshSharing());
   const open = vi.fn();
@@ -421,8 +558,8 @@ it('offers the promotion as a chip on the composer, gone once the model menu ope
   for (let tries = 0; !chip() && tries < 50; tries++) await settle();
   expect(chip()!.textContent).toBe('Free KimiTry it');
   await act(async () => chip()!.click());
-  expect(open).toHaveBeenCalledWith('hosted/kimi');
-  // The menu opens on the offer's model, its ask beside the list; the chip is done.
+  expect(open).toHaveBeenCalledWith();
+  expect(chip()).toBeNull();
   await composer(open, true);
   for (let tries = 0; !ask() && tries < 50; tries++) await settle();
   expect(ask()).not.toBeNull();

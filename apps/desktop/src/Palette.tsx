@@ -7,7 +7,7 @@ import { escapeKey, imeKey } from './keys';
 import { focusedComposer } from './splitView';
 import { useModelAvailability } from './model-availability';
 import { offersNoModels, useModelCatalog } from './model-catalog';
-import { offerView } from './modelOffer';
+import { isFreeModel, offerView, useOfferTime } from './modelOffer';
 import { groupLead } from './providerGroups';
 import { cancelled } from './provisional';
 import {
@@ -297,10 +297,14 @@ function SharingAsk({
   return <ModelSharingAsk {...props} preset={presets?.find((entry) => entry.id === preset)} />;
 }
 
+/** The most rows a search shows in the composer's model list, which never scrolls. */
+const QUICK_ROWS = 8;
+
 /**
  * The offer a sign-in of this computer promotes, as a chip at the top of the
- * composer: it opens the model menu on the offer's model. It shows until the
- * model menu first opens, however it opens, and again for a new offer; never
+ * composer: it opens the composer's model list, where the offer's models stand
+ * in a section of their own. It shows until clicked or a model menu first
+ * shows the offer's models, and again for a new offer; never
  * for a thread on a linked host, whose sign-ins are its own, nor once the
  * thread uses any model in the offer.
  */
@@ -313,7 +317,7 @@ export function OfferChip({
   config: Config;
   current: string;
   linked: boolean;
-  open(model: string): void;
+  open(): void;
 }) {
   const offers = useSharingOffers();
   const seen = useOffersSeen();
@@ -331,14 +335,14 @@ export function OfferChip({
       promotion.models.includes(current.slice(current.indexOf('/') + 1))
     )
       return null;
-    const model = `${provider.id}/${served}`;
     return (
       <span className="composer-offer">
         <OfferPill
           preset={provider.preset}
           offer={offer}
           use={() => {
-            open(model);
+            seeOffers([promotion.title]);
+            open();
           }}
         />
       </span>
@@ -554,13 +558,7 @@ export function Palette({
     return missing.length ? [...listed, ...missing] : listed;
   }, [list, host, offers, config]);
   // A promotion can end while the menu is open.
-  const [now, setNow] = useState(() => Date.now());
-  const timed = catalogModels.some((model) => model.offer?.promoEndsAtMs);
-  useEffect(() => {
-    if (!timed) return;
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, [timed]);
+  const now = useOfferTime(catalogModels);
   /** What to show of each model's own offer, by id. */
   const offerViews = useMemo(
     () => new Map(catalogModels.map((model) => [model.id, offerView(model.offer, now)])),
@@ -578,6 +576,10 @@ export function Palette({
       ownAvailability?.available === false ||
       (!!list?.unavailable?.length && ownAvailability?.available !== true));
   const quick = anchor && !full;
+  /** Where the window's title bar ends, as the list opens: the list stays below it. */
+  const [titleBar] = useState(() =>
+    anchor ? (document.querySelector('.title-bar')?.getBoundingClientRect().bottom ?? 0) : 0,
+  );
   const emptyPopover = quick && hideCurrent;
   /**
    * The promotion a row's model is under, which the menu marks: the account
@@ -649,6 +651,16 @@ export function Palette({
   const collapsed = [...olderCounts.keys()].filter(
     (section) => !visible.some((row) => row.section === section),
   );
+  const typed = query.trim();
+  // A pasted ID can match the name a provider serves, not just its full
+  // reference. Keep the catalog settings even if the user clicked it before
+  // discovery finished. Leave nicknames to the host.
+  const providers = windowProviders(config, host, list);
+  const exact = useMemo(
+    () => (typed ? exactReference(ranked, typed, providers, effectiveList) : undefined),
+    [ranked, typed, providers, effectiveList],
+  );
+  const exactId = exact?.id;
   const quickRows = useMemo(() => {
     if (!quick) return ranked;
     // The thread's own model, then the models chosen in this picker, then the other threads'.
@@ -658,26 +670,66 @@ export function Palette({
       const index = history.findIndex((id) => id === row.model.id || id === servedId(row));
       return index < 0 ? history.length : index;
     };
+    const inFree = ({ model, section }: Row) =>
+      isFreeModel(model.offer, section.startsWith('promotion:'), now);
     const listed = new Set(catalogModels.map((model) => model.id));
     const matches = ranked.filter(
       (row) =>
         listed.has(row.model.id) &&
-        (query || recency(row) < history.length || !older.has(row.model.id)),
+        (query ||
+          row.section.startsWith('promotion:') ||
+          inFree(row) ||
+          recency(row) < history.length ||
+          !older.has(row.model.id)),
     );
-    // The models used last lead; with none, or too few, the latest of each provider follow.
-    if (!query) {
-      matches.sort((a, b) => recency(a) - recency(b));
-      // A model chosen by searching takes the last place, so its check shows.
-      const active = matches.findIndex((row) => row.model.id === current);
-      if (active >= 5) matches[4] = matches[active];
-    }
-    return (query ? matches : matches.slice(0, 5)).map((row) => ({
+    const plain = (row: Row): Row => ({
       ...row,
       group: '',
       section: '',
       source: row.source ?? row.model.providerName ?? row.model.provider,
-    }));
-  }, [quick, ranked, openedOn, usedAtOpen, chosen, catalogModels, query, older, current]);
+    });
+    // The list never scrolls: a search shows its best matches, and **All** has the rest.
+    if (query) {
+      // Matching favorites can outrank the exact model that Enter selects.
+      const index = exactId ? matches.findIndex((row) => row.model.id === exactId) : -1;
+      if (index >= QUICK_ROWS) matches[QUICK_ROWS - 1] = matches[index];
+      return matches.slice(0, QUICK_ROWS).map(plain);
+    }
+    // The models an offer is for stay, in a section of their own, however long ago they were
+    // used; `ranked` has already put them first and in the offer's order.
+    const offered: Row[] = [];
+    const rest: Row[] = [];
+    for (const row of matches) {
+      if (inFree(row)) offered.push(row);
+      else rest.push(row);
+    }
+    // Of the rest, the models used last lead; with none, or too few, the latest of each
+    // provider follow.
+    rest.sort((a, b) => recency(a) - recency(b));
+    // Five of them, or four under an offer's models, so the list stays short.
+    const room = offered.length ? 4 : 5;
+    // A model chosen by searching takes the last place, so its check shows.
+    const active = rest.findIndex((row) => row.model.id === current);
+    if (active >= room) rest[room - 1] = rest[active];
+    // With no offer, the list is one and needs no headings.
+    if (!offered.length) return rest.slice(0, room).map(plain);
+    return [
+      ...offered.map((row) => ({ ...plain(row), group: 'Free', section: 'free' })),
+      ...rest.slice(0, room).map((row) => ({ ...plain(row), group: 'Recent', section: 'recent' })),
+    ];
+  }, [
+    quick,
+    ranked,
+    openedOn,
+    usedAtOpen,
+    chosen,
+    catalogModels,
+    query,
+    exactId,
+    older,
+    current,
+    now,
+  ]);
   const rowName = (row: Row) =>
     modelName(row.model.model && row.bare ? row.model.model : row.model.id);
   const sharedNames = new Set<string>();
@@ -689,12 +741,6 @@ export function Palette({
       seen.add(name);
     }
   }
-  const typed = query.trim();
-  // A pasted ID can match the name a provider serves, not just its full
-  // reference. Keep the catalog settings even if the user clicked it before
-  // discovery finished. Leave nicknames to the host.
-  const providers = windowProviders(config, host, list);
-  const exact = typed ? exactReference(ranked, typed, providers, effectiveList) : undefined;
   const custom = (exact && !exact.keepTyped) || (hideCurrent && typed === current) ? '' : typed;
   // Keep a choice made against a loaded catalog, even a cached one.
   // Favorites can appear before the host has listed any alternatives.
@@ -976,6 +1022,10 @@ export function Palette({
     onAddProvider();
   };
   const width = 320;
+  // The composer's list stands over the composer, 8px clear of it and of the title bar. Where
+  // that leaves it too little height, it comes down over the composer, never up over the title bar.
+  const top = titleBar + 8;
+  const foot = Math.max((anchor?.top ?? 0) - 8, top + 164);
   return (
     <div
       className={quick ? 'palette-backdrop quick-model-backdrop' : 'palette-backdrop'}
@@ -999,8 +1049,8 @@ export function Palette({
             ? {
                 width: `min(${width}px, 100vw - 16px)`,
                 left: `clamp(8px, ${anchor.left}px, 100vw - ${width + 8}px)`,
-                bottom: `clamp(8px, 100vh - ${anchor.top - 8}px, max(8px, 100vh - 180px))`,
-                maxHeight: `min(100vh - 16px, max(164px, ${anchor.top - 16}px))`,
+                bottom: `max(8px, 100vh - ${foot}px)`,
+                maxHeight: `min(100vh - ${top + 8}px, ${foot - top}px)`,
               }
             : undefined
         }

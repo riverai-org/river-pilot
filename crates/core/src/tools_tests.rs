@@ -775,3 +775,186 @@ fn side_effecting_git_and_pr_tools_require_approval_under_ask_policies() {
         assert!(ask_both.needs_approval(def.class), "{name}");
     }
 }
+
+fn find_const_keys(schema: &Value, at: &str, found: &mut Vec<String>) {
+    match schema {
+        Value::Object(map) => {
+            if map.contains_key("const") {
+                found.push(at.to_owned());
+            }
+            for (k, v) in map {
+                find_const_keys(v, &format!("{at}.{k}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                find_const_keys(item, &format!("{at}[{i}]"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn gemini_request_body_lists_all_watch_pr_and_enum_tool_values_without_const() {
+    use river_pilot_harness::{Item, interactions, responses::Request};
+
+    let all_specs = specs(
+        true,
+        true,
+        crate::memory::Participation {
+            consume: true,
+            capture: true,
+        },
+        true,
+        true,
+    );
+    let request = Request {
+        model: "gemini-4-neon".into(),
+        instructions: "Test".into(),
+        input: vec![Item::user_text("Watch the PR")],
+        tools: all_specs.iter().map(|s| s.definition()).collect(),
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        force_tools_none: false,
+        web_search: None,
+    };
+    let body = interactions::body(&request).expect("build Gemini request body");
+    let tools = body["tools"].as_array().expect("Gemini tools array");
+
+    // 1. watch_pr.until lists every Event name as a plain string enum and keeps descriptions.
+    let watch_pr = tools
+        .iter()
+        .find(|t| t["name"] == "watch_pr")
+        .expect("watch_pr tool in Gemini body");
+    let until_items = &watch_pr["parameters"]["properties"]["until"]["items"];
+    let expected_events: Vec<Value> = crate::pr::Event::ALL
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    assert_eq!(until_items["type"], "string", "{until_items}");
+    assert_eq!(until_items["enum"], Value::Array(expected_events.clone()));
+    assert!(until_items.get("oneOf").is_none(), "{until_items}");
+    assert!(until_items.get("anyOf").is_none(), "{until_items}");
+    let until_desc = until_items["description"]
+        .as_str()
+        .expect("watch_pr.until.items description");
+    for event in &expected_events {
+        let name = event.as_str().unwrap();
+        assert!(
+            until_desc.contains(&format!("{name}: ")),
+            "missing description for {name} in: {until_desc}"
+        );
+    }
+
+    // 2. DecisionPriority fields (board, notify_user, ask_question, ask_question.form) list p0..p3.
+    let board = tools
+        .iter()
+        .find(|t| t["name"] == "board")
+        .expect("board tool");
+    let notify_user = tools
+        .iter()
+        .find(|t| t["name"] == "notify_user")
+        .expect("notify_user tool");
+    let ask_question = tools
+        .iter()
+        .find(|t| t["name"] == "ask_question")
+        .expect("ask_question tool");
+    let priority_schemas = [
+        (
+            "board.priority",
+            &board["parameters"]["properties"]["priority"],
+        ),
+        (
+            "notify_user.needs[].priority",
+            &notify_user["parameters"]["properties"]["needs"]["items"]["properties"]["priority"],
+        ),
+        (
+            "ask_question.questions[].priority",
+            &ask_question["parameters"]["properties"]["questions"]["items"]["properties"]["priority"],
+        ),
+        (
+            "ask_question.form.priority",
+            &ask_question["parameters"]["properties"]["form"]["properties"]["priority"],
+        ),
+    ];
+    for (label, schema) in priority_schemas {
+        assert_eq!(schema["type"], "string", "{label}: {schema}");
+        assert_eq!(schema["enum"], json!(["p0", "p1", "p2", "p3"]), "{label}");
+        assert!(schema.get("oneOf").is_none(), "{label}: {schema}");
+        assert!(schema.get("anyOf").is_none(), "{label}: {schema}");
+        let desc = schema["description"].as_str().unwrap_or_default();
+        assert!(
+            desc.contains("p0:") && desc.contains("p3:"),
+            "{label}: {desc}"
+        );
+    }
+
+    // 3. notify_user.needs[].kind, team_share.op, and simulator fields flatten cleanly,
+    //    while mixed union RecommendationInput stays as anyOf.
+    let declared_kind =
+        &notify_user["parameters"]["properties"]["needs"]["items"]["properties"]["kind"];
+    assert_eq!(declared_kind["type"], "string", "{declared_kind}");
+    assert_eq!(declared_kind["enum"], json!(["decision", "pr_approval"]));
+    assert!(declared_kind.get("oneOf").is_none(), "{declared_kind}");
+
+    let recommendation = &board["parameters"]["properties"]["recommendation"];
+    assert!(recommendation.get("anyOf").is_some(), "{recommendation}");
+    assert!(recommendation.get("enum").is_none(), "{recommendation}");
+
+    let team_share = (crate::tools::definition(crate::tools::TEAM_SHARE)
+        .expect("team_share definition")
+        .schema)();
+    let team_op = &team_share["properties"]["op"];
+    assert_eq!(team_op["type"], "string", "{team_op}");
+    assert_eq!(
+        team_op["enum"],
+        json!([
+            "share",
+            "update",
+            "revoke",
+            "pause_writes",
+            "list",
+            "members"
+        ])
+    );
+    assert!(
+        team_op["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("members:")),
+        "{team_op}"
+    );
+
+    let simulator = (crate::tools::definition(crate::tools::SIMULATOR)
+        .expect("simulator definition")
+        .schema)();
+    let button = &simulator["properties"]["button"];
+    assert_eq!(button["type"], "string", "{button}");
+    assert_eq!(
+        button["enum"],
+        json!(["home", "lock", "volumeUp", "volumeDown", "back"])
+    );
+    assert!(
+        button["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("back:")),
+        "{button}"
+    );
+    let swipe = &simulator["properties"]["swipe_direction"];
+    assert_eq!(swipe["type"], "string", "{swipe}");
+    assert_eq!(swipe["enum"], json!(["up", "down", "left", "right"]));
+
+    // 4. No River Pilot or built-in tool schema ships a bare `const` that Gemini would drop.
+    let mut const_hits = Vec::new();
+    for def in definitions() {
+        find_const_keys(&(def.schema)(), def.name, &mut const_hits);
+    }
+    for spec in river_pilot_harness::tools::builtin_specs() {
+        find_const_keys(&spec.parameters, &spec.name, &mut const_hits);
+    }
+    assert!(
+        const_hits.is_empty(),
+        "tool schemas must not contain `const` (Gemini drops it): {const_hits:#?}"
+    );
+}

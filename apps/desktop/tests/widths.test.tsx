@@ -969,6 +969,38 @@ it('preserves the pointer offset when grabbing a splitter during an opening slid
   expect(shape().left).toBe('hidden');
 });
 
+it('ends a pane slide when another thread is chosen, since its pane is a new one', async () => {
+  await start();
+  if (shape().right === 'shown') await point(button('Hide right pane'));
+  const rootEl = app();
+  const pane = () => container.querySelector<HTMLElement>('.document-pane')!;
+  const width = () => (rootEl.dataset.right === 'hidden' ? 0 : 420);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this === pane() ? new DOMRect(1440 - width(), 0, width(), 800) : new DOMRect();
+  });
+  const realComputed = window.getComputedStyle.bind(window);
+  vi.spyOn(window, 'getComputedStyle').mockImplementation((element) =>
+    element === rootEl
+      ? ({
+          gridTemplateColumns: `0px 0px ${1440 - width()}px 0px ${width()}px`,
+        } as CSSStyleDeclaration)
+      : realComputed(element),
+  );
+
+  const slide = trackSlide();
+  await point(button('Show right pane'));
+  const sliding = pane();
+  expect(sliding.dataset.sliding).toBe('');
+  expect(slide.pending).toBe(1);
+
+  await choose('other');
+  expect(pane()).not.toBe(sliding);
+  expect(slide.pending).toBe(0);
+  expect(document.head.querySelectorAll('style')).toHaveLength(0);
+});
+
 it('clamps a previously saved thin sidebar without hiding it', async () => {
   storage.set('river-pilot-left', '64');
   await start();

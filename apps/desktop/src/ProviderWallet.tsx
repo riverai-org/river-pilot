@@ -26,10 +26,13 @@ import {
   walletTone,
   type PendingSavedCardCharge,
 } from './providerWallets';
+import { useOwnModels } from './model-catalog';
+import { isFreeModel, offerView, useOfferTime } from './modelOffer';
 import { useSharingOffers } from './sharingOffers';
 import type { ModelRoute } from './StatusBar';
 import type {
   Config,
+  ModelOption,
   ProviderConfig,
   ProviderPreset,
   ProviderWallet,
@@ -46,6 +49,8 @@ const DEFAULT_CHECKOUT_POLL_MAX_MS = 30_000;
 export interface RoutePrivacyInfo {
   kind: 'private' | 'shared';
   label: string;
+  /** The model costs nothing to use, which the composer says in place of the label. */
+  free?: boolean;
   locked: boolean;
   title: string;
 }
@@ -66,8 +71,12 @@ function providerForModel(
  * provider IDs):
  * - `<Provider> · private` for wallet-backed providers and any `privacyLocked` thread.
  * - `Free · Data sharing on` ONLY when the active session provider has trace sharing
- *   explicitly enabled (`sharing.enabled === true`), leaving staff with sharing off,
- *   future private non-sharing plans, and BYOK providers untouched.
+ *   explicitly enabled (`sharing.enabled === true`) and the thread's model is free on it
+ *   (`isFreeModel`, by the offer and the terms `models` lists it with), leaving staff with
+ *   sharing off, future private non-sharing plans, and BYOK providers untouched.
+ * - `Data sharing on` for that provider's other models, and while a model's terms are not
+ *   known. Nothing for one listed as paid for as used: a service shares no paid use, unless
+ *   the model is offered only for sharing.
  */
 export function routePrivacyFor(
   thread: Pick<Thread, 'model' | 'privacyLocked'> | undefined,
@@ -75,6 +84,8 @@ export function routePrivacyFor(
   sharingOffers: readonly SharingOffer[] | undefined,
   wallets?: readonly ProviderWallet[],
   presets?: readonly ProviderPreset[],
+  models?: readonly ModelOption[],
+  now = Date.now(),
 ): RoutePrivacyInfo | null {
   if (!thread) return null;
   const model = thread.model || config.defaultModel;
@@ -106,15 +117,29 @@ export function routePrivacyFor(
   }
   if (account) {
     const sharing = sharingOffers?.find((offer) => offer.account === account);
-    if (sharing?.enabled) {
+    const listed = models?.find((entry) => entry.id === model);
+    const served = listed?.model ?? model.slice(model.indexOf('/') + 1);
+    const offered = !!sharing?.offered && !!sharing.promotion?.models.includes(served);
+    if (!sharing?.enabled) return null;
+    if (isFreeModel(listed?.offer, offered, now)) {
       return {
         kind: 'shared',
         label: 'Free · Data sharing on',
+        free: true,
         locked: false,
         title:
           'You’re using a free model with data sharing on. Your messages and the model’s responses are shared with the provider.',
       };
     }
+    const terms = offerView(listed?.offer, now) && listed?.offer;
+    if (terms?.billingMode === 'payg' && !terms.isFree && !terms.requiresTraceSharing) return null;
+    return {
+      kind: 'shared',
+      label: 'Data sharing on',
+      locked: false,
+      title:
+        'Data sharing is on. Your messages and the model’s responses may be shared with the provider.',
+    };
   }
   return null;
 }
@@ -131,9 +156,15 @@ export function RoutePrivacyIndicator({
 }) {
   const sharing = useSharingOffers();
   const wallets = useWalletSnapshot();
+  // A model's own terms say whether it is free, so they are listed while an account shares. The
+  // status bar reads the same list.
+  const shares = !linked && !!sharing?.some((offer) => offer.enabled);
+  const models = useOwnModels(config, shares)?.models;
+  const now = useOfferTime(models);
   const info = useMemo(
-    () => (linked ? null : routePrivacyFor(thread, config, sharing, wallets)),
-    [linked, thread, config, sharing, wallets],
+    () =>
+      linked ? null : routePrivacyFor(thread, config, sharing, wallets, undefined, models, now),
+    [linked, thread, config, sharing, wallets, models, now],
   );
   if (!info) return null;
   return (
@@ -172,7 +203,7 @@ export function RoutePrivacyIndicator({
           />
         </svg>
       )}
-      <span className="route-privacy-label">{info.kind === 'shared' ? 'Free' : info.label}</span>
+      <span className="route-privacy-label">{info.free ? 'Free' : info.label}</span>
     </span>
   );
 }

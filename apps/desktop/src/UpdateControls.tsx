@@ -45,7 +45,7 @@ export function useUpdates() {
   /** How many checks the host ran that this window saw end without a background failure. */
   const [checksPassed, setChecksPassed] = useState(0);
   /** The background failure the status bar shows, and its dismissal (`updateFailure.ts`). */
-  const failure = useBackgroundFailure(status, checksPassed);
+  const failure = useBackgroundFailure(status, checksPassed, restartPhase === 'installing');
   // A live restart sequence is the only owner of a restart: nothing else
   // checks, switches channels or installs meanwhile (`restartSequence.ts`).
   const busy = pending || (phase !== 'idle' && phase !== 'ready') || !!restart.sequence;

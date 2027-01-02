@@ -1424,6 +1424,24 @@ describe('a background failure', () => {
     expect(text()).toBe('Update client');
   });
 
+  it('says why the installer reopened this build instead of the staged one', async () => {
+    const error = 'River Pilot 261103-bbbbbbbb was not installed: Access is denied. (os error 5)';
+    status = { ...staged('261103-bbbbbbbb'), error, failed: 'install' };
+    await publish(status);
+    expect(state()).toBe('restart-failed');
+    expect(alert()).toBe(`Restart failed: ${error}`);
+    await click('Dismiss restart failure');
+    expect(text()).toBe('Update client');
+    // Trying again ends the dismissal: failing the same way, the window that opens next says so.
+    await click('Update client');
+    await settle();
+    expect(calls('install_update')).toHaveLength(1);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render();
+    expect(alert()).toBe(`Restart failed: ${error}`);
+  });
+
   it("leaves a restart's own failure to the restart and the dialog", async () => {
     await publish({ ...current, error: 'apply failed', failed: 'restart' });
     expect(state()).toBe('none');

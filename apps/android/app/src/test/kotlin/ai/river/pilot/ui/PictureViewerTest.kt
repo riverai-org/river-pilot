@@ -2,6 +2,9 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.HostImage
+import ai.river.pilot.kit.Item
+import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.RelayClient
 import ai.river.pilot.kit.ThreadStore
 import android.app.Application
@@ -13,6 +16,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalView
@@ -168,6 +172,85 @@ class PictureViewerTest {
         picture.performTouchInput { click() }
         compose.mainClock.advanceTimeBy(500)
         compose.onNodeWithContentDescription("Close image preview").assertIsDisplayed()
+    }
+
+    /**
+     * The viewer over a message whose own text can be selected, as a tap on its picture opens it.
+     */
+    private fun withPictureOpenedFromAMessage(check: () -> Unit) {
+        val attachment = Attachment("/repo/chart.png", "chart.png", "image/png")
+        val bytes =
+            ByteArrayOutputStream()
+                .also {
+                    Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888)
+                        .compress(Bitmap.CompressFormat.PNG, 100, it)
+                }
+                .toByteArray()
+        val scope = MainScope()
+        val relay =
+            RelayClient(
+                "wss://pic.invalid/client",
+                { error("offline") },
+                Dispatchers.Default.limitedParallelism(1),
+            )
+        val store = ThreadStore(relay, scope, Dispatchers.Default)
+        val links = MarkdownLinks(pictures = PictureSource(store, "mac", "/repo"))
+        val message =
+            Item(
+                "reply",
+                threadId = "thread",
+                kind = ItemKind.Assistant,
+                text = "Here it is.\n\n![Chart](${attachment.path})",
+                state = ItemState.Complete,
+            )
+        primePickedAttachment("mac", attachment, bytes)
+        try {
+            compose.setContent {
+                RiverPilotTheme {
+                    CompositionLocalProvider(LocalMarkdownLinks provides links) {
+                        TextMessage(message, null, TurnPlace(), false, null, {}, {}, {})
+                    }
+                }
+            }
+            compose.onNodeWithTag("picture").performClick()
+            check()
+        } finally {
+            scope.cancel()
+            clearPictureCache()
+        }
+    }
+
+    // The viewer merges its text into one node, so the press goes to the text's own bounds.
+    private fun longPressInViewer(text: String) {
+        compose
+            .onNodeWithText(text, substring = true, useUnmergedTree = true)
+            .assertIsDisplayed()
+            .performTouchInput { longClick(durationMillis = 1500) }
+        compose.onNodeWithTag("picture-whole").assertIsDisplayed()
+    }
+
+    @Test
+    fun longPressOnTheCaptionOfAPictureInAMessageKeepsTheViewerOpen() =
+        withPictureOpenedFromAMessage {
+            longPressInViewer("Chart")
+        }
+
+    @Test
+    fun longPressOnTheFailedSaveNoticeKeepsTheViewerOpen() {
+        Robolectric.setupContentProvider(Gallery::class.java, MediaStore.AUTHORITY).apply {
+            file = temp.newFile()
+            refuse = true
+        }
+        withPictureOpenedFromAMessage {
+            compose.onNodeWithContentDescription("Save image").performClick()
+            compose.waitUntil(5000) {
+                compose
+                    .onAllNodesWithText("Couldn’t save", substring = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            longPressInViewer("Couldn’t save")
+        }
     }
 
     class Gallery : ContentProvider() {

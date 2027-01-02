@@ -28,7 +28,11 @@ vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
 vi.mock('../src/api', () => ({ backend: vi.fn(), workflow: vi.fn(), act: vi.fn() }));
 // This computer's daemon asks a linked host its routes.
 const modelChanges = vi.hoisted(() => vi.fn(() => 0));
-vi.mock('../src/model-catalog', () => ({ useAsksHost: () => true, useModelChanges: modelChanges }));
+vi.mock('../src/model-catalog', () => ({
+  useAsksHost: () => true,
+  useLoadedModels: () => undefined,
+  useModelChanges: modelChanges,
+}));
 
 function emitEvent(event: string, payload: unknown = null) {
   for (const handler of eventListeners.get(event) ?? []) {

@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { act, createElement } from 'react';
+import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { listen, type EventCallback } from '@tauri-apps/api/event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { address, browserCall, BrowserPage, covered } from '../src/BrowserPage';
 import { deliverFrameKey } from '../src/frameKeys';
 import { send } from '../src/keys';
+import { moving } from '../src/layoutMotion';
 import { attachNavigationInputs, keyboardNavigationDirection } from '../src/navigationInputs';
 import { defaultConfig } from '../src/types';
 import { browserTab, emptyWorkspace, isDocumentTab, openTab } from '../src/workspace';
@@ -327,6 +328,78 @@ it('still occludes and restores the browser frame on menu, modal, popover, and l
 
     expect(rectSpy).toHaveBeenCalled();
   } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it('keeps the page off screen while its pane slides in, then lays it over its frame', async () => {
+  const { app, pane, root, tab, frameRect, runFrame } = mountActiveBrowser();
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  let now = 1000;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  Object.defineProperty(app, 'clientWidth', { value: 1400 });
+  pane.className = 'document-pane';
+  // The slide's own rule stands over the window's columns while it runs (`layoutMotion.ts`).
+  let open = false;
+  const columns = () => {
+    const rule = [...document.head.querySelectorAll('style')]
+      .map((style) => /grid-template-columns: ([^!]+)/.exec(style.textContent ?? '')?.[1])
+      .find(Boolean);
+    return rule?.trim() ?? (open ? '260px 1px 718px 1px 420px' : '260px 1px 1139px 0px 0px');
+  };
+  const paneLeft = () =>
+    columns()
+      .split(' ')
+      .slice(0, 4)
+      .reduce((left, width) => left + parseFloat(width), 0);
+  const realStyle = window.getComputedStyle.bind(window);
+  vi.spyOn(window, 'getComputedStyle').mockImplementation((element) =>
+    element === app
+      ? ({ gridTemplateColumns: columns() } as CSSStyleDeclaration)
+      : realStyle(element),
+  );
+  app.getBoundingClientRect = () => ({ left: 0, width: 1400 }) as DOMRect;
+  pane.getBoundingClientRect = () =>
+    (open ? { left: paneLeft(), width: 420 } : { left: 0, width: 0 }) as DOMRect;
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (!this.classList.contains('browser-frame')) return new DOMRect();
+    return { ...frameRect, left: paneLeft(), right: paneLeft() + 420, width: 420 };
+  });
+
+  let show!: (active: boolean) => void;
+  const Pane = () => {
+    const [active, setActive] = useState(false);
+    show = setActive;
+    return createElement(BrowserPage, { tab, active, update: () => {}, fail: () => {} });
+  };
+  try {
+    await act(async () => root.render(createElement(Pane)));
+    host.invoke.mockClear();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', false);
+    const asks = () =>
+      host.invoke.mock.calls.map(([command, args]) =>
+        command === 'browser_show' ? (args?.frame as { x: number }).x : command,
+      );
+
+    moving(() => {
+      open = true;
+      app.dataset.right = 'shown';
+      show(true);
+    });
+    expect(pane.dataset.sliding).toBe('');
+    for (let elapsed = 0; elapsed < 260; elapsed += 20) {
+      await flushMutationsAndFrame(runFrame);
+      expect(asks()).toEqual(['browser_hide']);
+      now += 20;
+    }
+    await flushMutationsAndFrame(runFrame);
+    expect(pane.dataset.sliding).toBeUndefined();
+    await flushMutationsAndFrame(runFrame);
+    expect(asks()).toEqual(['browser_hide', 980]);
+  } finally {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     await act(async () => root.unmount());
   }
 });

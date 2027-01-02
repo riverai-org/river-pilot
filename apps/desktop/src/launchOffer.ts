@@ -33,22 +33,47 @@ function ask(preset: string): Promise<void> {
 function shownOffer(preset: ProviderPreset, setup = false): Offer | undefined {
   const offer = preset.offer;
   if (!offer?.url) return offer;
+  const artwork = offer.liveCards ? [...(offer.cards ?? []), ...offer.liveCards] : offer.cards;
   const answer = said.get(preset.id);
   if (answer?.shown !== true) return undefined;
   // A card for a model is a promise the service has to make, and so is a model listed as
   // free: without its list, neither shows.
   if (!answer.models?.length)
-    return { ...offer, cards: offer.cards?.filter((card) => !card.model), models: undefined };
+    return { ...offer, cards: artwork?.filter((card) => !card.model), models: undefined };
   // The service decides which models are free. The preset only supplies display names.
   const ids = answer.models;
-  const named = (offer.modelNames ?? []).filter((model) => ids.includes(model.id));
+  // A promotion runs only while the service offers every model it names. It leads with those
+  // models, shows their cards alone, and says its own words; otherwise the offer's own stand.
+  const live = offer.live?.find(
+    (promotion) => promotion.models.length > 0 && promotion.models.every((id) => ids.includes(id)),
+  );
+  const worded: Offer = {
+    ...offer,
+    ...(live?.tagline && { tagline: live.tagline }),
+    ...(live?.serves && { serves: live.serves }),
+  };
+  const promoted = (id: string) => !live || live.models.includes(id);
+  const names = (offer.modelNames ?? []).filter((model) => promoted(model.id));
+  const named = names.filter((model) => ids.includes(model.id));
+  const cards = artwork?.filter(
+    (card) => !card.model || (ids.includes(card.model) && promoted(card.model)),
+  );
+  // A live promotion follows the plan's order. The standing offer keeps its preset lead.
+  if (live) {
+    named.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+    const rank = (model?: string) => (model ? ids.indexOf(model) : -1);
+    cards?.sort((a, b) => rank(a.model) - rank(b.model));
+  }
   const models = named.map((model) => ({ name: model.name, free: true }));
-  const [lead, second] = offer.modelNames ?? [];
-  const cards = offer.cards?.filter((card) => !card.model || ids.includes(card.model));
-  if (!lead || !ids.includes(lead.id)) return { ...offer, cards, models };
+  const [lead] = live ? named : names;
+  if (!lead || !ids.includes(lead.id)) return { ...worded, cards, models };
   const title = `Free ${lead.name}`;
-  const headline = second && ids.includes(second.id) ? [title, `+ ${second.name}`] : [title];
-  return { ...offer, title: setup ? headline.join(' ') : title, headline, cards, models };
+  // Every model offered that the preset can name, the lead first: two, or three.
+  const headline = [
+    title,
+    ...named.filter((model) => model.id !== lead.id).map((model) => `+ ${model.name}`),
+  ];
+  return { ...worded, title: setup ? headline.join(' ') : title, headline, cards, models };
 }
 
 /**

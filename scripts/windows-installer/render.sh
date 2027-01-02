@@ -2,8 +2,8 @@
 # Draw the pictures of the Windows installers, in the look of River Pilot's website:
 # its navy ground, its rapids (rapids.webp) and headline (headline.svg), with the
 # mark of the app's icon. AppKit draws them, so nothing but macOS is needed. Run it
-# after editing any of these, and commit the bitmaps; build-windows-app.ps1 hands
-# them to the packager.
+# after editing any of these, and commit the bitmaps; package-windows-app.ps1
+# hands them to the packager.
 #
 # NSIS (FitControl) and WiX stretch these 24-bit bitmaps to the DPI-scaled
 # dialog controls, so we render at 2x to stay crisp on HiDPI displays.

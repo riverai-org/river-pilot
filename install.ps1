@@ -6,11 +6,11 @@ Installs or updates River Pilot on Windows x86_64 from verified GitHub Releases.
 Downloads the latest River Pilot release (or -Channel main) directly over HTTPS
 from GitHub (no `gh` CLI required on public releases; falls back to `GH_TOKEN`,
 `GITHUB_TOKEN`, or authenticated `gh` only if anonymous HTTPS access is refused),
-verifies its SHA-256 digest against SHA256SUMS and verifies its cryptographic
-signature (minisign against the pinned updater public key when `minisign` is
-installed, or GitHub SLSA provenance attestation when authenticated `gh` CLI
-is installed), installs River Pilot into %LOCALAPPDATA%\River Pilot (or extracts
-the portable zip), and adds the install folder to the current user's PATH.
+verifies its SHA-256 digest against SHA256SUMS and its minisign signature
+against the pinned updater public key (with the installed `minisign`, or else a
+pinned copy of the official one that it deletes afterwards), installs
+River Pilot into %LOCALAPPDATA%\River Pilot (or extracts the portable zip),
+and adds the install folder to the current user's PATH.
 
 .EXAMPLE
 irm https://raw.githubusercontent.com/riverai-org/river-pilot/main/install.ps1 | iex
@@ -45,6 +45,9 @@ catch {
 $repo = "riverai-org/river-pilot"
 # Pinned minisign updater public key (matches crates/installer/src/updater.pub).
 $updater_key = "RWQp1UzuNaAnYeBo23T8SUzHb+ZD+Vn9psuSU1U+CT1YXr+/IBmA0hLr"
+# The official minisign for Windows, used when none is installed.
+$minisignUrl = "https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip"
+$minisignSha256 = "37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479"
 $expectedBundleId = "ai.river.pilot"
 $httpTimeoutSec = 300
 
@@ -101,11 +104,6 @@ if ($null -ne $gh) {
     finally {
         $ErrorActionPreference = $prevEap
     }
-}
-
-$minisign = Get-Command minisign -ErrorAction SilentlyContinue
-if ($null -eq $minisign -and -not $useGh) {
-    throw "River Pilot refuses to run an unverified installer. Install 'minisign' (winget install jedisct1.minisign) for offline signature verification against the pinned updater key, or sign in with GitHub CLI ('gh auth login') for SLSA provenance verification, then re-run install.ps1."
 }
 
 function Get-EnvToken {
@@ -323,6 +321,24 @@ function Save-ReleaseAsset {
     throw $firstError
 }
 
+function Get-Minisign {
+    param([string]$ScratchDir)
+    $installed = Get-Command minisign -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $installed) {
+        return $installed.Source
+    }
+    $zip = Join-Path $ScratchDir "minisign.zip"
+    Invoke-HttpsDownload -Uri $minisignUrl -Destination $zip
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($hash -ne $minisignSha256) {
+        throw "SHA-256 mismatch for ${minisignUrl}: expected $minisignSha256, got $hash"
+    }
+    $extracted = Join-Path $ScratchDir "minisign"
+    Expand-Archive -LiteralPath $zip -DestinationPath $extracted
+    # Windows on ARM runs this one through emulation, like River Pilot itself.
+    return Join-Path $extracted "minisign-win64\x86_64\minisign.exe"
+}
+
 function Verify-MinisignTauriSig {
     param(
         [string]$MinisignExe,
@@ -335,11 +351,21 @@ function Verify-MinisignTauriSig {
     # minisign signature text before invoking `minisign -Vm`.
     $rawB64 = (Get-Content -LiteralPath $EncodedSigPath -Raw).Trim()
     $decodedBytes = [Convert]::FromBase64String($rawB64)
-    $decodedSigPath = Join-Path $ScratchDir ("decoded-" + [System.IO.Path]::GetFileName($EncodedSigPath))
-    [System.IO.File]::WriteAllBytes($decodedSigPath, $decodedBytes)
-    & $MinisignExe -Vm $PayloadPath -x $decodedSigPath -P $PublicKey
-    if ($LASTEXITCODE -ne 0) {
-        throw "minisign verification failed for $([System.IO.Path]::GetFileName($PayloadPath))"
+    $decodedSig = "decoded-" + [System.IO.Path]::GetFileName($EncodedSigPath)
+    [System.IO.File]::WriteAllBytes((Join-Path $ScratchDir $decodedSig), $decodedBytes)
+    $payload = [System.IO.Path]::GetFileName($PayloadPath)
+    # minisign cannot open a path with letters outside the system's code page, such
+    # as a Cyrillic user name on an English Windows, so give it bare file names.
+    Push-Location -LiteralPath $ScratchDir
+    try {
+        $global:LASTEXITCODE = 1
+        & $MinisignExe -Vm $payload -x $decodedSig -P $PublicKey
+        if ($LASTEXITCODE -ne 0) {
+            throw "minisign verification failed for $payload"
+        }
+    }
+    finally {
+        Pop-Location
     }
 }
 
@@ -510,36 +536,21 @@ try {
     }
     Write-Host "SHA-256 verified ($actualHash)."
 
-    # Fail-closed cryptographic verification: minisign (against pinned updater key)
-    # and/or GitHub SLSA build provenance scoped to our release workflow.
-    $verified = $false
-    if ($null -ne $minisign) {
-        if ($null -eq $sigAsset) {
-            throw "Release $buildTag is missing required $assetName.sig for minisign verification."
-        }
-        if ($null -eq $sumsSigAsset) {
-            throw "Release $buildTag is missing required SHA256SUMS.sig for minisign verification."
-        }
-        $sigPath = Join-Path $tmp "$assetName.sig"
-        $sumsSigPath = Join-Path $tmp "SHA256SUMS.sig"
-        Save-ReleaseAsset -ReleaseTag $buildTag -FileName "$assetName.sig" -Asset $sigAsset -Destination $sigPath
-        Save-ReleaseAsset -ReleaseTag $buildTag -FileName "SHA256SUMS.sig" -Asset $sumsSigAsset -Destination $sumsSigPath
-        Verify-MinisignTauriSig -MinisignExe $minisign.Source -PayloadPath $payloadPath -EncodedSigPath $sigPath -PublicKey $updater_key -ScratchDir $tmp
-        Verify-MinisignTauriSig -MinisignExe $minisign.Source -PayloadPath $sumsPath -EncodedSigPath $sumsSigPath -PublicKey $updater_key -ScratchDir $tmp
-        Write-Host "Minisign signatures verified against pinned updater key."
-        $verified = $true
+    # Fail-closed cryptographic verification against the pinned updater key.
+    if ($null -eq $sigAsset) {
+        throw "Release $buildTag is missing required $assetName.sig for minisign verification."
     }
-    if (-not $verified -and $useGh) {
-        & $gh.Source attestation verify $payloadPath --repo $repo --signer-workflow "$repo/.github/workflows/river-pilot.yml"
-        if ($LASTEXITCODE -ne 0) {
-            throw "GitHub SLSA attestation verification failed for $assetName"
-        }
-        Write-Host "GitHub build provenance attestation verified."
-        $verified = $true
+    if ($null -eq $sumsSigAsset) {
+        throw "Release $buildTag is missing required SHA256SUMS.sig for minisign verification."
     }
-    if (-not $verified) {
-        throw "Cryptographic verification did not succeed for $assetName; refusing to install."
-    }
+    $sigPath = Join-Path $tmp "$assetName.sig"
+    $sumsSigPath = Join-Path $tmp "SHA256SUMS.sig"
+    Save-ReleaseAsset -ReleaseTag $buildTag -FileName "$assetName.sig" -Asset $sigAsset -Destination $sigPath
+    Save-ReleaseAsset -ReleaseTag $buildTag -FileName "SHA256SUMS.sig" -Asset $sumsSigAsset -Destination $sumsSigPath
+    $minisignExe = Get-Minisign -ScratchDir $tmp
+    Verify-MinisignTauriSig -MinisignExe $minisignExe -PayloadPath $payloadPath -EncodedSigPath $sigPath -PublicKey $updater_key -ScratchDir $tmp
+    Verify-MinisignTauriSig -MinisignExe $minisignExe -PayloadPath $sumsPath -EncodedSigPath $sumsSigPath -PublicKey $updater_key -ScratchDir $tmp
+    Write-Host "Minisign signatures verified against pinned updater key."
 
     if ($Mode -eq "portable") {
         Write-Host "Extracting portable River Pilot to $InstallDir..."
@@ -570,7 +581,9 @@ try {
     Write-Host "River Pilot $buildId installed successfully."
 }
 finally {
-    if (Test-Path -LiteralPath $tmp) {
+    # Windows can hold a program's file for a moment after the program ends.
+    for ($try = 0; $try -lt 20 -and (Test-Path -LiteralPath $tmp); $try++) {
+        if ($try -gt 0) { Start-Sleep -Milliseconds 500 }
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
