@@ -8331,6 +8331,7 @@ async fn all_warp_membership_callers_enforce_choke_point_against_shared_warp() -
             name: "Brand New".into(),
             threads: vec![fresh_member.clone()],
             color: None,
+            budget_limit: None,
         },
     )
     .await?;

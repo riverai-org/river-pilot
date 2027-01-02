@@ -596,10 +596,7 @@ fn git_sandboxed(operation: &Operation, cwd: &str, args: &[&str]) -> Result<Prin
     let helpers =
         crate::git::build_disabled_helpers(cwd, &config_out.stdout, allow_remote_transport)?;
     let extra = helpers.arg_refs();
-    let mut envs = helpers.env_refs();
-    if allow_remote_transport {
-        envs.push(("LC_ALL", "C"));
-    }
+    let envs = helpers.env_refs();
     let mut full =
         Vec::with_capacity(crate::git::SAFE_INSPECT_ARGS.len() + extra.len() + args.len());
     full.extend_from_slice(crate::git::SAFE_INSPECT_ARGS);

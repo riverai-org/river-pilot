@@ -1590,6 +1590,13 @@ impl Link {
         {
             return None;
         }
+        if needed == super::WARP_TOKEN_BUDGETS {
+            warn!(host = %self.label, call = request.name(), capability = needed, "refusing token budget mutation on older daemon");
+            return Some(anyhow!(
+                "Update River Pilot on {} to use token budgets.",
+                self.label
+            ));
+        }
         warn!(host = %self.label, call = request.name(), capability = needed, "refusing a call the daemon cannot run");
         Some(anyhow!(
             "The daemon on {} cannot run {needed}; update it with `river-pilot daemon install {}`",

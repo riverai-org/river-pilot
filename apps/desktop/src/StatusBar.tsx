@@ -899,6 +899,7 @@ export function StatusBar({
   ) : null;
   const refusedHost = hosts.hosts.find((link) => link.state === 'incompatible' && link.error);
   const hostNoticeText = refusedHost?.error ?? null;
+  const notice = useNotice();
   const hostNotice = hostNoticeText ? (
     <span className="status-reported" role="status" aria-label="Host mode warning">
       <span className="status-reported-text" title={hostNoticeText}>
@@ -913,13 +914,17 @@ export function StatusBar({
   // The sections keep their places, and each widget its key, whether or not
   // a thread is open, so a control keeps its focus as the bar changes.
   return (
-    <footer className="status-bar" aria-label={thread ? 'Workspace status' : undefined}>
+    <footer
+      className="status-bar"
+      aria-label={thread ? 'Workspace status' : undefined}
+      data-has-notice={!!(setup?.state === 'failed' || hostNotice || notice) || undefined}
+    >
       {leftItems.length > 0 && (
         <div className="status-bar-section status-bar-left">{leftItems}</div>
       )}
       {setupNotice}
       {hostNotice}
-      <NoticeLine />
+      {notice && <NoticeLine notice={notice} />}
       {(rightItems.length > 0 || codeModeBadge) && (
         <div className="status-bar-section status-bar-right">
           {/* Keeps the right-hand widgets at the bar's right end, whichever of them show:
@@ -934,9 +939,7 @@ export function StatusBar({
 }
 
 /** How something the user asked for went differently, as one quiet line; never an error. */
-function NoticeLine() {
-  const notice = useNotice();
-  if (!notice) return null;
+function NoticeLine({ notice }: { notice: string }) {
   return (
     <span className="status-reported" role="status" aria-label="Notice" data-notice>
       <span className="status-reported-text">{notice}</span>

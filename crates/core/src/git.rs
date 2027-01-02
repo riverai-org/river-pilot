@@ -45,14 +45,24 @@ pub(crate) const SAFE_INSPECT_ARGS: &[&str] = &[
     "gc.recentObjectsHook=",
 ];
 
+/// Locale overrides applied to internal `git` invocations whose output
+/// River Pilot parses: `LC_ALL=C` overrides `LC_MESSAGES`, `LANG`, and macOS
+/// `AppleLanguages` (consulted by GNU `libintl` in Homebrew `git`), while
+/// `LANGUAGE=""` clears any GNU gettext fallback list. Git still emits raw
+/// UTF-8 bytes for paths, branch names, and commit messages under `LC_ALL=C`.
+pub(crate) const GIT_LOCALE_ENVS: &[(&str, &str)] = &[("LC_ALL", "C"), ("LANGUAGE", "")];
+
 /// Baseline environment variables applied to read-only Git inspection commands
-/// when a checkout may be shared: clears inherited `GIT_CONFIG_PARAMETERS`,
-/// disables external diff commands, pagers, system gitattributes, partial-clone
-/// lazy fetches (Git >= 2.44), proxy commands (`core.gitProxy` is
-/// first-match-wins), user-initiated protocol transports, interactive prompts,
-/// and `core.sshCommand` (including preventing `credentials::Before::stderr`
-/// from running `ssh -G -F <repo>`).
+/// when a checkout may be shared: forces the C locale (`LC_ALL=C`,
+/// `LANGUAGE=""`) so parsed messages never localize, clears inherited
+/// `GIT_CONFIG_PARAMETERS`, disables external diff commands, pagers, system
+/// gitattributes, partial-clone lazy fetches (Git >= 2.44), proxy commands
+/// (`core.gitProxy` is first-match-wins), user-initiated protocol transports,
+/// interactive prompts, and `core.sshCommand` (including preventing
+/// `credentials::Before::stderr` from running `ssh -G -F <repo>`).
 pub(crate) const SANDBOXED_GIT_ENVS: &[(&str, &str)] = &[
+    ("LC_ALL", "C"),
+    ("LANGUAGE", ""),
     ("GIT_CONFIG_PARAMETERS", ""),
     ("GIT_EXTERNAL_DIFF", ""),
     ("GIT_PAGER", "cat"),
@@ -881,8 +891,9 @@ pub(crate) async fn run_inspect_bounded(
 }
 
 /// Runs a bounded read-only `git` inspection command with `core.fsmonitor`,
-/// `core.hooksPath`, `log.showSignature`, and `gpg.program` disabled (and
-/// [`SANDBOXED_GIT_ENVS`] on local subcommands).
+/// `core.hooksPath`, `log.showSignature`, and `gpg.program` disabled
+/// ([`SANDBOXED_GIT_ENVS`] on local subcommands and [`GIT_LOCALE_ENVS`] on
+/// remote subcommands).
 pub(crate) async fn run_inspect_within(
     machine: &Machine,
     operation: &Operation,
@@ -895,7 +906,7 @@ pub(crate) async fn run_inspect_within(
     full.extend_from_slice(args);
     if inspect_contacts_remote(args) {
         machine
-            .run_within(operation, limit, "git", cwd, &full)
+            .run_within_env(operation, limit, "git", cwd, &full, GIT_LOCALE_ENVS)
             .await
     } else {
         crate::workflow::run_within_env(operation, limit, "git", cwd, &full, SANDBOXED_GIT_ENVS)

@@ -122,6 +122,13 @@ pub struct State {
     /// Serializes `river-pilot-notices` snapshot reads and emissions so a
     /// delayed withdrawal snapshot can never overwrite a newer refusal card.
     pub(crate) notices_publisher: Mutex<()>,
+    /// Count of locally configured warp token budgets (`warp_budgets` rows);
+    /// enables an O(1) lock-free fast path on unbudgeted hosts.
+    pub(crate) active_warp_budgets: std::sync::atomic::AtomicUsize,
+    /// Serializes `river-pilot-warp-budgets` snapshot emissions.
+    pub(crate) warp_budgets_publisher: Mutex<()>,
+    /// Per-warp wake gates releasing threads parked at the pre-call budget gate.
+    pub(crate) warp_budget_waits: crate::warp_budgets::WaitGates,
     /// The files and folders River Pilot could not use, and why (`errors::startup_problem`).
     pub startup_problems: Mutex<Vec<(std::path::PathBuf, &'static str)>>,
     /// Its settings did not load, so River Pilot runs closed (`config::degrade`).
@@ -241,6 +248,9 @@ impl State {
         // (`read_sandboxed_checkouts` failure marks `environment` fail-closed).
         crate::team_sharing::seed_sandboxed_workspaces_from_conn(&install.root, &store.conn);
         let replicas = store.replicas.clone();
+        let active_warp_budgets = store.warp_budgets().map(|r| r.len()).unwrap_or(0);
+        let peers = crate::peers::Peers::default();
+        peers.set_has_budgets(active_warp_budgets > 0);
         let initial_no_trace = match store.no_trace_threads() {
             Ok(ids) => ids,
             Err(error) => {
@@ -307,11 +317,14 @@ impl State {
             startup_error: Mutex::new(startup_error),
             notices: Mutex::new(Vec::new()),
             notices_publisher: Mutex::new(()),
+            active_warp_budgets: std::sync::atomic::AtomicUsize::new(active_warp_budgets),
+            warp_budgets_publisher: Mutex::new(()),
+            warp_budget_waits: crate::warp_budgets::WaitGates::default(),
             startup_problems: Mutex::new(Vec::new()),
             settings_closed: std::sync::atomic::AtomicBool::new(false),
             sharing: crate::sharing::Held::default(),
             account_search: crate::account_search::Known::default(),
-            peers: crate::peers::Peers::default(),
+            peers,
             host_runs: crate::host_exec::Runs::default(),
             host_installs: crate::host_install::HostInstalls::default(),
             host_reach: crate::iroh_hosts::HostReach::default(),
@@ -540,10 +553,13 @@ impl Core {
                 .catalog
                 .seed_source_revision(&crate::providers::session_scope_key(&account), rev);
             if let Ok(session) = core.state.sign_ins.get(&account) {
-                share_sign_ins.insert(
-                    account,
-                    (session.epoch(), crate::providers::Account::ready(&session)),
+                let ready = crate::providers::Account::ready(&session);
+                crate::providers::reconcile_sharing_sign_in_with(
+                    &core,
+                    &account,
+                    crate::provider::presets(),
                 );
+                share_sign_ins.insert(account, (session.epoch(), ready));
             }
         }
         let share_sign_ins = Mutex::new(share_sign_ins);
@@ -589,6 +605,11 @@ impl Core {
                         }
                     };
                     if ready {
+                        crate::providers::reconcile_sharing_sign_in_with(
+                            &core,
+                            account,
+                            crate::provider::presets(),
+                        );
                         let shares_core = core.clone();
                         core.runtime().spawn(async move {
                             crate::artifact_shares::notify_providers_changed_with_revoke_wake(
@@ -845,6 +866,12 @@ pub fn start(core: &Core) {
     // interrupted removal left, until the startup sequence settles it.
     if let Err(error) = crate::worktree_cleanup::hold(core) {
         report_startup_error(core, format!("Holding worktree recreations: {error:#}"));
+    }
+    if let Err(error) = crate::warp_budgets::reconcile_startup(core) {
+        error!(
+            error = format!("{error:#}"),
+            "reconciling warp token budgets at startup"
+        );
     }
     crate::peers::start(core);
     crate::linked_sign_in::start(core);

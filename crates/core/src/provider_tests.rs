@@ -67,7 +67,9 @@ fn hosted_signin_preset_parses_with_offer_and_oauth() {
 }
 
 /// What a preset says of itself stands beside its offer, whose models its
-/// service changes after a build ships: it names none of them.
+/// service changes after a build ships: it names none of them, and a preset
+/// with multi-vendor live promotions does not limit its fallback copy to open
+/// source models.
 #[test]
 fn a_description_names_no_model_its_offer_may_drop() {
     let mut offers = 0;
@@ -76,13 +78,33 @@ fn a_description_names_no_model_its_offer_may_drop() {
             continue;
         };
         offers += 1;
-        for model in &offer.model_names {
-            assert!(
-                !preset.description.contains(&model.name),
-                "{}: {} may leave the offer",
-                preset.id,
-                model.name
-            );
+        let off_title = offer
+            .off
+            .as_ref()
+            .map(|off| off.title.as_str())
+            .unwrap_or("");
+        for copy in [
+            &preset.description,
+            &offer.serves,
+            &offer.tagline,
+            off_title,
+        ] {
+            for model in &offer.model_names {
+                assert!(
+                    !copy.contains(&model.name),
+                    "{}: {copy:?} names {}, which may leave the offer",
+                    preset.id,
+                    model.name
+                );
+            }
+            if !offer.live.is_empty() {
+                let lower = copy.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("open source") && !lower.contains("open models"),
+                    "{}: {copy:?} narrows a multi-vendor offer to open-source models",
+                    preset.id,
+                );
+            }
         }
     }
     assert!(offers > 0, "no preset has an offer");

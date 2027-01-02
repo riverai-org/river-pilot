@@ -200,6 +200,7 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
     core.state
         .store
         .lock_fair(|store| drop_vacated_warps(store, id))?;
+    crate::warp_budgets::reconcile_orphaned(core);
     let mut batches = 0;
     let mut longest = Duration::ZERO;
     let mut touched = Vec::new();

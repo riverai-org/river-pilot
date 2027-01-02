@@ -2160,6 +2160,7 @@ async fn a_warp_whose_members_cannot_all_join_is_never_made() -> anyhow::Result<
                 name: "Crew".to_owned(),
                 threads: members,
                 color: Some(3),
+                budget_limit: None,
             },
         )
         .await
@@ -2179,6 +2180,7 @@ async fn a_warp_whose_members_cannot_all_join_is_never_made() -> anyhow::Result<
             name: "Crew".to_owned(),
             threads: vec![first.clone(), parent.clone()],
             color: None,
+            budget_limit: None,
         },
     )
     .await?;

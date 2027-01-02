@@ -4,6 +4,9 @@ import ai.river.pilot.AppUpdateController
 import ai.river.pilot.BuildConfig
 import ai.river.pilot.R
 import ai.river.pilot.kit.UpdateState
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
@@ -21,13 +25,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 /**
@@ -272,7 +281,7 @@ internal fun UpdateBannerContent(
 /** Update controls placed beside Version inside Settings. */
 @Composable
 internal fun UpdatesSettingsRows(updates: AppUpdateController) {
-    if (BuildConfig.PLAY_DISTRIBUTION) return
+    if (BuildConfig.PLAY_DISTRIBUTION) return PlayUpdatesSettingsRow()
     val state by updates.state.collectAsStateWithLifecycle()
     UpdatesSettingsContent(
         state = state,
@@ -283,6 +292,54 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
         onInstall = updates::downloadAndInstall,
         onCancel = updates::cancelDownload,
     )
+}
+
+private val playStoreUrl =
+    "https://play.google.com/store/apps/details?id=${BuildConfig.APPLICATION_ID}"
+
+/** The store decides whether an update is available; this action never downloads an APK. */
+internal fun openPlayStore(context: Context): Boolean {
+    val listing =
+        Intent(Intent.ACTION_VIEW, playStoreUrl.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        context.startActivity(Intent(listing).setPackage("com.android.vending"))
+        return true
+    } catch (_: ActivityNotFoundException) {
+        // Devices without the Play app can still open the same listing in a browser.
+    }
+    return try {
+        context.startActivity(listing)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    }
+}
+
+@Composable
+internal fun PlayUpdatesSettingsRow() {
+    val context = LocalContext.current
+    var failed by remember { mutableStateOf(false) }
+    SettingsRow(Modifier.testTag("play-updates")) {
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.update_settings_label))
+            Text(
+                stringResource(R.string.update_play_detail),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TextButton(
+            onClick = { failed = !openPlayStore(context) },
+            modifier = Modifier.testTag("open-play-updates"),
+        ) {
+            Text(stringResource(R.string.update_play_open))
+        }
+    }
+    if (failed) {
+        SelectionContainer {
+            Caption(playStoreUrl, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        }
+    }
 }
 
 @Composable

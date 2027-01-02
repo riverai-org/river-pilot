@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { browser, $ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 import { resizeWindow } from './pane-width.mjs';
@@ -906,6 +907,224 @@ describe('River Pilot update consent', () => {
       });
       await browser.setWindowSize(size.width, size.height);
       await emit('river-pilot-update', { ...available, available: null, phase: 'idle' });
+    }
+  });
+
+  it('keeps the usage limits in their own room, whole, as an icon or away, at every window width', async () => {
+    const [id, codeMode] = [randomUUID(), randomUUID()];
+    /** What the limits lie over or push past the pin, and what shows of them. */
+    const measure = () =>
+      browser.execute(() => {
+        const bar = document.querySelector('.status-dock > .status-bar');
+        const chip = bar.querySelector('.usage-limits-chip');
+        const room = chip.getBoundingClientRect();
+        // Sortie's sound button stands 26px before the pin (sortie.css).
+        const end =
+          document.querySelector('.status-pin').getBoundingClientRect().left -
+          (document.documentElement.dataset.palette === 'sortie' ? 26 : 0);
+        const covered = [];
+        const displaced = [];
+        for (const selector of [
+          '.status-update button',
+          '.status-update .update-step',
+          '.host-chip',
+          '.status-build',
+        ])
+          for (const part of bar.querySelectorAll(selector)) {
+            const box = part.getBoundingClientRect();
+            if (box.left < 0 || box.right > end)
+              displaced.push(`${selector}: ${part.textContent} ${Math.round(box.right - end)}`);
+            for (let x = box.left + 1; x < box.right; x += 2) {
+              const over = document.elementFromPoint(x, (box.top + box.bottom) / 2);
+              if (!chip.contains(over)) continue;
+              covered.push(`${selector}: ${part.textContent}`);
+              break;
+            }
+          }
+        const limits = [...chip.querySelectorAll('.usage-limits-pill-item')].map((limit) => {
+          const box = limit.getBoundingClientRect();
+          const inside = box.left >= room.left && box.right <= room.right + 0.5;
+          const out = box.top >= room.bottom || box.left >= room.right;
+          return {
+            text: limit.textContent,
+            shown: inside && box.top < room.bottom,
+            cut: !inside && !out,
+          };
+        });
+        return {
+          width: window.innerWidth,
+          state: bar.querySelector('.status-update').dataset.state,
+          covered,
+          displaced,
+          away: room.width === 0,
+          icon: (chip.querySelector('.usage-limits-icon')?.getBoundingClientRect().width ?? 0) > 12,
+          shown: limits.filter((limit) => limit.shown).map((limit) => limit.text),
+          cut: limits.filter((limit) => limit.cut).map((limit) => limit.text),
+        };
+      });
+    const size = await browser.getWindowSize();
+    const palette = await browser.execute(() => document.documentElement.dataset.palette ?? null);
+    for (const threadId of [codeMode, id])
+      await browser.execute((input) => window.__TAURI__.core.invoke('workflow', input), {
+        threadId,
+        operation: 'create',
+        input: {
+          title: 'Usage limits',
+          model: 'chatgpt/gpt-5.5',
+          cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+          codeMode: threadId === codeMode,
+        },
+      });
+    await $(`[data-thread="${id}"] .thread-select`).click();
+    // A signed-in account with two limits, and the restart's host commands, answered here.
+    await browser.execute(() => {
+      const original = window.fetch;
+      const url = (command) => window.__TAURI_INTERNALS__.convertFileSrc(command, 'ipc');
+      const response = (body) =>
+        new window.Response(JSON.stringify(body), {
+          headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'ok' },
+        });
+      const limit = (id, label, remainingPercent) => ({
+        id,
+        label,
+        remainingPercent,
+        usedPercent: 100 - remainingPercent,
+      });
+      window.__limitsTest = original;
+      window.fetch = async (input, options) => {
+        if (input === url('restart_drain') || input === url('restart_turns')) return response(3);
+        if (input === url('release_restart')) return response(null);
+        if (input === url('chatgpt_status'))
+          return response({
+            signedIn: true,
+            ready: true,
+            requiresReauth: false,
+            email: 'engineer@example.invalid',
+            plan: 'pro',
+            pending: false,
+            error: null,
+          });
+        if (input === url('backend') && JSON.parse(options.body).method === 'provider_limits')
+          return response({
+            accounts: ['chatgpt'],
+            limits: [
+              {
+                account: 'chatgpt',
+                name: 'ChatGPT',
+                signIn: 1,
+                checkedAt: new Date().toISOString(),
+                windows: [
+                  limit('five_hour', '5-hour limit', 97),
+                  limit('seven_day', '7-day limit', 88),
+                ],
+              },
+            ],
+          });
+        return original(input, options);
+      };
+    });
+    const seen = [];
+    const widths = [1440, 1200, 1060, 960, 880, 800, 720, 640, 570, 500, 420];
+    const sweep = async (state, widths) => {
+      await browser.waitUntil(
+        async () => (await $('.status-bar .status-update').getAttribute('data-state')) === state,
+      );
+      for (const width of widths) {
+        await resizeWindow(width, size.height);
+        // WebKit can apply the window's width rules a moment after the bar's own: the live counts
+        // go at 560px.
+        await browser.waitUntil(() =>
+          browser.execute(
+            () =>
+              (document.querySelector('.status-metric').offsetWidth === 0) ===
+              window.innerWidth <= 560,
+          ),
+        );
+        seen.push(await measure());
+      }
+    };
+    try {
+      await emit('river-pilot-chatgpt', null);
+      await $('.status-bar .usage-limits-pct').waitForExist();
+      await sweep('none', widths);
+      await emit('river-pilot-update', available);
+      await sweep('ready', widths);
+      await resizeWindow(size.width, size.height);
+      await $('.status-bar .update-available').click();
+      await sweep('waiting', widths);
+      process.stdout.write(`Usage limits by width: ${JSON.stringify(seen)}\n`);
+      assert.deepEqual(
+        seen.filter(
+          ({ covered, displaced, cut }) => covered.length + displaced.length + cut.length,
+        ),
+        [],
+      );
+      // They leave a narrow bar to a restart under way, and the narrowest to everything else; the
+      // icon stands for them wherever else none fits.
+      assert.deepEqual(
+        seen.filter(({ away, icon, shown }) => icon !== (!away && shown.length === 0)),
+        [],
+      );
+      assert.deepEqual(
+        seen.filter(({ away, state, width }) => away !== width < (state === 'waiting' ? 940 : 480)),
+        [],
+      );
+      // They go one at a time, and the first stays in all but a narrow window.
+      assert.deepEqual(seen[0].shown, ['5h97%', '·7d88%']);
+      assert.deepEqual(
+        seen.filter(({ width, shown }) => width >= 960 && shown[0] !== '5h97%'),
+        [],
+      );
+      assert.ok(
+        seen.some(({ shown }) => shown.length === 1),
+        JSON.stringify(seen),
+      );
+      // Cancelled, the restart gives them their place back: the icon, which opens what it stands for.
+      await resizeWindow(570, size.height);
+      await $('.status-bar button[aria-label="Cancel restart"]').click();
+      const chip = $('.status-bar .usage-limits-chip');
+      await chip.waitForDisplayed();
+      assert.equal((await measure()).icon, true);
+      await chip.click();
+      const menu = $('.usage-limits-menu');
+      await menu.waitForDisplayed();
+      assert.match(await menu.getText(), /97%[^]*88%/);
+      await chip.click();
+      await menu.waitForExist({ reverse: true });
+      // Where the bar is tightest, nothing in it runs out of room before the limits are away.
+      await resizeWindow(size.width, size.height);
+      await $(`[data-thread="${codeMode}"] .thread-select`).click();
+      await $('.status-bar .status-code-mode').waitForExist();
+      await browser.execute(() => {
+        document.documentElement.dataset.palette = 'sortie';
+      });
+      seen.length = 0;
+      await sweep('ready', [720, 705, 700, 650, 630, 610, 590, 570, 564]);
+      process.stdout.write(`Usage limits in the tightest bar: ${JSON.stringify(seen)}\n`);
+      assert.deepEqual(
+        seen.slice(0, 2).map(({ away }) => away),
+        [false, false],
+      );
+      assert.deepEqual(
+        seen.filter(
+          ({ away, covered, displaced }) => covered.length || (!away && displaced.length),
+        ),
+        [],
+      );
+    } finally {
+      await browser.execute((palette) => {
+        if (palette) document.documentElement.dataset.palette = palette;
+        else delete document.documentElement.dataset.palette;
+      }, palette);
+      await resizeWindow(size.width, size.height);
+      const cancel = $('.status-bar button[aria-label="Cancel restart"]');
+      if (await cancel.isExisting()) await cancel.click();
+      await browser.execute(() => {
+        window.fetch = window.__limitsTest;
+        delete window.__limitsTest;
+      });
+      await emit('river-pilot-update', { ...available, available: null, phase: 'idle' });
+      await emit('river-pilot-chatgpt', null);
     }
   });
 

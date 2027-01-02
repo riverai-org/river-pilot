@@ -477,6 +477,10 @@ pub const MEMORY_LEARNING: &str = "memory_learning";
 /// a window holds a move until a row this new arrives.
 pub const HUB_REV: &str = "hub_rev";
 
+/// A daemon capability: it stores and enforces local per-warp token budgets
+/// (`CreateWarp.budget_limit` and `UpdateWarp.budget`).
+pub const WARP_TOKEN_BUDGETS: &str = "warp_token_budgets";
+
 /// A daemon capability: it runs a command (`crate::receipts`) wrapping
 /// `set_title` on a thread it owns.
 pub const COMMAND_SET_TITLE: &str = "command_set_title";

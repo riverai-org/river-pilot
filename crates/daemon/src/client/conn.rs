@@ -497,7 +497,28 @@ impl Conn {
     }
 
     pub fn act(&mut self, action: Value) -> Result<Value> {
-        self.call(json!({"request": "act", "action": action}))
+        let req = json!({"request": "act", "action": action});
+        let raw_budget_mutation = matches!(
+            (
+                req["action"].get("action").and_then(Value::as_str),
+                req["action"].get("budgetLimit"),
+                req["action"].get("budget"),
+            ),
+            (Some("create_warp"), Some(v), _) | (Some("update_warp"), _, Some(v))
+                if !v.is_null()
+        );
+        let needs_budget_cap = raw_budget_mutation
+            || serde_json::from_value::<river_pilot_core::session::Request>(req.clone())
+                .ok()
+                .and_then(|r| r.requires())
+                == Some(river_pilot_core::link::WARP_TOKEN_BUDGETS);
+        if needs_budget_cap && !self.can(river_pilot_core::link::WARP_TOKEN_BUDGETS)? {
+            bail!(Refused(format!(
+                "Update River Pilot on {} to use token budgets.",
+                self.target.name
+            )));
+        }
+        self.call(req)
     }
 
     pub fn workflow(&mut self, thread: &str, operation: &str, input: Value) -> Result<Value> {
@@ -564,5 +585,87 @@ mod answer_tests {
                 "malformed {malformed} should not be misclassified as Refused"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn act_refuses_warp_budget_mutation_on_older_daemon_without_capability() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("old-daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut seen = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                seen.push(req["request"].as_str().unwrap_or("").to_owned());
+                if req["request"] == "ping" {
+                    // Older daemon: supports `calls`, does NOT list `warp_token_budgets`.
+                    writeln!(writer, r#"{{"ok":{{"capabilities":["calls"]}}}}"#).unwrap();
+                } else {
+                    writeln!(writer, r#"{{"ok":null}}"#).unwrap();
+                }
+                line.clear();
+            }
+            seen
+        });
+
+        let mut conn = Conn::new(Target {
+            name: "old-box".to_owned(),
+            ssh: None,
+            socket: Some(sock),
+        });
+
+        let create_err = conn
+            .act(json!({"action": "create_warp", "name": "Capped", "budgetLimit": 5000}))
+            .unwrap_err();
+        assert!(create_err.is::<Refused>());
+        assert_eq!(
+            create_err.to_string(),
+            "Update River Pilot on old-box to use token budgets."
+        );
+
+        let update_err = conn
+            .act(json!({
+                "action": "update_warp",
+                "warp": "w1",
+                "budget": {"op": "set", "limitTokens": 5000, "resetUsed": false}
+            }))
+            .unwrap_err();
+        assert!(update_err.is::<Refused>());
+        assert_eq!(
+            update_err.to_string(),
+            "Update River Pilot on old-box to use token budgets."
+        );
+
+        // Even malformed budget-bearing actions (e.g. CLI string `budgetLimit="5000"`)
+        // are refused before reaching an older daemon that would ignore the unknown field.
+        let malformed_err = conn
+            .act(json!({"action": "create_warp", "name": "CappedStr", "budgetLimit": "5000"}))
+            .unwrap_err();
+        assert!(malformed_err.is::<Refused>());
+        assert_eq!(
+            malformed_err.to_string(),
+            "Update River Pilot on old-box to use token budgets."
+        );
+
+        // Plain warp mutations without budget fields still work against the older daemon.
+        conn.act(json!({"action": "create_warp", "name": "Plain"}))
+            .unwrap();
+        drop(conn);
+
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen,
+            vec!["ping", "act"],
+            "budgeted mutations must never be sent to an older daemon"
+        );
     }
 }

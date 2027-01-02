@@ -1914,9 +1914,12 @@ impl Session {
 
     /// Unverified `sub` claim from the currently held access token JWT, if signed in.
     pub fn access_token_subject(&self) -> Option<String> {
+        Self::jwt_subject(&self.0.inner.lock().credentials.as_ref()?.access_token)
+    }
+
+    pub(crate) fn jwt_subject(token: &str) -> Option<String> {
         use base64::Engine as _;
-        let inner = self.0.inner.lock();
-        let mut parts = inner.credentials.as_ref()?.access_token.split('.');
+        let mut parts = token.split('.');
         let (h, payload, sig, extra) = (parts.next()?, parts.next()?, parts.next()?, parts.next());
         if extra.is_some() || h.is_empty() || payload.is_empty() || sig.is_empty() {
             return None;
@@ -3327,6 +3330,11 @@ impl SignIns {
             kept: Mutex::default(),
             notify: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_for_test(&self, account: &str, session: Session) {
+        self.sessions.lock().insert(account.to_owned(), session);
     }
 
     pub(crate) fn source_revisions(&self) -> Vec<(String, crate::providers::SourceRevision)> {

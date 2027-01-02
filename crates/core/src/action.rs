@@ -140,6 +140,12 @@ pub enum Action {
         #[serde(default)]
         #[schemars(transform = thread_ref)]
         threads: Vec<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "budgetLimit"
+        )]
+        budget_limit: Option<u64>,
     },
     UpdateWarp {
         warp: String,
@@ -147,6 +153,8 @@ pub enum Action {
         color: Option<u8>,
         #[serde(default, rename = "standingOrders")]
         standing_orders: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<crate::warp_budgets::WarpBudgetPatch>,
     },
     /// A read of memory, or a change to it, made by the user.
     Memory {
@@ -799,8 +807,11 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::UndoPlacement { .. }
             // The phone rearranges and renames warps from a sheet; threads stay in the desktop's order.
             | Action::MoveWarp { .. }
-            | Action::UpdateWarp { .. } => true,
-            Action::SelectThread { .. }
+            | Action::UpdateWarp { budget: None, .. } => true,
+            Action::UpdateWarp {
+                budget: Some(_), ..
+            }
+            | Action::SelectThread { .. }
             | Action::ReportError { .. }
             | Action::DismissNotice { .. }
             | Action::SetTitle { .. }
@@ -865,9 +876,10 @@ pub(crate) fn move_or_assign(
 ) -> Result<Vec<Thread>> {
     let g = crate::team_sharing::rpcs::lock_share_mutations();
     let mut st = c.state.store.lock();
+    let old_warp = st.find_thread(id)?.and_then(|t| t.warp);
     let auth = crate::team_sharing::WarpWriteAuth::for_actor(c, &st, a);
     let op = pos.map_or("assign_warp", |_| "move_thread");
-    st.with_journal_actor(a.journal_actor(), |st| {
+    let moved = st.with_journal_actor(a.journal_actor(), |st| {
         st.atomically(op, |st| {
             let in_w = |m: &String| {
                 st.find_thread(m)
@@ -882,7 +894,13 @@ pub(crate) fn move_or_assign(
             };
             st.count_move(id, out)
         })
-    })
+    })?;
+    drop(st);
+    if let Some(old) = old_warp.filter(|o| Some(o.as_str()) != w) {
+        c.state.warp_budget_waits.wake(&old, false);
+    }
+    crate::warp_budgets::reconcile_orphaned(c);
+    Ok(moved)
 }
 
 /// Refuses `action` when `actor` may not take it.
@@ -1585,12 +1603,18 @@ pub(crate) async fn dispatch_with_receipt(
                     bail!("Cannot assign a thread on a shared host to a personal warp");
                 }
                 if let Some(target_warp) = warp.as_deref() {
-                    let has_orders = state
-                        .store
-                        .lock()
-                        .resolve_warp(target_warp)
-                        .ok()
-                        .is_some_and(|w| !w.standing_orders_str().is_empty());
+                    let store = state.store.lock();
+                    let resolved = store.resolve_warp(target_warp).ok();
+                    let has_budget = resolved
+                        .as_ref()
+                        .is_some_and(|w| store.warp_budget(&w.id).ok().flatten().is_some());
+                    anyhow::ensure!(
+                        !has_budget,
+                        "{} Threads from another computer cannot join a warp with a local token budget.",
+                        crate::warp_budgets::ERR_ONE_COMPUTER
+                    );
+                    let has_orders = resolved.is_some_and(|w| !w.standing_orders_str().is_empty());
+                    drop(store);
                     if has_orders {
                         crate::warps::require_warp_orders_support(core, [host.as_str()])?;
                     }
@@ -1641,8 +1665,29 @@ pub(crate) async fn dispatch_with_receipt(
             name,
             threads,
             color,
+            budget_limit,
         } => {
+            let budget_guard = if let Some(limit) = budget_limit {
+                anyhow::ensure!(
+                    actor == Actor::User,
+                    "Only the user can set a warp token budget."
+                );
+                anyhow::ensure!(
+                    state.replicas.lock().is_empty(),
+                    "{}",
+                    crate::warp_budgets::ERR_LINKED_HOST
+                );
+                crate::warp_budgets::validate_limit(limit)?;
+                Some(state.peers.begin_budget_activation()?)
+            } else {
+                None
+            };
             if let Some(host) = warp_home(core, &threads)? {
+                anyhow::ensure!(
+                    budget_limit.is_none(),
+                    "{} This warp has threads on another computer.",
+                    crate::warp_budgets::ERR_ONE_COMPUTER
+                );
                 return crate::peers::forward(
                     core,
                     &host,
@@ -1651,12 +1696,13 @@ pub(crate) async fn dispatch_with_receipt(
                             name,
                             threads,
                             color,
+                            budget_limit: None,
                         },
                     },
                 )
                 .await;
             }
-            let (warp, moved) = {
+            let (warp, moved, old_warps) = {
                 let guard = crate::team_sharing::rpcs::lock_share_mutations();
                 let mut store = state.store.lock();
                 // Every member is looked up before anything is written, and
@@ -1664,6 +1710,7 @@ pub(crate) async fn dispatch_with_receipt(
                 // unknown or deleted member, or one that cannot move, leaves
                 // no warp and moves no thread.
                 let all = store.threads()?;
+                let mut old_warps = std::collections::HashSet::new();
                 for id in &threads {
                     let thread = store
                         .find_thread(id)?
@@ -1674,10 +1721,13 @@ pub(crate) async fn dispatch_with_receipt(
                     let family = store.family(id)?;
                     for member in all.iter().filter(|member| family.contains(&member.id)) {
                         crate::delegation::keeps_pin(member, member.placement, None)?;
+                        if let Some(old) = &member.warp {
+                            old_warps.insert(old.clone());
+                        }
                     }
                 }
                 let auth = crate::team_sharing::WarpWriteAuth::new_unshared_warp();
-                store.atomically("create_warp", |store| {
+                let (warp, moved) = store.atomically("create_warp", |store| {
                     let mut warp = store.create_warp(&name)?;
                     if color.is_some() {
                         warp = store.update_warp(&warp.id, None, color)?;
@@ -1690,9 +1740,26 @@ pub(crate) async fn dispatch_with_receipt(
                         moved.retain(|thread| !changed.iter().any(|row| row.id == thread.id));
                         moved.extend(changed);
                     }
+                    if let Some(limit) = budget_limit {
+                        store.set_warp_budget_in(&warp.id, limit, false)?;
+                    }
                     Ok((warp, moved))
-                })?
+                })?;
+                if budget_limit.is_some() {
+                    crate::warp_budgets::sync_active_count(core, &store);
+                }
+                drop(budget_guard);
+                (warp, moved, old_warps)
             };
+            for old in old_warps {
+                if old != warp.id {
+                    state.warp_budget_waits.wake(&old, false);
+                }
+            }
+            crate::warp_budgets::reconcile_orphaned(core);
+            if budget_limit.is_some() {
+                crate::warp_budgets::emit_budgets(core);
+            }
             crate::warps::emit_warps(core)?;
             crate::warps::emit_threads(core, &moved)?;
             crate::delegation::flush_watches(core, actor.thread());
@@ -1703,8 +1770,18 @@ pub(crate) async fn dispatch_with_receipt(
             name,
             color,
             standing_orders,
+            budget,
         } => {
+            anyhow::ensure!(
+                budget.is_none() || actor == Actor::User,
+                "Only the user can change a warp token budget."
+            );
             if let Some(host) = shared_warp_host(core, &warp) {
+                anyhow::ensure!(
+                    budget.is_none(),
+                    "{} This warp belongs to a shared host.",
+                    crate::warp_budgets::ERR_ONE_COMPUTER
+                );
                 if standing_orders.is_some() {
                     crate::warps::require_warp_orders_support(core, [host.as_str()])?;
                 }
@@ -1717,10 +1794,30 @@ pub(crate) async fn dispatch_with_receipt(
                             name,
                             color,
                             standing_orders,
+                            budget: None,
                         },
                     },
                 )
                 .await;
+            }
+            let mut budget_guard = None;
+            if let Some(crate::warp_budgets::WarpBudgetPatch::Set {
+                limit_tokens,
+                reset_used,
+            }) = &budget
+            {
+                crate::warp_budgets::validate_limit(*limit_tokens)?;
+                if state.replicas.lock().is_empty() {
+                    budget_guard = state.peers.begin_budget_activation().ok();
+                }
+                if budget_guard.is_none() {
+                    let existing = state.store.lock().warp_budget(&warp)?;
+                    let raising = existing
+                        .as_ref()
+                        .is_none_or(|b| *reset_used || *limit_tokens > b.limit_tokens);
+                    anyhow::ensure!(!raising, "{}", crate::warp_budgets::ERR_LINKED_HOST);
+                }
+                state.store.lock().require_local_only_warp(&warp)?;
             }
             if let Some(orders) = standing_orders.as_deref()
                 && !orders.trim().is_empty()
@@ -1763,19 +1860,35 @@ pub(crate) async fn dispatch_with_receipt(
                 let mut visited = std::collections::HashSet::new();
                 crate::warps::require_mesh_supports_warp_orders(core, &mut visited).await?;
             }
-            let warp = {
+            let (updated_warp, budget_outcome) = {
                 let mut store = state.store.lock();
-                let mut updated = store.update_warp(&warp, name.as_deref(), color)?;
-                if let Some(orders) = standing_orders.as_deref() {
-                    if !orders.trim().is_empty() {
-                        crate::warps::require_local_peers_support_warp_orders(core, &store, [])?;
+                store.atomically("update_warp", |store| {
+                    let mut updated = store.update_warp(&warp, name.as_deref(), color)?;
+                    if let Some(orders) = standing_orders.as_deref() {
+                        if !orders.trim().is_empty() {
+                            crate::warps::require_local_peers_support_warp_orders(core, store, [])?;
+                        }
+                        updated = store.set_warp_standing_orders(&updated.id, orders)?;
                     }
-                    updated = store.set_warp_standing_orders(&updated.id, orders)?;
-                }
-                updated
+                    let outcome = budget
+                        .map(|p| {
+                            crate::warp_budgets::apply_patch_in(
+                                store,
+                                &updated.id,
+                                p,
+                                budget_guard.is_some(),
+                            )
+                        })
+                        .transpose()?;
+                    Ok((updated, outcome))
+                })?
             };
+            if let Some(outcome) = budget_outcome {
+                crate::warp_budgets::finish_patch(core, &updated_warp.id, outcome);
+            }
+            drop(budget_guard);
             crate::warps::emit_warps(core)?;
-            json!(warp)
+            json!(updated_warp)
         }
         Action::Memory { op } => crate::memory::execute(core, op)?,
         Action::Daily { op } => crate::daily::execute(core, None, op)?,
@@ -1831,10 +1944,14 @@ pub(crate) async fn dispatch_with_receipt(
                 )
                 .await;
             }
-            let (threads, hosts, stop_external) = {
+            let (threads, hosts, stop_external, dissolved_budgets) = {
                 let mut store = state.store.lock();
                 let threads = store
                     .with_journal_actor(actor.journal_actor(), |store| store.delete_warp(&warp))?;
+                let dissolved_budgets = crate::warp_budgets::clear_dissolved_in(
+                    &mut store,
+                    std::slice::from_ref(&warp),
+                );
                 let stop_external =
                     match crate::team_sharing::on_warp_deleted(core, &mut store, &warp) {
                         Ok(rev) => rev,
@@ -1854,7 +1971,7 @@ pub(crate) async fn dispatch_with_receipt(
                     .collect();
                 hosts.sort();
                 hosts.dedup();
-                (threads, hosts, stop_external)
+                (threads, hosts, stop_external, dissolved_budgets)
             };
             if !stop_external.is_empty() {
                 crate::team_sharing::finish_revoked_external_turns(core, &stop_external).await;
@@ -1862,6 +1979,7 @@ pub(crate) async fn dispatch_with_receipt(
             crate::phones::configure(core);
             crate::warps::emit_warps(core)?;
             crate::warps::emit_threads(core, &threads)?;
+            crate::warp_budgets::finish_dissolve(core, &dissolved_budgets);
             if !matches!(actor, Actor::Peer(_)) {
                 for host in hosts {
                     crate::peers::forward(
@@ -3339,7 +3457,7 @@ pub(crate) fn release_peer_only(
     {
         let mut store = state.store.lock();
         let current = store.thread(id)?;
-        if current.status != Status::Failed {
+        if current.status != Status::Failed && current.status != Status::Disconnected {
             // Resumed, or stopped, since the caller read it.
             return Ok(None);
         }
@@ -3357,7 +3475,8 @@ pub(crate) fn release_peer_only(
             .persistent
             .as_ref()
             .is_some_and(|persistent| persistent.retry_after.is_some());
-        if !(quota || outage.is_some()) || !store.peer_only_interruption(&current)? {
+        let restart = current.status == Status::Disconnected;
+        if !(quota || outage.is_some() || restart) || !store.peer_only_interruption(&current)? {
             bail!(
                 "Thread {id} was not interrupted (it is {:?}); there is nothing to resume",
                 current.status
@@ -3378,12 +3497,17 @@ pub(crate) fn release_peer_only(
             current.sleep = None;
         }
         store.save_thread(&current)?;
+        let note = if restart {
+            "River Pilot restarted while this thread was working. What you were working on is above: continue where you left off."
+        } else {
+            outage.as_deref().unwrap_or(QUOTA_RESUMED)
+        };
         let event = store.post_peer(
             id,
             crate::errors::SENDER,
             None,
             crate::delegation::PeerKind::Message,
-            outage.as_deref().unwrap_or(QUOTA_RESUMED),
+            note,
         )?;
         store.event(&json!({"threadId": id, "kind": "status", "status": "idle"}))?;
         Ok(Some(event))

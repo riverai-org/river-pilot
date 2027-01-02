@@ -247,9 +247,16 @@ On the phone, download
 <https://github.com/riverai-org/river-pilot/releases/download/river-pilot-android/latest/river-pilot-android.apk>.
 Open the file and allow your browser to install apps when Android asks.
 
-Once installed, signed release builds check `river-pilot-android/latest`
-automatically in the background (and on demand under **Settings → About River Pilot → Updates**).
-When a newer release is available, the app shows an update banner, downloads
+Once installed, signed direct-download builds check `river-pilot-android/latest`
+on launch and hourly while the app is in the foreground. Scheduled checks stop
+when the app goes into the background or automatic checks are turned off;
+returning to the app resumes the schedule. Failed checks retry with a delay of
+15 minutes to four hours, respecting GitHub's retry instructions. **Settings →
+About River Pilot → Updates → Check** checks immediately without waiting for
+the automatic schedule. **Later** hides that version's banner; Settings can
+still install it.
+
+When a newer release is available, the app shows an update banner. Tap **Update** to download
 the APK into private cache, verifies its SHA-256 against `SHA256SUMS` and its
 signing certificate against the installed build, and hands it to Android's
 `PackageInstaller` for a one-tap update confirmation. Development (`dev`) and
@@ -413,9 +420,14 @@ signature checks, and verifies the bundle's signature and notices. It does not
 upload or publish anything. The existing command without `--play` still builds
 the GitHub APK under `build/release/`.
 
-Google Play manages updates for this variant. Its manifest has neither
-`REQUEST_INSTALL_PACKAGES` nor the update-install receiver, and it neither
-checks GitHub for APK updates nor shows the updater controls. Pairing,
+Google Play manages updates for this variant. **Settings → About River Pilot →
+Updates → Open Google Play** opens this app's store listing, where Google shows
+any update available to the user. If the Play Store app is unavailable, the
+same listing opens in a browser; if neither can open, its address remains
+available to copy. This action only opens when tapped and does not claim an
+update is available before Google checks it. Its manifest has neither
+`REQUEST_INSTALL_PACKAGES` nor the update-install receiver, and it does not
+check GitHub or download APK updates. Pairing,
 notifications, optional usage analytics and other application behavior stay the
 same. Verify the update boundary and merged permissions with a versioned build
 so the development-build gate cannot hide a regression:

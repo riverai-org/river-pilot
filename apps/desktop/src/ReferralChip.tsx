@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { copyText } from './clipboard';
 import { useDismiss } from './hooks';
 import { signInOf, useComposerOfferShown } from './Palette';
@@ -10,8 +10,10 @@ import {
 } from './providerLimits';
 import {
   activeBonus,
+  canInvite,
   claimReferral,
   dismissReferralChip,
+  enteredCode,
   referralPitch,
   referralProgress,
   rewardText,
@@ -55,12 +57,15 @@ export function CopyInviteLink({
   label = 'Copy link',
   className,
   menu = false,
+  notice,
 }: {
   referral: ProviderReferral;
   label?: string;
   className?: string;
   /** Inside a menu, as one of its items. */
   menu?: boolean;
+  /** The id of its `NameNotice`. */
+  notice: string;
 }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -71,6 +76,7 @@ export function CopyInviteLink({
       type="button"
       className={className}
       role={menu ? 'menuitem' : undefined}
+      aria-describedby={notice}
       data-state={state}
       onClick={() => {
         clearTimeout(timer.current);
@@ -87,6 +93,15 @@ export function CopyInviteLink({
     >
       <span aria-live="polite">{said}</span>
     </button>
+  );
+}
+
+/** What a friend learns from the link, beside each button that copies it, which names it. */
+function NameNotice({ id }: { id: string }) {
+  return (
+    <span id={id} className="referral-note">
+      Your friend sees your name on the sign-in page.
+    </span>
   );
 }
 
@@ -126,7 +141,7 @@ function ClaimCode({ referral }: { referral: ProviderReferral }) {
     );
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    const entered = code.trim();
+    const entered = enteredCode(code);
     if (!entered || busy) return;
     setBusy(true);
     setRefused(undefined);
@@ -139,7 +154,7 @@ function ClaimCode({ referral }: { referral: ProviderReferral }) {
   };
   return (
     <form className="referral-claim" onSubmit={submit}>
-      <label htmlFor={field}>Invite code</label>
+      <label htmlFor={field}>Invite code or link</label>
       <div className="referral-claim-row">
         <input
           id={field}
@@ -155,7 +170,7 @@ function ClaimCode({ referral }: { referral: ProviderReferral }) {
             setRefused(undefined);
           }}
         />
-        <button type="submit" disabled={busy || !code.trim()}>
+        <button type="submit" disabled={busy || !enteredCode(code)}>
           {busy ? 'Checking…' : 'Apply'}
         </button>
       </div>
@@ -182,7 +197,7 @@ function useBonusClock(referral: ProviderReferral | undefined, nowOverride?: num
 /**
  * An account's invite in full: what sharing the link gives, the link, how many friends joined,
  * the bonus held now, and where to enter a friend's code. The composer's popover and Settings
- * show the same.
+ * show the same. For an account that has used all its invites, only what it has.
  */
 export function ReferralDetails({
   referral,
@@ -195,13 +210,28 @@ export function ReferralDetails({
   const now = useBonusClock(referral, nowOverride);
   const bonus = activeBonus(referral, now);
   const filled = Math.min(referral.joined, referral.cap);
+  const inviting = canInvite(referral);
+  const notice = useId();
+  // The link as what may be shortened and the code, which may not.
+  const at = referral.url.lastIndexOf(referral.code);
+  const codeAt = at < 0 ? referral.url.length : at;
   return (
     <div className="referral-details" key={`${referral.account}:${referral.signIn}`}>
-      <p className="referral-pitch">{referralPitch(referral)}</p>
-      <div className="referral-link">
-        <code title={referral.url}>{referral.url}</code>
-        <CopyInviteLink referral={referral} className="primary" />
-      </div>
+      {inviting && (
+        <>
+          <p className="referral-pitch">{referralPitch(referral)}</p>
+          <div className="referral-link">
+            <code
+              title={referral.url}
+              style={{ '--code-width': `${referral.url.length - codeAt}ch` } as CSSProperties}
+            >
+              <span className="referral-link-start">{referral.url.slice(0, codeAt)}</span>
+              <span className="referral-link-code">{referral.url.slice(codeAt)}</span>
+            </code>
+            <CopyInviteLink referral={referral} className="primary" notice={notice} />
+          </div>
+        </>
+      )}
       <div className="referral-progress">
         {referral.inviterRewarded && referral.cap <= 12 && (
           <span className="referral-steps" aria-hidden="true">
@@ -215,14 +245,15 @@ export function ReferralDetails({
           {bonus && ` · ${bonus.amount} active, ${bonus.left}`}
         </span>
       </div>
-      <p className="referral-note">Your friend sees your name on the sign-in page.</p>
+      {inviting && <NameNotice id={notice} />}
       <ClaimCode referral={referral} />
     </div>
   );
 }
 
-/** What the invite is called, by whether the account gets something for it. */
+/** What the invite is called, by whether the account gets something for it, or can still invite. */
 export function referralTitle(referral: ProviderReferral): string {
+  if (!canInvite(referral)) return 'Invites';
   return referral.inviterRewarded ? 'Give usage, get usage' : 'Give a friend more usage';
 }
 
@@ -230,8 +261,8 @@ export function referralTitle(referral: ProviderReferral): string {
  * The signed-in account's invite, as a chip in the composer's controls where the offer chip
  * sits, which wins while an offer shows. It opens a popover with the invite in full. Hidden
  * from there, it stays away until one of the account's usage limits is reached; the invite
- * itself stays in the status bar's usage limits and in Settings. Never for a thread on a linked
- * host, whose sign-ins are its own.
+ * itself stays in the status bar's usage limits and in Settings. Never for an account that has
+ * used all its invites, or for a thread on a linked host, whose sign-ins are its own.
  */
 export function ReferralChip({
   config,
@@ -261,8 +292,11 @@ export function ReferralChip({
   }, [open]);
   // The thread's own account first, so a thread on it shows its invite.
   const own = signInOf(config, current);
-  const referral = referrals?.find((entry) => entry.account === own) ?? referrals?.[0];
-  if (linked || offered || !referral) return null;
+  const referral = referrals?.find((entry) => entry.account === own) ?? referrals?.find(canInvite);
+  const offering = !linked && !offered && !!referral && canInvite(referral);
+  // A popover that went with its chip does not come back open.
+  if (open && !offering) setOpen(false);
+  if (!offering) return null;
   const held = limits?.find((entry) => entry.account === referral.account);
   const reached = !!held && overallLimitTone(allLimitWindows(held)) === 'exhausted';
   if (dismissed && !reached && !open) return null;
@@ -323,27 +357,35 @@ export function ReferralChip({
 
 /**
  * The invite on the card a reached usage limit shows: what inviting a friend gives this
- * account, and the link. Only for an account that gets the reward itself, since nothing else
- * here helps with a limit.
+ * account, and the link. Only for an account that gets the reward itself and can still invite,
+ * since nothing else here helps with a limit.
  */
 export function ReferralLimitAction({ account }: { account: string }) {
   const referral = useReferral(account);
-  if (!referral?.inviterRewarded) return null;
+  const notice = useId();
+  if (!referral?.inviterRewarded || !canInvite(referral)) return null;
   return (
     <div className="referral-limit-action">
-      <strong>Want more now?</strong>
+      <strong>Want more usage?</strong>
       <p>
         Invite a friend to River Pilot. When they sign up and start using it, you both get{' '}
         {rewardText(referral)}.
       </p>
-      <CopyInviteLink referral={referral} label="Copy invite link" className="primary" />
+      <CopyInviteLink
+        referral={referral}
+        label="Copy invite link"
+        className="primary"
+        notice={notice}
+      />
+      <NameNotice id={notice} />
     </div>
   );
 }
 
 /**
  * The invite in the status bar's usage limits: the bonus held now and how long it lasts, or
- * what an invite gives, beside the link.
+ * what an invite gives, beside the link. An account that has used all its invites sees only the
+ * bonus.
  */
 export function ReferralUsageRow({
   account,
@@ -355,8 +397,11 @@ export function ReferralUsageRow({
 }) {
   const referral = useReferral(account);
   const now = useBonusClock(referral, nowOverride);
+  const notice = useId();
   if (!referral) return null;
   const bonus = activeBonus(referral, now);
+  const inviting = canInvite(referral);
+  if (!inviting && !bonus) return null;
   return (
     <div className="referral-usage-row">
       <GiftIcon className="referral-usage-icon" />
@@ -371,7 +416,12 @@ export function ReferralUsageRow({
           `Invite a friend: they get ${rewardText(referral)}`
         )}
       </span>
-      <CopyInviteLink referral={referral} label="Copy invite link" menu />
+      {inviting && (
+        <>
+          <CopyInviteLink referral={referral} label="Copy invite link" menu notice={notice} />
+          <NameNotice id={notice} />
+        </>
+      )}
     </div>
   );
 }

@@ -63,8 +63,9 @@ pub fn spawn_named(
 }
 
 async fn generate(core: &Core, thread_id: &str, prompt: &str) -> Result<String> {
-    let client =
-        crate::providers::RoutedClient::new(core.clone()).with_thread(thread_id.to_owned());
+    let client = crate::providers::RoutedClient::new(core.clone())
+        .with_thread(thread_id.to_owned())
+        .background();
     generate_with_client(core, thread_id, prompt, Arc::new(client)).await
 }
 
@@ -77,7 +78,8 @@ pub(crate) async fn generate_in(
 ) -> Result<String> {
     let client = crate::providers::RoutedClient::new(core.clone())
         .with_thread(thread_id.to_owned())
-        .with_presets(presets);
+        .with_presets(presets)
+        .background();
     generate_with_client(core, thread_id, prompt, Arc::new(client)).await
 }
 

@@ -30,6 +30,8 @@ import {
 } from './providerWallets';
 import type { ProviderLimitWindow, ProviderLimits, ProviderWallet, ProviderPreset } from './types';
 
+const URGENCY = { exhausted: 0, warn: 1, ok: 2 };
+
 /** One usage limit window row: heading, remaining percentage, progress bar, and reset caption. */
 export function LimitMeterRow({ window, now }: { window: ProviderLimitWindow; now: number }) {
   const remaining = clampPercent(window.remainingPercent);
@@ -403,7 +405,12 @@ export function StatusLimitsWidget({
     : primary
       ? overallLimitTone(allLimitWindows(primary))
       : 'ok';
-  const pillWindows = primaryWindows.slice(0, 2);
+  // The limit that is running out comes first: a narrow bar hides the other (`.usage-limits-chip`).
+  const pillWindows = primaryWindows
+    .slice(0, 2)
+    .sort(
+      (a, b) => URGENCY[limitTone(a.remainingPercent)] - URGENCY[limitTone(b.remainingPercent)],
+    );
   const tooltip = chipWallet
     ? `${chipWallet.name} (${chipWallet.walletLabel}) · ${formatMicroUsd(chipWallet.availableMicroUsd)} available. Click for details.`
     : primary
@@ -449,6 +456,15 @@ export function StatusLimitsWidget({
           }
         }}
       >
+        {/* Shows only where the bar has no room for a limit (`.usage-limits-icon` in style.css). */}
+        <svg className="status-icon usage-limits-icon" viewBox="0 0 24 24" aria-hidden="true">
+          {/* Feather's `bar-chart-2` (https://github.com/feathericons/feather). */}
+          {/* SPDX-SnippetBegin */}
+          {/* SPDX-SnippetCopyrightText: Copyright (c) 2013-2023 Cole Bemis */}
+          {/* SPDX-License-Identifier: MIT */}
+          <path d="M18 20V10M12 20V4M6 20v-6" />
+          {/* SPDX-SnippetEnd */}
+        </svg>
         {(!besideBackend || plan) && (
           <span className="usage-limits-key">{besideBackend ? plan : title}</span>
         )}

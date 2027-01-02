@@ -141,14 +141,14 @@ const exampleSharing = {
   revision: 0,
   title: 'Share my conversations with Example',
   disclosure:
-    'Use Example’s models for free by sharing your conversations with us. This includes your messages, model responses, files and tool outputs sent to free models. We use this data to improve River Pilot.\n\nWhat is shared: the requests River Pilot sends to Example’s free models and the models’ responses, including your messages and the files and tool output in your conversations. Text that looks like a secret, such as a password or an API key, is removed before the data is stored; other information, including personal information, is kept as sent.\n\nHow it is used: to improve Example’s models and River Pilot, including training and evaluating models. Data already used to train a model cannot be removed from it.\n\nDon’t use free models on code or data you aren’t allowed to share with Example.\n\nYou can stop sharing at any time in River Pilot’s settings. Sharing stops with your next request, and so does access to the free models.',
+    'Use free models on Example by sharing your conversations with us. This includes your messages, model responses, files and tool outputs sent to free models. We use this data to improve River Pilot.\n\nWhat is shared: your requests to free models on Example and their responses. We remove text that looks like a secret, such as a password or an API key, before storing the data. We keep other information, including personal information, as sent.\n\nHow it is used: to improve Example’s models and River Pilot, including training and evaluating models. Data already used to train a model cannot be removed from it.\n\nDon’t use free models on code or data you aren’t allowed to share with Example.\n\nYou can stop sharing in Settings → Privacy. Sharing and access to free models stop with your next request. Turning off sharing or deleting your Example account does not delete data you already shared.',
   policyUrl: 'https://example.com/privacy',
   asked: false,
   promotion: {
-    title: 'Free Kimi 3.1 Pro',
+    title: 'Free',
     label: 'Launch offer',
-    text: 'Use Kimi 3.1 Pro for free with data sharing on. Usage limits and terms apply.',
-    models: ['kimi-3.1-pro'],
+    text: 'Use free models on Example with data sharing on. Usage limits and terms apply.',
+    models: ['claude-opus-5-6', 'gpt-6.3-astra', 'gemini-4-neon', 'kimi-3.1-pro'],
   },
 };
 
@@ -587,10 +587,11 @@ function referralScene(
   const day = 24 * 3_600_000;
   // `&friends=0|pending|1|2` shows the same account before any friend joined, with one signed
   // up, and with one or two counted: the same use reads as less of a limit each bonus widens.
-  // `&friends=fresh` is an account that may still enter a friend's code.
+  // `&friends=5` has used every invite, and `&friends=fresh` is an account that may still enter a
+  // friend's code.
   const told = typeof location === 'undefined' ? null : new URLSearchParams(location.search);
   const friends = told?.get('friends') ?? (paid ? 'paid' : '2');
-  const joined = friends === '1' || friends === 'paid' ? 1 : friends === '2' ? 2 : 0;
+  const joined = friends === 'paid' ? 1 : /^[125]$/.test(friends) ? Number(friends) : 0;
   const bonus = paid ? 0 : joined * 50;
   const used = (percent: number) => (reached ? 100 : Math.round(percent / (1 + bonus / 100)));
   const invite = (claimed = false) => ({
@@ -1404,7 +1405,7 @@ const connectPreset = {
     ground: ['#0a1433', '#183584', '#1f4196'],
     mark: ['#ffffff', '#f0f4ff', '#e3ebff'],
     headline: ['Free tokens'],
-    tagline: 'Use the latest open models',
+    tagline: 'Use the latest models',
     models: [
       { name: 'Model One', free: true },
       { name: 'Model Two', free: true },
@@ -1995,7 +1996,7 @@ export const scenes = {
               ground: ['#0a1433', '#183584', '#1f4196'],
               mark: ['#ffffff', '#f0f4ff', '#e3ebff'],
               headline: ['Free tokens'],
-              tagline: 'Use the latest open models',
+              tagline: 'Use the latest models',
               models: [
                 { name: 'Model One', free: true },
                 { name: 'Model Two', free: true },
@@ -2267,7 +2268,7 @@ export const scenes = {
     unwritten: [first.id],
   }),
   'model-sharing': scene(
-    'The model menu asking for the data sharing a model needs: open it (⌘/) and pick Example’s Kimi. Apply waits for the box. Example’s other models each have an offer of their own.',
+    'The model menu asking for the data sharing free models need: open it (⌘/) and pick one of Example’s free models. Apply waits for the box. Example’s other models each have an offer of their own.',
     {
       rows,
       snapshot: {
@@ -2295,14 +2296,16 @@ export const scenes = {
         models: {
           ...recorded.backend.models,
           models: [
-            {
-              api: 'responses',
-              endpoint: 'example',
-              id: 'example/kimi-3.1-pro',
-              model: 'kimi-3.1-pro',
-              provider: 'example',
-              providerName: 'Example',
-            },
+            ...['claude-opus-5-6', 'gpt-6.3-astra', 'gemini-4-neon', 'kimi-3.1-pro'].map(
+              (model) => ({
+                api: 'responses',
+                endpoint: 'example',
+                id: `example/${model}`,
+                model,
+                provider: 'example',
+                providerName: 'Example',
+              }),
+            ),
             ...exampleOffers.map(([model, offer]) => ({
               api: 'responses',
               efforts: ['low', 'medium', 'high'],
@@ -2330,8 +2333,8 @@ export const scenes = {
             signIn: 'example',
             offer: {
               badge: 'Launch offer',
-              title: 'Free Kimi 3.1 Pro',
-              text: 'Sign up and use Kimi 3.1 Pro at no cost. Limits apply.',
+              title: 'Free model access',
+              text: 'Sign up and use free models at no cost. Limits apply.',
               ground: ['#0a1433', '#183584', '#1f4196'],
               mark: ['#ffffff', '#f0f4ff', '#e3ebff'],
             },

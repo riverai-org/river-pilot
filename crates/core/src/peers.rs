@@ -105,6 +105,19 @@ pub trait Session: Send + Sync {
 /// that bridges to this daemon's socket can outlive its client.
 pub const STALE_AFTER: Duration = link::CONTROL_SILENCE;
 
+/// RAII guard holding an in-flight budget activation slot so no peer can
+/// register between verifying no peers are linked and committing `warp_budgets`.
+pub(crate) struct BudgetActivationGuard<'a>(&'a Peers);
+
+impl Drop for BudgetActivationGuard<'_> {
+    fn drop(&mut self) {
+        let _by_host = self.0.by_host.lock();
+        self.0
+            .activating_budgets
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Why a host cannot be listed under a second session.
 struct Conflict {
     reason: String,
@@ -114,6 +127,13 @@ struct Conflict {
 }
 
 impl Conflict {
+    fn has_budgets() -> Self {
+        Self {
+            reason: crate::warp_budgets::ERR_REMOVE_BUDGETS_TO_LINK.to_owned(),
+            stale_in: None,
+        }
+    }
+
     fn shared() -> Self {
         Self {
             reason: crate::link::wire::shared_daemon_refusal(
@@ -853,6 +873,13 @@ pub struct Peers {
     /// Shared mode flag synchronized with `by_host` so pending inbound
     /// admissions cannot register a peer after shared mode turns on.
     shared: std::sync::atomic::AtomicBool,
+    /// Active local warp token budgets flag synchronized with `by_host` so
+    /// linking another computer in either direction is refused while budgets
+    /// exist (lifted in PR 1b).
+    has_budgets: std::sync::atomic::AtomicBool,
+    /// Count of in-flight budget-activation transactions serialized against
+    /// `by_host.lock()` so a peer cannot register between the check and commit.
+    activating_budgets: std::sync::atomic::AtomicUsize,
     /// Hosts observed as shared daemons in the current removal epoch
     /// (including legacy refusals that report no host id and therefore write
     /// no SQLite row), keyed by destination name to removal epoch.
@@ -1223,6 +1250,9 @@ impl Peers {
         if self.shared.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Conflict::shared());
         }
+        if self.has_budgets() {
+            return Err(Conflict::has_budgets());
+        }
         if let Some(linked) = by_host.get(&peer.host) {
             if Arc::ptr_eq(&linked.session, &peer.session) {
                 return Ok(());
@@ -1252,6 +1282,60 @@ impl Peers {
             self.unlinked.notify_waiters();
         }
         Ok(())
+    }
+
+    pub(crate) fn set_has_budgets(&self, active: bool) {
+        let _by_host = self.by_host.lock();
+        self.has_budgets
+            .store(active, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn has_budgets(&self) -> bool {
+        self.has_budgets.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .activating_budgets
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+    }
+
+    /// Atomically verifies no peer is linked and claims an in-flight budget
+    /// activation slot under `by_host.lock()`, preventing any concurrent
+    /// `try_register` from succeeding before the budget transaction commits.
+    pub(crate) fn begin_budget_activation(&self) -> Result<BudgetActivationGuard<'_>> {
+        // Lock order matches both `summary` (`refused` -> `outdated` -> `dialing`)
+        // and `register_dialed` / `hang_up` / `set_shared` (`dialing` -> `by_host`).
+        let refused = self.refused.lock();
+        let outdated = self.outdated.lock();
+        let dialing = self.dialing.lock();
+        let by_host = self.by_host.lock();
+        let linked = !refused.is_empty()
+            || !outdated.is_empty()
+            || !dialing.is_empty()
+            || !by_host.is_empty();
+        anyhow::ensure!(!linked, "{}", crate::warp_budgets::ERR_LINKED_HOST);
+        self.activating_budgets
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(by_host);
+        drop(dialing);
+        drop(outdated);
+        drop(refused);
+        Ok(BudgetActivationGuard(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_linked_peer(&self) -> bool {
+        // Check each map in its own statement so no two peer mutexes are ever
+        // held simultaneously here.
+        if !self.dialing.lock().is_empty() {
+            return true;
+        }
+        if !self.by_host.lock().is_empty() {
+            return true;
+        }
+        if !self.refused.lock().is_empty() {
+            return true;
+        }
+        !self.outdated.lock().is_empty()
     }
 
     /// Whether `session` is the link `host` is listed under.
@@ -1801,7 +1885,7 @@ pub fn dial_all(
 ) {
     crate::config::with_apply_lock(|| {
         *core.state.peers.dialer.lock() = Some((broadcast.clone(), remote.to_owned()));
-        if core.state.peers.is_shared() {
+        if core.state.peers.is_shared() || core.state.peers.has_budgets() {
             return;
         }
         for host in &hosts.hosts {
@@ -2062,6 +2146,9 @@ pub fn dial_host(core: &Core, host: &crate::config::Host) -> Result<()> {
 pub(crate) fn dial_host_locked(core: &Core, host: &crate::config::Host) -> Result<()> {
     if core.state.config.lock().shared_daemon.enabled {
         bail!("This daemon is in shared mode; outbound host links are disabled.");
+    }
+    if crate::warp_budgets::has_active_budgets(core) {
+        bail!("{}", crate::warp_budgets::ERR_REMOVE_BUDGETS_TO_LINK);
     }
     let (broadcast, remote) = core
         .state
@@ -2346,6 +2433,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::TEAM_SHARING_HUMAN_APPROVAL,
     link::TEAM_SHARING_MANAGEMENT,
     link::TEAM_SHARING_PEERS,
+    link::WARP_TOKEN_BUDGETS,
     link::WINDOWS_PATHS,
     // It links to a shared daemon one way, as its client (`link::client`).
     link::ONE_WAY_SHARED_HOST,

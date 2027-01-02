@@ -4433,3 +4433,355 @@ async fn workspace_cache_invalidates_on_git_mutations_ttl_force_and_explicit_inv
     assert!(w_dirty.dirty);
     Ok(())
 }
+
+#[cfg(unix)]
+fn find_executable_on_path(name: &str) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = std::env::var_os("PATH").context("PATH is unset")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = fs_err::metadata(&candidate)
+            && meta.is_file()
+            && meta.permissions().mode() & 0o111 != 0
+        {
+            return Ok(fs_err::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+    anyhow::bail!("could not locate executable `{name}` on PATH")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn localized_git_probes_force_c_locale_without_breaking_errors_or_commit_hooks() -> Result<()>
+{
+    const CHILD_ENV: &str = "RIVER_PILOT_TEST_LOCALIZED_GIT_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let wrapper_root = tempfile::tempdir()?;
+        let real_git = find_executable_on_path("git")?;
+        let wrapper = wrapper_root.path().join("git");
+        let real_git_quoted = real_git.to_string_lossy().replace('\'', "'\\''");
+        // Emulates a localized git build (e.g. Homebrew git on macOS under
+        // zh-Hans-CN or Linux gettext with LANGUAGE) unless LC_ALL=C and
+        // LANGUAGE is empty/unset. Also simulates a non-"not a git repository"
+        // rev-parse error (dubious ownership) when `.dubious-ownership` exists.
+        river_pilot_harness::fixture::executable(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+has_rev_parse=0
+has_worktree_or_common=0
+has_remote=0
+has_verbose=0
+has_ls_remote=0
+for arg in "$@"; do
+    case "$arg" in
+        rev-parse) has_rev_parse=1 ;;
+        --is-inside-work-tree|--git-common-dir) has_worktree_or_common=1 ;;
+        remote) has_remote=1 ;;
+        -v) has_verbose=1 ;;
+        ls-remote) has_ls_remote=1 ;;
+    esac
+done
+if [ "$has_rev_parse" -eq 1 ] && [ "$has_worktree_or_common" -eq 1 ]; then
+    if [ -e ".dubious-ownership" ]; then
+        printf 'fatal: detected dubious ownership in repository at '\''%s'\''\n' "$PWD" >&2
+        exit 128
+    fi
+    if [ "${{LC_ALL:-}}" != "C" ] || [ -n "${{LANGUAGE:-}}" ]; then
+        printf '致命错误：不是 Git 仓库（或者任何父目录）：.git\n' >&2
+        exit 128
+    fi
+fi
+if [ "$has_remote" -eq 1 ] && [ "$has_verbose" -eq 1 ]; then
+    if [ "${{LC_ALL:-}}" != "C" ] || [ -n "${{LANGUAGE:-}}" ]; then
+        printf 'origin\thttps://example.invalid/team/r.git (获取)\n'
+        exit 0
+    fi
+fi
+if [ "$has_ls_remote" -eq 1 ]; then
+    if [ "${{LC_ALL:-}}" != "C" ] || [ -n "${{LANGUAGE:-}}" ]; then
+        printf '致命错误：ls-remote 未强制 C locale\n' >&2
+        exit 128
+    fi
+fi
+exec '{real_git_quoted}' "$@"
+"#
+            ),
+        )?;
+        let mut paths = vec![wrapper_root.path().to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let joined_path = std::env::join_paths(paths)?;
+
+        let mut command = Command::new(std::env::current_exe()?);
+        river_pilot_harness::fixture::without_profile(&mut command);
+        let output = command
+            .args([
+                "workflow_tests::localized_git_probes_force_c_locale_without_breaking_errors_or_commit_hooks",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("PATH", joined_path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "zh_CN.UTF-8")
+            .env("LC_MESSAGES", "zh_CN.UTF-8")
+            .env("LANGUAGE", "zh_CN:zh")
+            .env("LANG", "zh_CN.UTF-8")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "localized git child failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "localized git child did not run the test:\n{stdout}"
+        );
+        return Ok(());
+    }
+
+    let root = tempfile::tempdir()?;
+    let plain = root.path().join("plain");
+    fs_err::create_dir(&plain)?;
+    let plain_cwd = plain.to_string_lossy().into_owned();
+    let plain_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(fs_err::canonicalize(&plain)?)
+            .to_string_lossy()
+            .into_owned();
+
+    // 1. Plain non-Git folders succeed under localized git in both
+    //    `inspect_workspace` and `project::root`.
+    let observed =
+        inspect_workspace(&Machine, &crate::credentials::Operation::new(), &plain_cwd).await?;
+    assert_eq!(observed.cwd, plain_canon);
+    assert_eq!(observed.repository, None);
+    assert_eq!(observed.branch, None);
+    assert_eq!(observed.head, None);
+    assert!(!observed.dirty);
+
+    let project = crate::project::root(&Machine, &plain_cwd).await?;
+    assert_eq!(project.root, plain_canon);
+    assert_eq!(project.name, "plain");
+
+    // 2. Real git errors (such as dubious ownership) must still surface as
+    //    errors rather than being misclassified as non-Git folders.
+    let dubious = root.path().join("dubious");
+    fs_err::create_dir(&dubious)?;
+    fs_err::write(dubious.join(".dubious-ownership"), "")?;
+    let dubious_cwd = dubious.to_string_lossy().into_owned();
+    let Err(ws_err) = inspect_workspace(
+        &Machine,
+        &crate::credentials::Operation::new(),
+        &dubious_cwd,
+    )
+    .await
+    else {
+        anyhow::bail!("dubious ownership must still fail inspect_workspace");
+    };
+    assert!(
+        format!("{ws_err:#}").contains("dubious ownership"),
+        "expected dubious ownership error from inspect_workspace, got: {ws_err:#}"
+    );
+    let Err(project_err) = crate::project::root(&Machine, &dubious_cwd).await else {
+        anyhow::bail!("dubious ownership must still fail project::root");
+    };
+    assert!(
+        format!("{project_err:#}").contains("dubious ownership"),
+        "expected dubious ownership error from project::root, got: {project_err:#}"
+    );
+
+    // 3. `credentials.rs` internal `git remote -v` probes (both async and
+    //    blocking) must force C locale even when caller `envs` set a non-C
+    //    locale.
+    let repo = root.path().join("repo");
+    fs_err::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    git(&repo, &["config", "user.name", "River Pilot Test"])?;
+    git(&repo, &["config", "user.email", "test@example.invalid"])?;
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/team/r.git",
+        ],
+    )?;
+    fs_err::write(repo.join("file.txt"), "one\n")?;
+    git(&repo, &["add", "file.txt"])?;
+    git(&repo, &["commit", "-m", "initial"])?;
+    let repo_cwd = repo.to_string_lossy().into_owned();
+    const LOCALIZED_CALLER_ENVS: [(&str, &str); 4] = [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("LC_ALL", "zh_CN.UTF-8"),
+        ("LANGUAGE", "zh_CN"),
+    ];
+    let started = crate::credentials::at_start("git", &repo_cwd, &LOCALIZED_CALLER_ENVS).await;
+    let shown = crate::credentials::stderr(
+        "git",
+        &repo_cwd,
+        "fatal: plain error",
+        &LOCALIZED_CALLER_ENVS,
+        started,
+    )
+    .await;
+    assert_eq!(
+        shown, "fatal: plain error",
+        "async credentials git probe must force C locale over inherited and caller envs"
+    );
+    let started_blocking =
+        crate::credentials::at_start_blocking("git", &repo_cwd, &LOCALIZED_CALLER_ENVS);
+    let shown_blocking = crate::credentials::stderr_blocking(
+        "git",
+        &repo_cwd,
+        "fatal: plain error",
+        &LOCALIZED_CALLER_ENVS,
+        started_blocking,
+    );
+    assert_eq!(
+        shown_blocking, "fatal: plain error",
+        "blocking credentials git probe must force C locale over inherited and caller envs"
+    );
+
+    // 4. Remote-contacting `run_inspect_within` (e.g. `ls-remote`) and
+    //    sandboxed helper envs (used by `migrate.rs` and sandboxed worktree
+    //    commands) carry both `LC_ALL=C` and `LANGUAGE=""`.
+    let listed = crate::git::run_inspect_within(
+        &Machine,
+        &crate::credentials::Operation::new(),
+        Duration::from_secs(30),
+        &repo_cwd,
+        &["ls-remote", "--heads", &repo_cwd],
+    )
+    .await?;
+    assert!(
+        listed.contains("refs/heads/main"),
+        "remote run_inspect_within must force C locale: {listed}"
+    );
+    for allow_remote in [false, true] {
+        let helpers = crate::git::build_disabled_helpers(&repo_cwd, "", allow_remote)?;
+        let envs = helpers.env_refs();
+        assert!(envs.contains(&("LC_ALL", "C")), "{envs:?}");
+        assert!(envs.contains(&("LANGUAGE", "")), "{envs:?}");
+    }
+
+    // 5. User-triggered `git commit` must keep the user's inherited locale for
+    //    repository hooks (e.g. UTF-8 tools in pre-commit).
+    let hook_locale = root.path().join("hook-locale.txt");
+    let hook_locale_quoted = hook_locale.to_string_lossy().replace('\'', "'\\''");
+    let pre_commit = repo.join(".git/hooks/pre-commit");
+    river_pilot_harness::fixture::executable(
+        &pre_commit,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s' \"${{LC_ALL:-}}\" \"${{LANGUAGE:-}}\" > '{hook_locale_quoted}'\nexit 0\n"
+        ),
+    )?;
+    fs_err::write(repo.join("file.txt"), "two\n")?;
+    crate::git::commit_paths(
+        &Machine,
+        &crate::credentials::Operation::new(),
+        &repo_cwd,
+        "keep hook locale",
+        &[],
+    )
+    .await?;
+    assert_eq!(
+        fs_err::read_to_string(&hook_locale)?,
+        "zh_CN.UTF-8|zh_CN:zh",
+        "git commit hooks must inherit the user's locale"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unicode_cjk_workspaces_preserve_paths_branches_and_subjects() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let plain = root.path().join("中文非仓库-日本語");
+    fs_err::create_dir(&plain)?;
+    let plain_cwd = plain.to_string_lossy().into_owned();
+    let plain_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(fs_err::canonicalize(&plain)?)
+            .to_string_lossy()
+            .into_owned();
+
+    let observed_plain =
+        inspect_workspace(&Machine, &crate::credentials::Operation::new(), &plain_cwd).await?;
+    assert_eq!(observed_plain.cwd, plain_canon);
+    assert_eq!(observed_plain.repository, None);
+
+    let plain_project = crate::project::root(&Machine, &plain_cwd).await?;
+    assert_eq!(plain_project.root, plain_canon);
+    assert_eq!(plain_project.name, "中文非仓库-日本語");
+
+    let repo = root.path().join("中文仓库-日本語");
+    fs_err::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "分支-测试"])?;
+    git(&repo, &["config", "user.name", "River Pilot Test"])?;
+    git(&repo, &["config", "user.email", "test@example.invalid"])?;
+    fs_err::write(repo.join("中文文件.txt"), "你好世界\n")?;
+    git(&repo, &["add", "中文文件.txt"])?;
+    git(&repo, &["commit", "-m", "提交消息：中文测试"])?;
+    fs_err::write(repo.join("未跟踪文件.txt"), "未跟踪\n")?;
+
+    let wt = root.path().join("中文工作树-日本語");
+    git(
+        &repo,
+        &["worktree", "add", "-b", "分支-工作树", wt.to_str().unwrap()],
+    )?;
+
+    let repo_cwd = repo.to_string_lossy().into_owned();
+    let wt_cwd = wt.to_string_lossy().into_owned();
+    let repo_canon =
+        river_pilot_installer::ipc::strip_windows_verbatim(fs_err::canonicalize(&repo)?)
+            .to_string_lossy()
+            .into_owned();
+
+    let observed_repo =
+        inspect_workspace(&Machine, &crate::credentials::Operation::new(), &repo_cwd).await?;
+    assert_eq!(observed_repo.cwd, repo_canon);
+    assert_eq!(observed_repo.branch.as_deref(), Some("分支-测试"));
+    assert!(observed_repo.head.is_some());
+    assert!(observed_repo.dirty);
+    assert!(
+        observed_repo
+            .repository
+            .as_deref()
+            .is_some_and(|r| r.contains("中文仓库-日本語")),
+        "expected repository path to preserve UTF-8 CJK characters: {:?}",
+        observed_repo.repository
+    );
+
+    let repo_project = crate::project::root(&Machine, &repo_cwd).await?;
+    let wt_project = crate::project::root(&Machine, &wt_cwd).await?;
+    assert_eq!(repo_project.name, "中文仓库-日本語");
+    assert_eq!(repo_project, wt_project);
+
+    let observed_head =
+        crate::git::head(&Machine, &crate::credentials::Operation::new(), &repo_cwd).await?;
+    assert_eq!(
+        observed_head.as_ref().map(|(_, subject)| subject.as_str()),
+        Some("提交消息：中文测试")
+    );
+
+    let listing = crate::git::run_inspect(
+        &Machine,
+        &crate::credentials::Operation::new(),
+        &repo_cwd,
+        &["worktree", "list", "--porcelain"],
+    )
+    .await?;
+    assert!(listing.contains("中文仓库-日本語"), "{listing}");
+    assert!(listing.contains("中文工作树-日本語"), "{listing}");
+    assert!(listing.contains("branch refs/heads/分支-测试"), "{listing}");
+    assert!(
+        listing.contains("branch refs/heads/分支-工作树"),
+        "{listing}"
+    );
+    Ok(())
+}

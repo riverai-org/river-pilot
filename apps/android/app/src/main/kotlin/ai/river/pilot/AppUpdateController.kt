@@ -24,10 +24,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -82,6 +85,7 @@ class AppUpdateController(
     private var pendingConfirmIntent: Intent? = null
     private var isForegrounded: Boolean = true
     private var activeJob: Job? = null
+    private var autoCheckJob: Job? = null
     private var activeJobKind: ActiveJobKind? = null
     private val downloadMutex = Mutex()
     private val transitionLock = Any()
@@ -110,6 +114,7 @@ class AppUpdateController(
 
     fun onBackgrounded() {
         isForegrounded = false
+        stopAutoChecks()
     }
 
     /**
@@ -120,6 +125,7 @@ class AppUpdateController(
     fun onForegrounded() {
         isForegrounded = true
         if (!updatesSupported) return
+        maybeAutoCheck()
         when (val current = _state.value) {
             is UpdateState.NeedsInstallPermission -> {
                 if (installer.canRequestPackageInstalls()) {
@@ -148,34 +154,51 @@ class AppUpdateController(
             }
             else -> Unit
         }
-        maybeAutoCheck()
     }
 
-    /** Runs a background update check if enabled and outside the throttle/backoff window. */
+    /** Keeps discovery scheduled while foregrounded, including after a failed check. */
     fun maybeAutoCheck() {
-        if (!updatesSupported) return
-        if (activeJob?.isActive == true) return
-        when (_state.value) {
+        if (!updatesSupported || !isForegrounded || !autoCheckEnabled) return
+        stopAutoChecks()
+        autoCheckJob =
+            scope.launch {
+                while (isActive) {
+                    // Installation and manual checks own the state until they finish. Waiting for
+                    // the state/job avoids polling or replacing an install prompt with discovery.
+                    state.first { !blocksAutoCheck(it) }
+                    activeJob?.join()
+                    if (blocksAutoCheck(state.value) || activeJob?.isActive == true) continue
+                    val waitMillis =
+                        UpdatePolicy.autoCheckDelayMillis(
+                            nowMillis = nowMillis(),
+                            lastCheckedMillis = lastCheckedMillis,
+                            lastFailureMillis = lastFailureMillis,
+                            consecutiveFailures = consecutiveFailures,
+                            retryAfterUntilMillis = retryAfterUntilMillis,
+                        )
+                    if (waitMillis > 0L) {
+                        delay(waitMillis)
+                        continue // A manual check or clock change may have moved the deadline.
+                    }
+                    launchCheck(manual = false)
+                    activeJob?.join()
+                }
+            }
+    }
+
+    private fun blocksAutoCheck(state: UpdateState): Boolean =
+        when (state) {
+            is UpdateState.Checking,
             is UpdateState.Downloading,
             is UpdateState.Installing,
             is UpdateState.NeedsConfirmation,
-            is UpdateState.NeedsInstallPermission -> return
-            else -> Unit
+            is UpdateState.NeedsInstallPermission -> true
+            else -> false
         }
-        val now = nowMillis()
-        if (
-            !UpdatePolicy.shouldAutoCheck(
-                nowMillis = now,
-                lastCheckedMillis = lastCheckedMillis,
-                lastFailureMillis = lastFailureMillis,
-                consecutiveFailures = consecutiveFailures,
-                retryAfterUntilMillis = retryAfterUntilMillis,
-                autoCheckEnabled = autoCheckEnabled,
-            )
-        ) {
-            return
-        }
-        launchCheck(manual = false)
+
+    private fun stopAutoChecks() {
+        autoCheckJob?.cancel()
+        autoCheckJob = null
     }
 
     /** Runs an immediate update check requested by the user in Settings. */
@@ -194,7 +217,7 @@ class AppUpdateController(
     fun setAutoCheck(enabled: Boolean) {
         autoCheckEnabled = enabled
         preferences.edit { putBoolean(PREF_AUTO_CHECK, enabled) }
-        if (enabled && updatesSupported) maybeAutoCheck()
+        if (enabled) maybeAutoCheck() else stopAutoChecks()
     }
 
     /**
@@ -344,6 +367,7 @@ class AppUpdateController(
     }
 
     fun close() {
+        stopAutoChecks()
         jobGeneration += 1
         activeJob?.cancel()
         activeJob = null
@@ -377,7 +401,7 @@ class AppUpdateController(
             clearPendingInstall()
         }
 
-        // Restore a previously discovered newer release so cold restarts within the 4h throttle
+        // Restore a previously discovered newer release so cold restarts within the hourly throttle
         // keep showing the update banner and Settings action without needing a network call.
         if (lastKnownVersionCode > currentVersionCode && !lastKnownSha256.isNullOrEmpty()) {
             val sha = lastKnownSha256!!
@@ -511,6 +535,8 @@ class AppUpdateController(
                     if (myGen == jobGeneration) {
                         activeJob = null
                         activeJobKind = null
+                        // A manual success can shorten a pending retry delay by several hours.
+                        if (manual) maybeAutoCheck()
                     }
                 }
             }

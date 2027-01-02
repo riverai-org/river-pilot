@@ -930,7 +930,7 @@ class AppUpdaterUiAndControllerTest {
                 )
             )
         // First auto-check: pointer succeeds, SHA256SUMS fails -> stays Idle and must NOT record
-        // lastCheckedMillis (4h throttle); only 15m failure backoff applies.
+        // lastCheckedMillis (hourly throttle); only 15m failure backoff applies.
         compose.runOnUiThread { model.updates.maybeAutoCheck() }
         settled { shaCalls == 1 && model.updates.state.value == UpdateState.Idle }
         val prefs = app.getSharedPreferences(AppUpdateController.PREFS_NAME, Context.MODE_PRIVATE)
@@ -943,7 +943,7 @@ class AppUpdaterUiAndControllerTest {
         ShadowLooper.idleMainLooper()
         assertEquals(1, pointerCalls)
 
-        // At 15m (far before the 4h normal throttle), auto-check retries and discovers Available.
+        // At 15m (before the hourly normal throttle), auto-check retries and discovers Available.
         failChecksum = false
         clock.addAndGet(10 * 60_000L)
         compose.runOnUiThread { model.updates.maybeAutoCheck() }

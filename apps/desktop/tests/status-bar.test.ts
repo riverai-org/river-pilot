@@ -475,6 +475,27 @@ describe('status bar widgets', () => {
     expect(render({ right: [] })).not.toContain('status-bar-push');
   });
 
+  it('gives the room of the usage limits to a failed setup, not to one under way', () => {
+    const html = (state: 'preparing' | 'failed') =>
+      renderToStaticMarkup(
+        createElement(StatusBar, {
+          attach: { state: 'local' },
+          refreshAll: () => {},
+          openHosts: () => {},
+          threads: [sampleThread],
+          thread: { ...sampleThread, setup: { state, detail: 'Branch already exists' } },
+          details: sampleDetails,
+          config: defaultConfig,
+          home: '/home/ada',
+          fail: () => {},
+          openEndpoints: () => {},
+        }),
+      );
+    expect(html('failed')).toContain('data-has-notice');
+    expect(html('preparing')).toContain('class="setup preparing"');
+    expect(html('preparing')).not.toContain('data-has-notice');
+  });
+
   it('keeps setup notices as direct status-bar children outside the clipped left section', () => {
     const html = renderToStaticMarkup(
       createElement(StatusBar, {
@@ -531,9 +552,12 @@ describe('status bar widgets', () => {
       expect(html).toContain('aria-label="Notice"');
       expect(html).toContain('That question was already answered.');
       expect(html).toContain('aria-label="Dismiss notice"');
+      // The usage limits give up their reserved room for it, on either side (style.css).
+      expect(html).toContain('data-has-notice');
     } finally {
       dismissNotice();
     }
     expect(bar()).not.toContain('aria-label="Notice"');
+    expect(bar()).not.toContain('data-has-notice');
   });
 });

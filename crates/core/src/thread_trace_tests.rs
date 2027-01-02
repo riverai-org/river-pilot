@@ -538,17 +538,26 @@ async fn start_stand(preset_id: &str, with_sharing: bool, with_wallet: bool) -> 
     }
 }
 
-fn seed_session(root: &Path, preset: &Preset) {
+fn test_jwt(sub: &str, jti: &str) -> String {
+    use base64::Engine as _;
+    let h = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"alg":"EdDSA","typ":"at+jwt"}"#);
+    let p = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(json!({"sub": sub, "jti": jti}).to_string());
+    format!("{h}.{p}.sig")
+}
+
+fn seed_session_with_token(root: &Path, preset: &Preset, token: &str, epoch: u64) {
     let oauth_cfg = preset.oauth.as_ref().unwrap();
     let dir = root.join("sign-ins");
     fs_err::create_dir_all(&dir).unwrap();
     let payload = json!({
         "issuer": oauth_cfg.issuer,
         "client_id": oauth_cfg.client_id,
-        "access_token": "test-access-token",
+        "access_token": token,
         "refresh_token": "test-refresh-token",
         "expires_at": 4_000_000_000u64,
-        "epoch": 1,
+        "epoch": epoch,
     });
     crate::private_file::write(
         &dir.join(format!("{}.json", preset.sign_in)),
@@ -556,6 +565,32 @@ fn seed_session(root: &Path, preset: &Preset) {
         "test session",
     )
     .unwrap();
+}
+
+fn seed_session(root: &Path, preset: &Preset) {
+    seed_session_with_token(root, preset, &test_jwt("acct-a", "jti-1"), 1);
+}
+
+fn open_core_existing_session(root: &Path, providers: Vec<Provider>, presets: &[Preset]) -> Core {
+    let mut config = Config {
+        providers,
+        ..Config::default()
+    };
+    for preset in presets {
+        if let Some(oauth) = &preset.oauth {
+            config
+                .sign_ins
+                .insert(preset.sign_in.clone(), oauth.clone());
+        }
+    }
+    let install = Install {
+        root: root.into(),
+        resource_dir: root.into(),
+        system_config_dir: root.into(),
+        version: "test".into(),
+    };
+    let state = Arc::new(AppState::new(install, Store::open(root).unwrap(), config, None).unwrap());
+    Core::new(state, Arc::new(Silent), Arc::new(NoopPlatform))
 }
 
 fn open_core(root: &Path, providers: Vec<Provider>, presets: &[Preset]) -> Core {
@@ -1696,5 +1731,511 @@ async fn lock_no_trace_commits_durably_once_per_thread() -> Result<()> {
     assert!(rep_core.state.store.lock().is_no_trace(&snap_thread.id)?);
     crate::replica::apply_snapshot(&rep_core, "remote-peer", &snapshot)?;
     assert_eq!(rep_core.state.store.lock().wal_sync_count(), after_snap);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_lock_on_account_change_sign_in_hook_and_fail_closed_retry() -> Result<()> {
+    let ws = tempfile::tempdir()?;
+    let root = tempfile::tempdir()?;
+    let stand = start_stand("hosted", true, false).await;
+    let presets = vec![stand.preset.clone()];
+
+    // 1. Fresh install / first sign-in (`acct-a`) locks nothing, omits header, and keeps
+    //    steady-state same-account turns write-free (zero WAL syncs).
+    let (interrupted_tid, pre_upgrade_tid, fork_tid) = {
+        let core = open_core(root.path(), stand.preset.providers.clone(), &presets);
+        crate::providers::reconcile_sharing_sign_in_with(&core, &stand.preset.sign_in, &presets);
+
+        // Pre-existing / upgraded thread with no requests after upgrade yet.
+        let pre_upgrade_tid =
+            create_thread(&core, ws.path(), "PreUpgrade", "hosted/gpt-test-mini")?;
+        let interrupted_tid =
+            create_thread(&core, ws.path(), "InterruptedPaid", "hosted/gpt-test-mini")?;
+        assert!(!core.state.store.lock().is_no_trace(&pre_upgrade_tid)?);
+        assert!(!core.state.store.lock().is_no_trace(&interrupted_tid)?);
+
+        // Turn under `acct-a` loses response headers (`MissingTraceHeaders`), leaving the
+        // thread unlocked with zero extra WAL syncs on steady-state same-account turns.
+        let syncs_before_turn = core.state.store.lock().wal_sync_count();
+        let client_a = RoutedClient::new(core.clone())
+            .with_thread(interrupted_tid.clone())
+            .with_presets(presets.clone());
+        stand.backend.lock().mode = ResponseMode::MissingTraceHeaders {
+            text: "lost headers".into(),
+        };
+        stand.backend.lock().hits.clear();
+        run_stream(
+            &client_a,
+            &simple_request("hosted/gpt-test-mini", "paid under A"),
+        )
+        .await?;
+        assert!(
+            stand
+                .backend
+                .lock()
+                .hits
+                .last()
+                .unwrap()
+                .trace_headers
+                .is_empty(),
+            "fresh install first sign-in must not lock or send no-store"
+        );
+        assert!(!core.state.store.lock().is_no_trace(&interrupted_tid)?);
+        assert_eq!(
+            core.state.store.lock().wal_sync_count(),
+            syncs_before_turn,
+            "steady-state same-account turns must perform zero WAL syncs"
+        );
+
+        let fork_tid = core.state.store.lock().fork(&interrupted_tid, None)?.id;
+        assert!(!core.state.store.lock().is_no_trace(&fork_tid)?);
+        drop(client_a);
+        drop(core);
+        (interrupted_tid, pre_upgrade_tid, fork_tid)
+    };
+
+    // 2. Signing back in to the SAME account (`acct-a`, new token + epoch) locks nothing.
+    seed_session_with_token(
+        root.path(),
+        &stand.preset,
+        &test_jwt("acct-a", "jti-reauth"),
+        2,
+    );
+    {
+        let core_a2 =
+            open_core_existing_session(root.path(), stand.preset.providers.clone(), &presets);
+        crate::providers::reconcile_sharing_sign_in_with(&core_a2, &stand.preset.sign_in, &presets);
+        assert!(!core_a2.state.store.lock().is_no_trace(&interrupted_tid)?);
+        assert!(!core_a2.state.store.lock().is_no_trace(&pre_upgrade_tid)?);
+        assert!(!core_a2.state.store.lock().is_no_trace(&fork_tid)?);
+        let client_a2 = RoutedClient::new(core_a2.clone())
+            .with_thread(interrupted_tid.clone())
+            .with_presets(presets.clone());
+        stand.backend.lock().mode = ResponseMode::Normal { text: "ok".into() };
+        stand.backend.lock().hits.clear();
+        run_stream(
+            &client_a2,
+            &simple_request("hosted/gpt-test-mini", "same account"),
+        )
+        .await?;
+        assert!(
+            stand
+                .backend
+                .lock()
+                .hits
+                .last()
+                .unwrap()
+                .trace_headers
+                .is_empty(),
+            "signing back in to the same account must never lock"
+        );
+        drop(client_a2);
+        drop(core_a2);
+    }
+
+    // 3. Switching to a DIFFERENT account (`acct-b`) with a failed reconcile:
+    //    - A failed reconcile refuses the request with a plain error and sends NOTHING.
+    //    - Restarting back on `acct-a` after a failed `acct-b` switch leaves zero B history
+    //      (no request under B ever went out), while retrying on `acct-b` once SQLite heals
+    //      succeeds, durably bulk-locks all existing threads (including pre-upgrade threads
+    //      and concurrently prepared forks), and sends `no-store`.
+    seed_session_with_token(root.path(), &stand.preset, &test_jwt("acct-b", "jti-b1"), 3);
+    {
+        let core_b_fail =
+            open_core_existing_session(root.path(), stand.preset.providers.clone(), &presets);
+
+        core_b_fail.state.store.lock().conn.execute_batch(
+            "CREATE TRIGGER fail_trace_account_write BEFORE UPDATE ON trace_account
+             BEGIN SELECT RAISE(ABORT, 'simulated disk error'); END;",
+        )?;
+        crate::providers::reconcile_sharing_sign_in_with(
+            &core_b_fail,
+            &stand.preset.sign_in,
+            &presets,
+        );
+        stand.backend.lock().mode = ResponseMode::Normal { text: "ok".into() };
+        stand.backend.lock().hits.clear();
+        let c_fail = RoutedClient::new(core_b_fail.clone())
+            .with_thread(interrupted_tid.clone())
+            .with_presets(presets.clone());
+        let err = run_stream(
+            &c_fail,
+            &simple_request("hosted/gpt-test-mini", "must not send under B"),
+        )
+        .await
+        .expect_err("failed reconcile must refuse request");
+        assert!(
+            err.to_string().contains(
+                "River Pilot couldn't save a change to your Hosted Test account. Try again."
+            ),
+            "unexpected refusal message: {err:#}"
+        );
+        assert!(
+            stand.backend.lock().hits.is_empty(),
+            "failed reconcile must send nothing over the network"
+        );
+        drop(c_fail);
+        drop(core_b_fail);
+    }
+
+    // Restart back on `acct-a` after the failed `acct-b` switch: because zero B requests
+    // ever went out, A's existing threads contain only A's history and continue cleanly.
+    seed_session_with_token(root.path(), &stand.preset, &test_jwt("acct-a", "jti-a3"), 4);
+    {
+        let core_a3 =
+            open_core_existing_session(root.path(), stand.preset.providers.clone(), &presets);
+        core_a3
+            .state
+            .store
+            .lock()
+            .conn
+            .execute_batch("DROP TRIGGER fail_trace_account_write;")?;
+        crate::providers::reconcile_sharing_sign_in_with(&core_a3, &stand.preset.sign_in, &presets);
+        let c_a3 = RoutedClient::new(core_a3.clone())
+            .with_thread(interrupted_tid.clone())
+            .with_presets(presets.clone());
+        stand.backend.lock().hits.clear();
+        run_stream(
+            &c_a3,
+            &simple_request("hosted/gpt-test-mini", "back on A after failed B"),
+        )
+        .await?;
+        assert!(
+            stand
+                .backend
+                .lock()
+                .hits
+                .last()
+                .unwrap()
+                .trace_headers
+                .is_empty(),
+            "A -> failed B (nothing sent) -> restart -> A stays unlocked with zero B history"
+        );
+        drop(c_a3);
+        drop(core_a3);
+    }
+
+    // Switch to `acct-b` with SQLite healthy: the next request retries reconcile inline,
+    // durably bulk-locks all existing threads (including `pre_upgrade_tid` and a concurrently
+    // prepared fork), sends `no-store`, and keeps brand-new threads under `acct-b` unlocked.
+    seed_session_with_token(root.path(), &stand.preset, &test_jwt("acct-b", "jti-b2"), 5);
+    {
+        let core_b =
+            open_core_existing_session(root.path(), stand.preset.providers.clone(), &presets);
+
+        // Prepare a fork BEFORE the account switch commits, then run a turn under `acct-b`.
+        let mut prepared = core_b
+            .state
+            .store
+            .lock()
+            .prepare_fork(&interrupted_tid, None)?;
+        assert!(!prepared.thread.no_trace);
+
+        let syncs_before_switch = core_b.state.store.lock().wal_sync_count();
+        stand.backend.lock().mode = ResponseMode::Normal { text: "ok".into() };
+        stand.backend.lock().hits.clear();
+        let c_retry = RoutedClient::new(core_b.clone())
+            .with_thread(interrupted_tid.clone())
+            .with_presets(presets.clone());
+        run_stream(
+            &c_retry,
+            &simple_request("hosted/gpt-test-mini", "retry succeeds under B"),
+        )
+        .await?;
+        assert_eq!(
+            stand.backend.lock().hits.last().unwrap().trace_headers,
+            vec!["no-store".to_string()],
+            "retried request under new account must bulk-lock and send no-store"
+        );
+        assert!(
+            core_b.state.store.lock().wal_sync_count() > syncs_before_switch,
+            "account switch bulk-lock must commit durably via with_durable_commit"
+        );
+        assert!(core_b.state.store.lock().is_no_trace(&interrupted_tid)?);
+        assert!(core_b.state.store.lock().is_no_trace(&pre_upgrade_tid)?);
+        assert!(core_b.state.store.lock().is_no_trace(&fork_tid)?);
+        drop(c_retry);
+
+        // Place the concurrently prepared fork AFTER the account switch committed:
+        // `place_fork` must re-read the source's lock and insert the fork locked.
+        let (a, g) = crate::team_sharing::tool::test_gate();
+        core_b
+            .state
+            .store
+            .lock()
+            .place_fork(&mut prepared, (&a, &g))?;
+        let raced_fork_id = prepared.thread.id.clone();
+        assert!(
+            prepared.thread.no_trace,
+            "place_fork must inherit source lock committed between prepare_fork and place_fork"
+        );
+        assert!(core_b.state.store.lock().is_no_trace(&raced_fork_id)?);
+
+        // Continuing existing threads (including the concurrently prepared fork) sends `no-store`.
+        for locked_id in [&pre_upgrade_tid, &fork_tid, &raced_fork_id] {
+            let c = RoutedClient::new(core_b.clone())
+                .with_thread(locked_id.clone())
+                .with_presets(presets.clone());
+            stand.backend.lock().hits.clear();
+            run_stream(&c, &simple_request("hosted/gpt-test-mini", "under B")).await?;
+            assert_eq!(
+                stand.backend.lock().hits.last().unwrap().trace_headers,
+                vec!["no-store".to_string()]
+            );
+            drop(c);
+        }
+
+        // Brand-new thread created under `acct-b` stays unlocked and omits header.
+        let fresh_b_tid = create_thread(&core_b, ws.path(), "FreshB", "hosted/gpt-test-mini")?;
+        let c_fresh = RoutedClient::new(core_b.clone())
+            .with_thread(fresh_b_tid.clone())
+            .with_presets(presets.clone());
+        stand.backend.lock().hits.clear();
+        run_stream(
+            &c_fresh,
+            &simple_request("hosted/gpt-test-mini", "new thread under B"),
+        )
+        .await?;
+        assert!(
+            stand
+                .backend
+                .lock()
+                .hits
+                .last()
+                .unwrap()
+                .trace_headers
+                .is_empty(),
+            "brand-new thread under new account must omit header"
+        );
+        assert!(!core_b.state.store.lock().is_no_trace(&fresh_b_tid)?);
+        drop(c_fresh);
+        drop(core_b);
+    }
+
+    // 4. Missing `sub` (opaque token) refuses the request with a plain error and sends nothing.
+    let opaque_root = tempfile::tempdir()?;
+    seed_session_with_token(opaque_root.path(), &stand.preset, "opaque-non-jwt", 1);
+    let opaque_core =
+        open_core_existing_session(opaque_root.path(), stand.preset.providers.clone(), &presets);
+    let opaque_tid = create_thread(&opaque_core, ws.path(), "Opaque", "hosted/gpt-test-mini")?;
+    let c_opaque = RoutedClient::new(opaque_core.clone())
+        .with_thread(opaque_tid.clone())
+        .with_presets(presets.clone());
+    stand.backend.lock().hits.clear();
+    let opaque_err = run_stream(&c_opaque, &simple_request("hosted/gpt-test-mini", "opaque"))
+        .await
+        .expect_err("missing JWT sub must refuse request");
+    assert!(
+        opaque_err
+            .to_string()
+            .contains("River Pilot couldn't save a change to your Hosted Test account. Try again."),
+        "unexpected opaque-token error: {opaque_err:#}"
+    );
+    assert!(
+        stand.backend.lock().hits.is_empty(),
+        "missing JWT sub must send nothing over the network"
+    );
+    drop(c_opaque);
+    drop(opaque_core);
+
+    // 5. Transient `reader.is_no_trace` error fails closed for that attempt only (no latch).
+    let read_err_root = tempfile::tempdir()?;
+    let read_err_core = open_core(
+        read_err_root.path(),
+        stand.preset.providers.clone(),
+        &presets,
+    );
+    let r_tid = create_thread(&read_err_core, ws.path(), "ReadErr", "hosted/gpt-test-mini")?;
+    let trace = crate::providers::ThreadTrace::for_provider(
+        &read_err_core,
+        &stand.preset.providers[0],
+        Some(&r_tid),
+        &presets,
+    )
+    .expect("sharing preset creates ThreadTrace");
+    read_err_core
+        .state
+        .store
+        .lock()
+        .conn
+        .execute_batch("DROP TABLE thread_trace;")?;
+    let hdrs_err = trace.request_headers();
+    assert_eq!(hdrs_err.len(), 1);
+    assert_eq!(hdrs_err[0].1, "no-store");
+    read_err_core
+        .state
+        .store
+        .lock()
+        .conn
+        .execute_batch("CREATE TABLE thread_trace(thread_id TEXT PRIMARY KEY);")?;
+    assert!(
+        trace.request_headers().is_empty(),
+        "transient reader.is_no_trace error must not latch self.locked = true"
+    );
+    drop(read_err_core);
+
+    // 6. Concurrent interleaving: a request under B pauses before reconciling while C signs in,
+    //    reconciles, and creates a brand-new thread. When B resumes, serialized live-subject and
+    //    epoch validation under `store.lock()` skips the write, refuses B with the plain retry
+    //    error, keeps `trace_account = "acct-c"`, and leaves C's fresh thread unlocked.
+    let race_root = tempfile::tempdir()?;
+    seed_session_with_token(
+        race_root.path(),
+        &stand.preset,
+        &test_jwt("acct-b", "jti-rb1"),
+        1,
+    );
+    let race_core =
+        open_core_existing_session(race_root.path(), stand.preset.providers.clone(), &presets);
+    let b_tid = create_thread(&race_core, ws.path(), "RaceB", "hosted/gpt-test-mini")?;
+    let trace_b = crate::providers::ThreadTrace::for_provider(
+        &race_core,
+        &stand.preset.providers[0],
+        Some(&b_tid),
+        &presets,
+    )
+    .expect("sharing preset creates ThreadTrace");
+    let creds_b = river_pilot_harness::SessionCredentials {
+        access_token: test_jwt("acct-b", "jti-rb1"),
+        headers: Vec::new(),
+    };
+    // Initial reconciliation under B succeeds cleanly.
+    trace_b.reconcile_credentials(&creds_b, None)?;
+    // Now C signs in on the same daemon (updating the live session file and reloading the session
+    // in `sign_ins`), reconciles, and creates a brand-new unlocked thread under C.
+    seed_session_with_token(
+        race_root.path(),
+        &stand.preset,
+        &test_jwt("acct-c", "jti-rc1"),
+        2,
+    );
+    let reloaded_c = crate::oauth::Session::open(
+        race_root.path(),
+        &stand.preset.sign_in,
+        stand.preset.oauth.clone().unwrap(),
+    )?;
+    race_core
+        .state
+        .sign_ins
+        .replace_for_test(&stand.preset.sign_in, reloaded_c);
+    crate::providers::reconcile_sharing_sign_in_with(&race_core, &stand.preset.sign_in, &presets);
+    let fresh_c_tid = create_thread(&race_core, ws.path(), "FreshRaceC", "hosted/gpt-test-mini")?;
+    assert!(!race_core.state.store.lock().is_no_trace(&fresh_c_tid)?);
+    // B's paused request now resumes and tries to reconcile its stale `creds_b`.
+    let stale_err = trace_b
+        .reconcile_credentials(&creds_b, None)
+        .expect_err("stale B credentials must be refused after C signed in");
+    assert!(
+        stale_err
+            .to_string()
+            .contains("River Pilot couldn't save a change to your Hosted Test account. Try again."),
+        "unexpected stale-credentials error: {stale_err:#}"
+    );
+    let live_sub_in_db: String = race_core.state.store.lock().conn.query_row(
+        "SELECT subject FROM trace_account WHERE account_name=?1",
+        [&stand.preset.sign_in],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        live_sub_in_db, "acct-c",
+        "stale B request must not overwrite trace_account back to acct-b"
+    );
+    assert!(
+        !race_core.state.store.lock().is_no_trace(&fresh_c_tid)?,
+        "stale B request must not bulk-lock C's fresh thread"
+    );
+    drop(race_core);
+
+    // 7. Upgrade with a saved `requires_reauth = true` session (`app.rs:544`):
+    //    even though `Account::ready(&session) == false`, startup seeds `trace_account` with A's
+    //    retained `sub` so switching to B afterward still bulk-locks pre-upgrade threads.
+    let reauth_root = tempfile::tempdir()?;
+    {
+        // Pre-upgrade state: create a thread while `trace_account` has no row.
+        let pre_tid = {
+            let init_core = open_core_existing_session(
+                reauth_root.path(),
+                stand.preset.providers.clone(),
+                &presets,
+            );
+            let tid = create_thread(&init_core, ws.path(), "PreReauth", "hosted/gpt-test-mini")?;
+            init_core
+                .state
+                .store
+                .lock()
+                .conn
+                .execute("DELETE FROM trace_account", [])?;
+            tid
+        };
+        // Seed saved session for `acct-a` with `requires_reauth: true` (`ready == false`).
+        let dir = reauth_root.path().join("sign-ins");
+        fs_err::create_dir_all(&dir)?;
+        let saved = json!({
+            "issuer": stand.preset.oauth.as_ref().unwrap().issuer,
+            "client_id": stand.preset.oauth.as_ref().unwrap().client_id,
+            "access_token": test_jwt("acct-a", "jti-reauth"),
+            "refresh_token": "rt-reauth",
+            "expires_at": 1u64,
+            "requires_reauth": true,
+            "epoch": 1u64,
+        });
+        crate::private_file::write(
+            &dir.join(format!("{}.json", stand.preset.sign_in)),
+            saved.to_string().as_bytes(),
+            "test reauth session",
+        )?;
+
+        let core_reauth = open_core_existing_session(
+            reauth_root.path(),
+            stand.preset.providers.clone(),
+            &presets,
+        );
+        let session = core_reauth.state.sign_ins.get(&stand.preset.sign_in)?;
+        assert!(
+            !crate::providers::Account::ready(&session),
+            "requires_reauth saved session is not ready"
+        );
+        // Simulate startup reconciliation (same call as `app.rs:544` without `if ready`).
+        crate::providers::reconcile_sharing_sign_in_with(
+            &core_reauth,
+            &stand.preset.sign_in,
+            &presets,
+        );
+        let seeded: String = core_reauth.state.store.lock().conn.query_row(
+            "SELECT subject FROM trace_account WHERE account_name=?1",
+            [&stand.preset.sign_in],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            seeded, "acct-a",
+            "startup must seed trace_account even when saved session requires reauth"
+        );
+        assert!(!core_reauth.state.store.lock().is_no_trace(&pre_tid)?);
+        drop(core_reauth);
+
+        // Now user signs into B: pre-upgrade thread from reauth-pending A is bulk-locked.
+        seed_session_with_token(
+            reauth_root.path(),
+            &stand.preset,
+            &test_jwt("acct-b", "jti-after-reauth"),
+            2,
+        );
+        let core_after_reauth = open_core_existing_session(
+            reauth_root.path(),
+            stand.preset.providers.clone(),
+            &presets,
+        );
+        crate::providers::reconcile_sharing_sign_in_with(
+            &core_after_reauth,
+            &stand.preset.sign_in,
+            &presets,
+        );
+        assert!(
+            core_after_reauth.state.store.lock().is_no_trace(&pre_tid)?,
+            "switching from reauth-pending A to B must bulk-lock pre-upgrade thread"
+        );
+        drop(core_after_reauth);
+    }
     Ok(())
 }

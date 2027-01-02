@@ -39,6 +39,19 @@ impl Machine {
         crate::workflow::run_within(operation, limit, program, cwd, args).await
     }
 
+    /// `run_within` with explicit environment variable overrides.
+    pub(crate) async fn run_within_env(
+        &self,
+        operation: &crate::credentials::Operation,
+        limit: std::time::Duration,
+        program: &str,
+        cwd: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Result<String> {
+        crate::workflow::run_within_env(operation, limit, program, cwd, args, envs).await
+    }
+
     pub async fn stat(&self, path: &str) -> Result<Stat> {
         Ok(match fs_err::metadata(expand_home(path)) {
             Ok(metadata) => Stat {

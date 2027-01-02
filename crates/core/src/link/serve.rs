@@ -458,6 +458,7 @@ pub fn wanted(line: &str, audience: Audience) -> bool {
     };
     let host_only = line.starts_with(r#"{"event":"river-pilot-phones""#)
         || line.starts_with(r#"{"event":"river-pilot-notices""#)
+        || line.starts_with(r#"{"event":"river-pilot-warp-budgets""#)
         || line.starts_with(r#"{"event":"river-pilot-min-client-version""#)
         || crate::modules::host_only_latest_event_in_frame(line).is_some();
     if audience == Audience::App {
@@ -716,6 +717,12 @@ impl Calls {
         let needed = request.requires()?;
         if self.can(needed) {
             return None;
+        }
+        if needed == crate::link::WARP_TOKEN_BUDGETS {
+            return Some(anyhow::anyhow!(
+                "Update River Pilot on {} to use token budgets.",
+                self.name
+            ));
         }
         Some(anyhow::anyhow!(
             "The daemon on {} cannot run {needed}; update it with `river-pilot daemon install {}`",
@@ -3217,6 +3224,7 @@ pub(crate) const WHOLE_STATE_EVENTS: &[&str] = &[
     "river-pilot-warps",
     crate::warps::DISSOLVED_WARPS,
     "river-pilot-repo-urls",
+    crate::warp_budgets::WARP_BUDGETS_EVENT,
     "river-pilot-phones",
     "river-pilot-notices",
     crate::provider_billing::VERSION_EVENT,

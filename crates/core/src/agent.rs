@@ -507,6 +507,9 @@ pub struct Agent {
     /// each executor fences its own.
     host_spawns: Arc<river_pilot_harness::ops::SpawnFence>,
     approvals: Mutex<ApprovalState>,
+    /// Best-effort refcounted set of threads currently parked at the warp
+    /// token budget gate, used only to exclude them from `keep_awake`.
+    budget_parked: Mutex<HashMap<String, usize>>,
     deliveries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     stops: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// Counts kills per thread. A delivery started before a kill must not
@@ -675,6 +678,7 @@ impl Agent {
             tool_threads: Mutex::new(HashSet::new()),
             host_spawns: Arc::default(),
             approvals: Mutex::new(ApprovalState::default()),
+            budget_parked: Mutex::new(HashMap::new()),
             deliveries: Mutex::new(HashMap::new()),
             stops: Mutex::new(HashMap::new()),
             kills: Mutex::new(HashMap::new()),
@@ -2661,6 +2665,33 @@ impl Agent {
         self.awaits_turn_approval(thread_id)
             || self.holds_turn_approval(thread_id)
             || self.has_external_approval(thread_id)
+    }
+
+    pub(crate) fn enter_budget_park(&self, thread_id: &str) {
+        *self
+            .budget_parked
+            .lock()
+            .entry(thread_id.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    pub(crate) fn leave_budget_park(&self, thread_id: &str) {
+        let mut parked = self.budget_parked.lock();
+        if let Some(count) = parked.get_mut(thread_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                parked.remove(thread_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_budget_parked(&self, thread_id: &str) -> bool {
+        self.budget_parked.lock().contains_key(thread_id)
+    }
+
+    pub(crate) fn budget_parked_threads(&self) -> HashSet<String> {
+        self.budget_parked.lock().keys().cloned().collect()
     }
 
     fn resolve_pending(

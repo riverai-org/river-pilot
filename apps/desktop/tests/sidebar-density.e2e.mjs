@@ -129,6 +129,24 @@ describe('Sidebar density', () => {
     await $(`[data-thread="${ids[0]}"] .thread-needs-human`).waitForExist();
     await $(`[data-thread="${ids[12]}"] .thread-prs`).waitForExist();
     await $(`[data-thread="${ids[12]}"] .thread-needs-human`).waitForExist();
+    // The window draws what it was sent above a moment after it gets it: the last row and the edit
+    // totals are waited for, and the marks checked below.
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          (last, hold, edited) => {
+            const tooltip = (id) => document.getElementById(`thread-tooltip-${id}`).textContent;
+            return tooltip(last).includes(hold) && tooltip(edited).includes('recorded edits');
+          },
+          ids[18],
+          examples[18][2].hold,
+          ids[12],
+        ),
+      { timeoutMsg: 'the window never drew the rows and edit totals it was sent' },
+    );
+    await $(`[data-thread="${ids[3]}"] [data-indicator="review-wait"]`).waitForExist();
+    await $(`[data-thread="${ids[4]}"] .thread-indicator.waiting`).waitForExist();
+    await $(`[data-thread="${ids[9]}"] .thread-indicator.failed`).waitForExist();
     await browser.execute(() => {
       document.querySelector('nav').scrollTop = 0;
       document.activeElement?.blur();

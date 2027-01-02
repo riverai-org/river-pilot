@@ -3939,6 +3939,9 @@ pub(crate) async fn create_thread(
                 if let Some(c) = creator
                     && let Some(p) = store.find_thread(c)?
                 {
+                    if !human {
+                        crate::warp_budgets::check_spawn_destination(store, &p, warp)?;
+                    }
                     initial_flags.extend(crate::modules::inherited_thread_flags(&store.host, &p));
                 }
                 let w_arg = warp.zip(guard.as_ref()).map(|(w, g)| (w, (auth, g)));

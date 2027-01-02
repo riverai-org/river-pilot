@@ -152,12 +152,21 @@ pub(crate) type Answer = (u16, Vec<(String, String)>, Value);
 
 pub(crate) type Shared = Arc<Mutex<Service>>;
 
+pub(crate) fn access_token_for(subject: &str, issued: u32) -> String {
+    use base64::Engine as _;
+    let h = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"alg":"EdDSA","typ":"at+jwt"}"#);
+    let p = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(json!({"sub": subject, "jti": format!("access-{issued}")}).to_string());
+    format!("{h}.{p}.sig")
+}
+
 fn tokens(service: &mut Service) -> Value {
     service.issued += 1;
     let refresh = format!("refresh-{}", service.issued);
     service.refresh_tokens.push(refresh.clone());
     json!({
-        "access_token": format!("access-{}", service.issued),
+        "access_token": access_token_for(&service.sharing_subject, service.issued),
         "token_type": "Bearer",
         "refresh_token": refresh,
         "expires_in": 900,
@@ -211,7 +220,10 @@ async fn respond(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let current = format!("Bearer access-{}", service.issued);
+    let current = format!(
+        "Bearer {}",
+        access_token_for(&service.sharing_subject, service.issued)
+    );
     let issuer_path = service.issuer_path.clone();
     let form = || -> HashMap<String, String> {
         {
@@ -767,7 +779,7 @@ async fn the_first_run_preset_meets_its_service_contract() {
     run(&client, &route.model).await.unwrap();
     assert_eq!(
         stand.service.lock().inference.last().unwrap().0,
-        "Bearer access-1"
+        format!("Bearer {}", access_token_for("subject-a", 1))
     );
     let refreshes = || {
         stand
@@ -785,7 +797,7 @@ async fn the_first_run_preset_meets_its_service_contract() {
     assert_eq!(refreshes(), 1);
     assert_eq!(
         stand.service.lock().inference.last().unwrap().0,
-        "Bearer access-3"
+        format!("Bearer {}", access_token_for("subject-a", 3))
     );
     assert_eq!(stand.service.lock().refresh_tokens, ["refresh-3"]);
 

@@ -20,7 +20,8 @@ pub fn refresh(core: &Core) {
     }
     let state = &core.state;
     let enabled = state.config.lock().keep_awake;
-    let busy = match state.reader.lock().any_agent_working() {
+    let parked = state.agent.budget_parked_threads();
+    let busy = match state.reader.lock().any_agent_working_excluding(&parked) {
         Ok(busy) => busy,
         Err(error) => {
             warn!(error = %format!("{error:#}"), "reading agent activity for keep-awake");
@@ -32,11 +33,32 @@ pub fn refresh(core: &Core) {
 
 impl Store {
     pub fn any_agent_working(&self) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE json_extract(body,'$.status')='running' OR json_array_length(body,'$.runningTools')>0)",
-            [],
-            |row| row.get(0),
-        )?)
+        self.any_agent_working_excluding(&std::collections::HashSet::new())
+    }
+
+    pub fn any_agent_working_excluding(
+        &self,
+        parked: &std::collections::HashSet<String>,
+    ) -> Result<bool> {
+        if parked.is_empty() {
+            return Ok(self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE json_extract(body,'$.status')='running' OR json_array_length(body,'$.runningTools')>0)",
+                [],
+                |row| row.get(0),
+            )?);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, coalesce(json_array_length(body,'$.runningTools'), 0) > 0 FROM threads WHERE json_extract(body,'$.status')='running' OR json_array_length(body,'$.runningTools')>0",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let has_tools: bool = row.get(1)?;
+            if has_tools || !parked.contains(&id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

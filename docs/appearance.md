@@ -337,9 +337,10 @@ section. By default:
 - `right`: `running_threads`, `active_tools`, `backend`, `usage_limits`, `host`, `update`, `build`
 
 `running_threads` and `active_tools` show the live counts across hosts in the
-same muted style as host latency; a narrow window leaves them out. To hide,
-reorder, or move widgets, edit `status-bar.toml` beside `config.toml` (with live
-reload), or ask an agent:
+same muted style as host latency; a narrow window leaves them out.
+`usage_limits` shows one limit or only an icon in a narrow window, and hides
+while a restart or a notice needs the room. To hide, reorder, or move widgets,
+edit `status-bar.toml` beside `config.toml` (with live reload), or ask an agent:
 
 ```toml
 hide = ["head", "build"]

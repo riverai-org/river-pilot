@@ -95,6 +95,8 @@ const PAID: ProviderReferral = {
   bonus: undefined,
 };
 
+const NAME_NOTICE = 'Your friend sees your name on the sign-in page.';
+
 const LIMITS: ProviderLimits = {
   account: 'hosted',
   name: 'Hosted',
@@ -273,6 +275,8 @@ describe('the composer’s invite chip', () => {
     expect(document.activeElement).toBe(dialog);
     expect(dialog.textContent).toContain('you both get +50% usage for 30 days');
     expect(dialog.querySelector('code')?.textContent).toBe(FREE.url);
+    // A narrow popover shortens the link before its code, never the code.
+    expect(dialog.querySelector('code .referral-link-code')?.textContent).toBe(FREE.code);
     expect(dialog.textContent).toContain('2 of 5 friends joined · 1 pending');
     expect(dialog.textContent).toContain('+100% usage active');
     expect(dialog.textContent).toContain('Your friend sees your name on the sign-in page.');
@@ -575,7 +579,7 @@ describe('entering a friend’s code', () => {
   it('labels its field, focuses it, and sends nothing for an empty code', async () => {
     const { host, input } = await open();
     expect(document.activeElement).toBe(input);
-    expect(host.querySelector(`label[for="${input.id}"]`)?.textContent).toBe('Invite code');
+    expect(host.querySelector(`label[for="${input.id}"]`)?.textContent).toBe('Invite code or link');
     const apply = button(host, 'Apply')!;
     expect(apply.disabled).toBe(true);
     await type(input, '   ');
@@ -605,6 +609,23 @@ describe('entering a friend’s code', () => {
     expect(input.value).toBe(' friend-77 ');
     await type(input, 'friend-78');
     expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it.each([
+    ['the link', 'https://hosted.example/pilot/i/friend-77'],
+    ['with space around it', '  https://hosted.example/pilot/i/friend-77\n'],
+    ['with a trailing slash', 'https://hosted.example/pilot/i/friend-77/'],
+    ['with a query and a fragment', 'https://hosted.example/pilot/i/friend-77?from=chat/1#top'],
+    ['without its scheme', 'hosted.example/pilot/i/friend-77'],
+  ])('takes a pasted invite link for the code in it: %s', async (_, pasted) => {
+    const { host, input } = await open();
+    answers.provider_referral_claim = { referral: { ...FREE, canClaim: false } };
+    await type(input, pasted);
+    await click(button(host, 'Apply'));
+    expect(calls('provider_referral_claim')).toEqual([
+      ['provider_referral_claim', { account: 'hosted', signIn: 3, code: 'friend-77' }],
+    ]);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Code applied.');
   });
 
   it('says so when the host could not ask, without reporting an error', async () => {
@@ -637,10 +658,50 @@ describe('entering a friend’s code', () => {
   });
 });
 
+const preset = {
+  id: 'hosted',
+  name: 'Hosted',
+  connect: 'sign-in',
+  signIn: 'hosted',
+  referral: { url: 'https://hosted.example/v1/account/referral' },
+  providers: [config.providers.at(-1)!],
+} as unknown as ProviderPreset;
+
+const recovery = (text: string) => (
+  <InlineRecovery
+    source={{
+      threadId: 'failed-thread',
+      model: 'hosted/example',
+      privacyLocked: false,
+      config: { providers: [config.providers.at(-1)!], signIns: {} },
+    }}
+    text={text}
+    openProviders={vi.fn()}
+    fail={vi.fn()}
+  />
+);
+const QUOTA = 'responses: HTTP 429: {"error":{"code":"quota_exhausted"}}';
+
+it('tells a screen reader on every copy button that the friend sees a name', async () => {
+  const host = await mount(
+    <>
+      <ReferralLimitAction account="hosted" />
+      <ReferralUsageRow account="hosted" nowOverride={NOW} />
+      <ReferralCard account="hosted" />
+    </>,
+  );
+  const copies = [...host.querySelectorAll('button')].filter((b) => /^Copy/.test(b.textContent));
+  expect(
+    copies.map((b) => document.getElementById(b.getAttribute('aria-describedby')!)?.textContent),
+  ).toEqual([NAME_NOTICE, NAME_NOTICE, NAME_NOTICE]);
+});
+
 describe('the card a reached limit shows', () => {
   it('offers the invite to an account that gets the reward', async () => {
     const host = await mount(<ReferralLimitAction account="hosted" />);
-    expect(host.textContent).toContain('Want more now?');
+    expect(host.textContent).toContain('Want more usage?');
+    expect(host.textContent).not.toMatch(/\bnow\b/i);
+    expect(host.textContent).toContain(NAME_NOTICE);
     expect(host.textContent).toContain(
       'When they sign up and start using it, you both get +50% usage for 30 days.',
     );
@@ -659,30 +720,6 @@ describe('the card a reached limit shows', () => {
     answers.provider_referral = invites(FREE);
     expect((await mount(<ReferralLimitAction account="other" />)).textContent).toBe('');
   });
-
-  const preset = {
-    id: 'hosted',
-    name: 'Hosted',
-    connect: 'sign-in',
-    signIn: 'hosted',
-    referral: { url: 'https://hosted.example/v1/account/referral' },
-    providers: [config.providers.at(-1)!],
-  } as unknown as ProviderPreset;
-
-  const recovery = (text: string) => (
-    <InlineRecovery
-      source={{
-        threadId: 'failed-thread',
-        model: 'hosted/example',
-        privacyLocked: false,
-        config: { providers: [config.providers.at(-1)!], signIns: {} },
-      }}
-      text={text}
-      openProviders={vi.fn()}
-      fail={vi.fn()}
-    />
-  );
-  const QUOTA = 'responses: HTTP 429: {"error":{"code":"quota_exhausted"}}';
 
   it('stands on a turn that failed on its quota, with nothing else to offer', async () => {
     answers.provider_presets = [preset];
@@ -722,6 +759,7 @@ describe('the status bar’s usage limits', () => {
     expect(host.querySelector('.usage-limits-chip')).not.toBeNull();
     const row = document.querySelector<HTMLElement>('.usage-limits-menu .referral-usage-row')!;
     expect(row.textContent).toContain('Invite bonus: +100% usage · 24 days left');
+    expect(row.textContent).toContain(NAME_NOTICE);
     const copy = button(row, 'Copy invite link')!;
     expect(copy.getAttribute('role')).toBe('menuitem');
     await click(copy);
@@ -754,6 +792,109 @@ describe('the status bar’s usage limits', () => {
     );
     expect(document.querySelector('.usage-limits-menu')).not.toBeNull();
     expect(document.querySelector('.referral-usage-row')).toBeNull();
+  });
+});
+
+describe('an account that has used all its invites', () => {
+  const FULL = { ...FREE, joined: 5, pending: 1, bonus: { ...FREE.bonus!, percent: 250 } };
+  const PAID_FULL = { ...PAID, joined: 5, pending: 1 };
+  const everywhere = (
+    <>
+      {composer()}
+      <ReferralLimitAction account="hosted" />
+      <ReferralUsageRow account="hosted" nowOverride={NOW} />
+      <ReferralCard account="hosted" />
+    </>
+  );
+  const expectNoOffer = (host: HTMLElement, url: string) => {
+    expect(chipIn(host)).toBeNull();
+    expect(host.querySelector('.referral-limit-action')).toBeNull();
+    expect(
+      [...host.querySelectorAll('button')].filter((b) => /copy|invite/i.test(b.textContent)),
+    ).toEqual([]);
+    expect(host.textContent).not.toContain(url);
+    expect(host.textContent).not.toMatch(/share|invite a friend|for 30 days|pending/i);
+    expect(host.textContent).not.toContain(NAME_NOTICE);
+  };
+
+  it('is offered nothing more, and still sees the bonus it holds', async () => {
+    vi.useFakeTimers({ now: NOW });
+    answers.provider_referral = invites(FULL);
+    const host = await mount(everywhere);
+    expectNoOffer(host, FULL.url);
+    expect(host.querySelector('.referral-usage-row')?.textContent).toBe(
+      'Invite bonus: +250% usage · 24 days left',
+    );
+    const card = host.querySelector('.referral-card')!;
+    expect(card.textContent).toContain('5 of 5 friends joined');
+    expect(card.textContent).toContain('+250% usage active, 24 days left');
+  });
+
+  it('is offered nothing more once the bonus ended', async () => {
+    answers.provider_referral = invites({ ...FULL, bonus: undefined });
+    const host = await mount(everywhere);
+    expectNoOffer(host, FULL.url);
+    expect(host.querySelector('.referral-usage-row')).toBeNull();
+  });
+
+  it('is the same for a paid account', async () => {
+    answers.provider_referral = invites(PAID_FULL);
+    const host = await mount(everywhere);
+    expectNoOffer(host, PAID_FULL.url);
+    expect(host.querySelector('.referral-usage-row')).toBeNull();
+    expect(host.querySelector('.referral-card')?.textContent).toContain('5 friends joined');
+  });
+
+  it('adds nothing to a turn that failed on its quota', async () => {
+    answers.provider_presets = [preset];
+    answers.provider_referral = invites(FULL);
+    expect((await mount(recovery(QUOTA))).innerHTML).toBe('');
+  });
+
+  it('does not bring a hidden chip back at a reached limit, or put another account’s there', async () => {
+    localStorage.setItem(REFERRAL_DISMISSED_KEY, '1');
+    answers.provider_limits = {
+      accounts: ['hosted'],
+      limits: [
+        {
+          ...LIMITS,
+          windows: [{ ...LIMITS.windows[0], usedPercent: 100, remainingPercent: 0 }],
+        },
+      ],
+    };
+    answers.provider_referral = invites(FULL);
+    expect(chipIn(await mount(composer()))).toBeNull();
+
+    localStorage.clear();
+    resetProviderReferralsForTest();
+    answers.provider_referral = {
+      accounts: ['hosted', 'other'],
+      referrals: [FULL, { ...FREE, account: 'other' }],
+    };
+    expect(chipIn(await mount(composer()))).toBeNull();
+    // A thread on neither account takes the first that can still invite.
+    expect(chipIn(await mount(composer(false, 'openai/gpt-5.5')))).not.toBeNull();
+  });
+
+  it('loses an open popover with its chip, which does not come back open', async () => {
+    const host = await mount(composer());
+    await click(chipIn(host));
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    answers.provider_referral = invites(FULL);
+    await act(refreshProviderReferrals);
+    expect(chipIn(host)).toBeNull();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    answers.provider_referral = invites(FREE);
+    await act(refreshProviderReferrals);
+    expect(chipIn(host)).not.toBeNull();
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('may still enter a friend’s code in Settings', async () => {
+    answers.provider_referral = invites({ ...FULL, canClaim: true });
+    const host = await mount(<ReferralCard account="hosted" />);
+    expect(button(host, 'Have an invite code?')).toBeDefined();
+    expect(button(host, 'Copy link')).toBeUndefined();
   });
 });
 

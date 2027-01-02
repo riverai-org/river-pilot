@@ -191,8 +191,10 @@ pub const LOCAL: &[&str] = &[
     // Local-only record of explicitly locked `no_trace` thread IDs so a
     // temporary downgrade rewriting `threads.body` cannot drop the lock.
     "thread_trace",
+    "trace_account",
     "team_conversations",
     "team_outbox",
+    "warp_budgets",
     "thread_answers_items",
     "thread_answers_through",
     "thread_edit_files",

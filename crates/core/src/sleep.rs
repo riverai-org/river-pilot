@@ -974,6 +974,9 @@ impl Store {
                     continue;
                 }
             };
+            if self.warp_budget_spent_for_thread(&thread.id)?.is_some() {
+                continue;
+            }
             let minutes = thread.persistent.as_ref().map_or(0, |persistent| {
                 tick_interval(persistent, self.ticks.tick_backoff_max_minutes).div_ceil(60)
             });
@@ -1005,6 +1008,9 @@ impl Store {
                     .sleep
                     .as_ref()
                     .context("Due thread has no deadline")?;
+                if sleep.tick && self.warp_budget_spent_for_thread(&thread.id)?.is_some() {
+                    return Ok(None);
+                }
                 let Some(persistent) = thread.persistent else {
                     if self.sleep_resumes(&thread.id)? {
                         let message = self.enqueue_reminder(
@@ -1553,6 +1559,28 @@ pub fn resume_interrupted(core: &Core) -> Result<()> {
     };
     threads.sort_by(|(a, _), (b, _)| b.last_used_at.cmp(&a.last_used_at));
     for (thread, epochs) in &threads {
+        if core
+            .state
+            .store
+            .lock()
+            .peer_only_interruption(thread)
+            .unwrap_or(false)
+        {
+            match crate::action::release_peer_only(core, &thread.id, *epochs) {
+                Ok(Some(event)) => {
+                    let _ = crate::action::wake_peer_only(core, &thread.id, &event);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        thread = %thread.id,
+                        error = %format!("{error:#}"),
+                        "resuming an interrupted peer-only thread at startup"
+                    );
+                }
+            }
+            continue;
+        }
         if let Err(error) = resume(core, &thread.id, *epochs) {
             tracing::warn!(thread = %thread.id, error = %format!("{error:#}"), "resuming an interrupted thread at startup");
         }
@@ -1602,6 +1630,7 @@ pub fn test_restart(core: &Core, params: &serde_json::Value) -> Result<()> {
         };
         *store = reopened.context("Reopening the store for a test restart")?;
     }
+    crate::warp_budgets::reconcile_startup(core)?;
     crate::placement_undo::finalize_due(core)?;
     resume_persistent(core)?;
     resume_interrupted(core)?;

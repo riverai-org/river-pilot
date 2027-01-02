@@ -628,16 +628,25 @@ impl Store {
         // The source may have begun a setup, or worktree cleanup may have
         // begun removing its worktree, since `prepare_fork` read it. The
         // fence stays held through the commit (`worktree_cleanup::admit_held`).
-        let source_setup: Option<String> = tx.query_row(
-            "SELECT json_extract(body,'$.setup') FROM threads WHERE id=?1",
+        let (source_setup, source_locked): (Option<String>, bool) = tx.query_row(
+            "SELECT json_extract(t.body,'$.setup'),
+                    coalesce(json_extract(t.body,'$.noTrace'),0)!=0
+                    OR coalesce(json_extract(t.body,'$.privacyLocked'),0)!=0
+                    OR tt.thread_id IS NOT NULL
+             FROM threads t
+             LEFT JOIN thread_trace tt ON tt.thread_id = t.id
+             WHERE t.id=?1",
             [&fork.source],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if source_setup.is_some() {
             bail!(
                 "Finish workspace setup before forking thread {}",
                 fork.source
             );
+        }
+        if source_locked {
+            thread.no_trace = true;
         }
         let _admitted = crate::worktree_cleanup::admit_held(&thread.cwd)?;
         thread.position = tx.query_row(

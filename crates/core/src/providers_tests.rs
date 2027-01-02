@@ -2498,11 +2498,12 @@ impl Coexisting {
             );
             provider.name = "OAuth".into();
             providers.push(provider);
+            let token_501 = crate::first_run_tests::access_token_for("subject-a", 501);
             vendors.push(Vendor {
                 id: "oauth".into(),
                 model: "oauth-account-model".into(),
-                header: "authorization: bearer access-501".into(),
-                secret: "access-501".into(),
+                header: format!("authorization: bearer {}", token_501.to_ascii_lowercase()),
+                secret: token_501,
                 server,
                 refusal,
             });
@@ -2854,11 +2855,13 @@ async fn each_turn_goes_to_its_provider_with_its_credential_alone() {
             .await
             .unwrap_or_else(|error| panic!("{model}: {error:#}"));
     }
+    let hosted_token = crate::first_run_tests::access_token_for("subject-a", 1);
+    let hosted_bearer = format!("Bearer {hosted_token}");
     let secrets: Vec<&str> = all
         .vendors
         .iter()
         .map(|vendor| vendor.secret.as_str())
-        .chain(["access-1"])
+        .chain([hosted_token.as_str()])
         .collect();
     for vendor in &all.vendors {
         let posts = vendor.server.posts();
@@ -2873,7 +2876,8 @@ async fn each_turn_goes_to_its_provider_with_its_credential_alone() {
             assert_eq!(body["model"], vendor.model.as_str());
             for secret in secrets.iter().filter(|secret| **secret != vendor.secret) {
                 assert!(
-                    !head.contains(secret) && !body.to_string().contains(secret),
+                    !head.contains(&secret.to_ascii_lowercase())
+                        && !body.to_string().contains(secret),
                     "{} saw {secret}",
                     vendor.id
                 );
@@ -2887,9 +2891,12 @@ async fn each_turn_goes_to_its_provider_with_its_credential_alone() {
         .iter()
         .map(|(bearer, _)| bearer.as_str())
         .collect();
-    assert_eq!(bearers, ["Bearer access-1"]);
+    assert_eq!(bearers, [hosted_bearer.as_str()]);
     for request in &service.inference_requests {
-        for secret in secrets.iter().filter(|secret| **secret != "access-1") {
+        for secret in secrets
+            .iter()
+            .filter(|secret| **secret != hosted_token.as_str())
+        {
             assert!(!request.contains(secret), "the hosted service saw {secret}");
         }
     }
@@ -4031,12 +4038,16 @@ async fn an_older_build_s_claude_threads_run_on_the_first_run_service_once_it_li
                 &path(&interactions.provider, "interactions"),
             ]
         );
+        let hosted_bearer = format!(
+            "Bearer {}",
+            crate::first_run_tests::access_token_for("subject-a", 1)
+        );
         let bearers: Vec<&str> = service
             .inference
             .iter()
             .map(|(bearer, _)| bearer.as_str())
             .collect();
-        assert_eq!(bearers, ["Bearer access-1", "Bearer access-1"]);
+        assert_eq!(bearers, [hosted_bearer.as_str(), hosted_bearer.as_str()]);
         assert!(
             service.inference_requests[0].contains(&format!("\"model\":\"{claude}\"")),
             "{}",

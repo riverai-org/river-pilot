@@ -207,6 +207,7 @@ async fn every_path_refuses_to_move_a_pinned_thread() -> Result<()> {
                 name: "New".into(),
                 color: None,
                 threads: vec![ordinary.clone(), chief.clone()],
+                budget_limit: None,
             },
         )
         .await,
@@ -341,6 +342,7 @@ async fn a_warp_of_a_linked_hosts_pinned_thread_is_never_made() -> Result<()> {
             name: "New".into(),
             color: None,
             threads: vec![ordinary.clone(), replica.clone()],
+            budget_limit: None,
         },
     )
     .await

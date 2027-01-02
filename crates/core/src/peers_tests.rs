@@ -4973,6 +4973,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             name: "Mixed".into(),
             threads: vec![local_tid.clone(), shared_tid.clone()],
             color: None,
+            budget_limit: None,
         },
     )
     .await
@@ -4991,6 +4992,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             name: "Team Only".into(),
             threads: vec![shared_tid.clone()],
             color: Some(4),
+            budget_limit: None,
         },
     )
     .await?;
@@ -5004,6 +5006,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             name: Some("Renamed Team".into()),
             color: None,
             standing_orders: None,
+            budget: None,
         },
     )
     .await?;
@@ -5268,6 +5271,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             name: "While Offline".into(),
             threads: vec![shared_thread.id],
             color: None,
+            budget_limit: None,
         },
     )
     .await
@@ -7545,6 +7549,7 @@ async fn a_warp_of_a_linked_hosts_thread_is_made_on_that_host() -> Result<()> {
             name: "Runtime Alignment".into(),
             threads: vec![remote.clone()],
             color: Some(11),
+            budget_limit: None,
         },
     )
     .await?;
@@ -7587,6 +7592,7 @@ async fn a_warp_that_no_one_host_can_make_is_refused_and_nothing_is_written() ->
             name: "Mixed".into(),
             threads: vec![local.clone(), remote.clone()],
             color: None,
+            budget_limit: None,
         },
     )
     .await
@@ -7604,6 +7610,7 @@ async fn a_warp_that_no_one_host_can_make_is_refused_and_nothing_is_written() ->
             name: "Offline".into(),
             threads: vec![remote.clone()],
             color: None,
+            budget_limit: None,
         },
     )
     .await
@@ -7623,6 +7630,7 @@ async fn a_warp_that_no_one_host_can_make_is_refused_and_nothing_is_written() ->
             name: "Local".into(),
             threads: vec![local.clone()],
             color: None,
+            budget_limit: None,
         },
     )
     .await?;

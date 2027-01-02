@@ -207,7 +207,7 @@ object ReleaseMetadataParser {
 
 /** Cadence and failure backoff for automatic background update checks. */
 object UpdatePolicy {
-    const val CHECK_INTERVAL_MILLIS: Long = 4L * 60 * 60 * 1000
+    const val CHECK_INTERVAL_MILLIS: Long = 60L * 60 * 1000
     const val INITIAL_FAILURE_BACKOFF_MILLIS: Long = 15L * 60 * 1000
     const val MAX_FAILURE_BACKOFF_MILLIS: Long = 4L * 60 * 60 * 1000
 
@@ -217,29 +217,33 @@ object UpdatePolicy {
         return (INITIAL_FAILURE_BACKOFF_MILLIS shl shift).coerceAtMost(MAX_FAILURE_BACKOFF_MILLIS)
     }
 
-    fun shouldAutoCheck(
+    /** Time until every success, failure and Retry-After window permits another check. */
+    fun autoCheckDelayMillis(
         nowMillis: Long,
         lastCheckedMillis: Long,
         lastFailureMillis: Long,
         consecutiveFailures: Int,
         retryAfterUntilMillis: Long = 0L,
-        autoCheckEnabled: Boolean,
-    ): Boolean {
-        if (!autoCheckEnabled) return false
+    ): Long {
+        var remaining = 0L
         if (retryAfterUntilMillis > 0L && nowMillis < retryAfterUntilMillis) {
             // If the system clock jumped backwards by more than the max backoff, don't stall
             // forever.
-            if (retryAfterUntilMillis - nowMillis <= MAX_FAILURE_BACKOFF_MILLIS) return false
+            val retryDelay = retryAfterUntilMillis - nowMillis
+            if (retryDelay <= MAX_FAILURE_BACKOFF_MILLIS) remaining = retryDelay
         }
         if (consecutiveFailures > 0 && lastFailureMillis > 0L) {
             val elapsed = nowMillis - lastFailureMillis
-            if (elapsed in 0L until failureBackoffMillis(consecutiveFailures)) return false
+            val backoff = failureBackoffMillis(consecutiveFailures)
+            if (elapsed in 0L until backoff) remaining = maxOf(remaining, backoff - elapsed)
         }
         if (lastCheckedMillis > 0L) {
             val elapsed = nowMillis - lastCheckedMillis
-            if (elapsed in 0L until CHECK_INTERVAL_MILLIS) return false
+            if (elapsed in 0L until CHECK_INTERVAL_MILLIS) {
+                remaining = maxOf(remaining, CHECK_INTERVAL_MILLIS - elapsed)
+            }
         }
-        return true
+        return remaining
     }
 }
 

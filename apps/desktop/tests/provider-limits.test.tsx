@@ -217,6 +217,32 @@ describe('StatusLimitsWidget and inline usage', () => {
     );
   });
 
+  it('puts the limit that is running out first, and otherwise keeps their order', async () => {
+    const [fiveHour, sevenDay] = SAMPLE.windows;
+    const shown = async (five: number, seven: number) => {
+      const limits: ProviderLimits = {
+        ...SAMPLE,
+        windows: [
+          { ...fiveHour, remainingPercent: five },
+          { ...sevenDay, remainingPercent: seven },
+        ],
+      };
+      const host = await mount(
+        <StatusLimitsWidget
+          activeAccount="hosted"
+          openEndpoints={vi.fn()}
+          limitsOverride={[limits]}
+          nowOverride={NOW}
+        />,
+      );
+      return [...host.querySelectorAll('.usage-limits-pct')].map((limit) => limit.textContent);
+    };
+    expect(await shown(97, 12)).toEqual(['12%', '97%']);
+    expect(await shown(12, 0)).toEqual(['0%', '12%']);
+    expect(await shown(97, 40)).toEqual(['97%', '40%']);
+    expect(await shown(15, 12)).toEqual(['15%', '12%']);
+  });
+
   it('renders 5h and 7d bars, opens popover, refreshes, navigates, and never renders dollar amounts', async () => {
     mockLimits({ accounts: ['hosted'], limits: [SAMPLE] });
     const openEndpoints = vi.fn();

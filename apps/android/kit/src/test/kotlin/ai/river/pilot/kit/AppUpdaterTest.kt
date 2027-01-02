@@ -162,40 +162,53 @@ class AppUpdaterTest {
         assertEquals(240 * 60_000L, UpdatePolicy.failureBackoffMillis(12))
 
         val t0 = 1_000_000_000L
-        assertFalse(UpdatePolicy.shouldAutoCheck(t0, 0L, 0L, 0, autoCheckEnabled = false))
-        assertTrue(UpdatePolicy.shouldAutoCheck(t0, 0L, 0L, 0, autoCheckEnabled = true))
-        assertFalse(UpdatePolicy.shouldAutoCheck(t0 + 60_000L, t0, 0L, 0, autoCheckEnabled = true))
-        assertTrue(
-            UpdatePolicy.shouldAutoCheck(
-                t0 + UpdatePolicy.CHECK_INTERVAL_MILLIS,
-                t0,
-                0L,
-                0,
-                autoCheckEnabled = true,
-            )
-        )
+        assertEquals(0L, UpdatePolicy.autoCheckDelayMillis(t0, 0L, 0L, 0))
+        assertEquals(59 * 60_000L, UpdatePolicy.autoCheckDelayMillis(t0 + 60_000L, t0, 0L, 0))
+        assertEquals(0L, UpdatePolicy.autoCheckDelayMillis(t0 + 60 * 60_000L, t0, 0L, 0))
         // Backward clock jump must not stall checks forever.
-        assertTrue(UpdatePolicy.shouldAutoCheck(t0 - 10_000L, t0, 0L, 0, autoCheckEnabled = true))
-        // Retry-After window pauses until expiry.
-        assertFalse(
-            UpdatePolicy.shouldAutoCheck(
+        assertEquals(0L, UpdatePolicy.autoCheckDelayMillis(t0 - 10_000L, t0, t0, 1))
+        assertEquals(
+            0L,
+            UpdatePolicy.autoCheckDelayMillis(
+                t0 - UpdatePolicy.MAX_FAILURE_BACKOFF_MILLIS,
+                t0,
+                t0,
+                1,
+                retryAfterUntilMillis = t0 + 120_000L,
+            ),
+        )
+        // The latest deadline wins when successful checks, backoff and Retry-After overlap.
+        assertEquals(
+            90_000L,
+            UpdatePolicy.autoCheckDelayMillis(
                 t0 + 30_000L,
                 0L,
                 0L,
                 0,
                 retryAfterUntilMillis = t0 + 120_000L,
-                autoCheckEnabled = true,
-            )
+            ),
         )
-        assertTrue(
-            UpdatePolicy.shouldAutoCheck(
+        assertEquals(
+            0L,
+            UpdatePolicy.autoCheckDelayMillis(
                 t0 + 120_000L,
                 0L,
                 0L,
                 0,
                 retryAfterUntilMillis = t0 + 120_000L,
-                autoCheckEnabled = true,
-            )
+            ),
+        )
+        assertEquals(
+            59 * 60_000L,
+            UpdatePolicy.autoCheckDelayMillis(t0 + 60_000L, t0, t0, 1, t0 + 120_000L),
+        )
+        assertEquals(
+            119 * 60_000L,
+            UpdatePolicy.autoCheckDelayMillis(t0 + 60_000L, t0, t0, 4, t0 + 120_000L),
+        )
+        assertEquals(
+            179 * 60_000L,
+            UpdatePolicy.autoCheckDelayMillis(t0 + 60_000L, t0, t0, 4, t0 + 180 * 60_000L),
         )
     }
 

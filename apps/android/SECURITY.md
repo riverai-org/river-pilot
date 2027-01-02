@@ -239,9 +239,10 @@ subject to project retention. Blocking the endpoint does not disable Pilot.
 
 ## In-app updates
 
-Signed release builds check `https://api.github.com/repos/riverai-org/river-pilot/releases/tags/river-pilot-android/latest`
-over HTTPS (using `If-None-Match` ETags and a four-hour cadence, toggleable in
-**Settings → Updates**) and download `SHA256SUMS` and `river-pilot-android.apk`
+Signed direct-download release builds check `https://api.github.com/repos/riverai-org/river-pilot/releases/tags/river-pilot-android/latest`
+over HTTPS (using `If-None-Match` ETags and an hourly foreground schedule,
+toggleable in **Settings → About River Pilot → Updates**) and download
+`SHA256SUMS` and `river-pilot-android.apk`
 directly from GitHub Releases. Every initial URL and every HTTP redirect hop
 (bounded to five hops, with API headers stripped on redirects) is validated to
 use HTTPS on the default port with no userinfo and a host in `github.com`,
@@ -261,6 +262,11 @@ aborts. The installer streams bytes directly into a `PackageInstaller.Session`
 without exposing a file URI and delivers commit results to an unexported
 `UpdateInstallReceiver` checked against a persisted per-session random nonce.
 Debug and `dev` checkout builds disable in-app updates.
+
+Google Play builds do not create an APK update client or request package-install
+permission. Their explicit **Open Google Play** action opens the app's HTTPS
+listing in the Play Store, falling back to a browser. Google Play owns update
+eligibility, delivery and installation for that distribution.
 
 ## Libraries
 

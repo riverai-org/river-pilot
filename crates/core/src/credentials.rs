@@ -2292,6 +2292,7 @@ async fn git_output(cwd: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<O
                 .copied()
                 .filter(|&(k, _)| !k.eq_ignore_ascii_case("PATH")),
         )
+        .envs(crate::git::GIT_LOCALE_ENVS.iter().copied())
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2321,6 +2322,7 @@ fn git_output_blocking(cwd: &str, args: &[&str], envs: &[(&str, &str)]) -> Optio
                 .copied()
                 .filter(|&(k, _)| !k.eq_ignore_ascii_case("PATH")),
         )
+        .envs(crate::git::GIT_LOCALE_ENVS.iter().copied())
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

@@ -172,13 +172,32 @@ export function referralPitch(referral: ProviderReferral): string {
   return `Share your link. When a friend signs up and starts using River Pilot, you both get ${reward}.${stacks}`;
 }
 
-/** How many friends joined, and how many more signed up and have yet to count. */
+/**
+ * Whether the account can still invite someone. Once as many friends count as may, paid account
+ * or not, the service refuses its link for good, so nothing offers it.
+ */
+export function canInvite(referral: ProviderReferral): boolean {
+  return referral.joined < referral.cap;
+}
+
+/** The code in what was `entered`: a code as it is, or an invite link, whose path ends in one. */
+export function enteredCode(entered: string): string {
+  const [path] = entered.trim().split(/[?#]/);
+  return path.replace(/\/+$/, '').split('/').at(-1) ?? '';
+}
+
+/**
+ * How many friends joined, and how many more signed up and may yet count: none once the account
+ * has used all its invites.
+ */
 export function referralProgress(referral: ProviderReferral): string {
   const friends = (n: number) => (n === 1 ? 'friend' : 'friends');
   const joined = referral.inviterRewarded
     ? `${Math.min(referral.joined, referral.cap)} of ${referral.cap} friends joined`
     : `${referral.joined} ${friends(referral.joined)} joined`;
-  return referral.pending > 0 ? `${joined} · ${referral.pending} pending` : joined;
+  return referral.pending > 0 && canInvite(referral)
+    ? `${joined} · ${referral.pending} pending`
+    : joined;
 }
 
 const DAY_MS = 24 * 60 * 60_000;

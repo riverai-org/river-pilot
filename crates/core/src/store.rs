@@ -1629,6 +1629,14 @@ impl Store {
             CREATE TABLE IF NOT EXISTS shared_warps(warp_id TEXT PRIMARY KEY, host_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS shared_dissolved_warps(warp_id TEXT PRIMARY KEY, host_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS dissolved_warps(id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS warp_budgets(
+                warp_id TEXT PRIMARY KEY,
+                limit_tokens INTEGER NOT NULL CHECK(limit_tokens >= 1 AND limit_tokens <= 1000000000000),
+                used_tokens INTEGER NOT NULL DEFAULT 0 CHECK(used_tokens >= 0 AND used_tokens <= 1000000000000),
+                spent_at TEXT,
+                created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
             CREATE TABLE IF NOT EXISTS kill_receipts(thread_id TEXT NOT NULL, kill TEXT NOT NULL, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), state TEXT NOT NULL DEFAULT 'pending', error TEXT, PRIMARY KEY(thread_id,kill));
             CREATE TABLE IF NOT EXISTS command_receipts(command TEXT PRIMARY KEY, author TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', error TEXT, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')));
             CREATE TABLE IF NOT EXISTS placement_undos(seq INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, expires_at TEXT NOT NULL, body TEXT NOT NULL, journal_id INTEGER NOT NULL DEFAULT 0);
@@ -1719,6 +1727,9 @@ impl Store {
             -- Local-only monotonic record of explicitly locked `no_trace` thread
             -- IDs (`log::LOCAL`), surviving older-build rewrites of `threads.body`.
             CREATE TABLE IF NOT EXISTS thread_trace(thread_id TEXT PRIMARY KEY);
+            -- Local-only record of the last sharing account `sub` (`log::LOCAL`),
+            -- so switching accounts bulk-locks existing threads in one durable tx.
+            CREATE TABLE IF NOT EXISTS trace_account(account_name TEXT PRIMARY KEY, subject TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS workspaces_thread ON workspaces(thread_id);
             CREATE INDEX IF NOT EXISTS artifacts_thread ON artifacts(thread_id);
             CREATE INDEX IF NOT EXISTS artifact_shares_thread ON artifact_shares(thread_id);
@@ -5533,6 +5544,69 @@ impl Store {
         Ok(rows)
     }
 
+    /// Reconciles `account_name`'s stable `sub` in one durable transaction:
+    /// first sign-in or same account locks nothing (zero WAL syncs on steady-
+    /// state same-account turns); switching to a different account durably
+    /// bulk-locks every existing non-deleted thread and returns updated rows.
+    pub(crate) fn reconcile_trace_account(
+        &mut self,
+        account_name: &str,
+        subject: &str,
+    ) -> Result<Vec<Thread>> {
+        let prev: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT subject FROM trace_account WHERE account_name=?1",
+                [account_name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if prev.as_deref() == Some(subject) {
+            return Ok(Vec::new());
+        }
+        self.with_durable_commit(|st| {
+            let host = st.host.clone();
+            atomically_conn(&st.conn, "reconcile_trace_account", |conn| {
+                let changed = conn
+                    .query_row(
+                        "SELECT subject!=?2 FROM trace_account WHERE account_name=?1",
+                        params![account_name, subject],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    == Some(true);
+                let mut locked = Vec::new();
+                if changed {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO thread_trace(thread_id)
+                         SELECT id FROM threads
+                         WHERE coalesce(json_extract(body,'$.deleted'),0)=0",
+                        [],
+                    )?;
+                    let mut stmt = conn.prepare(
+                        "UPDATE threads
+                         SET body = json_set(body, '$.noTrace', json('true'), '$.rev',
+                             CASE WHEN coalesce(json_extract(body,'$.host'),'') IN ('', ?1)
+                                  THEN coalesce(json_extract(body,'$.rev'),0) + 1
+                                  ELSE coalesce(json_extract(body,'$.rev'),0) END)
+                         WHERE coalesce(json_extract(body,'$.deleted'),0)=0
+                           AND coalesce(json_extract(body,'$.noTrace'),0)=0
+                         RETURNING body",
+                    )?;
+                    for raw in stmt.query_map([&host], |row| row.get::<_, String>(0))? {
+                        locked.push(serde_json::from_str(&raw?)?);
+                    }
+                }
+                conn.execute(
+                    "INSERT INTO trace_account(account_name,subject) VALUES(?1,?2)
+                     ON CONFLICT(account_name) DO UPDATE SET subject=excluded.subject",
+                    params![account_name, subject],
+                )?;
+                Ok(locked)
+            })
+        })
+    }
+
     /// Permanently locks `id` to `no_trace = true` in both `threads.body` and
     /// `thread_trace` inside a single durable SQLite commit (`with_durable_commit`).
     /// Returns `Ok(Some(thread))` when `threads.body` transitioned from
@@ -6315,6 +6389,7 @@ impl Store {
             };
             let wid = wid.as_deref();
             authorize_warp_write(st, gate, WTarget::Move(id), wid)?;
+            crate::warp_budgets::check_warp_move(st, &all, &fam, wid)?;
             #[cfg(test)]
             crate::team_sharing::rpcs::test_hook("after_authorize_warp_write", id);
             if let Some(target_wid) = wid

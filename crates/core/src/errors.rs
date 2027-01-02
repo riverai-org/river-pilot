@@ -184,6 +184,10 @@ pub struct Notice {
     /// recovery supersedes this card (`withdraw_account`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Offers to open Edit warp for this warp ID (e.g. when its token budget
+    /// is reached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_warp: Option<String>,
 }
 
 impl Notice {
@@ -212,6 +216,11 @@ pub fn needs_you(core: &Core, title: &str, text: &str) {
 /// Inserts or replaces `notice` inside an already-locked `notices` list.
 /// Account-tagged cards replace in place so each account has at most one card.
 pub(crate) fn insert_notice_locked(notices: &mut Vec<Notice>, notice: Notice) {
+    if let Some(wid) = notice.edit_warp.as_deref() {
+        notices.retain(|n| n.edit_warp.as_deref() != Some(wid));
+        notices.push(notice);
+        return;
+    }
     if let Some(account) = notice.account.as_deref() {
         if let Some(shown) = notices
             .iter_mut()
@@ -405,6 +414,18 @@ pub fn withdraw_overflow(core: &Core, thread_id: Option<&str>) {
         }
     }
     emit_notices(core);
+}
+
+pub fn withdraw_warp_budget(core: &Core, warp_id: &str) {
+    let changed = {
+        let mut n = core.state.notices.lock();
+        let before = n.len();
+        n.retain(|x| x.edit_warp.as_deref() != Some(warp_id));
+        n.len() != before
+    };
+    if changed {
+        emit_notices(core);
+    }
 }
 
 /// Removes the Needs-you card `id`.

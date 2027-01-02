@@ -474,6 +474,9 @@ mod video_tests;
 pub mod waiting;
 #[cfg(test)]
 mod waiting_tests;
+pub mod warp_budgets;
+#[cfg(test)]
+mod warp_budgets_tests;
 pub mod warps;
 #[cfg(test)]
 mod warps_tests;

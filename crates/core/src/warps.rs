@@ -574,6 +574,7 @@ impl Store {
     /// Dissolves a warp. Its threads keep their places, unwarped. The journal
     /// gets one `warp_dissolved` entry instead of a move per thread.
     pub fn delete_warp(&mut self, id: &str) -> Result<Vec<Thread>> {
+        crate::warp_budgets::check_warp_delete(self, id)?;
         let warp = self.warps()?.into_iter().find(|warp| warp.id == id);
         let mut members = self.members_of(&[id])?;
         for member in &members {
@@ -630,16 +631,22 @@ impl Store {
         ids: &[String],
     ) -> Result<Option<(Vec<Thread>, Vec<String>)>> {
         let shared_ids = self.shared_warp_ids()?;
+        let budgeted_ids: std::collections::HashSet<String> = self
+            .warp_budgets()?
+            .into_iter()
+            .map(|b| b.warp_id)
+            .collect();
+        let protected = |id: &str| shared_ids.contains(id) || budgeted_ids.contains(id);
         let known: Vec<String> = self
             .dissolved_warps()?
             .into_iter()
-            .filter(|id| !shared_ids.contains(id))
+            .filter(|id| !protected(id))
             .collect();
         let mut dissolved: Vec<&str> = known.iter().map(String::as_str).collect();
         let learned: Vec<&str> = ids
             .iter()
             .map(String::as_str)
-            .filter(|id| !shared_ids.contains(*id) && !dissolved.contains(id))
+            .filter(|id| !protected(id) && !dissolved.contains(id))
             .collect();
         dissolved.extend(&learned);
         let present = self
@@ -2153,6 +2160,7 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
     {
         bail!("External team turns cannot spawn, message, or modify warps");
     }
+    crate::warp_budgets::check_agent_warp_op(core, caller, &op, from_peer)?;
     if let WarpOp::Assign {
         thread,
         warp,

@@ -504,8 +504,16 @@ that your invite brought them. River Pilot sets no cookie and reads none.
 **What you see of your friends.** A count of how many joined and how many
 signed up and have yet to count. River Pilot is never told who they are.
 
-**A code you enter.** **Have an invite code?** sends the code you type to the
-service with your account's session, and nothing else.
+**What the service checks.** Before an invite counts, the service that runs
+River Pilot's own plans checks that your friend has started using River Pilot,
+by the total size of the prompts their account has sent, not what the prompts
+say. It compares the network and IP address each of you signed up from, and
+runs its usual check for abuse on your friend's account. Friends on the same
+network, as at home or at work, may not qualify.
+
+**A code you enter.** **Have an invite code?** takes a friend's code or the
+link it came in. It sends the service only the code, with your account's
+session.
 
 Copying the link puts it on your clipboard and sends nothing. Hiding the
 composer's chip is a preference kept in the window's own storage, which

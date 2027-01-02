@@ -778,6 +778,16 @@ impl Request {
             Request::Act {
                 action: Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. },
             } => Some(crate::link::PLACEMENT_UNDO),
+            Request::Act {
+                action:
+                    Action::CreateWarp {
+                        budget_limit: Some(_),
+                        ..
+                    }
+                    | Action::UpdateWarp {
+                        budget: Some(_), ..
+                    },
+            } => Some(crate::link::WARP_TOKEN_BUDGETS),
             // A daemon without `page_reply` would drop `page` and take the
             // reply as words the user typed, without its framing.
             Request::Act {
@@ -1630,6 +1640,7 @@ pub const EVENTS: &[&str] = &[
     "river-pilot-daily",
     "river-pilot-error",
     "river-pilot-notices",
+    crate::warp_budgets::WARP_BUDGETS_EVENT,
     crate::provider_billing::VERSION_EVENT,
     "river-pilot-chatgpt",
     crate::peers::HOST_MODELS_CHANGED,
@@ -1750,6 +1761,7 @@ pub fn pong(host: &str, version: &str, sent_at: String) -> Value {
             MULTI_CALL,
             MODELS_ROUTED,
             crate::link::THREAD_FLAGS,
+            crate::link::WARP_TOKEN_BUDGETS,
         ],
     })
 }
@@ -3482,6 +3494,26 @@ async fn run_in_session(
         bail!("Unknown request: {}", request.name());
     }
     if let Some((host, mut request)) = routed_to(core, request.clone())? {
+        if let Request::Workflow {
+            operation,
+            input: Some(input),
+            ..
+        } = &request
+            && matches!(operation.as_str(), "create" | "import")
+            && let Some(warp_ref) = input["warp"].as_str().filter(|w| !w.is_empty())
+            && crate::warp_budgets::has_active_budgets(core)
+        {
+            let store = core.state.store.lock();
+            if store
+                .resolve_warp(warp_ref)
+                .ok()
+                .is_some_and(|w| store.warp_budget(&w.id).ok().flatten().is_some())
+            {
+                bail!(
+                    "Token budgets apply to one computer at a time. This warp has a token budget on this computer, so threads cannot be created on another computer in it."
+                );
+            }
+        }
         forwardable(&request)?;
         if let Request::Act { action } = &mut request {
             crate::action::steer_from_phone(&actor, action);
@@ -3522,13 +3554,22 @@ async fn run_in_session(
                 },
         } = &request
         {
-            let has_orders = core
-                .state
-                .store
-                .lock()
-                .resolve_warp(target_warp)
-                .ok()
-                .is_some_and(|w| !w.standing_orders_str().is_empty());
+            let (has_orders, has_budget) = {
+                let store = core.state.store.lock();
+                let resolved = store.resolve_warp(target_warp).ok();
+                let orders = resolved
+                    .as_ref()
+                    .is_some_and(|w| !w.standing_orders_str().is_empty());
+                let budget = resolved
+                    .as_ref()
+                    .is_some_and(|w| store.warp_budget(&w.id).ok().flatten().is_some());
+                (orders, budget)
+            };
+            anyhow::ensure!(
+                !has_budget,
+                "{} Threads from another computer cannot join a warp with a local token budget.",
+                crate::warp_budgets::ERR_ONE_COMPUTER
+            );
             if has_orders {
                 crate::warps::require_warp_orders_support(core, [host.as_str()])?;
             }
@@ -6018,6 +6059,9 @@ async fn snapshot(core: &Core, requester: &Actor, policy: &CallPolicy) -> Result
                 }
             }
         }
+        let local_budgets = (!matches!(requester, Actor::Peer(_)))
+            .then(|| reader.warp_budgets())
+            .transpose()?;
         drop(_snapshot);
         drop(reader);
         snapshot["view"] = serde_json::to_value(&*state.view.lock())?;
@@ -6031,6 +6075,9 @@ async fn snapshot(core: &Core, requester: &Actor, policy: &CallPolicy) -> Result
         }
         snapshot["error"] = json!(state.startup_error.lock().take());
         snapshot["notices"] = json!(*state.notices.lock());
+        if let Some(budgets) = local_budgets {
+            snapshot["warpBudgets"] = json!(budgets);
+        }
         snapshot["home"] = json!(crate::machine::home_dir().unwrap_or_default());
         match &requester {
             Actor::Peer(host) => {
@@ -7482,6 +7529,9 @@ async fn backend_method(
             let hosts = crate::config::with_apply_lock(|| -> Result<crate::config::Hosts> {
                 if state.config.lock().shared_daemon.enabled {
                     bail!("This daemon is in shared mode; outbound host links are disabled.");
+                }
+                if crate::warp_budgets::has_active_budgets(core) {
+                    bail!("{}", crate::warp_budgets::ERR_REMOVE_BUDGETS_TO_LINK);
                 }
                 // A host remembered as a shared daemon stays one; read before
                 // the hosts' files are held, never under that hold.

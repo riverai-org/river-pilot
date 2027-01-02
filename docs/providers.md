@@ -647,7 +647,7 @@ the invite from that answer and hard-codes none of its numbers:
 | --- | --- |
 | `enabled` | Whether the account has an invite now. `false` shows nothing, whatever else is sent. |
 | `url`, `code` | The https link to share, and the code in it. |
-| `joined`, `pending`, `cap` | Friends whose invite counted, friends who signed up and have not used the app enough yet, and how many friends' bonuses stack. |
+| `joined`, `pending`, `cap` | Friends whose invite counted, friends who signed up and have not used the app enough yet, and how many friends can count. At `cap` the account can invite no one else. |
 | `reward` | `percent` and `days`: the extra usage one invite gives, as a percentage, and for how long. |
 | `inviter_rewarded` | Whether this account gets the reward too. When `false`, River Pilot says only what the friend gets. |
 | `bonus` | `percent` and RFC 3339 `expires_at` of the extra usage the account holds now, or `null`. |
@@ -656,7 +656,10 @@ the invite from that answer and hard-codes none of its numbers:
 Usage is a percentage throughout, as in [usage limits](#usage-limits-a-provider-reports):
 never tokens or an amount of money.
 
-The invite appears in four places, for every signed-in account that has one:
+The invite appears in four places, for every signed-in account that has one.
+An account whose `joined` has reached `cap`, paid or not, is offered nothing in
+any of them: only the bonus it still holds stays in the usage limits, and its
+count of friends and bonus in Settings.
 
 - **The composer.** A chip beside the model opens the invite: what sharing
   the link gives, the link with **Copy link**, how many friends joined, and
@@ -674,7 +677,8 @@ The invite appears in four places, for every signed-in account that has one:
   composer's, without the way to hide it.
 
 **Have an invite code?** shows while `can_claim` is true, for someone who
-installed River Pilot without following a friend's link. It sends the code to
+installed River Pilot without following a friend's link. It takes the code, or
+the link with the code as the last part of its path, and sends the code to
 `claim` under the same URL (`POST {"code": "…"}`). The service answers with
 the invite as it stands, or refuses with `invalid_code`, `not_eligible`,
 `already_referred` or `self_referral`, and the form says which.

@@ -1754,6 +1754,18 @@ async fn suggest_with_trigger_in(
     trigger: PreviewTrigger,
     presets: &[crate::provider::Preset],
 ) -> Option<String> {
+    if crate::warp_budgets::has_active_budgets(core)
+        && core
+            .state
+            .reader
+            .lock()
+            .warp_budget_for_thread(id)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return None;
+    }
     let started = Instant::now();
     let started_at = now_rfc3339();
     let configured_model = core.state.config.lock().next_message.model.clone();

@@ -608,6 +608,8 @@ fn withdraw_status_notice_for_epoch(
 /// Missing response headers leave thread state unchanged.
 pub(crate) struct ThreadTrace {
     core: Core,
+    account_name: String,
+    account_label: String,
     thread_id: Option<String>,
     service_origin: reqwest::Url,
     request_header: reqwest::header::HeaderName,
@@ -658,6 +660,8 @@ impl ThreadTrace {
         };
         Some(Self {
             core: core.clone(),
+            account_name: preset.sign_in.clone(),
+            account_label: preset.name.clone(),
             thread_id: thread_id.map(str::to_owned),
             service_origin,
             request_header,
@@ -686,6 +690,31 @@ impl ThreadTrace {
                 tracing::warn!(%error, thread = %tid, "persisting thread no-trace lock failed");
             }
         }
+    }
+
+    pub(crate) fn reconcile_credentials(
+        &self,
+        credentials: &river_pilot_harness::SessionCredentials,
+        expected_epoch: Option<(&str, u64)>,
+    ) -> Result<()> {
+        let retry_msg = || {
+            format!(
+                "River Pilot couldn't save a change to your {} account. Try again.",
+                self.account_label
+            )
+        };
+        let subject = crate::oauth::Session::jwt_subject(&credentials.access_token)
+            .ok_or_else(|| anyhow::anyhow!(retry_msg()))?;
+        reconcile_trace_account_in(
+            &self.core,
+            &self.account_name,
+            Some(&subject),
+            expected_epoch,
+        )
+        .map_err(|error| {
+            tracing::warn!(%error, account = %self.account_name, "reconciling trace account failed");
+            anyhow::anyhow!(retry_msg())
+        })
     }
 
     pub(crate) fn request_headers(
@@ -776,6 +805,74 @@ impl ThreadTrace {
     }
 }
 
+pub(crate) fn reconcile_trace_account_in(
+    core: &Core,
+    account: &str,
+    expected_subject: Option<&str>,
+    expected_epoch: Option<(&str, u64)>,
+) -> Result<()> {
+    let locked = {
+        let mut store = core.state.store.lock();
+        if let Some((scope_key, expected)) = expected_epoch {
+            let current = core
+                .state
+                .catalog
+                .account_epochs
+                .lock()
+                .get(scope_key)
+                .map_or(1, |entry| entry.epoch);
+            anyhow::ensure!(current == expected, "sign-in epoch changed");
+        }
+        let live_subject = core
+            .state
+            .sign_ins
+            .get(account)
+            .ok()
+            .and_then(|session| session.access_token_subject());
+        let subject = match expected_subject {
+            Some(expected) => {
+                anyhow::ensure!(
+                    live_subject.as_deref() == Some(expected),
+                    "signed-in account changed"
+                );
+                expected.to_owned()
+            }
+            None => match live_subject {
+                Some(sub) => sub,
+                None => return Ok(()),
+            },
+        };
+        store.reconcile_trace_account(account, &subject)?
+    };
+    if !locked.is_empty() {
+        let mut in_mem = core.state.no_trace_threads.lock();
+        let mut pending = core.state.pending_no_trace_persist.lock();
+        for t in &locked {
+            in_mem.insert(t.id.clone());
+            pending.remove(&t.id);
+        }
+        drop((in_mem, pending));
+        let _ = crate::warps::emit_threads(core, &locked);
+    }
+    Ok(())
+}
+
+pub(crate) fn reconcile_sharing_sign_in_with(
+    core: &Core,
+    account: &str,
+    presets: &[crate::provider::Preset],
+) {
+    if presets.iter().any(|p| {
+        p.sign_in == account
+            && p.sharing
+                .as_ref()
+                .is_some_and(|s| !s.trace_header.is_empty())
+    }) && let Err(e) = reconcile_trace_account_in(core, account, None, None)
+    {
+        tracing::warn!(error = %e, %account, "reconciling trace account on sign-in failed");
+    }
+}
+
 struct ThreadTraceSession {
     inner: Arc<dyn SessionAuth>,
     trace: ThreadTrace,
@@ -786,7 +883,11 @@ impl SessionAuth for ThreadTraceSession {
         &'a self,
         rejected: Option<&'a str>,
     ) -> BoxFuture<'a, Result<river_pilot_harness::SessionCredentials>> {
-        self.inner.credentials(rejected)
+        Box::pin(async move {
+            let credentials = self.inner.credentials(rejected).await?;
+            self.trace.reconcile_credentials(&credentials, None)?;
+            Ok(credentials)
+        })
     }
 
     fn observe_response(&self, url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
@@ -949,6 +1050,12 @@ impl SessionAuth for EpochSession {
                 "{} sign-in changed; send the thread a message to retry",
                 self.label
             );
+            if let Some(trace) = &self.trace {
+                trace.reconcile_credentials(
+                    &credentials,
+                    Some((&self.scope_key, self.expected_epoch)),
+                )?;
+            }
             Ok(credentials)
         })
     }
@@ -3580,6 +3687,7 @@ pub struct RoutedClient {
     window: u64,
     thread_id: Option<String>,
     allow_thread_overflow: bool,
+    background: bool,
     probing: bool,
     cached: Mutex<Option<CachedClient>>,
     #[cfg(test)]
@@ -3635,6 +3743,7 @@ impl RoutedClient {
             window: 0,
             thread_id: None,
             allow_thread_overflow: false,
+            background: false,
             probing: false,
             cached: Mutex::new(None),
             #[cfg(test)]
@@ -3675,6 +3784,13 @@ impl RoutedClient {
     /// generation, next-message suggestions, or connectivity probes.
     pub fn with_thread_overflow(mut self) -> Self {
         self.allow_thread_overflow = true;
+        self
+    }
+
+    /// Marks auxiliary detached calls (`title.rs`, `memory_dream.rs`) so warp
+    /// token budget enforcement fails fast on a spent budget without parking.
+    pub fn background(mut self) -> Self {
+        self.background = true;
         self
     }
 
@@ -3776,7 +3892,23 @@ impl RoutedClient {
                 let core = self.core.clone();
                 let tid = thread_id.to_owned();
                 let guard_flags = expected_flags.clone();
+                let probing = self.probing;
                 let preflight: Preflight = Arc::new(move || {
+                    if !probing
+                        && crate::warp_budgets::has_active_budgets(&core)
+                        && core
+                            .state
+                            .store
+                            .lock()
+                            .warp_budget_spent_for_thread(&tid)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    {
+                        return Err(RequestError::Terminal(
+                            crate::warp_budgets::ERR_BUDGET_REACHED.to_owned(),
+                        ));
+                    }
                     let current_flags = core
                         .state
                         .reader
@@ -3965,6 +4097,12 @@ impl ResponsesClient for RoutedClient {
             let mut allow_overflow = self.allow_thread_overflow;
             let mut pending_overflow_commit: Option<PendingOverflowCommit> = None;
             loop {
+                if !self.probing
+                    && let Some(thread_id) = self.thread_id.as_deref()
+                {
+                    crate::warp_budgets::wait_for_budget(&self.core, thread_id, self.background)
+                        .await?;
+                }
                 let mut effective_model = model_override
                     .as_deref()
                     .unwrap_or(request.model.as_str())
@@ -4105,8 +4243,29 @@ impl ResponsesClient for RoutedClient {
                 });
                 let (mut result, (emitted_output, remaining_commit)) =
                     tokio::join!(client.stream(&routed, inner_tx), forward);
+                if !self.probing
+                    && !self.background
+                    && let Err(error) = &result
+                    && matches!(
+                        error.downcast_ref::<RequestError>(),
+                        Some(RequestError::Terminal(msg))
+                            if msg == crate::warp_budgets::ERR_BUDGET_REACHED
+                    )
+                {
+                    pending_overflow_commit = remaining_commit;
+                    continue;
+                }
                 if let Ok(completion) = &mut result {
                     completion.account = signed_in;
+                    if !self.probing
+                        && let Some(thread_id) = self.thread_id.as_deref()
+                    {
+                        crate::warp_budgets::record_model_usage(
+                            &self.core,
+                            thread_id,
+                            &completion.usage,
+                        );
+                    }
                 }
                 if result.is_ok()
                     && let Some(commit) = remaining_commit

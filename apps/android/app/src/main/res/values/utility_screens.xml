@@ -40,6 +40,8 @@
     <string name="update_settings_label">Updates</string>
     <string name="update_auto_check_label">Check automatically</string>
     <string name="update_auto_check_detail">Check GitHub Releases for newer signed builds.</string>
+    <string name="update_play_detail">Google Play manages updates for this app.</string>
+    <string name="update_play_open">Open Google Play</string>
     <string name="update_status_version">Version %1$d</string>
     <string name="update_status_checking">Checking for updates…</string>
     <string name="update_status_up_to_date">Up to date</string>

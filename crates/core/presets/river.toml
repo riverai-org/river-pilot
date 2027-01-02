@@ -68,11 +68,11 @@ modelNames = [
   { id = "gemini-4-neon", name = "Gemini 4 Neon" },
 ]
 # What setup's line says River connects to.
-serves = "open source models"
+serves = "the latest models"
 # The card's button.
 cta = "Continue with River"
 # The slide's heading, under a picture that already says the title.
-tagline = "Open models on River"
+tagline = "Free models on River"
 # Its picture: River's navy opening into a strong blue, in either theme,
 # with white marks, its monogram filling a corner.
 ground = ["#0a1433", "#183584", "#1f4196"]
@@ -133,7 +133,7 @@ ground = ["#1a56d6", "#6250cb", "#b04b7e"]
 # The card while the offer is off, or before River has said: the same
 # sign-in in River's colours, without the offer's badge or words.
 [offer.off]
-title = "Use the latest open source models, on River"
+title = "Use the latest models, on River"
 text = "Create a River account or sign in to get started."
 
 [oauth]

@@ -64,6 +64,14 @@ fn target(core: &Core, id: &str, host: &str) -> Result<Arc<Peer>> {
                 thread.title
             );
         }
+        if let Some(warp_id) = thread.warp.as_deref()
+            && store.warp_budget(warp_id)?.is_some()
+        {
+            bail!(
+                "Token budgets apply to one computer at a time. Clear this warp's token budget before forking {} to another computer.",
+                thread.title
+            );
+        }
         let locked = in_memory_locked || store.is_no_trace(id)?;
         (thread, locked)
     };

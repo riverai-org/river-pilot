@@ -28,7 +28,7 @@ import {
 } from './providerWallets';
 import { useCurrentOffers, useOwnModels } from './model-catalog';
 import { isFreeModel, offerView, useOfferTime } from './modelOffer';
-import { useProviderReferrals } from './providerReferral';
+import { canInvite, useProviderReferrals } from './providerReferral';
 import { ReferralLimitAction } from './ReferralChip';
 import { useSharingOffers } from './sharingOffers';
 import type { ModelRoute } from './StatusBar';
@@ -1341,7 +1341,9 @@ export function InlineRecovery({
   const preset = presets.find((entry) => entry.id === provider.preset);
   if (!preset) return null;
   const account = provider.credential.slice('session:'.length);
-  const rewardedInvite = !!referrals?.find((entry) => entry.account === account)?.inviterRewarded;
+  const rewardedInvite = !!referrals?.some(
+    (entry) => entry.account === account && entry.inviterRewarded && canInvite(entry),
+  );
   if (
     actions.planLimit &&
     account === 'chatgpt' &&

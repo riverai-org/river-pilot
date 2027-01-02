@@ -113,15 +113,15 @@ const limits: ProviderLimits = {
   ],
   pools: [
     {
-      poolKey: 'kimi',
-      label: 'Kimi 3.1 Pro · included in your free plan',
+      poolKey: 'free',
+      label: 'Included in your free plan',
       windows: [
         window('five_hour', '5-hour', 72, 3.2, 18_000),
         window('seven_day', 'Weekly', 84, 102, 604_800),
       ],
     },
   ],
-  primaryPoolKey: 'kimi',
+  primaryPoolKey: 'free',
   checkedAt: new Date().toISOString(),
 };
 

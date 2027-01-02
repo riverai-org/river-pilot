@@ -6903,6 +6903,64 @@ body,
   flex-shrink: 1;
   min-width: 0;
 }
+/* Never less than its icon. With room beside the update control, and no notice in the bar that
+   needs it, the plan's name can show, and the first limit or the balance always does. */
+.status-bar-section > .usage-limits-anchor {
+  min-width: 26px;
+}
+@container status-bar (min-width: 900px) {
+  .status-bar:not([data-has-notice]) .usage-limits-anchor {
+    min-width: min-content;
+  }
+  .status-bar:not([data-has-notice]) .usage-limits-chip > .usage-limits-key {
+    display: block;
+  }
+  .status-bar:not([data-has-notice]) .usage-limits-chip > .usage-limits-key + * {
+    margin-left: 6px;
+    justify-content: flex-start;
+  }
+}
+/* In a narrow bar a notice, or a restart that runs or failed, takes the limits' place; the narrowest
+   has none for them at all. */
+@container status-bar (max-width: 899px) {
+  .status-bar:is(
+      [data-has-notice],
+      :has(
+        .status-update:is(
+          [data-state='draining'],
+          [data-state='waiting'],
+          [data-state='restarting'],
+          [data-state='restart-failed']
+        )
+      )
+    )
+    .usage-limits-anchor {
+    display: none;
+  }
+}
+@container status-bar (max-width: 440px) {
+  .status-bar-section > .usage-limits-anchor {
+    display: none;
+  }
+}
+/* Sortie's labels are wider, and its bar ends short of the sound button too. */
+@container status-bar (max-width: 630px) {
+  :root[data-palette='sortie'] .status-bar-section > .usage-limits-anchor {
+    display: none;
+  }
+}
+/* A notice beside a restart needs the room in a wider bar as well. */
+.status-bar[data-has-notice]:has(
+    .status-update:is(
+      [data-state='draining'],
+      [data-state='waiting'],
+      [data-state='restarting'],
+      [data-state='restart-failed']
+    )
+  )
+  .usage-limits-anchor {
+  display: none;
+}
 .status-bar-section > .backend {
   overflow: hidden;
 }
@@ -7216,10 +7274,18 @@ body,
   flex: none;
   display: inline-flex;
 }
+/* One line that never leaves the anchor's box, however little of the bar that is: each limit that
+   does not fit wraps whole below the line, out of sight, so no percentage is cut short or lies
+   over the next widget. The popover has them all. */
 .usage-limits-chip {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  row-gap: 6px;
+  min-width: 0;
+  height: calc(1.4em + 2px);
+  overflow: hidden;
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -7228,6 +7294,32 @@ body,
   padding: 1px 6px;
   border-radius: 4px;
   line-height: 1.4;
+}
+/* Stands for the limits where not even the first fits: whatever is on the line with it takes the
+   room to grow first, and leaves it none. The chip is no wider for it. */
+.usage-limits-chip > .usage-limits-icon {
+  flex: 1 0 0;
+  width: 0;
+  min-width: 0;
+  max-width: 14px;
+  height: 1.4em;
+}
+.usage-limits-chip > * {
+  flex: 10000 0 auto;
+  justify-content: center;
+}
+/* A margin, not a gap: the icon takes none, and a limit's least width counts its own. */
+.usage-limits-pill-item + .usage-limits-pill-item {
+  margin-left: 6px;
+}
+/* The plan's name gives way before any limit does. */
+.usage-limits-chip > .usage-limits-key {
+  display: none;
+  flex: 100000000 1 0;
+  min-width: 0;
+  max-width: max-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .usage-limits-chip:hover,
 .usage-limits-chip[aria-expanded='true'] {
@@ -8510,6 +8602,14 @@ body,
   white-space: nowrap;
   user-select: all;
 }
+/* Shortened before the code, so the code always shows. */
+.referral-link-start {
+  display: inline-block;
+  max-width: calc(100% - var(--code-width));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
 .referral-link button,
 .referral-limit-action button,
 .referral-claim-row button {
@@ -8539,6 +8639,9 @@ body,
 }
 .referral-steps span[data-filled] {
   background: var(--unread);
+}
+.referral-note {
+  display: block;
 }
 .referral-note,
 .referral-claim-done {
@@ -8638,11 +8741,15 @@ body,
 /* In the status bar's usage limits, under the meters. */
 .referral-usage-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
   font-size: 12px;
+}
+.referral-usage-row .referral-note {
+  flex-basis: 100%;
 }
 .referral-usage-icon {
   flex: none;

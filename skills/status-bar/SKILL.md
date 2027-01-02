@@ -47,7 +47,7 @@ Default `right`:
 - `running_threads`: Count of live running threads across hosts.
 - `active_tools`: Count of active tool calls across live threads.
 - `backend`: Current thread's model backend route (click to change providers).
-- `usage_limits`: Active signed-in provider's remaining usage limit percentages (shown only when a provider reports usage limits; click for full breakdown and reset times).
+- `usage_limits`: Active signed-in provider's remaining usage limit percentages (shown only when a provider reports usage limits; click for full breakdown and reset times). A narrow window shows one limit or only an icon, and hides the widget while a restart or a notice needs the room.
 - `host`: Host connection chip and latency (click to open Hosts menu).
 - `update`: Staged client update action (`Update client`, shown only when an update is ready).
 - `build`: Active update channel (`Main`, `Release`, or `Dev build`, click to open Update settings).

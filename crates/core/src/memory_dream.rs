@@ -986,7 +986,9 @@ where
 /// with no tools, so nothing a transcript says can act.
 pub(crate) async fn ask_model(core: &Core, call: Call) -> Result<Reply> {
     use river_pilot_harness::{ResponsesClient, responses::Request};
-    let client = crate::providers::RoutedClient::new(core.clone()).with_thread(call.thread);
+    let client = crate::providers::RoutedClient::new(core.clone())
+        .with_thread(call.thread)
+        .background();
     let request = Request {
         model: call.model,
         instructions: call.instructions.to_owned(),
