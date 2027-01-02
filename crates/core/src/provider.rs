@@ -776,6 +776,11 @@ pub struct Preset {
     /// sign-in preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// The invite its service gives a signed-in account to share, and what
+    /// both people get for it (`crate::provider_referral`), for a sign-in
+    /// preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referral: Option<Referral>,
     /// The web search its service runs for a signed-in account's threads on
     /// its models (`crate::account_search`), for a sign-in preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -894,6 +899,23 @@ impl Preset {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Sharing {
     pub url: String,
+    /// Optional request header sent with `"no-store"` on inference calls for
+    /// locked threads (and threadless calls) to this preset's own service
+    /// origin; omitted for unlocked threads. Never serialized into saved
+    /// configs or client views.
+    #[serde(default, skip_serializing)]
+    pub trace_header: String,
+    /// Optional response header (`"1"`) emitted by this preset's own service
+    /// origin when a turn is untraced, permanently locking the thread to
+    /// `"no-store"`. Never serialized into saved configs or client views.
+    #[serde(default, skip_serializing)]
+    pub no_trace_response_header: String,
+    /// Optional response header (`"allow"` or `"no-store"`) emitted by this
+    /// preset's own service origin; an explicit non-`"allow"` value locks the
+    /// thread to `"no-store"`, while a missing header leaves state unchanged.
+    /// Never serialized into saved configs or client views.
+    #[serde(default, skip_serializing)]
+    pub trace_state_response_header: String,
 }
 
 /// Where a sign-in preset's service reports current usage limit percentages
@@ -906,6 +928,15 @@ pub struct Limits {
     /// Allow paired phones to read the hosted account's percentage windows.
     #[serde(default, skip_serializing)]
     pub phone: bool,
+}
+
+/// Where a sign-in preset's service keeps a signed-in account's invite
+/// (`crate::provider_referral`): `GET` reads the link, the reward and how
+/// many friends joined; `POST` to `claim` under it enters a friend's code.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Referral {
+    pub url: String,
 }
 
 /// Where a sign-in preset's service searches the web for a signed-in account
@@ -1240,6 +1271,36 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
             url.scheme() == "https",
             "presets/{file}.toml: sharing.url must be https"
         );
+        let has_trace = !sharing.trace_header.is_empty();
+        let has_no_trace = !sharing.no_trace_response_header.is_empty();
+        let has_trace_state = !sharing.trace_state_response_header.is_empty();
+        ensure!(
+            (has_trace && has_no_trace && has_trace_state)
+                || (!has_trace && !has_no_trace && !has_trace_state),
+            "presets/{file}.toml: sharing.traceHeader, sharing.noTraceResponseHeader, and sharing.traceStateResponseHeader must either all be set or all be omitted"
+        );
+        if has_trace {
+            for (field, raw) in [
+                ("sharing.traceHeader", sharing.trace_header.as_str()),
+                (
+                    "sharing.noTraceResponseHeader",
+                    sharing.no_trace_response_header.as_str(),
+                ),
+                (
+                    "sharing.traceStateResponseHeader",
+                    sharing.trace_state_response_header.as_str(),
+                ),
+            ] {
+                let header =
+                    reqwest::header::HeaderName::from_bytes(raw.as_bytes()).with_context(|| {
+                        format!("presets/{file}.toml: {field} is not a valid HTTP header")
+                    })?;
+                ensure!(
+                    header.as_str() == raw,
+                    "presets/{file}.toml: {field} must be lowercase"
+                );
+            }
+        }
     }
     if let Some(offer) = preset.offer.as_ref().filter(|offer| !offer.url.is_empty()) {
         let url = reqwest::Url::parse(&offer.url)
@@ -1283,6 +1344,18 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
         ensure!(
             url.scheme() == "https",
             "presets/{file}.toml: limits.url must be https"
+        );
+    }
+    if let Some(referral) = &preset.referral {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only a preset that signs in through [oauth] offers an invite"
+        );
+        let url = reqwest::Url::parse(&referral.url)
+            .with_context(|| format!("presets/{file}.toml: referral.url is not a URL"))?;
+        ensure!(
+            url.scheme() == "https",
+            "presets/{file}.toml: referral.url must be https"
         );
     }
     if let Some(search) = &preset.search {
@@ -1496,6 +1569,10 @@ pub(crate) fn is_preset_service_url(url: &str) -> bool {
             preset.offer.as_ref().map(|offer| offer.url.as_str()),
             preset.sharing.as_ref().map(|sharing| sharing.url.as_str()),
             preset.limits.as_ref().map(|limits| limits.url.as_str()),
+            preset
+                .referral
+                .as_ref()
+                .map(|referral| referral.url.as_str()),
             preset
                 .billing
                 .as_ref()

@@ -44,6 +44,7 @@ import {
 } from './UsageLimits';
 import { refreshProviderLimits, useProviderLimits } from './providerLimits';
 import { ProviderWalletCard, ProviderWalletInline } from './ProviderWallet';
+import { ReferralCard } from './ReferralChip';
 import { refreshProviderWallets, useAccountWallet } from './providerWallets';
 import { markPreset, ProviderIcon } from './ProviderIcon';
 import { SettingsGroup, useSettingsSearching } from './settingsSearch';
@@ -1016,6 +1017,7 @@ function AccountRow({
               </p>
             </details>
           )}
+          {signedIn && !!row.preset?.referral && <ReferralCard account={accountId} />}
           {signedIn && wallet && (
             <ProviderWalletCard
               wallet={wallet}

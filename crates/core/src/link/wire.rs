@@ -420,6 +420,12 @@ pub const REFRESH_MODELS: &str = "refresh_models";
 /// service to ask, so its offers would show whatever the service says.
 pub const PROVIDER_OFFER: &str = "provider_offer";
 
+/// A daemon capability: it answers `provider_referral`, a signed-in
+/// account's invite as its service gives it, and `provider_referral_claim`,
+/// entering a friend's code. A window shows an invite only from a daemon
+/// with it: an older daemon's presets name no service to ask.
+pub const PROVIDER_REFERRAL: &str = "provider_referral";
+
 /// A daemon capability: it answers `model_availability`, whether a
 /// provider serves a model and the model new threads take instead, so the
 /// composer may mark a thread's model no provider serves.
@@ -514,6 +520,10 @@ pub const THREAD_HANDOFF: &str = "thread_handoff";
 /// `Thread.flags` on `set_flag`, `create`, `import`, remote `warp spawn`, and
 /// `fork_to_host`.
 pub const THREAD_FLAGS: &str = "thread_flags";
+
+/// A daemon capability: it preserves and enforces a thread's `no_trace` lock
+/// across `fork_to_host` transfers.
+pub const THREAD_NO_TRACE: &str = "thread_no_trace";
 
 /// Capability prefix naming one extension-owned thread flag this daemon
 /// recognizes and can enforce (for example `"thread_flag:private"`). Only

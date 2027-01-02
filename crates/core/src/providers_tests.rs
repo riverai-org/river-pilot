@@ -627,6 +627,7 @@ async fn a_listed_model_carries_the_offer_its_preset_s_service_gives() -> Result
                     "is_free": false,
                     "is_promo": true,
                     "promo_ends_at_ms": 1_798_761_600_000_i64,
+                    "recorded": false,
                     "added_later": {"ignored": true},
                 })),
                 model("paid", json!({
@@ -661,6 +662,7 @@ async fn a_listed_model_carries_the_offer_its_preset_s_service_gives() -> Result
         "isFree": false,
         "isPromo": true,
         "promoEndsAtMs": 1_798_761_600_000_i64,
+        "recorded": false,
     });
     let paid = json!({
         "requiresTraceSharing": false,
@@ -5297,6 +5299,49 @@ async fn picker_rechecks_a_warm_owner_without_waiting_for_the_provider() -> Resu
     assert_eq!(ids(&phone().await?), ["hosted/new", "hosted/old"]);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     held.abort();
+    Ok(())
+}
+
+/// A composer that keeps one service's terms current (`recheck_provider`)
+/// asks that service alone, at most once a minute however many turns run.
+#[tokio::test]
+async fn a_provider_is_rechecked_alone_and_at_most_once_a_minute() -> Result<()> {
+    use crate::{action::Actor, session::Request};
+    let hosted = ModelServer::serving(&[("old", "vendor"), ("new", "vendor")]).await;
+    let other = ModelServer::serving(&[("old", "vendor")]).await;
+    let config = config_with(vec![
+        hosted.provider("hosted", Api::Responses),
+        other.provider("other", Api::Responses),
+    ]);
+    let (_root, core) = core_with(config.clone(), None);
+    let catalog = &core.state.catalog;
+    // Both are due for another look.
+    for provider in &config.providers {
+        seed_picker(catalog, provider, PICKER_AGE);
+    }
+    crate::app::models(&config, catalog, false).await?;
+    let recheck = || {
+        crate::session::handle(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "models".into(),
+                params: json!({"provider": "hosted"}),
+            },
+        )
+    };
+    // Two quick turns, each asking as it starts and as it ends.
+    for _ in 0..4 {
+        assert_eq!(ids(&recheck().await?), ["hosted/new", "hosted/old"]);
+    }
+    assert_eq!(hosted.requests.lock().len(), 1);
+    // The whole list has what it learned, and nobody else was asked.
+    assert_eq!(
+        ids(&crate::app::models(&config, catalog, false).await?),
+        ["hosted/new", "hosted/old", "other/old"]
+    );
+    assert_eq!(hosted.requests.lock().len(), 1);
+    assert!(other.requests.lock().is_empty());
     Ok(())
 }
 

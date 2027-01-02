@@ -452,6 +452,7 @@ async fn an_import_is_refused_from_anything_but_a_linked_daemon() -> Result<()> 
             manifest: json!({}),
             offer: None,
             has_flags: false,
+            has_no_trace: false,
         },
         None,
     )
@@ -1572,6 +1573,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
             manifest: Value::Null,
             offer: None,
             has_flags: false,
+            has_no_trace: false,
         }
         .requires(),
         Some(crate::link::wire::THREAD_HANDOFF)
@@ -1581,6 +1583,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
             manifest: Value::Null,
             offer: None,
             has_flags: true,
+            has_no_trace: false,
         }
         .requires(),
         Some(crate::link::wire::THREAD_FLAGS)
@@ -1589,6 +1592,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
         Request::HandoffOffer {
             token: "tok".into(),
             has_flags: false,
+            has_no_trace: false,
         }
         .requires(),
         Some(crate::link::wire::THREAD_HANDOFF)
@@ -1597,6 +1601,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
         Request::HandoffOffer {
             token: "tok".into(),
             has_flags: true,
+            has_no_trace: false,
         }
         .requires(),
         Some(crate::link::wire::THREAD_FLAGS)
@@ -1616,6 +1621,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
             manifest: flagged_manifest.clone(),
             offer: None,
             has_flags: false,
+            has_no_trace: false,
         },
         None,
     )
@@ -1719,6 +1725,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
                     Request::HandoffOffer {
                         token,
                         has_flags: false,
+                        has_no_trace: false,
                     },
                     None,
                     CallPolicy {
@@ -1795,6 +1802,7 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
                     Request::HandoffOffer {
                         token,
                         has_flags: true,
+                        has_no_trace: false,
                     },
                     None,
                     CallPolicy {
@@ -1901,5 +1909,424 @@ async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> R
         "private manifest must never be transmitted over ImportThread to an OSS peer"
     );
     a.state.peers.unregister(&host(&b), &oss_session);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_to_host_gates_only_explicitly_locked_no_trace_threads_on_older_peers() -> Result<()> {
+    let ta = tempfile::tempdir()?;
+    let tb = tempfile::tempdir()?;
+    let tc = tempfile::tempdir()?;
+    let a = core(ta.path())?;
+    let old_peer = core(tb.path())?;
+    let new_peer = core(tc.path())?;
+
+    // Older peer advertises THREAD_HANDOFF (without THREAD_NO_TRACE).
+    link(
+        &a,
+        &old_peer,
+        "OldMac",
+        Answer::Runs(old_peer.downgrade()),
+        HANDOFF.to_vec(),
+    );
+    // Newer peer advertises THREAD_HANDOFF + THREAD_NO_TRACE.
+    let modern = vec![
+        crate::session::HOSTS_CAPABILITY,
+        crate::link::wire::THREAD_HANDOFF,
+        crate::link::wire::THREAD_NO_TRACE,
+    ];
+    link(
+        &a,
+        &new_peer,
+        "NewMac",
+        Answer::Runs(new_peer.downgrade()),
+        modern,
+    );
+
+    let locked_id = source(&a)?;
+    let unlocked_id = Uuid::new_v4().to_string();
+    {
+        let mut store = a.state.store.lock();
+        store.create(
+            &unlocked_id,
+            "Unlocked",
+            workspace("/home/a/code/repo", None, None),
+        )?;
+        store.event(&json!({"kind":"modelItem","threadId":unlocked_id,"item":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"hello"}]}}))?;
+        store.event(&json!({"kind":"item","threadId":unlocked_id,"item":{"id":"u1","threadId":unlocked_id,"kind":"user","text":"hello","state":"complete"}}))?;
+    }
+    a.state.store.lock().lock_no_trace(&locked_id)?;
+
+    // 1. Forking an explicitly locked thread to the older peer is refused with plain copy.
+    let err = fork_to(&a, &locked_id, None, &old_peer).await.unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "Update River Pilot on OldMac before moving this thread there."
+    );
+    assert!(owned(&old_peer)?.is_empty());
+
+    // 2. Forking an UNLOCKED thread to that exact same older peer succeeds cleanly.
+    let moved_unlocked = fork_to(&a, &unlocked_id, None, &old_peer).await?;
+    let moved_unlocked_id = moved_unlocked["id"].as_str().unwrap();
+    assert!(!old_peer.state.store.lock().is_no_trace(moved_unlocked_id)?);
+    assert_eq!(owned(&old_peer)?.len(), 1);
+
+    // 3. Forking the locked thread to the newer peer succeeds, preserves `no_trace` + `thread_trace`,
+    //    and leaves zero temporary staged fork UUIDs in the sender's `thread_trace` table.
+    let moved_locked = fork_to(&a, &locked_id, None, &new_peer).await?;
+    let moved_locked_id = moved_locked["id"].as_str().unwrap();
+    assert!(
+        new_peer
+            .state
+            .store
+            .lock()
+            .thread(moved_locked_id)?
+            .no_trace
+    );
+    assert!(new_peer.state.store.lock().is_no_trace(moved_locked_id)?);
+    let mut sender_trace_ids: Vec<String> = {
+        let store = a.state.store.lock();
+        let mut stmt = store.conn.prepare("SELECT thread_id FROM thread_trace")?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    sender_trace_ids.sort();
+    let mut expected_trace_ids = vec![locked_id.clone(), moved_locked_id.to_owned()];
+    expected_trace_ids.sort();
+    assert_eq!(
+        sender_trace_ids, expected_trace_ids,
+        "manifest_for_host must clean up its temporary staged fork row from thread_trace"
+    );
+
+    // 4. Transport & offer-fetch gates enforce `THREAD_NO_TRACE` only when `has_no_trace` is true.
+    assert!(
+        Request::ImportThread {
+            manifest: Value::Null,
+            offer: None,
+            has_flags: false,
+            has_no_trace: true,
+        }
+        .requires_no_trace()
+    );
+    assert!(
+        !Request::ImportThread {
+            manifest: Value::Null,
+            offer: None,
+            has_flags: false,
+            has_no_trace: false,
+        }
+        .requires_no_trace()
+    );
+    assert!(
+        Request::HandoffOffer {
+            token: "tok".into(),
+            has_flags: false,
+            has_no_trace: true,
+        }
+        .requires_no_trace()
+    );
+    let locked_manifest = a.state.store.lock().manifest(&locked_id)?;
+    let undeclared_err = handle_in(
+        &new_peer,
+        Actor::Peer(host(&a)),
+        Request::ImportThread {
+            manifest: locked_manifest,
+            offer: None,
+            has_flags: false,
+            has_no_trace: false,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{undeclared_err:#}").contains("has_no_trace"));
+
+    // 5. Offer-fetch leg (`dialed = false`): peer lacking `peer_supports_no_trace` is refused.
+    let offer_dir = tempfile::tempdir()?;
+    let offer_peer = core(offer_dir.path())?;
+    struct OfferCapture {
+        offerer: WeakCore,
+        target_host: String,
+        peer_supports_no_trace: bool,
+    }
+    impl crate::peers::Session for OfferCapture {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                let Request::ImportThread {
+                    offer: Some(token),
+                    has_no_trace: true,
+                    ..
+                } = request
+                else {
+                    anyhow::bail!("expected locked ImportThread offer");
+                };
+                let offerer = self.offerer.upgrade().context("offerer gone")?;
+                crate::session::handle_in_with_peer_no_trace(
+                    &offerer,
+                    Actor::Peer(self.target_host.clone()),
+                    Request::HandoffOffer {
+                        token,
+                        has_flags: false,
+                        has_no_trace: true,
+                    },
+                    None,
+                    CallPolicy::default(),
+                    false,
+                    self.peer_supports_no_trace,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"capabilities": [
+                crate::session::HOSTS_CAPABILITY,
+                crate::link::wire::THREAD_HANDOFF,
+                crate::link::wire::THREAD_NO_TRACE,
+            ]}})
+        }
+        fn data_lane(&self) -> bool {
+            false
+        }
+    }
+    let bad_offer_sess: Arc<dyn crate::peers::Session> = Arc::new(OfferCapture {
+        offerer: a.downgrade(),
+        target_host: host(&offer_peer),
+        peer_supports_no_trace: false,
+    });
+    a.state.peers.register(Arc::new(Peer::new(
+        host(&offer_peer),
+        "OfferPeer".into(),
+        bad_offer_sess.clone(),
+    )))?;
+    let offer_err = fork_to(&a, &locked_id, None, &offer_peer)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{offer_err:#}").contains("before moving this thread there."),
+        "{offer_err:#}"
+    );
+    a.state
+        .peers
+        .unregister(&host(&offer_peer), &bad_offer_sess);
+
+    // 6. Pending in-memory lock (`no_trace_threads`) is enforced on `fork_to_host` even before SQLite write.
+    let mem_only_id = Uuid::new_v4().to_string();
+    {
+        let mut store = a.state.store.lock();
+        store.create(
+            &mem_only_id,
+            "MemOnly",
+            workspace("/home/a/code/repo", None, None),
+        )?;
+        store.event(&json!({"kind":"modelItem","threadId":mem_only_id,"item":{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"hi"}]}}))?;
+        store.event(&json!({"kind":"item","threadId":mem_only_id,"item":{"id":"m1","threadId":mem_only_id,"kind":"user","text":"hi","state":"complete"}}))?;
+    }
+    a.state.no_trace_threads.lock().insert(mem_only_id.clone());
+    a.state
+        .pending_no_trace_persist
+        .lock()
+        .insert(mem_only_id.clone());
+    let mem_err = fork_to(&a, &mem_only_id, None, &old_peer)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{mem_err:#}"),
+        "Update River Pilot on OldMac before moving this thread there."
+    );
+    assert!(a.state.store.lock().is_no_trace(&mem_only_id)?);
+
+    // 7. Split-lane transport reconnect: control reports THREAD_NO_TRACE while the
+    //    independently reconnected data connection lacks it -> locked handoff rejected.
+    struct SplitNoTraceLink {
+        from: String,
+        target: WeakCore,
+    }
+    impl crate::peers::Session for SplitNoTraceLink {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                let data_caps = [
+                    crate::session::HOSTS_CAPABILITY,
+                    crate::link::wire::THREAD_HANDOFF,
+                ];
+                if request.requires_no_trace()
+                    && !data_caps.contains(&crate::link::wire::THREAD_NO_TRACE)
+                {
+                    anyhow::bail!(
+                        "Update River Pilot on SplitPeer before moving this thread there."
+                    );
+                }
+                let target = self.target.upgrade().context("target gone")?;
+                handle_in(&target, Actor::Peer(self.from.clone()), request, None).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"capabilities": [
+                crate::session::HOSTS_CAPABILITY,
+                crate::link::wire::THREAD_HANDOFF,
+                crate::link::wire::THREAD_NO_TRACE,
+            ]}})
+        }
+        fn data_lane(&self) -> bool {
+            true
+        }
+    }
+    let split_dir = tempfile::tempdir()?;
+    let split_peer = core(split_dir.path())?;
+    let split_sess: Arc<dyn crate::peers::Session> = Arc::new(SplitNoTraceLink {
+        from: host(&a),
+        target: split_peer.downgrade(),
+    });
+    a.state.peers.register(Arc::new(Peer::new(
+        host(&split_peer),
+        "SplitPeer".into(),
+        split_sess.clone(),
+    )))?;
+    let split_err = fork_to(&a, &locked_id, None, &split_peer)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{split_err:#}").contains("before moving this thread there."),
+        "{split_err:#}"
+    );
+    assert!(owned(&split_peer)?.is_empty());
+    a.state.peers.unregister(&host(&split_peer), &split_sess);
+
+    // 8. Old-sender -> upgraded-receiver compatibility: a pre-feature peer
+    //    (`peer_supports_no_trace = false`) handing off a schema-4 `privacyLocked: true`
+    //    thread without `has_no_trace` succeeds on BOTH direct ImportThread and
+    //    offer-fetched ImportThread, and the upgraded receiver preserves its lock.
+    let legacy_sender_dir = tempfile::tempdir()?;
+    let legacy_receiver_dir = tempfile::tempdir()?;
+    let legacy_sender = core(legacy_sender_dir.path())?;
+    let legacy_receiver = core(legacy_receiver_dir.path())?;
+    let priv_src_id = Uuid::new_v4().to_string();
+    {
+        let mut store = legacy_sender.state.store.lock();
+        store.create(
+            &priv_src_id,
+            "WalletLocked",
+            workspace("/home/a/code/repo", None, None),
+        )?;
+        store.patch(json!({"id": priv_src_id, "privacyLocked": true}))?;
+    }
+    let mut legacy_priv_manifest = legacy_sender.state.store.lock().manifest(&priv_src_id)?;
+    legacy_priv_manifest["schemaVersion"] = json!(4);
+    if let Some(t) = legacy_priv_manifest["details"]["thread"].as_object_mut() {
+        t.remove("noTrace");
+        t.insert("privacyLocked".into(), json!(true));
+    }
+    // 8a. Direct ImportThread from older peer (has_no_trace: false, peer_supports_no_trace: false).
+    let direct_imported = crate::session::handle_in_with_peer_no_trace(
+        &legacy_receiver,
+        Actor::Peer(host(&legacy_sender)),
+        Request::ImportThread {
+            manifest: legacy_priv_manifest.clone(),
+            offer: None,
+            has_flags: false,
+            has_no_trace: false,
+        },
+        None,
+        CallPolicy::default(),
+        false,
+        false,
+    )
+    .await?;
+    let direct_id = direct_imported["thread"]["id"].as_str().unwrap();
+    assert!(
+        legacy_receiver
+            .state
+            .store
+            .lock()
+            .thread(direct_id)?
+            .privacy_locked
+    );
+    assert!(legacy_receiver.state.store.lock().is_no_trace(direct_id)?);
+
+    // 8b. Offer-fetched ImportThread from older peer (has_no_trace: false, peer_supports_no_trace: false).
+    let mut offer_manifest = legacy_priv_manifest;
+    let offer_tid = Uuid::new_v4().to_string();
+    offer_manifest["details"]["thread"]["id"] = json!(offer_tid);
+    struct LegacyOfferPeer {
+        manifest: Value,
+    }
+    impl crate::peers::Session for LegacyOfferPeer {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let manifest = self.manifest.clone();
+            Box::pin(async move {
+                let Request::HandoffOffer {
+                    has_no_trace: false,
+                    ..
+                } = request
+                else {
+                    anyhow::bail!("legacy peer expects HandoffOffer with has_no_trace: false");
+                };
+                Ok(manifest)
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"capabilities": [
+                crate::session::HOSTS_CAPABILITY,
+                crate::link::wire::THREAD_HANDOFF,
+            ]}})
+        }
+        fn data_lane(&self) -> bool {
+            true
+        }
+    }
+    let legacy_offer_sess: Arc<dyn crate::peers::Session> = Arc::new(LegacyOfferPeer {
+        manifest: offer_manifest,
+    });
+    legacy_receiver.state.peers.register(Arc::new(Peer::new(
+        host(&legacy_sender),
+        "LegacySender".into(),
+        legacy_offer_sess.clone(),
+    )))?;
+    let offer_imported = crate::session::handle_in_with_peer_no_trace(
+        &legacy_receiver,
+        Actor::Peer(host(&legacy_sender)),
+        Request::ImportThread {
+            manifest: Value::Null,
+            offer: Some("legacy-offer-token".into()),
+            has_flags: false,
+            has_no_trace: false,
+        },
+        None,
+        CallPolicy::default(),
+        false,
+        false,
+    )
+    .await?;
+    let offer_id = offer_imported["thread"]["id"].as_str().unwrap();
+    assert!(
+        legacy_receiver
+            .state
+            .store
+            .lock()
+            .thread(offer_id)?
+            .privacy_locked
+    );
+    assert!(legacy_receiver.state.store.lock().is_no_trace(offer_id)?);
+    legacy_receiver
+        .state
+        .peers
+        .unregister(&host(&legacy_sender), &legacy_offer_sess);
     Ok(())
 }

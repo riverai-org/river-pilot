@@ -98,6 +98,7 @@ afterEach(() => {
   container.remove();
   style.remove();
   mocked.offers = [];
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -273,6 +274,78 @@ describe('Composer top toolbar controls', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('asks only the service that says whether use is recorded again, as turns run and while none does', async () => {
+    vi.useFakeTimers();
+    mocked.offers = [{ ...offer, enabled: true }];
+    const row = (provider: string, recorded?: boolean) => ({
+      id: `${provider}/pooled`,
+      provider,
+      api: 'responses',
+      offer: {
+        badge: 'Free',
+        billingMode: 'included_with_payg',
+        requiresTraceSharing: true,
+        isFree: false,
+        isPromo: false,
+        recorded,
+      },
+    });
+    let recorded: boolean | undefined = true;
+    const asked: unknown[] = [];
+    let slow = Promise.resolve();
+    vi.mocked(backend).mockImplementation(async (method: string, params?: unknown) => {
+      if (method !== 'models') return undefined;
+      asked.push(params);
+      const { provider } = params as { provider?: string };
+      if (!provider) await slow;
+      // The daemon's kept list is from before the plan's period began again.
+      return provider
+        ? { models: [row(provider, recorded)], errors: [] }
+        : { models: [row('hosted', false), row('older')], errors: [] };
+    });
+    const shared = {
+      ...config,
+      providers: [
+        ...config.providers.map((p) => ({ ...p, name: `${p.name} pooled` })),
+        { ...config.providers.at(-1)!, id: 'older' },
+      ],
+    };
+    const shown = async (status: Thread['status'], wait = 0, changes: Partial<Thread> = {}) => {
+      const open = { ...thread, model: 'hosted/pooled', privacyLocked: false, status, ...changes };
+      await act(async () => root.render(<RoutePrivacyIndicator thread={open} config={shared} />));
+      await act(async () => vi.advanceTimersByTimeAsync(wait));
+      return container.querySelector('.route-privacy-pill')?.textContent;
+    };
+    const hosted = { provider: 'hosted' };
+    expect(await shown('idle')).toBe('Free');
+    expect(asked).toEqual([{}, hosted]);
+    // A turn starts, waits on the user, goes on, and uses up what the plan includes.
+    expect(await shown('running')).toBe('Free');
+    await shown('waiting');
+    await shown('running');
+    recorded = false;
+    expect(await shown('idle')).toBeUndefined();
+    expect(asked).toEqual([{}, hosted, hosted, hosted]);
+    // The plan's period begins again with the thread open and idle.
+    recorded = true;
+    expect(await shown('idle', 15 * 60_000)).toBe('Free');
+    expect(asked).toEqual([{}, hosted, hosted, hosted, hosted]);
+    // Nobody is asked for a thread kept private, or of a service that does not say.
+    for (const changes of [{ privacyLocked: true }, { model: 'older/pooled' }]) {
+      await shown('running', 0, changes);
+      await shown('idle', 60 * 60_000, changes);
+    }
+    expect(asked).toHaveLength(5);
+    // A whole listing that another provider held up does not bring back an older answer.
+    let answer = () => {};
+    slow = new Promise((resolve) => (answer = resolve));
+    act(() => root.render(null));
+    expect(await shown('idle')).toBe('Free');
+    expect(asked.slice(5)).toEqual(expect.arrayContaining([{}, hosted]));
+    answer();
+    expect(await shown('idle')).toBe('Free');
   });
 
   it('clamps the open host menu horizontally inside the composer and viewport', () => {

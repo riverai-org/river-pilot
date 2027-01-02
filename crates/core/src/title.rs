@@ -63,6 +63,30 @@ pub fn spawn_named(
 }
 
 async fn generate(core: &Core, thread_id: &str, prompt: &str) -> Result<String> {
+    let client =
+        crate::providers::RoutedClient::new(core.clone()).with_thread(thread_id.to_owned());
+    generate_with_client(core, thread_id, prompt, Arc::new(client)).await
+}
+
+#[cfg(test)]
+pub(crate) async fn generate_in(
+    core: &Core,
+    thread_id: &str,
+    prompt: &str,
+    presets: Vec<crate::provider::Preset>,
+) -> Result<String> {
+    let client = crate::providers::RoutedClient::new(core.clone())
+        .with_thread(thread_id.to_owned())
+        .with_presets(presets);
+    generate_with_client(core, thread_id, prompt, Arc::new(client)).await
+}
+
+async fn generate_with_client(
+    core: &Core,
+    thread_id: &str,
+    prompt: &str,
+    client: Arc<dyn ResponsesClient>,
+) -> Result<String> {
     let model = {
         let state = &core.state;
         let thread = state.store.lock().thread(thread_id)?;
@@ -73,9 +97,6 @@ async fn generate(core: &Core, thread_id: &str, prompt: &str) -> Result<String> 
             thread.model
         }
     };
-    let client: Arc<dyn ResponsesClient> = Arc::new(
-        crate::providers::RoutedClient::new(core.clone()).with_thread(thread_id.to_owned()),
-    );
     let mut cut = prompt.len().min(PROMPT_LIMIT);
     while cut > 0 && !prompt.is_char_boundary(cut) {
         cut -= 1;

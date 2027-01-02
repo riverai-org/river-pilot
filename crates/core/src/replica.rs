@@ -585,6 +585,9 @@ impl Store {
                 let was_flagged = !local.flags.is_empty();
                 let flags_changed =
                     local.flags != thread.flags || (!local.deleted && thread.deleted);
+                if local.no_trace || local.privacy_locked || self.is_no_trace(&thread.id)? {
+                    thread.no_trace = true;
+                }
                 if !thread.deleted {
                     thread.draft = local.draft;
                     thread.scroll_anchor = local.scroll_anchor;
@@ -612,26 +615,37 @@ impl Store {
         was_flagged: bool,
         flags_changed: bool,
     ) -> Result<()> {
-        let body = serde_json::to_string(thread)?;
         let now_flagged = !thread.flags.is_empty();
         let blocked_for_sharing =
             crate::artifact_shares::is_thread_blocked_for_sharing_on_host(&self.host, thread);
+        let incoming_locked = thread.no_trace || thread.privacy_locked;
         let write_fn = |store: &mut Self| -> Result<usize> {
             crate::store::atomically_conn(&store.conn, "replica_write", |conn| {
+                let locked =
+                    incoming_locked || crate::store::is_thread_trace_locked_conn(conn, &thread.id)?;
+                let mut persisted = thread.clone();
+                if locked {
+                    persisted.no_trace = true;
+                }
+                let body = serde_json::to_string(&persisted)?;
                 conn.execute(
                     "INSERT INTO threads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-                    params![thread.id, body],
+                    params![persisted.id, body],
                 )?;
+                if locked {
+                    crate::store::lock_thread_trace_conn(conn, &persisted.id)?;
+                }
                 if flags_changed {
                     crate::delegation::relog_owned_requests_for_flag_change(
                         conn,
-                        &thread.id,
+                        &persisted.id,
                         &store.host,
                     )?;
                 }
                 let marked = if blocked_for_sharing {
                     crate::artifact_shares::mark_thread_shares_pending_revoke_conn(
-                        conn, &thread.id,
+                        conn,
+                        &persisted.id,
                     )?
                 } else {
                     0
@@ -643,11 +657,13 @@ impl Store {
                 Ok(marked)
             })
         };
+        let needs_durable_lock = incoming_locked && !self.is_no_trace(&thread.id)?;
         let revoked_shares = if self.conn.is_autocommit()
-            && blocked_for_sharing
-            && crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(
-                &self.conn, &thread.id,
-            )? {
+            && (needs_durable_lock
+                || (blocked_for_sharing
+                    && crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(
+                        &self.conn, &thread.id,
+                    )?)) {
             self.with_durable_commit(write_fn)?
         } else {
             write_fn(self)?
@@ -2539,6 +2555,24 @@ pub(crate) fn apply_snapshot_to_mode(
             &store.conn,
             peer,
         )?;
+    let snapshot_adds_lock = store.conn.is_autocommit()
+        && snapshot
+            .get("threads")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    let locked = row.get("noTrace").and_then(Value::as_bool).unwrap_or(false)
+                        || row
+                            .get("privacyLocked")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    locked
+                        && row
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !store.is_no_trace(id).unwrap_or(true))
+                })
+            });
     let run_snapshot = |store: &mut Store| -> Result<Applied> {
         store.conn.execute_batch("SAVEPOINT apply_snapshot")?;
         write_snapshot(store, peer, snapshot, shared, pre_existing, eager, flags).and_then(
@@ -2548,7 +2582,7 @@ pub(crate) fn apply_snapshot_to_mode(
             },
         )
     };
-    let applied = if has_peer_shares {
+    let applied = if has_peer_shares || snapshot_adds_lock {
         store.with_durable_commit(run_snapshot)
     } else {
         run_snapshot(store)

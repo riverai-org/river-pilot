@@ -80,6 +80,8 @@ export interface ThreadMenuState {
   referenceWaiting?: boolean;
   /** Active daemon extension metadata used to gate extension-owned thread toggles. */
   extensionMetadata?: ExtensionMetadata | null;
+  /** Optional parent-ID allowlist for "Move under…" when opened from a scoped sidebar view. */
+  allowedParents?: ReadonlySet<string>;
 }
 
 /** What the items do, as the window does it. */
@@ -435,12 +437,16 @@ export const THREAD_MENU: ThreadMenuItem[] = [
   {
     id: 'move_under',
     group: 'organise',
-    shown: ({ thread, threads }) => parentChoices(thread, threads).length > 0,
-    render: ({ thread, threads, moveUnder }) => (
+    shown: ({ thread, threads, allowedParents }) =>
+      parentChoices(thread, threads).some(
+        (candidate) => !allowedParents || allowedParents.has(candidate.id),
+      ),
+    render: ({ thread, threads, allowedParents, moveUnder }) => (
       <MoveUnderMenu
         key={thread.id}
         thread={thread}
         threads={threads}
+        allowedParents={allowedParents}
         move={(parent) => moveUnder(thread, parent)}
       />
     ),
@@ -618,21 +624,50 @@ export function runThreadAction(id: string, target: ThreadMenuTarget) {
   item.run(target);
 }
 
+/** An extra menu item appended when a thread's context menu is opened from an alternate sidebar view. */
+export interface ThreadMenuExtraAction {
+  label: string;
+  run: () => void;
+}
+
 /** The right-click menu of a thread. */
 function ThreadContextMenu({
   x,
   y,
   thread,
   host,
+  extraAction,
+  guard,
 }: {
   x: number;
   y: number;
   thread: Thread;
   host: ThreadMenuHost;
+  extraAction?: ThreadMenuExtraAction;
+  guard?: (parentId?: string) => boolean;
 }) {
   const canDelete = useOwnerSupports(thread.host, 'delete_thread');
   const canCodeMode = useOwnerSupports(thread.host, 'code_mode');
-  const target = { ...host, thread, canDelete, canCodeMode };
+  const guardedHost: ThreadMenuHost = guard
+    ? {
+        ...host,
+        commit: (action) => {
+          if (!guard()) {
+            host.closeMenu();
+            return;
+          }
+          host.commit(action);
+        },
+        moveUnder: (targetThread, parent) => {
+          if (!guard(parent)) {
+            host.closeMenu();
+            return Promise.resolve();
+          }
+          return host.moveUnder(targetThread, parent);
+        },
+      }
+    : host;
+  const target = { ...guardedHost, thread, canDelete, canCodeMode };
   return (
     <ContextMenu x={x} y={y} className="thread-menu">
       {threadMenuGroups(target).map(({ group, items }, index) => (
@@ -657,6 +692,10 @@ function ThreadContextMenu({
                   (item.shortcut && shortcutLabel(host.config, item.shortcut)) || undefined
                 }
                 onClick={(event) => {
+                  if (guard && !guard()) {
+                    host.closeMenu();
+                    return;
+                  }
                   if (item.keepsMenuOpen) event.stopPropagation();
                   item.run(target, event.currentTarget);
                 }}
@@ -667,6 +706,21 @@ function ThreadContextMenu({
           )}
         </Fragment>
       ))}
+      {extraAction && (
+        <>
+          <hr />
+          <button
+            role="menuitem"
+            onClick={() => {
+              host.closeMenu();
+              if (guard && !guard()) return;
+              extraAction.run();
+            }}
+          >
+            {extraAction.label}
+          </button>
+        </>
+      )}
     </ContextMenu>
   );
 }
@@ -704,12 +758,27 @@ export function ThreadMenus({
   open,
   host,
 }: {
-  open?: { x: number; y: number; thread: Thread };
+  open?: {
+    x: number;
+    y: number;
+    thread: Thread;
+    extraAction?: ThreadMenuExtraAction;
+    guard?: (parentId?: string) => boolean;
+  };
   host: ThreadMenuHost;
 }) {
   return (
     <>
-      {open && <ThreadContextMenu x={open.x} y={open.y} thread={open.thread} host={host} />}
+      {open && (
+        <ThreadContextMenu
+          x={open.x}
+          y={open.y}
+          thread={open.thread}
+          host={host}
+          extraAction={open.extraAction}
+          guard={open.guard}
+        />
+      )}
       <ThreadMenuBar thread={host.selected} host={host} />
     </>
   );

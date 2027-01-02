@@ -326,6 +326,9 @@ mod provider_billing_tests;
 pub mod provider_limits;
 #[cfg(test)]
 mod provider_limits_tests;
+pub mod provider_referral;
+#[cfg(test)]
+mod provider_referral_tests;
 pub mod provider_wallet;
 #[cfg(test)]
 mod provider_wallet_tests;
@@ -446,6 +449,8 @@ pub mod thread_diff;
 #[cfg(test)]
 mod thread_diff_tests;
 pub mod thread_refs;
+#[cfg(test)]
+mod thread_trace_tests;
 pub mod title;
 #[cfg(all(test, unix))]
 mod tmpdir_tests;

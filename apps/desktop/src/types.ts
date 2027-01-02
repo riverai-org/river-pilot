@@ -1186,6 +1186,37 @@ export interface ProviderLimitsList {
   transient?: Record<string, number>;
 }
 
+/** One signed-in account's invite, as its service gave it (`provider_referral`). */
+export interface ProviderReferral {
+  /** The sign-in account the invite belongs to. */
+  account: string;
+  /** Display name of the provider group in Settings. */
+  name: string;
+  /** The account's sign-in epoch on the host when read. */
+  signIn: number;
+  /** The link to share, an https URL. */
+  url: string;
+  code: string;
+  /** Friends whose invite counted. */
+  joined: number;
+  /** Friends who signed up and have not used the app enough yet. */
+  pending: number;
+  /** How many friends' bonuses stack. */
+  cap: number;
+  /** What one invite that counts gives: more usage, as a percentage, for some days. */
+  reward: { percent: number; days: number };
+  /** Whether this account gets the reward too. False, only the friend does. */
+  inviterRewarded: boolean;
+  /** The bonus the account holds now. */
+  bonus?: { percent: number; expiresAt: string };
+  /** Whether the account may still enter a friend's code. */
+  canClaim: boolean;
+}
+
+/** Why a service refuses a friend's code (`provider_referral_claim`). */
+export type ReferralRefusal =
+  'invalid_code' | 'not_eligible' | 'already_referred' | 'self_referral';
+
 /** That turning automatic reload off failed, for as long as it is or may be on. */
 export interface StillOn {
   /** Whether it is on for certain. After no answer it may have been turned off all the same. */
@@ -1482,6 +1513,8 @@ export interface ModelOffer {
   isFree: boolean;
   isPromo: boolean;
   promoEndsAtMs?: number;
+  /** Whether the account's next turn on it would be recorded; absent from older services. */
+  recorded?: boolean;
 }
 
 /**
@@ -1648,6 +1681,8 @@ export interface ProviderPreset {
   sharing?: { url: string };
   /** Usage limits endpoint declared by a sign-in preset, when supported. */
   limits?: { url: string };
+  /** Where its service keeps a signed-in account's invite. */
+  referral?: { url: string };
   /** Pay-as-you-go wallet endpoints declared by a sign-in preset, when supported. */
   wallet?: { url: string; checkoutUrl?: string; savedCardUrl?: string };
   /** Account plan and self-serve billing endpoints declared by a sign-in preset, when supported. */

@@ -301,12 +301,45 @@ function SharingAsk({
 const QUICK_ROWS = 8;
 
 /**
+ * The offer the composer's chip shows for a thread on `current`: the first a sign-in of this
+ * computer promotes that has not been seen. None for a thread on a linked host, whose sign-ins
+ * are its own, nor once the thread uses any model in the offer.
+ */
+export function composerOffer(
+  config: Config,
+  current: string,
+  linked: boolean,
+  offers: readonly SharingOffer[] | undefined,
+  seen: readonly string[],
+) {
+  if (linked) return undefined;
+  for (const provider of config.providers) {
+    const account = provider.credential?.startsWith('session:')
+      ? provider.credential.slice('session:'.length)
+      : undefined;
+    const offer = offers?.find((entry) => entry.account === account && entry.offered);
+    const promotion = offer?.promotion;
+    if (!offer || !promotion || !promotion.models[0] || seen.includes(promotion.title)) continue;
+    if (
+      signInOf(config, current) === account &&
+      promotion.models.includes(current.slice(current.indexOf('/') + 1))
+    )
+      return undefined;
+    return { provider, offer, promotion };
+  }
+  return undefined;
+}
+
+/** Whether the composer's offer chip shows, which the invite chip gives its place to. */
+export function useComposerOfferShown(config: Config, current: string, linked: boolean): boolean {
+  return !!composerOffer(config, current, linked, useSharingOffers(), useOffersSeen());
+}
+
+/**
  * The offer a sign-in of this computer promotes, as a chip at the top of the
  * composer: it opens the composer's model list, where the offer's models stand
  * in a section of their own. It shows until clicked or a model menu first
- * shows the offer's models, and again for a new offer; never
- * for a thread on a linked host, whose sign-ins are its own, nor once the
- * thread uses any model in the offer.
+ * shows the offer's models, and again for a new offer (`composerOffer`).
  */
 export function OfferChip({
   config,
@@ -319,36 +352,21 @@ export function OfferChip({
   linked: boolean;
   open(): void;
 }) {
-  const offers = useSharingOffers();
-  const seen = useOffersSeen();
-  if (linked) return null;
-  for (const provider of config.providers) {
-    const account = provider.credential?.startsWith('session:')
-      ? provider.credential.slice('session:'.length)
-      : undefined;
-    const offer = offers?.find((entry) => entry.account === account && entry.offered);
-    const promotion = offer?.promotion;
-    const served = promotion?.models[0];
-    if (!offer || !promotion || !served || seen.includes(promotion.title)) continue;
-    if (
-      signInOf(config, current) === account &&
-      promotion.models.includes(current.slice(current.indexOf('/') + 1))
-    )
-      return null;
-    return (
-      <span className="composer-offer">
-        <OfferPill
-          preset={provider.preset}
-          offer={offer}
-          use={() => {
-            seeOffers([promotion.title]);
-            open();
-          }}
-        />
-      </span>
-    );
-  }
-  return null;
+  const shown = composerOffer(config, current, linked, useSharingOffers(), useOffersSeen());
+  if (!shown) return null;
+  const { provider, offer, promotion } = shown;
+  return (
+    <span className="composer-offer">
+      <OfferPill
+        preset={provider.preset}
+        offer={offer}
+        use={() => {
+          seeOffers([promotion.title]);
+          open();
+        }}
+      />
+    </span>
+  );
 }
 
 /** `ModelOfferPill` with its provider's preset, read only while it shows. */

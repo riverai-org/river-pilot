@@ -26,8 +26,10 @@ import {
   walletTone,
   type PendingSavedCardCharge,
 } from './providerWallets';
-import { useOwnModels } from './model-catalog';
+import { useCurrentOffers, useOwnModels } from './model-catalog';
 import { isFreeModel, offerView, useOfferTime } from './modelOffer';
+import { useProviderReferrals } from './providerReferral';
+import { ReferralLimitAction } from './ReferralChip';
 import { useSharingOffers } from './sharingOffers';
 import type { ModelRoute } from './StatusBar';
 import type {
@@ -77,6 +79,8 @@ function providerForModel(
  * - `Data sharing on` for that provider's other models, and while a model's terms are not
  *   known. Nothing for one listed as paid for as used: a service shares no paid use, unless
  *   the model is offered only for sharing.
+ * - Where the model's terms say whether its next turn is recorded (`recorded`), that decides
+ *   between a sharing label and nothing.
  */
 export function routePrivacyFor(
   thread: Pick<Thread, 'model' | 'privacyLocked'> | undefined,
@@ -121,6 +125,8 @@ export function routePrivacyFor(
     const served = listed?.model ?? model.slice(model.indexOf('/') + 1);
     const offered = !!sharing?.offered && !!sharing.promotion?.models.includes(served);
     if (!sharing?.enabled) return null;
+    const terms = offerView(listed?.offer, now) && listed?.offer;
+    if (terms?.recorded === false) return null;
     if (isFreeModel(listed?.offer, offered, now)) {
       return {
         kind: 'shared',
@@ -131,8 +137,13 @@ export function routePrivacyFor(
           'You’re using a free model with data sharing on. Your messages and the model’s responses are shared with the provider.',
       };
     }
-    const terms = offerView(listed?.offer, now) && listed?.offer;
-    if (terms?.billingMode === 'payg' && !terms.isFree && !terms.requiresTraceSharing) return null;
+    if (
+      !terms?.recorded &&
+      terms?.billingMode === 'payg' &&
+      !terms.isFree &&
+      !terms.requiresTraceSharing
+    )
+      return null;
     return {
       kind: 'shared',
       label: 'Data sharing on',
@@ -150,7 +161,7 @@ export function RoutePrivacyIndicator({
   config,
   linked = false,
 }: {
-  thread: Pick<Thread, 'model' | 'privacyLocked'> | undefined;
+  thread: Pick<Thread, 'model' | 'privacyLocked' | 'status'> | undefined;
   config: Config;
   linked?: boolean;
 }) {
@@ -160,6 +171,17 @@ export function RoutePrivacyIndicator({
   // status bar reads the same list.
   const shares = !linked && !!sharing?.some((offer) => offer.enabled);
   const models = useOwnModels(config, shares)?.models;
+  // Whether the next turn is recorded can change with a turn, as when it uses up what the plan
+  // includes, and while none runs, as when the plan's period begins again. Only the service that
+  // says so is asked again.
+  const model = thread?.model || config.defaultModel;
+  const listed = models?.find((entry) => entry.id === model);
+  const says = shares && !thread?.privacyLocked && listed?.offer?.recorded !== undefined;
+  useCurrentOffers(
+    config,
+    says ? listed?.provider : undefined,
+    thread?.status === 'running' || thread?.status === 'waiting',
+  );
   const now = useOfferTime(models);
   const info = useMemo(
     () =>
@@ -1300,6 +1322,7 @@ export function InlineRecovery({
     };
   }, [actions, source]);
 
+  const referrals = useProviderReferrals();
   const { threadId, config, privacyLocked } = source;
   if (!actions || resolved?.source.threadId !== threadId || resolved.source.model !== source.model)
     return null;
@@ -1318,6 +1341,7 @@ export function InlineRecovery({
   const preset = presets.find((entry) => entry.id === provider.preset);
   if (!preset) return null;
   const account = provider.credential.slice('session:'.length);
+  const rewardedInvite = !!referrals?.find((entry) => entry.account === account)?.inviterRewarded;
   if (
     actions.planLimit &&
     account === 'chatgpt' &&
@@ -1350,9 +1374,12 @@ export function InlineRecovery({
     preset.sharing &&
     !preset.wallet &&
     presets.find((entry) => entry.id !== preset.id && !!entry.wallet && !!entry.oauth);
-  if (!manage && !target) return null;
+  // A reached limit is when more usage is wanted: the account's invite, if inviting gives it any.
+  const invite = actions.overflow && !!preset.referral && rewardedInvite;
+  if (!manage && !target && !invite) return null;
   return (
     <div className="error-overflow-actions">
+      {invite && <ReferralLimitAction account={account} />}
       {manage && (
         <button type="button" className="primary" onClick={() => openBilling(provider.id)}>
           Manage billing

@@ -145,12 +145,20 @@ clientId = "river-pilot"
 # the account's answer, which is off until the user turns it on.
 [sharing]
 url = "https://services.river.ai/river-pilot/v1/account/sharing"
+traceHeader = "x-river-pilot-trace"
+noTraceResponseHeader = "x-river-pilot-no-trace"
+traceStateResponseHeader = "x-river-pilot-trace-state"
 
 # Current rolling usage limit percentages and reset times for signed-in
 # accounts subject to usage limits (empty for accounts with none).
 [limits]
 phone = true
 url = "https://services.river.ai/river-pilot/v1/account/limits"
+
+# The signed-in account's invite link, what both people get for it, and how
+# many friends joined. The service can switch it off; nothing shows then.
+[referral]
+url = "https://services.river.ai/river-pilot/v1/account/referral"
 
 # Web search for threads on River's models, on the signed-in account, while
 # this computer has no search key of its own.

@@ -96,6 +96,15 @@ pub(crate) struct Service {
     pub(crate) limits: Option<Value>,
     /// The answer usage limits gives instead, while set.
     pub(crate) limits_answer: Option<Answer>,
+    /// Where the preset's invite is read (`crate::provider_referral`).
+    referral_path: Option<String>,
+    /// The account's invite as the service holds it, which `GET` and a
+    /// claim answer; none answers 404, as a service without the route does.
+    pub(crate) referral: Option<Value>,
+    /// The answer the invite gives instead, to `GET` and to a claim, while set.
+    pub(crate) referral_answer: Option<Answer>,
+    /// The bodies of the claims it received.
+    pub(crate) referral_claims: Vec<Value>,
     /// Where the preset's web search is (`crate::account_search`).
     search_path: Option<String>,
     /// The answers web search gives, to `GET` and to `POST`; none answers
@@ -349,6 +358,26 @@ async fn respond(
         };
         return Json(held).into_response();
     }
+    if let Some(referral) = service.referral_path.clone()
+        && ((path == referral && method == Method::GET)
+            || (path == format!("{referral}/claim") && method == Method::POST))
+    {
+        if bearer != current {
+            return invalid_token();
+        }
+        if method == Method::POST {
+            service
+                .referral_claims
+                .push(serde_json::from_slice(&body).unwrap_or_default());
+        }
+        if let Some(answer) = service.referral_answer.clone() {
+            return answered(answer);
+        }
+        let Some(held) = service.referral.clone() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        return Json(held).into_response();
+    }
     if method == Method::GET && path == service.models_path {
         if bearer != current {
             return invalid_token();
@@ -471,6 +500,13 @@ pub(crate) async fn stand() -> Stand {
         .limits
         .as_ref()
         .map(|limits| Url::parse(&limits.url).unwrap().path().to_owned());
+    if let Some(referral) = &mut preset.referral {
+        referral.url = moved(&referral.url, &origin);
+    }
+    let referral_path = preset
+        .referral
+        .as_ref()
+        .map(|referral| Url::parse(&referral.url).unwrap().path().to_owned());
     if let Some(search) = &mut preset.search {
         search.url = moved(&search.url, &origin);
     }
@@ -502,6 +538,7 @@ pub(crate) async fn stand() -> Stand {
         sharing_subject: "subject-a".into(),
         search_path,
         limits_path,
+        referral_path,
         listing: json!({"object": "list", "data": [
             {"id": "gpt-fixture", "object": "model", "owned_by": "openai"},
             {"id": "claude-fixture", "object": "model", "owned_by": "anthropic"},

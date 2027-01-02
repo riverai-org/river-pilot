@@ -187,6 +187,48 @@
   transform: rotate(45deg);
 }
 
+/* Keep Search full width unless an active theme contributes a sidebar view toggle. */
+.sidebar-top:has(> .sidebar-view-entry) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 6px;
+}
+.sidebar-top:has(> .sidebar-view-entry) > .sidebar-actions {
+  grid-column: 1 / -1;
+}
+.sidebar-top:has(> .sidebar-view-entry) > .thread-search {
+  min-width: 0;
+}
+.sidebar-view-entry {
+  color: var(--text);
+  background: var(--surface);
+  font-weight: 600;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 10px;
+  font-size: 12px;
+}
+.sidebar-view-entry:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+.sidebar-view-entry[data-active] {
+  background: var(--accent-soft, var(--hover));
+  color: var(--accent, var(--text));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, var(--text)) 35%, transparent);
+}
+.sidebar-view-panel {
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.sidebar-view-unavailable {
+  padding: 12px;
+  color: var(--muted);
+}
+.sidebar-view-panel:focus-visible {
+  outline-offset: -3px;
+}
+
 /* The list scrolls without a bar, so its gutters match on both sides. */
 .sidebar nav::-webkit-scrollbar {
   display: none;

@@ -8,10 +8,30 @@ from stopping with its work unfinished.
 
 ## Warps
 
-A warp groups threads in the sidebar, under a header you can collapse,
-rename and reorder. Each thread in it keeps its own conversation, model,
-folder, records and pull requests. Ask an agent to split work across threads
-and it uses the `warp` tool:
+A warp is a named group of threads for one workstream or effort — not a git
+repository or workspace. Folders and git worktrees belong to each thread, so
+one warp can group threads across different repositories or linked hosts.
+
+| Concept | Role |
+| :-- | :-- |
+| **Thread** | One agent conversation with its own model, working folder (or git worktree), instructions, scratchpad, plans and pull requests. |
+| **Folder / git repo** | Lives on each thread ([Folders and worktrees](workspaces.md)), not on a warp. Change it per thread with **Change workspace…**. |
+| **Warp** | A named, colored sidebar group for one effort or team of threads. Scopes agent coordination (`warp`, `watch`, [warp-scoped memory](memory.md#scopes) and warp standing orders) and can span multiple repositories or hosts. |
+
+You can create and manage warps directly in the desktop app:
+
+- **Create a warp:** right-click any top-level thread that is not already in a
+  warp and choose **Create warp…** to set its name and color.
+- **Add or move threads:** drag top-level threads into or out of a warp in the
+  sidebar, or click **`+`** on the warp header to start a new thread inside it
+  (a new thread started in a warp defaults to a sibling thread's working folder
+  on that host).
+- **Collapse, reorder, edit or dissolve:** click the warp header's caret or
+  name to collapse it, drag the header to reorder warps, or right-click the
+  header for **Edit warp…** (name and color) or **Dissolve**. Dissolving a warp
+  removes only the group, never its threads, files or worktrees.
+
+Ask an agent to split work across threads and it uses the `warp` tool:
 
 - `spawn` starts a thread in the warp with a work request. By default it is a
   delegated child of the thread that spawned it, which accepts its result
@@ -24,8 +44,8 @@ and it uses the `warp` tool:
   reply that ends the recipient's turn; `message`, `blocker` and `progress`
   are events the recipient reads at its next model call.
 - `wait` sleeps until named threads settle or need you; `list`, `create`,
-  `assign` and `dissolve` manage the groups. Dissolving a warp removes the
-  group, never its threads, files or worktrees.
+  `assign`, `set_orders` and `dissolve` manage warps and their standing
+  orders.
 
 A thread names another in any message as `[@Title](thread:<id>)`, which shows
 as a chip that opens it. A request from another thread never carries your

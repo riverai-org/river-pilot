@@ -485,6 +485,15 @@ import { NewThreadBar, startThreadWith } from './NewThreadBar';
 import { SearchBox, SearchPane, type SearchPaneHandle } from './SearchPane';
 import { RenameDialog } from './RenameDialog';
 import { WarpDialog, type WarpDialogTarget } from './WarpDialog';
+import {
+  preventSidebarViewRepeat,
+  ThemeSidebarBridge,
+  ThemeSidebarDivider,
+  themeSidebarAttached,
+  ThreadList,
+  useThemeSidebarWindow,
+} from './ThemeSidebarBridge';
+import type { ThemeSidebarScope } from './extensions';
 import { workRange } from './workLog';
 import { threadStyleProperties, warpStyleProperties } from './warpStyle';
 import { modelWindow, Palette, retainedWindow, windowChoices, windowProviders } from './Palette';
@@ -493,7 +502,7 @@ import { modelEffort, modelEfforts, threadContextWindow } from './models';
 import { holdEffortPreview, releaseEffortPreview, setEffortPreview } from './effortPreview';
 import { ContextMenu } from './ContextMenu';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
-import { movable, newWindowClicks, ThreadMenus } from './threadMenu';
+import { movable, newWindowClicks, ThreadMenus, type ThreadMenuExtraAction } from './threadMenu';
 import {
   pendingToast,
   type ResumeAllResult,
@@ -542,7 +551,25 @@ type Menu = {
   y: number;
   warp?: boolean;
   pair?: boolean;
+  fromSidebarView?: boolean;
+  sidebarVisitKey?: string;
+  sidebarScopeRevision?: number;
+  extraAction?: ThreadMenuExtraAction;
 };
+
+function sameIdSet(a: ReadonlySet<string>, b: ReadonlySet<string>) {
+  if (a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
+}
+
+function sameSidebarScope(a: ThemeSidebarScope | null, b: ThemeSidebarScope | null) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.isAdmitted === b.isAdmitted && sameIdSet(a.threads, b.threads) && sameIdSet(a.warps, b.warps)
+  );
+}
 
 const PLACEMENTS: {
   placement: Thread['placement'];
@@ -829,7 +856,9 @@ export function App() {
   // Whether a bootstrap read the rows and the snapshot: `initialized` is also set when one fails,
   // so the window stops waiting, though it then knows none of the threads.
   const [loaded, setLoaded] = useState(false);
-  const attach = useAttachState();
+  const attach = useAttachState((next) => {
+    if (!themeSidebarAttached(next, selfHostId())) resetSidebarView();
+  });
   const attachRef = useRef(attach);
   attachRef.current = attach;
   const daemonCapabilities = useDaemonCapabilities(attach);
@@ -1670,6 +1699,43 @@ export function App() {
   // Bumps on every reconnect to a daemon: the selection and every open document
   // re-register against the session that is now live.
   const [session, setSession] = useState(0);
+  // The regular sidebar stays usable on cached rows during a reload. An
+  // alternate sidebar view waits for the replacement snapshot, rows and live tail.
+  const [sidebarViewReady, setSidebarViewReady] = useState(false);
+  // An event gap can arrive even while the tail is registering. Neither
+  // that tail nor an old views reply confirms the missed board updates.
+  const [sidebarSnapshotReady, setSidebarSnapshotReady] = useState(true);
+  const [sidebarViewsReady, setSidebarViewsReady] = useState(true);
+  const {
+    extension: sidebarExtension,
+    activeRoute: sidebarRoute,
+    visitKey: sidebarVisitKey,
+    room: sidebarRoom,
+    open: openSidebarView,
+    reset: resetSidebarView,
+    dismiss: dismissSidebarView,
+    current: currentSidebarView,
+    enter: enterSidebarRoom,
+    back: leaveSidebarRoom,
+    close: closeSidebarView,
+  } = useThemeSidebarWindow(
+    sidebarViewReady &&
+      sidebarSnapshotReady &&
+      sidebarViewsReady &&
+      initialized &&
+      loaded &&
+      !workspaceRequired &&
+      !setupHidesList &&
+      !sharedClient &&
+      !config.sharedDaemon?.enabled,
+    selfHost,
+    attach,
+    session,
+    leftVisible,
+    warps,
+  );
+  const showingSidebarView = Boolean(sidebarRoute && sidebarExtension);
+  const [sidebarViewWidth, setSidebarViewWidth] = useState<number | undefined>(undefined);
   useEffect(() => {
     // A deletion of local history this page has not followed (under way,
     // failed and not yet seen, or done and not yet cleared for) is followed
@@ -2451,6 +2517,7 @@ export function App() {
       // must be weighed against what was just read.
       closableNow.current = next;
       setClosable(next);
+      setSidebarViewsReady(true);
     } catch (error) {
       if (!isLinkError(error)) fail(error);
     } finally {
@@ -2590,9 +2657,10 @@ export function App() {
   const reloadRef = useRef<() => Promise<void>>(async () => {});
   const peerReadRef = useRef<() => Promise<void>>(async () => {});
   const refreshThread = useCallback(() => {
+    resetSidebarView();
     void invoke('reconnect_now').catch(fail);
     setSession((generation) => generation + 1);
-  }, [fail]);
+  }, [fail, resetSidebarView]);
   const refreshAll = useCallback(() => {
     clearDocumentCache();
     void invoke('reconnect_now').catch(fail);
@@ -3412,6 +3480,16 @@ export function App() {
     },
     [openLinkedThread],
   );
+  const visitSidebarThread = useCallback(
+    (id: string, itemId?: string, needId?: string) => {
+      if (!currentSidebarView()) return;
+      closeSheet();
+      setChatFront(true);
+      if (itemId || needId) openNeed(id, itemId, needId);
+      else openLinkedThread(id, takeover ? { document: undefined } : undefined);
+    },
+    [currentSidebarView, closeSheet, openNeed, openLinkedThread, takeover],
+  );
   // A clicked notification's target waits here until its thread has loaded:
   // the click can come during startup, or launch River Pilot.
   const clicked = useRef<NotificationTarget | undefined>(undefined);
@@ -3543,6 +3621,7 @@ export function App() {
   );
   const openWarp = useCallback(
     (id: string) => {
+      dismissSidebarView();
       navigate({ ...navigation.getState().current.location, warpFilter: id });
       setQuery('');
       setBacklog(true);
@@ -3551,7 +3630,7 @@ export function App() {
       setLeftPane(true);
       windowStorage.setItem('river-pilot-pane-left', 'shown');
     },
-    [setWarpCollapsed, navigate, navigation],
+    [setWarpCollapsed, navigate, navigation, dismissSidebarView],
   );
   /**
    * Opens a thread just made, as a step of its own: Back returns to where it was asked for. The
@@ -4280,10 +4359,19 @@ export function App() {
     let disposed = false;
     let ready = false;
     let loaded = false;
+    const suspendSidebarView = () => {
+      resetSidebarView(); // Retire callbacks immediately, before React commits the closed list.
+      setSidebarViewReady(false);
+    };
+    const applyConfig = (incoming: Config | undefined) => {
+      // Shared mode can be enabled and disabled before React renders either update.
+      if (incoming?.sharedDaemon?.enabled) resetSidebarView();
+      setConfig(mergeConfig(incoming));
+    };
     let needsHuman: NeedsHuman[] | undefined;
     let repoUrls: Record<string, string> | undefined;
-    let needsHeard = false;
-    let repoUrlsHeard = false;
+    let needsVersion = 0;
+    let repoUrlsVersion = 0;
     // How many configs the host has announced. One announced while a snapshot
     // was being read is newer than the snapshot's, which must not replace it:
     // a telemetry opt-out made meanwhile would be undone.
@@ -4295,6 +4383,11 @@ export function App() {
     let reloading: RuntimeEvent[] | undefined;
     // The start of the latest peer read, bootstraps included: an older read's snapshot is dropped.
     let peerReadStart = 0;
+    // A peer refresh can supersede a snapshot without invalidating local rows.
+    // Only a rebase replaces the store behind an in-flight full bootstrap.
+    let storeEpoch = 0;
+    let recoveringBoard = false;
+    let bootstrapReady = false;
     // A create answered before an authoritative read began is in it unless it was deleted.
     const releaseAbsent = (start: number, peer: boolean, present: (id: string) => boolean) => {
       for (const [id, answer] of answeredAt.current)
@@ -4485,19 +4578,41 @@ export function App() {
           );
         }),
         await listen('river-pilot-rebase', () => {
+          if (disposed) return;
           // Another store: every cached page and row is from the old one.
+          storeEpoch++;
+          ready = false;
+          peerBuffer.length = 0;
+          suspendSidebarView();
           showFrame.cancel();
           liveQueue.clear();
           pendingResolvedItems.length = 0;
+          // The replacement may reuse thread IDs. An earlier peer snapshot
+          // or views response must not repopulate its board. New needs events
+          // can still supersede the snapshot while the bootstrap runs.
+          peerReadStart = 0;
+          needsHuman = undefined;
+          localActivity = {};
+          viewsRequest.current++;
+          // A replacement starts with an empty board rather than reusing
+          // outstanding work from a prior session's recovery.
+          setSidebarViewsReady(true);
+          setState((current) => ({
+            ...current,
+            needsHuman: [],
+            outstandingRequests: [],
+            hostedRequests: EMPTY_HOSTED_REQUESTS,
+          }));
           everForked.clear();
           transcripts.reset();
           clearDocumentCache();
           setResolvedControls((current) => (current.size ? new Set() : current));
-          void retry();
+          // During listener setup the first bootstrap is still ahead of us.
+          if (bootstrapReady) void reloadRef.current();
         }),
         await listen<NeedsHuman[]>('river-pilot-needs-human', ({ payload }) => {
           needsHuman = payload;
-          needsHeard = true;
+          needsVersion += 1;
           if (ready) {
             setResolvedControls((current) => pruneResolvedControls(current, payload));
             setState((state) => ({ ...state, needsHuman: payload }));
@@ -4505,7 +4620,7 @@ export function App() {
         }),
         await listen<Record<string, string>>('river-pilot-repo-urls', ({ payload }) => {
           repoUrls = payload;
-          repoUrlsHeard = true;
+          repoUrlsVersion += 1;
           if (ready) setState((state) => ({ ...state, repoUrls: payload }));
         }),
         await listen<Record<string, ThreadActivity>>('river-pilot-activity', ({ payload }) => {
@@ -4533,7 +4648,7 @@ export function App() {
       stops.push(
         await listen<Config>('river-pilot-config', ({ payload }) => {
           configsHeard += 1;
-          setConfig(mergeConfig(payload));
+          applyConfig(payload);
         }),
       );
       stops.push(
@@ -4584,6 +4699,8 @@ export function App() {
       let bootstrapping: Promise<void> | undefined;
       let bootstrapAgain = false;
       const retry = (): Promise<void> => {
+        if (disposed) return Promise.resolve();
+        suspendSidebarView();
         if (bootstrapping) {
           bootstrapAgain = true;
           return bootstrapping;
@@ -4631,25 +4748,35 @@ export function App() {
         reloading = replay;
         const start = ++epoch.current;
         peerReadStart = start;
-        needsHeard = false;
-        repoUrlsHeard = false;
+        // A newer board can arrive while a resync waits behind an old read.
+        const needsBefore = needsVersion;
+        const repoUrlsBefore = repoUrlsVersion;
         const configsBefore = configsHeard;
-        const snapshot = await invoke<
+        const request = invoke<
           Omit<Snapshot, 'activity'> & {
             config: Config;
             welcome: WelcomeState;
             project: Project | null;
             notices?: NeedsYouNotice[];
             warps: Warp[];
+            error?: string | null;
             /** As at bootstrap: a daemon upgraded across a reconnect names them now. */
             closableTables?: string[];
             /** Deleted thread IDs stripped from `threads` so the window prunes local per-thread state. */
             deletedThreads?: string[];
           }
-        >('snapshot').finally(() => {
-          if (reloading === replay) reloading = undefined;
-        });
-        if (disposed || start !== peerReadStart) return;
+        >('snapshot');
+        let snapshot;
+        try {
+          snapshot = await request.finally(() => {
+            if (reloading === replay) reloading = undefined;
+          });
+        } catch (error) {
+          // A superseded failure must not strand the queued resync.
+          if (start === peerReadStart) throw error;
+          return;
+        }
+        if (disposed || start !== peerReadStart || !snapshot) return;
         closableTables.current = snapshot.closableTables ?? [];
         for (const id of snapshot.deletedThreads ?? []) {
           everForked.delete(id);
@@ -4685,17 +4812,22 @@ export function App() {
           [...snapshotPeers.queued, ...replay.flatMap((event) => event.queued ?? [])],
         );
         showRows(rowsStore.get());
-        if (configsHeard === configsBefore) setConfig(mergeConfig(snapshot.config));
+        if (configsHeard === configsBefore) applyConfig(snapshot.config);
         setNotices(snapshot.notices ?? []);
         if (snapshot.project) setLaunched(snapshot.project);
         setWelcome(snapshot.welcome);
-        if (!needsHeard) needsHuman = snapshot.needsHuman ?? needsHuman;
-        if (!repoUrlsHeard) repoUrls = snapshot.repoUrls ?? repoUrls;
+        if (needsVersion === needsBefore)
+          needsHuman = snapshot.needsHuman ?? (recoveringBoard ? [] : needsHuman);
+        if (repoUrlsVersion === repoUrlsBefore) repoUrls = snapshot.repoUrls ?? repoUrls;
         setState((current) => ({
           ...current,
           needsHuman: needsHuman ?? current.needsHuman,
           repoUrls: repoUrls ?? current.repoUrls,
         }));
+        if (recoveringBoard && !snapshot.error) {
+          recoveringBoard = false;
+          setSidebarSnapshotReady(true);
+        }
       };
       // Events missed while the link was down or the tail lagged are not
       // replayed: the snapshot has config, needs and repo URLs, its call sends
@@ -4707,11 +4839,17 @@ export function App() {
         transcripts.reread();
       };
       const bootstrap = async (again = false): Promise<void> => {
+        const store = storeEpoch;
         ready = false;
+        // A complete bootstrap supersedes pending event-only recovery.
+        recoveringBoard = false;
+        setSidebarSnapshotReady(true);
         const start = ++epoch.current;
         peerReadStart = start;
         buffered.length = 0;
         const configsBefore = configsHeard;
+        const needsBefore = needsVersion;
+        const repoUrlsBefore = repoUrlsVersion;
         const [rows, snapshot] = await Promise.all([
           invoke<Batch>('rows'),
           invoke<
@@ -4733,7 +4871,7 @@ export function App() {
             }
           >('snapshot'),
         ]);
-        if (disposed) return;
+        if (disposed || store !== storeEpoch) return;
         closableTables.current = snapshot.closableTables ?? [];
         const changes = rowsStore.reset(rows);
         for (const id of changes.deletedThreads) {
@@ -4808,6 +4946,16 @@ export function App() {
         showFrame.cancel();
         pendingResolvedItems.length = 0;
         pruneDismissedAlerts(dismissedAlerts.current, derived.items, [], true);
+        const nextNeeds =
+          needsVersion === needsBefore
+            ? (snapshot.needsHuman ?? [])
+            : (needsHuman ?? snapshot.needsHuman ?? []);
+        const nextRepoUrls =
+          repoUrlsVersion === repoUrlsBefore
+            ? (snapshot.repoUrls ?? {})
+            : (repoUrls ?? snapshot.repoUrls ?? {});
+        needsHuman = nextNeeds;
+        repoUrls = nextRepoUrls;
         setState(
           applyDerivedOverlay(
             derived,
@@ -4820,22 +4968,20 @@ export function App() {
               closing: closing.current,
             },
             {
-              needsHuman: needsHuman ?? snapshot.needsHuman ?? [],
-              repoUrls: repoUrls ?? snapshot.repoUrls ?? {},
+              needsHuman: nextNeeds,
+              repoUrls: nextRepoUrls,
             },
           ),
         );
         setWarps(warpsOf(rowsStore.get()));
         setWelcome(snapshot.welcome);
-        if (configsHeard === configsBefore) setConfig(mergeConfig(snapshot.config));
+        if (configsHeard === configsBefore) applyConfig(snapshot.config);
         setConfigPath(snapshot.configPath);
         setHome(snapshot.home);
         if (snapshot.project) setLaunched(snapshot.project);
         if (snapshot.error) reportUnscoped(snapshot.error);
         setNotices(snapshot.notices ?? []);
-        setResolvedControls((current) =>
-          pruneResolvedControls(current, needsHuman ?? snapshot.needsHuman ?? []),
-        );
+        setResolvedControls((current) => pruneResolvedControls(current, nextNeeds));
         ready = true;
         for (const batch of buffered.splice(0)) if (batch.through > rows.through) applyRows(batch);
         const joined = await invoke<boolean | undefined>('tail_from', {
@@ -4845,9 +4991,10 @@ export function App() {
           generation: rows.generation,
           again,
         });
+        if (disposed || store !== storeEpoch) return;
         // Another window's stream started past these rows. Rows read now that this
         // window hears it reach where it does.
-        if (joined === false && !disposed) return bootstrap(true);
+        if (joined === false) return bootstrap(true);
         transcripts.reread();
         if (!loaded) {
           loaded = true;
@@ -4871,6 +5018,8 @@ export function App() {
               if (shouldStartupPrefetch(attachRef.current)) return transcripts.prefetch(warm);
             });
         }
+        // A queued replacement owns confirmation even if this tail succeeded.
+        if (!disposed && !bootstrapAgain && !snapshot.error) setSidebarViewReady(true);
       };
       // A peer finished syncing: its threads load again from the snapshot.
       stops.push(
@@ -4882,7 +5031,18 @@ export function App() {
       // selection and every open document register with the new session.
       stops.push(
         await listen('river-pilot-resync', () => {
+          if (disposed) return;
           liveQueue.clear();
+          // Also applies when frames were missed without an attach change.
+          // Invalidate in-flight reads but leave the ordinary list available.
+          resetSidebarView();
+          peerReadStart = 0;
+          viewsRequest.current++;
+          needsHuman = undefined;
+          localActivity = {};
+          recoveringBoard = true;
+          setSidebarSnapshotReady(false);
+          setSidebarViewsReady(false);
           void loadHosts().catch(() => {});
           setSession((generation) => generation + 1);
           // A bootstrap the link interrupted has no cursor to resume; read the rows again.
@@ -4891,6 +5051,7 @@ export function App() {
         }),
       );
       reloadRef.current = retry;
+      bootstrapReady = true;
       peerReadRef.current = refreshEventState;
       stops.push(
         await listenHere<string>('river-pilot-refresh', ({ payload }) => {
@@ -4923,6 +5084,7 @@ export function App() {
     });
     return () => {
       disposed = true;
+      suspendSidebarView();
       showFrame.cancel();
       liveQueue.dispose();
       pendingResolvedItems.length = 0;
@@ -4946,6 +5108,7 @@ export function App() {
     forgetCreated,
     selectCreated,
     splitStore,
+    resetSidebarView,
   ]);
   const readRoots = useCallback(
     () =>
@@ -5258,6 +5421,7 @@ export function App() {
           break;
         case 'open_search':
           place(searchShows(), () => {
+            dismissSidebarView();
             setLeftPane(true);
             requestAnimationFrame(() => {
               searchBox.current?.focus();
@@ -5674,6 +5838,7 @@ export function App() {
     openChief,
     showDestination,
     daemonCapabilities,
+    dismissSidebarView,
   ]);
   useEffect(() => {
     if (!menu) return;
@@ -5687,13 +5852,21 @@ export function App() {
   }, [menu]);
   const endResize = useRef<(() => void) | undefined>(undefined);
   useEffect(() => () => endResize.current?.(), []);
+  useLayoutEffect(() => {
+    if (showingSidebarView) return () => endResize.current?.();
+  }, [showingSidebarView]);
   // Two chats side by side need room for both: the side panes give way
   // first, down to their minimum, and then the chats share what is left.
   const splitMin = SPLIT_PANE_MIN * 2 + 1;
-  const sideMinimum = (leftColumn ? SIDEBAR_MIN + 1 : 0) + (rightColumn ? WORKSPACE_MIN + 1 : 0);
+  const sidebarMin = showingSidebarView ? (sidebarExtension?.minWidth ?? 270) : SIDEBAR_MIN;
+  const shownWidths = showingSidebarView
+    ? { ...widths, left: sidebarViewWidth ?? sidebarExtension?.defaultWidth ?? 480 }
+    : widths;
+  const sideMinimum = (leftColumn ? sidebarMin + 1 : 0) + (rightColumn ? WORKSPACE_MIN + 1 : 0);
   // The one column of a narrow window is the window. With the workspace pane
   // a sheet, the thread list gives way so the conversation stays readable.
-  const loneMin = layout === 'medium' ? CONVERSATION_MIN : 280;
+  const loneMin =
+    layout === 'medium' && !(showingSidebarView && leftColumn) ? CONVERSATION_MIN : 280;
   const mainMin =
     layout === 'narrow'
       ? '0px'
@@ -5701,7 +5874,7 @@ export function App() {
         ? `clamp(280px, calc(100% - ${sideMinimum}px), ${splitMin}px)`
         : `${loneMin}px`;
   function columns(size: typeof widths) {
-    const left = leftColumn ? `minmax(${SIDEBAR_MIN}px,${size.left}px)` : '0';
+    const left = leftColumn ? `minmax(${sidebarMin}px,${size.left}px)` : '0';
     const right = rightColumn ? `minmax(${WORKSPACE_MIN}px,${size.right}px)` : '0';
     const tracks = [
       left,
@@ -5730,13 +5903,13 @@ export function App() {
     // A sheet takes no room beside this column, and its width is not a column's to store.
     const otherColumn = otherSide === 'left' ? leftColumn : rightColumn;
     const otherWidth = otherColumn ? other.getBoundingClientRect().width : 0;
-    const minimum = side === 'left' ? SIDEBAR_MIN : WORKSPACE_MIN;
+    const minimum = side === 'left' ? sidebarMin : WORKSPACE_MIN;
     const available = app.clientWidth - otherWidth - (otherColumn ? 2 : 1);
     const chats =
       split && !activity ? Math.min(splitMin, Math.max(280, available - minimum)) : loneMin;
     const maximum = Math.max(minimum, available - chats);
     const direction = (side === 'left' ? 1 : -1) * (config.layout.mirror ? -1 : 1);
-    let next = { ...widths, [side]: width, [otherSide]: otherWidth || widths[otherSide] };
+    let next = { ...shownWidths, [side]: width, [otherSide]: otherWidth || shownWidths[otherSide] };
     const shield = document.createElement('div');
     shield.className = 'resize-shield';
     document.body.append(shield);
@@ -5767,9 +5940,14 @@ export function App() {
       shield.remove();
       endResize.current = undefined;
       if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
-      setWidths(next);
+      if (showingSidebarView && side === 'left') {
+        setSidebarViewWidth(next.left);
+        return;
+      }
+      setWidths(showingSidebarView ? { ...widths, right: next.right } : next);
       windowStorage.setItem(`river-pilot-${side}`, String(next[side]));
-      if (otherWidth) windowStorage.setItem(`river-pilot-${otherSide}`, String(next[otherSide]));
+      if (otherWidth && !showingSidebarView)
+        windowStorage.setItem(`river-pilot-${otherSide}`, String(next[otherSide]));
     };
     const endPointer = (e: PointerEvent) => {
       if (e.pointerId === pointer) stop();
@@ -6103,6 +6281,60 @@ export function App() {
     },
     [loadViews],
   );
+  const [sidebarScope, setSidebarScope] = useState<ThemeSidebarScope | null>(null);
+  const handleSidebarScopeChange = useCallback((scope: ThemeSidebarScope | null) => {
+    setSidebarScope((prev) => (sameSidebarScope(prev, scope) ? prev : scope));
+    setMenu((current) => {
+      if (!current?.fromSidebarView) return current;
+      if (!scope) return undefined;
+      if (current.warp) return scope.warps.has(current.id) ? current : undefined;
+      return scope.threads.has(current.id) ? current : undefined;
+    });
+  }, []);
+  const openSidebarThreadMenu = useCallback(
+    (id: string, x: number, y: number, row?: Element, extraAction?: ThreadMenuExtraAction) => {
+      menuRow.current = row;
+      setMenu({
+        id,
+        x,
+        y,
+        fromSidebarView: true,
+        sidebarVisitKey,
+        sidebarScopeRevision: sidebarExtension?.scopeRevision?.(),
+        extraAction,
+      });
+      void loadViews();
+    },
+    [loadViews, sidebarExtension, sidebarVisitKey],
+  );
+  const openSidebarWarpMenu = useCallback(
+    (id: string, x: number, y: number) => {
+      setMenu({
+        id,
+        x,
+        y,
+        warp: true,
+        fromSidebarView: true,
+        sidebarVisitKey,
+        sidebarScopeRevision: sidebarExtension?.scopeRevision?.(),
+      });
+    },
+    [sidebarExtension, sidebarVisitKey],
+  );
+  const createInSidebarWarp = useCallback(
+    (warpId: string) => createQuick(warpId, undefined, false, undefined, true).catch(fail),
+    [createQuick, fail],
+  );
+  useEffect(() => {
+    if (!showingSidebarView) {
+      setSidebarScope(null);
+      setMenu((current) => (current?.fromSidebarView ? undefined : current));
+      return;
+    }
+    setMenu((current) =>
+      current?.fromSidebarView && current.sidebarVisitKey !== sidebarVisitKey ? undefined : current,
+    );
+  }, [showingSidebarView, sidebarVisitKey]);
   /**
    * Moves `t` to `placement`; a subthread becomes independent first, as the
    * host requires, and only once the move is confirmed when it asks. `from`
@@ -6174,12 +6406,28 @@ export function App() {
     [renaming, commit],
   );
   const selectMenuThread = useCallback(
-    (s: Snapshot) =>
-      menu && !menu.warp && !menu.pair ? snapshotStore.threadById(s).get(menu.id) : undefined,
-    [snapshotStore, menu],
+    (s: Snapshot) => {
+      if (!menu || menu.warp || menu.pair) return undefined;
+      if (
+        menu.fromSidebarView &&
+        (!showingSidebarView ||
+          menu.sidebarVisitKey !== sidebarVisitKey ||
+          !sidebarScope?.threads.has(menu.id))
+      )
+        return undefined;
+      return snapshotStore.threadById(s).get(menu.id);
+    },
+    [snapshotStore, menu, showingSidebarView, sidebarVisitKey, sidebarScope],
   );
   const menuThread = useSnapshot(snapshotStore, selectMenuThread);
-  const menuWarp = menu?.warp ? warps.find((w) => w.id === menu.id) : undefined;
+  const menuWarp =
+    menu?.warp &&
+    (!menu.fromSidebarView ||
+      (showingSidebarView &&
+        menu.sidebarVisitKey === sidebarVisitKey &&
+        sidebarScope?.warps.has(menu.id)))
+      ? warps.find((w) => w.id === menu.id)
+      : undefined;
   const openPanePalette = useCallback(
     (threadId: string, focused: boolean, selectModel?: string, anchor?: DOMRect) => {
       if (!focused) focusPane(threadId);
@@ -6289,7 +6537,7 @@ export function App() {
     </div>
   );
   // The Inbox count is in the thread list. With the list out of sight, its toggle carries it.
-  const hiddenInbox = !leftVisible && waiting > 0 && (
+  const hiddenInbox = (!leftVisible || showingSidebarView) && waiting > 0 && (
     <span className="destination-count" aria-label={`${waiting} waiting on you`}>
       {waiting}
     </span>
@@ -6336,7 +6584,7 @@ export function App() {
       <button
         className="pane-toggle"
         aria-label={leftVisible ? `Hide ${side} pane` : `Show ${side} pane`}
-        title={`Thread list ${label(config, 'toggle_sidebar')}`}
+        title={`${showingSidebarView && sidebarExtension ? sidebarExtension.title : 'Thread list'} ${label(config, 'toggle_sidebar')}`}
         onClick={(e) => {
           const keyboard = e.detail === 0;
           moving(() => togglePane('left', keyboard));
@@ -6361,6 +6609,7 @@ export function App() {
       data-mirror={mirror ? 'true' : 'false'}
       data-layout={layout}
       data-sheet={sheet}
+      data-sidebar-view={openSidebarView ? (showingSidebarView ? 'open' : 'available') : undefined}
       data-left={leftVisible ? 'shown' : 'hidden'}
       data-right={rightVisible ? 'shown' : 'hidden'}
       data-pane={takeover && !activity ? 'takeover' : 'beside'}
@@ -6368,8 +6617,8 @@ export function App() {
       data-maximized={customHeader && windowMaximized ? 'true' : undefined}
       style={
         {
-          gridTemplateColumns: columns(widths),
-          '--left-width': `${widths.left}px`,
+          gridTemplateColumns: columns(shownWidths),
+          '--left-width': `${shownWidths.left}px`,
           '--right-width': `${widths.right}px`,
           '--chat-font-size': `${config.chat?.fontSize ?? 14}px`,
           '--editor-font-family': editorFontFamily(editorFont),
@@ -6478,151 +6727,198 @@ export function App() {
         onClickCapture={menu ? () => setMenu(undefined) : undefined}
         {...sidebarFileDrop}
       >
-        <RenderFailure part="thread list">
-          {warpFilter && (
-            <div className="sidebar-warp-filter" data-warp-filter={warpFilter}>
-              <span>
-                {warps.find((warp) => warp.id === warpFilter)?.name ?? 'Unavailable warp'}
-              </span>
+        {!showingSidebarView && warpFilter && (
+          <div className="sidebar-warp-filter" data-warp-filter={warpFilter}>
+            <span>{warps.find((warp) => warp.id === warpFilter)?.name ?? 'Unavailable warp'}</span>
+            <button
+              aria-label="Clear warp filter"
+              onClick={() => {
+                navigate({ ...location, warpFilter: undefined });
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )}
+        <div className="sidebar-top" data-tauri-drag-region="deep">
+          <div className="sidebar-actions">
+            {/* The thread that acts for the user, one click away; or the way to start one. Its row is in the list. */}
+            {initialized && !workspaceRequired && (
+              <div
+                className={`chief-icon${chief && chief.id === thread?.id && !activity ? ' selected' : ''}${offerChief ? ' hinted' : ''}`}
+                ref={setChiefMark}
+              >
+                <button
+                  type="button"
+                  className="destination"
+                  aria-label={
+                    chief
+                      ? `${chief.title}${unseenNeeds ? ' · something new needs you' : ''}`
+                      : 'Set up a Chief of Staff'
+                  }
+                  title={`${
+                    chief
+                      ? `${chief.title} · acts for you`
+                      : 'Set up a Chief of Staff: it acts for you across your threads and asks only what needs you'
+                  }${label(config, 'open_chief') ? ` (${label(config, 'open_chief')})` : ''}`}
+                  aria-current={chief && chief.id === thread?.id && !activity ? 'page' : undefined}
+                  disabled={startingChief}
+                  onClick={() => {
+                    dismissChiefHint();
+                    openChief();
+                  }}
+                >
+                  <DelegateMark size={16} />
+                  {chief && unseenNeeds && <span className="chief-new" />}
+                </button>
+                {/* Not during setup: one thing at a time. */}
+                {offerChief &&
+                  leftVisible &&
+                  !workspaceRequired &&
+                  !(welcome && !welcome.dismissed) && (
+                    <ChiefHint anchor={chiefMark}>
+                      <DelegateMark size={28} className="chief-hint-mark" />
+                      <span className="chief-hint-text">
+                        <strong>Set up a Chief of Staff</strong>
+                        <span>
+                          It acts for you across your threads and asks only what needs you.
+                        </span>
+                      </span>
+                      {label(config, 'open_chief') && (
+                        <kbd className="chief-hint-key" title="Opens it from anywhere">
+                          {label(config, 'open_chief')}
+                        </kbd>
+                      )}
+                      <span className="chief-hint-actions">
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={startingChief}
+                          onClick={() => {
+                            dismissChiefHint();
+                            openChief();
+                          }}
+                        >
+                          Set up
+                        </button>
+                        <button type="button" onClick={dismissChiefHint}>
+                          Not now
+                        </button>
+                      </span>
+                    </ChiefHint>
+                  )}
+              </div>
+            )}
+            <DestinationNav
+              current={destination}
+              open={(next) => {
+                closeSheet('threads');
+                showDestination(next);
+              }}
+            />
+            <div className="new-thread-row">
               <button
-                aria-label="Clear warp filter"
-                onClick={() => {
-                  navigate({ ...location, warpFilter: undefined });
+                className="new-thread"
+                aria-label="New thread"
+                title={`New thread in the current project (${label(config, 'new_thread')})`}
+                onClick={() => newThread(() => undefined)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setCreating({});
                 }}
               >
-                ×
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <path
+                    d="M8 3.25v9.5M3.25 8h9.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <span>New</span>
+              </button>
+              <button
+                className="new-thread-options"
+                aria-label="New thread with options"
+                title={`New thread with options: project, machine, worktree (${label(config, 'new_thread_dialog')})`}
+                onClick={() => {
+                  setCreating({});
+                }}
+              >
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <path
+                    d="M3 5.5l5 5 5-5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
               </button>
             </div>
-          )}
-          <div className="sidebar-top" data-tauri-drag-region="deep">
-            <div className="sidebar-actions">
-              {/* The thread that acts for the user, one click away; or the way to start one. Its row is in the list. */}
-              {initialized && !workspaceRequired && (
-                <div
-                  className={`chief-icon${chief && chief.id === thread?.id && !activity ? ' selected' : ''}${offerChief ? ' hinted' : ''}`}
-                  ref={setChiefMark}
-                >
-                  <button
-                    type="button"
-                    className="destination"
-                    aria-label={
-                      chief
-                        ? `${chief.title}${unseenNeeds ? ' · something new needs you' : ''}`
-                        : 'Set up a Chief of Staff'
-                    }
-                    title={`${
-                      chief
-                        ? `${chief.title} · acts for you`
-                        : 'Set up a Chief of Staff: it acts for you across your threads and asks only what needs you'
-                    }${label(config, 'open_chief') ? ` (${label(config, 'open_chief')})` : ''}`}
-                    aria-current={
-                      chief && chief.id === thread?.id && !activity ? 'page' : undefined
-                    }
-                    disabled={startingChief}
-                    onClick={() => {
-                      dismissChiefHint();
-                      openChief();
-                    }}
-                  >
-                    <DelegateMark size={16} />
-                    {chief && unseenNeeds && <span className="chief-new" />}
-                  </button>
-                  {/* Not during setup: one thing at a time. */}
-                  {offerChief &&
-                    leftVisible &&
-                    !workspaceRequired &&
-                    !(welcome && !welcome.dismissed) && (
-                      <ChiefHint anchor={chiefMark}>
-                        <DelegateMark size={28} className="chief-hint-mark" />
-                        <span className="chief-hint-text">
-                          <strong>Set up a Chief of Staff</strong>
-                          <span>
-                            It acts for you across your threads and asks only what needs you.
-                          </span>
-                        </span>
-                        {label(config, 'open_chief') && (
-                          <kbd className="chief-hint-key" title="Opens it from anywhere">
-                            {label(config, 'open_chief')}
-                          </kbd>
-                        )}
-                        <span className="chief-hint-actions">
-                          <button
-                            type="button"
-                            className="primary"
-                            disabled={startingChief}
-                            onClick={() => {
-                              dismissChiefHint();
-                              openChief();
-                            }}
-                          >
-                            Set up
-                          </button>
-                          <button type="button" onClick={dismissChiefHint}>
-                            Not now
-                          </button>
-                        </span>
-                      </ChiefHint>
-                    )}
-                </div>
-              )}
-              <DestinationNav
-                current={destination}
-                open={(next) => {
-                  closeSheet('threads');
-                  showDestination(next);
-                }}
-              />
-              <div className="new-thread-row">
-                <button
-                  className="new-thread"
-                  aria-label="New thread"
-                  title={`New thread in the current project (${label(config, 'new_thread')})`}
-                  onClick={() => newThread(() => undefined)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setCreating({});
-                  }}
-                >
-                  <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-                    <path
-                      d="M8 3.25v9.5M3.25 8h9.5"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.6"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <span>New</span>
-                </button>
-                <button
-                  className="new-thread-options"
-                  aria-label="New thread with options"
-                  title={`New thread with options: project, machine, worktree (${label(config, 'new_thread_dialog')})`}
-                  onClick={() => {
-                    setCreating({});
-                  }}
-                >
-                  <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-                    <path
-                      d="M3 5.5l5 5 5-5"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </button>
-              </div>
-            </div>
-            <SearchBox
-              ref={searchBox}
-              pane={searchPane}
-              query={query}
-              setQuery={setQuery}
-              shortcut={label(config, 'open_search')}
-            />
           </div>
+          <SearchBox
+            ref={searchBox}
+            pane={searchPane}
+            query={query}
+            setQuery={(next) => {
+              setQuery(next);
+              if (next.trim() && showingSidebarView) closeSidebarView();
+            }}
+            shortcut={label(config, 'open_search')}
+          />
+          {openSidebarView && sidebarExtension && (
+            <button
+              type="button"
+              className="sidebar-view-entry"
+              aria-label={
+                showingSidebarView
+                  ? sidebarExtension.closeAriaLabel
+                  : sidebarExtension.openAriaLabel
+              }
+              aria-pressed={showingSidebarView}
+              data-active={showingSidebarView || undefined}
+              title={showingSidebarView ? sidebarExtension.closeTitle : sidebarExtension.openTitle}
+              onKeyDown={preventSidebarViewRepeat}
+              onClick={showingSidebarView ? closeSidebarView : openSidebarView}
+            >
+              {sidebarExtension.label}
+            </button>
+          )}
+        </div>
+        {sidebarRoute && sidebarExtension && leftVisible && (
+          <ThemeSidebarBridge
+            key={sidebarVisitKey}
+            extension={sidebarExtension}
+            host={sidebarRoute.host}
+            store={snapshotStore}
+            warp={sidebarRoom}
+            warps={warps}
+            highlightedId={sidebarRoute.highlight}
+            current={
+              !activity && thread && !thread.deleted && !selectionPending && isLocal(thread)
+                ? thread.id
+                : ''
+            }
+            isCurrent={currentSidebarView}
+            held={allHeldAnswers}
+            resolved={resolvedControls}
+            session={session}
+            online
+            fresh
+            onWarp={enterSidebarRoom}
+            onBack={leaveSidebarRoom}
+            onClose={closeSidebarView}
+            onVisit={visitSidebarThread}
+            onThreadMenu={openSidebarThreadMenu}
+            onWarpMenu={openSidebarWarpMenu}
+            onCreateInWarp={createInSidebarWarp}
+            onScopeChange={handleSidebarScopeChange}
+          />
+        )}
+        <ThreadList hidden={showingSidebarView}>
           <SidebarThreads
             store={snapshotStore}
             selectionStore={selectionStore}
@@ -6683,7 +6979,7 @@ export function App() {
             navigate={navigate}
             fail={fail}
           />
-        </RenderFailure>
+        </ThreadList>
         {(bar.moves.length > 0 || bar.message) && (
           <PlacementUndoBar
             {...bar}
@@ -6695,12 +6991,23 @@ export function App() {
           />
         )}
       </aside>
-      <div
-        role="separator"
-        aria-label="Resize sidebar"
-        className="splitter"
-        onPointerDown={(e) => resize('left', e)}
-      />
+      {showingSidebarView && sidebarExtension && leftColumn ? (
+        <ThemeSidebarDivider
+          extension={sidebarExtension}
+          minimum={sidebarMin}
+          chatMinimum={split && !activity ? splitMin : loneMin}
+          mirror={mirror}
+          resize={(e) => resize('left', e)}
+          onWidth={setSidebarViewWidth}
+        />
+      ) : (
+        <div
+          role="separator"
+          aria-label="Resize sidebar"
+          className="splitter"
+          onPointerDown={(e) => resize('left', e)}
+        />
+      )}
       {sheet && (
         <>
           <div className="sheet-scrim" onClick={() => closeSheet()} />
@@ -7271,13 +7578,32 @@ export function App() {
       <WithSnapshot store={snapshotStore}>
         {(snap) => (
           <ThreadMenus
-            open={menu && menuThread && { x: menu.x, y: menu.y, thread: menuThread }}
+            open={
+              menu &&
+              menuThread && {
+                x: menu.x,
+                y: menu.y,
+                thread: menuThread,
+                extraAction: menu.extraAction,
+                guard: menu.fromSidebarView
+                  ? (parentId?: string) =>
+                      currentSidebarView() &&
+                      menu.sidebarVisitKey === sidebarVisitKey &&
+                      sidebarExtension?.scopeRevision?.() === menu.sidebarScopeRevision &&
+                      Boolean(sidebarScope?.isAdmitted('thread', menu.id)) &&
+                      (!parentId || Boolean(sidebarScope?.isAdmitted('thread', parentId)))
+                  : undefined,
+              }
+            }
             host={{
               config,
               selected: thread,
               activity,
               split,
               threads: snap.threads,
+              allowedParents: menu?.fromSidebarView
+                ? (sidebarScope?.threads ?? new Set<string>())
+                : undefined,
               viewedId,
               markedUnread,
               lostCreates,
@@ -7299,7 +7625,7 @@ export function App() {
               // hidden anywhere (a fold, a filter, a closed section, a split, a hidden sidebar), in a
               // dialog of its own.
               rename: (target, inRow) =>
-                inRow
+                inRow && !showingSidebarView
                   ? setRenaming({ id: target.id, value: target.title })
                   : setRenameDialog(target),
               pickForkHost,
@@ -7375,7 +7701,7 @@ export function App() {
             );
             return (
               <ContextMenu x={menu.x} y={menu.y}>
-                {subthreads.hasSubthreads && (
+                {!showingSidebarView && subthreads.hasSubthreads && (
                   <button
                     role="menuitem"
                     onClick={() => {
@@ -7389,6 +7715,16 @@ export function App() {
                 <button
                   role="menuitem"
                   onClick={() => {
+                    if (
+                      menu.fromSidebarView &&
+                      (!currentSidebarView() ||
+                        menu.sidebarVisitKey !== sidebarVisitKey ||
+                        sidebarExtension?.scopeRevision?.() !== menu.sidebarScopeRevision ||
+                        !sidebarScope?.isAdmitted('warp', menuWarp.id))
+                    ) {
+                      setMenu(undefined);
+                      return;
+                    }
                     setWarpDialog({ warp: menuWarp });
                   }}
                 >
@@ -7398,6 +7734,16 @@ export function App() {
                 <button
                   role="menuitem"
                   onClick={() => {
+                    if (
+                      menu.fromSidebarView &&
+                      (!currentSidebarView() ||
+                        menu.sidebarVisitKey !== sidebarVisitKey ||
+                        sidebarExtension?.scopeRevision?.() !== menu.sidebarScopeRevision ||
+                        !sidebarScope?.isAdmitted('warp', menuWarp.id))
+                    ) {
+                      setMenu(undefined);
+                      return;
+                    }
                     void act({ action: 'delete_warp', warp: menuWarp.id }).catch(fail);
                   }}
                 >

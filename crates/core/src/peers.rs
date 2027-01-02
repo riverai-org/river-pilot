@@ -2268,6 +2268,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::MEMORY_CONFIRM,
     link::REFRESH_MODELS,
     link::PROVIDER_OFFER,
+    link::PROVIDER_REFERRAL,
     link::MODEL_AVAILABILITY,
     link::HOST_MODELS,
     link::wire::PINNED_PROVIDER,
@@ -2319,6 +2320,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::wire::SYNC_DIGESTS,
     link::wire::THREAD_HANDOFF,
     link::wire::THREAD_FLAGS,
+    link::wire::THREAD_NO_TRACE,
     link::HOST_RUN,
     link::DATA_CALLS,
     link::KEEP_AWAKE_STATE,
@@ -2578,6 +2580,7 @@ fn dial_with_shared(
             .as_ref()
             .map(|client| client.peer_capabilities())
             .unwrap_or_default();
+        let peer_supports_no_trace = caps.iter().any(|cap| cap == crate::link::THREAD_NO_TRACE);
         let policy = crate::session::CallPolicy {
             require_simulator_probe: false,
             peer_supports_thread_flags: caps.iter().any(|cap| cap == crate::link::THREAD_FLAGS),
@@ -2591,12 +2594,14 @@ fn dial_with_shared(
         let hashing = crate::files::register_hash(watches.id(), &request);
         Box::pin(async move {
             let _hashing = hashing;
-            crate::session::handle_in_with_policy(
+            crate::session::handle_in_with_peer_no_trace(
                 &core,
                 crate::action::Actor::Peer(from),
                 request,
                 Some(&watches),
                 policy,
+                false,
+                peer_supports_no_trace,
             )
             .await
         })

@@ -1284,75 +1284,117 @@ impl Store {
         let now_flagged = !thread.flags.is_empty();
         let blocked_for_sharing =
             crate::artifact_shares::is_thread_blocked_for_sharing_on_host(&self.host, thread);
-        let revoked_shares = crate::store::atomically_conn(&self.conn, "save_thread", |conn| {
-            self.writable(&thread.id)?;
-            // Preserve one-way `privacy_locked` and its locked model if a stale
-            // snapshot attempts to clear `privacy_locked` after an overflow,
-            // checking only the two JSON fields at SQL cost.
-            let existing_lock: Option<(Option<bool>, Option<String>)> = if !thread.privacy_locked {
-                conn.query_row(
-                    "SELECT json_extract(body, '$.privacyLocked'), json_extract(body, '$.model') FROM threads WHERE id=?1",
-                    params![thread.id],
-                    |row| Ok((row.get::<_, Option<bool>>(0)?, row.get::<_, Option<String>>(1)?)),
-                )
-                .optional()?
-            } else {
-                None
-            };
-            let body = if let Some((Some(true), Some(locked_model))) = existing_lock {
-                let mut preserved = thread.clone();
-                preserved.privacy_locked = true;
-                preserved.model = locked_model;
-                serde_json::to_string(&preserved)?
-            } else {
-                serde_json::to_string(thread)?
-            };
-            let (old_flags_json, old_deleted, old_host): (Option<String>, bool, String) = conn
-                .query_row(
-                    "SELECT json_extract(body, '$.flags'),
+        let needs_durable_lock = self.conn.is_autocommit()
+            && !thread.deleted
+            && (thread.no_trace || thread.privacy_locked)
+            && !self.is_no_trace(&thread.id)?;
+        let write_fn = |store: &Self| {
+            crate::store::atomically_conn(&store.conn, "save_thread", |conn| {
+                store.writable(&thread.id)?;
+                // Preserve one-way `privacy_locked` (and its locked model ONLY when
+                // a stale snapshot attempts to clear `privacy_locked`) and one-way
+                // `no_trace` independently, including locks recorded in `thread_trace`.
+                let existing_lock: Option<(Option<bool>, Option<String>, bool)> =
+                    if !thread.privacy_locked || !thread.no_trace {
+                        conn.query_row(
+                            "SELECT json_extract(t.body, '$.privacyLocked'),
+                                json_extract(t.body, '$.model'),
+                                coalesce(json_extract(t.body, '$.noTrace'), 0) != 0
+                                    OR tt.thread_id IS NOT NULL
+                         FROM threads t
+                         LEFT JOIN thread_trace tt ON tt.thread_id = t.id
+                         WHERE t.id = ?1",
+                            params![thread.id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<bool>>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, bool>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?
+                    } else {
+                        None
+                    };
+                let restore_privacy = !thread.privacy_locked
+                    && matches!(existing_lock, Some((Some(true), Some(_), _)));
+                let restore_no_trace =
+                    !thread.no_trace && matches!(existing_lock, Some((_, _, true)));
+                let effective_no_trace =
+                    thread.no_trace || thread.privacy_locked || restore_privacy || restore_no_trace;
+                let body = if restore_privacy || restore_no_trace {
+                    let mut preserved = thread.clone();
+                    if restore_privacy
+                        && let Some((Some(true), Some(locked_model), _)) = existing_lock
+                    {
+                        preserved.privacy_locked = true;
+                        preserved.model = locked_model;
+                    }
+                    if restore_no_trace {
+                        preserved.no_trace = true;
+                    }
+                    serde_json::to_string(&preserved)?
+                } else {
+                    serde_json::to_string(thread)?
+                };
+                let (old_flags_json, old_deleted, old_host): (Option<String>, bool, String) = conn
+                    .query_row(
+                        "SELECT json_extract(body, '$.flags'),
                             coalesce(json_extract(body, '$.deleted'), 0) != 0,
                             coalesce(json_extract(body, '$.host'), '')
                      FROM threads WHERE id=?1",
-                    params![thread.id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?
-                .unwrap_or((None, false, String::new()));
-            let (was_flagged, flags_changed) = if now_flagged {
-                let old: std::collections::BTreeSet<String> = old_flags_json
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default();
-                (!old.is_empty(), old != thread.flags)
-            } else {
-                let had = old_flags_json
-                    .as_deref()
-                    .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
-                    .is_some_and(|flags| !flags.is_empty());
-                (had, had)
-            };
-            let visibility_changed =
-                flags_changed || old_deleted != thread.deleted || old_host != thread.host;
-            conn.execute(
-                "UPDATE threads SET body=?2 WHERE id=?1",
-                params![thread.id, body],
-            )?;
-            if flags_changed {
-                relog_owned_requests_for_flag_change(conn, &thread.id, &self.host)?;
-            }
-            if visibility_changed {
-                crate::fork::invalidate_inherited_turns_conn(conn, &thread.id)?;
-            }
-            let marked = if blocked_for_sharing {
-                crate::artifact_shares::mark_thread_shares_pending_revoke_conn(conn, &thread.id)?
-            } else {
-                0
-            };
-            crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)?;
-            if marked > 0 {
-                crate::store::sync_flag_schema_version_conn(conn)?;
-            }
-            Ok(marked)
-        })?;
+                        params![thread.id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?
+                    .unwrap_or((None, false, String::new()));
+                let (was_flagged, flags_changed) = if now_flagged {
+                    let old: std::collections::BTreeSet<String> = old_flags_json
+                        .and_then(|json| serde_json::from_str(&json).ok())
+                        .unwrap_or_default();
+                    (!old.is_empty(), old != thread.flags)
+                } else {
+                    let had = old_flags_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
+                        .is_some_and(|flags| !flags.is_empty());
+                    (had, had)
+                };
+                let visibility_changed =
+                    flags_changed || old_deleted != thread.deleted || old_host != thread.host;
+                conn.execute(
+                    "UPDATE threads SET body=?2 WHERE id=?1",
+                    params![thread.id, body],
+                )?;
+                if effective_no_trace {
+                    crate::store::lock_thread_trace_conn(conn, &thread.id)?;
+                }
+                if flags_changed {
+                    relog_owned_requests_for_flag_change(conn, &thread.id, &store.host)?;
+                }
+                if visibility_changed {
+                    crate::fork::invalidate_inherited_turns_conn(conn, &thread.id)?;
+                }
+                let marked = if blocked_for_sharing {
+                    crate::artifact_shares::mark_thread_shares_pending_revoke_conn(
+                        conn, &thread.id,
+                    )?
+                } else {
+                    0
+                };
+                crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)?;
+                if marked > 0 {
+                    crate::store::sync_flag_schema_version_conn(conn)?;
+                }
+                Ok(marked)
+            })
+        };
+        let revoked_shares = if needs_durable_lock {
+            self.with_durable_commit_ref(write_fn)?
+        } else {
+            write_fn(self)?
+        };
         crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
         if revoked_shares > 0 {
             self.queue_share_revoke_notify(&thread.id);

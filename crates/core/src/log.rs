@@ -188,6 +188,9 @@ pub const LOCAL: &[&str] = &[
     // dissolved (`warps.rs`): a personal host's copy, never replicated.
     "shared_dissolved_warps",
     "shared_warps",
+    // Local-only record of explicitly locked `no_trace` thread IDs so a
+    // temporary downgrade rewriting `threads.body` cannot drop the lock.
+    "thread_trace",
     "team_conversations",
     "team_outbox",
     "thread_answers_items",

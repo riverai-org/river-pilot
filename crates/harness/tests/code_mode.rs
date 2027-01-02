@@ -401,19 +401,23 @@ console.log(JSON.stringify({
 #[cfg(unix)]
 #[tokio::test]
 async fn parallel_nested_bash_halt_kills_both_groups_and_preserves_capture_files() {
+    use nix::{errno::Errno, sys::signal, unistd::Pid};
+
     ensure_worker();
     let dir = tempfile::tempdir().unwrap();
     let caps = dir.path().join("caps");
     let pid1 = dir.path().join("p1.pid");
     let pid2 = dir.path().join("p2.pid");
 
+    // Each shell prints before its PID file is there, whole: the halt waits for the files, and
+    // a shell halted before it prints has no output to preserve.
     let script = format!(
         r#"await Promise.all([
-  tools.bash({{ command: "echo $$ > '{}' ; echo alpha-out ; sleep 60" }}),
-  tools.bash({{ command: "echo $$ > '{}' ; echo beta-out ; sleep 60" }}),
+  tools.bash({{ command: "echo alpha-out ; echo $$ > '{p1}.tmp' ; mv '{p1}.tmp' '{p1}' ; sleep 60" }}),
+  tools.bash({{ command: "echo beta-out ; echo $$ > '{p2}.tmp' ; mv '{p2}.tmp' '{p2}' ; sleep 60" }}),
 ]);"#,
-        pid1.display(),
-        pid2.display()
+        p1 = pid1.display(),
+        p2 = pid2.display()
     );
 
     let model = Arc::new(ScriptedModel::new(vec![
@@ -497,21 +501,14 @@ async fn parallel_nested_bash_halt_kills_both_groups_and_preserves_capture_files
         "capture files collided or lost output: out1={out1:?}, out2={out2:?}"
     );
 
-    // Both process groups must be gone after halt.
-    #[cfg(unix)]
-    {
-        for pid in [p1, p2] {
-            let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
-            if alive {
-                // Allow brief OS reap window for zombie cleanup.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            assert!(
-                stat.is_empty() || stat.contains(") Z "),
-                "nested shell pid {pid} still alive after halt: {stat}"
-            );
+    // Both shells must be gone after the halt, and reaped: signal 0 finds one that is not.
+    for pid in [p1, p2].map(Pid::from_raw) {
+        let gone = || signal::kill(pid, None) == Err(Errno::ESRCH);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !gone() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        assert!(gone(), "nested shell pid {pid} still alive after halt");
     }
 
     handle.kill();

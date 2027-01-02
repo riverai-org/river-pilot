@@ -557,6 +557,185 @@ function providersScene(about: string, state: 'connected' | 'attention' | 'empty
 }
 
 /**
+ * A signed-in Example account with an invite, on a thread that uses it: a free account, whose
+ * invite gives both people usage, or a `paid` one, whose invite gives only the friend any. With
+ * `reached`, the thread's last turn failed on its quota; with `page`, Settings is open.
+ */
+function referralScene(
+  about: string,
+  {
+    paid = false,
+    reached = false,
+    page,
+  }: { paid?: boolean; reached?: boolean; page?: SettingsPage },
+): Scene {
+  const id = finishedFix ?? '';
+  const turn: Partial<Thread> = {
+    model: 'example/kimi-3.1-pro',
+    ...(reached && { status: 'failed' }),
+  };
+  const items = transcripts[id]?.items ?? [];
+  const failed: Item = {
+    id: 'lab-quota',
+    threadId: id,
+    seq: (items.at(-1)?.seq ?? 0) + 1,
+    kind: 'error',
+    state: 'complete',
+    at: '2026-11-17T07:40:00Z',
+    text: 'You’ve used your free usage for now. It resets in 3 h 12 min.\n\nresponses: HTTP 429: {"error":{"code":"quota_exhausted","message":"Usage limit reached."}}',
+  };
+  const day = 24 * 3_600_000;
+  // `&friends=0|pending|1|2` shows the same account before any friend joined, with one signed
+  // up, and with one or two counted: the same use reads as less of a limit each bonus widens.
+  // `&friends=fresh` is an account that may still enter a friend's code.
+  const told = typeof location === 'undefined' ? null : new URLSearchParams(location.search);
+  const friends = told?.get('friends') ?? (paid ? 'paid' : '2');
+  const joined = friends === '1' || friends === 'paid' ? 1 : friends === '2' ? 2 : 0;
+  const bonus = paid ? 0 : joined * 50;
+  const used = (percent: number) => (reached ? 100 : Math.round(percent / (1 + bonus / 100)));
+  const invite = (claimed = false) => ({
+    account: 'example',
+    name: 'Example',
+    signIn: 1,
+    url: 'https://example.com/pilot/i/sam-7k2q',
+    code: 'sam-7k2q',
+    joined,
+    pending: friends === 'pending' || friends === '2' ? 1 : 0,
+    cap: 5,
+    reward: { percent: 50, days: 30 },
+    inviterRewarded: !paid,
+    ...(bonus > 0 && {
+      bonus: {
+        percent: bonus,
+        expiresAt: new Date(Date.now() + (joined > 1 ? 24 : 30) * day - 3_600_000).toISOString(),
+      },
+    }),
+    canClaim: friends === 'fresh' && !claimed,
+  });
+  return scene(about, {
+    rows: {
+      ...rows,
+      entries: rows.entries.map((entry) =>
+        entry.key === id && entry.row
+          ? { ...entry, row: { ...entry.row, body: { ...(entry.row.body as object), ...turn } } }
+          : entry,
+      ),
+    } as Batch,
+    snapshot: {
+      ...snapshot,
+      threads: snapshot.threads.map((thread) =>
+        thread.id === id ? { ...thread, ...turn } : thread,
+      ),
+      config: {
+        ...snapshot.config,
+        providers: [
+          {
+            id: 'example',
+            name: 'Example',
+            preset: 'example',
+            api: 'responses',
+            baseUrl: 'https://models.example.com/v1',
+            auth: 'bearer',
+            credential: 'session:example',
+          },
+          ...snapshot.config.providers,
+        ],
+        signIns: {
+          example: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+        },
+      },
+    } as StartupSnapshot,
+    selected: id,
+    settingsPage: page,
+    transcripts: reached ? { [id]: { ...transcripts[id], items: [...items, failed] } } : undefined,
+    commands: {
+      sign_in_status: {
+        signedIn: true,
+        ready: true,
+        requiresReauth: false,
+        email: 'sam@example.com',
+        plan: null,
+        pending: false,
+        error: null,
+        codeSignIn: false,
+        awaitingCode: false,
+      },
+    },
+    backend: {
+      ...recorded.backend,
+      attach: {
+        ...recorded.backend.attach,
+        daemon: {
+          ...recorded.backend.attach.daemon,
+          capabilities: [...recorded.backend.attach.daemon.capabilities, 'provider_referral'],
+        },
+      },
+      provider_presets: [
+        {
+          id: 'example',
+          name: 'Example',
+          description: 'The models Example serves, with your Example account.',
+          connect: 'sign-in',
+          signIn: 'example',
+          icon: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 6.5ZM3 17.5A2.5 2.5 0 0 1 5.5 15h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 17.5Z',
+          default: false,
+          order: 5,
+          limits: { url: 'https://models.example.com/limits' },
+          referral: { url: 'https://models.example.com/account/referral' },
+          providers: [],
+        },
+        ...recorded.backend.provider_presets,
+      ],
+      model_route: {
+        provider: 'example',
+        providerName: 'Example',
+        groupName: 'Example',
+        model: 'kimi-3.1-pro',
+        baseUrl: 'https://models.example.com/v1',
+        api: 'Responses',
+        auth: 'session:example',
+        account: 'example',
+      },
+      provider_limits: {
+        accounts: ['example'],
+        limits: [
+          {
+            account: 'example',
+            name: 'Example',
+            signIn: 1,
+            windows: [
+              {
+                id: 'five_hour',
+                label: '5-hour',
+                usedPercent: used(82),
+                remainingPercent: 100 - used(82),
+                resetsAt: new Date(Date.now() + (3 * 60 + 12) * 60_000).toISOString(),
+                windowSeconds: 18_000,
+              },
+              {
+                id: 'seven_day',
+                label: 'Weekly',
+                usedPercent: reached ? 41 : used(41),
+                remainingPercent: 100 - (reached ? 41 : used(41)),
+                resetsAt: new Date(Date.now() + (4 * 24 + 6) * 3_600_000).toISOString(),
+                windowSeconds: 604_800,
+              },
+            ],
+            checkedAt: new Date().toISOString(),
+          },
+        ],
+      },
+      provider_referral: { accounts: ['example'], referrals: [invite()] },
+      // A friend's code is taken; the account's own, and anything else, is refused.
+      provider_referral_claim: (asked?: { code?: string }) =>
+        asked?.code === 'maya-4x9p'
+          ? { referral: invite(true) }
+          : { error: asked?.code === 'sam-7k2q' ? 'self_referral' : 'invalid_code' },
+    },
+  });
+}
+
+/**
  * A signed Main build, as `update_status` answers, with a newer build
  * staged over it when `staged`.
  */
@@ -2308,6 +2487,21 @@ export const scenes = {
       },
     },
   ),
+  referral: referralScene(
+    'An invite for a free account: the chip beside the model, its popover, and the bonus in the status bar’s usage limits.',
+    {},
+  ),
+  'referral-paid': referralScene(
+    'An invite for a paid account, which says only what the friend gets.',
+    { paid: true },
+  ),
+  'referral-limit': referralScene(
+    'A turn that failed on a reached usage limit, with the invite on its card.',
+    { reached: true },
+  ),
+  'referral-settings': referralScene('Settings → Providers with an account’s invite on its page.', {
+    page: 'endpoints',
+  }),
   providers: providersScene(
     'Settings → Providers with one of each kind: an account with limits and credit, keys, and a server on this machine, with threads on them.',
     'connected',

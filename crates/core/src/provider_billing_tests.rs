@@ -294,6 +294,7 @@ pub(crate) fn billing_preset(origin: &str) -> Preset {
         appeal_url: String::new(),
         sharing: None,
         limits: None,
+        referral: None,
         search: None,
         wallet: None,
         billing: Some(Billing {

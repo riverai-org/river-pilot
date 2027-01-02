@@ -20,9 +20,12 @@ tool output go to its model's provider, which River Pilot also asks for its
 model list and checks answers; a provider you sign in to may also offer data
 sharing of its own, which shows under "Shared with providers" in its own
 words, off until you turn it on: [Data sharing a provider
-offers](providers.md#data-sharing-a-provider-offers), and may report your
+offers](providers.md#data-sharing-a-provider-offers); once a thread uses a paid
+turn or a model that does not allow trace sharing, River Pilot asks the provider
+not to store that thread's future turns, and a provider may report your
 account's percentage-only usage limits when you are signed in: [Usage limits
-a provider reports](providers.md#usage-limits-a-provider-reports)), web search (hosted search sends nothing
+a provider reports](providers.md#usage-limits-a-provider-reports), and may give
+the account an invite to share: [Invites](#invites)), web search (hosted search sends nothing
 beyond what the provider already receives; with a Serper key, search queries
 go to Serper; without one, threads on your River Pilot plan's models send theirs
 to the plan's service, which passes them to its search provider: [Search with
@@ -478,6 +481,35 @@ answer says it is. The request carries nothing of yours: no account, key,
 thread, or identifier. The service sees only your IP address and the
 question. A build whose first-run offers name no such address asks
 nothing, and nothing is asked once setup is done.
+
+## Invites
+
+A provider you sign in to may give your account an invite link ([Invites a
+provider gives](providers.md#invites-a-provider-gives)). While you are signed
+in, the daemon asks the provider's service for it over HTTPS with your
+account's session, as it asks for your usage limits. The request carries
+nothing else: no thread, message, file, or path. The link, the numbers and
+the bonus stay in memory and are read again; none of it is written to disk.
+
+**Your friend sees your name.** The link identifies your account to the
+service, and the service's sign-in page shows the friend who opens it your
+account's display name, as the person who invited them. Share the link only
+with people you are content to show that name to.
+
+**What the link records.** The link holds a code for your account and nothing
+about the friend. When a friend opens it, the service keeps the code in a
+cookie on its own site until they sign up, then records on their new account
+that your invite brought them. River Pilot sets no cookie and reads none.
+
+**What you see of your friends.** A count of how many joined and how many
+signed up and have yet to count. River Pilot is never told who they are.
+
+**A code you enter.** **Have an invite code?** sends the code you type to the
+service with your account's session, and nothing else.
+
+Copying the link puts it on your clipboard and sends nothing. Hiding the
+composer's chip is a preference kept in the window's own storage, which
+[deleting local history](#delete-all-local-history) keeps.
 
 ## Delete all local history
 

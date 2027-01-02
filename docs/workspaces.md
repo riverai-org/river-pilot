@@ -9,14 +9,19 @@ several threads can change the same repository at once.
 On first launch, choose an existing folder on the landing page. River Pilot does not create
 a thread or start agent work until that choice is saved. **Settings → General → Workspace →
 Default working folder** changes the default for new threads; existing threads keep their folders.
-Threads added to a warp share its workspace. With no default working folder, a new
-thread joins the selected thread's project, else the most recently used thread's. The
-same setting is `defaultWorkspace` in the config file. The filesystem root is not a valid working folder.
+With no default working folder, a new thread joins the selected thread's project, else the
+most recently used thread's. The same setting is `defaultWorkspace` in the config file.
+The filesystem root is not a valid working folder.
 
 After folder setup, River Pilot creates the welcome thread in that folder.
 
 A thread with no messages offers three starter prompts. Clicking one fills the
 composer; nothing is sent until you send it.
+
+Warps do not own a folder or repository — folders belong to each thread, so one warp can
+group threads across different repositories. Starting a new thread inside a warp defaults
+to a sibling thread's working folder on that host (see [Warps](agents.md#warps)); moving
+an existing thread into a warp leaves its folder unchanged.
 
 ## Worktree location
 

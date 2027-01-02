@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -91,17 +92,21 @@ export interface SyncProgress {
   total?: number;
 }
 
-export function useAttachState(): AttachState {
+export function useAttachState(onChange?: (state: AttachState) => void): AttachState {
   const [state, setState] = useState<AttachState>({ state: 'local' });
+  // React can batch a loss of access and its recovery into a single render.
+  const receive = useEffectEvent((next: AttachState) => {
+    noteAttach(next);
+    onChange?.(next);
+    setState(next);
+  });
   useEffect(() => {
     let disposed = false;
     let events = 0;
     const stop = listen<AttachState>('river-pilot-attach', ({ payload }) => {
+      if (disposed) return;
       events++;
-      // Counted as it arrives, not as it renders: React may batch a drop and
-      // a reconnect into one render that never shows the link away.
-      noteAttach(payload);
-      setState(payload);
+      receive(payload);
     });
     fetchWhenSubscribed(
       [stop],
@@ -110,8 +115,7 @@ export function useAttachState(): AttachState {
         void backend<AttachState>('attach', {})
           .then((current) => {
             if (disposed || events !== seen) return;
-            noteAttach(current);
-            setState(current);
+            receive(current);
           })
           .catch(() => {});
       },

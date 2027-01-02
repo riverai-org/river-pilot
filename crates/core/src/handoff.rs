@@ -54,7 +54,8 @@ pub async fn fork_to_host(core: &Core, id: &str, item: Option<&str>, host: &str)
 
 /// The link to `host` that thread `id` can be handed over on.
 fn target(core: &Core, id: &str, host: &str) -> Result<Arc<Peer>> {
-    let thread = {
+    let in_memory_locked = crate::fork::ensure_no_trace_persisted(core, id)?;
+    let (thread, thread_locked) = {
         let store = core.state.store.lock();
         let thread = store.thread(id)?;
         if store.has_external_team_requests(id)? {
@@ -63,7 +64,8 @@ fn target(core: &Core, id: &str, host: &str) -> Result<Arc<Peer>> {
                 thread.title
             );
         }
-        thread
+        let locked = in_memory_locked || store.is_no_trace(id)?;
+        (thread, locked)
     };
     if thread.host == host {
         bail!(
@@ -94,7 +96,35 @@ fn target(core: &Core, id: &str, host: &str) -> Result<Arc<Peer>> {
         None => bail!("{}Not connected to {}", link::LINK_ERROR, peer.name),
     }
     require_peer_supports_flags(&peer, &thread.flags)?;
+    if thread_locked {
+        require_peer_supports_no_trace(&peer)?;
+    }
     Ok(peer)
+}
+
+pub(crate) fn manifest_has_no_trace_field(manifest: &Value) -> bool {
+    manifest
+        .get("details")
+        .and_then(|d| d.get("thread"))
+        .is_some_and(|t| t["noTrace"].as_bool() == Some(true))
+}
+
+pub(crate) fn manifest_is_explicitly_no_trace(manifest: &Value) -> bool {
+    let Some(thread) = manifest.get("details").and_then(|d| d.get("thread")) else {
+        return false;
+    };
+    thread["noTrace"].as_bool() == Some(true) || thread["privacyLocked"].as_bool() == Some(true)
+}
+
+fn require_peer_supports_no_trace(peer: &Peer) -> Result<()> {
+    match peer.capability(link::wire::THREAD_NO_TRACE) {
+        Some(true) => Ok(()),
+        Some(false) => bail!(
+            "Update River Pilot on {} before moving this thread there.",
+            peer.name
+        ),
+        None => bail!("{}Not connected to {}", link::LINK_ERROR, peer.name),
+    }
 }
 
 pub(crate) fn require_peer_supports_flags(
@@ -150,12 +180,17 @@ async fn send(peer: &Peer, manifest: Value) -> Result<Value> {
     crate::remote_control::fits(&manifest)?;
     let flags = manifest_flags(&manifest);
     require_peer_supports_flags(peer, &flags)?;
+    let has_no_trace = manifest_is_explicitly_no_trace(&manifest);
+    if has_no_trace {
+        require_peer_supports_no_trace(peer)?;
+    }
     let has_flags = !flags.is_empty();
     let request = if peer.session.data_lane() {
         Request::ImportThread {
             manifest,
             offer: None,
             has_flags,
+            has_no_trace,
         }
     } else {
         let token = Uuid::new_v4().to_string();
@@ -164,6 +199,7 @@ async fn send(peer: &Peer, manifest: Value) -> Result<Value> {
             Offer {
                 to: peer.host.clone(),
                 has_flags,
+                has_no_trace,
                 manifest,
             },
         );
@@ -171,6 +207,7 @@ async fn send(peer: &Peer, manifest: Value) -> Result<Value> {
             manifest: Value::Null,
             offer: Some(token),
             has_flags,
+            has_no_trace,
         }
     };
     let offer = match &request {
@@ -187,12 +224,13 @@ async fn send(peer: &Peer, manifest: Value) -> Result<Value> {
 struct Offer {
     to: String,
     has_flags: bool,
+    has_no_trace: bool,
     manifest: Value,
 }
 
 /// Manifests offered to the host that dialed this daemon, by token, with
-/// that host's id and whether the manifest carries thread flags; each is
-/// taken once (`offered`).
+/// that host's id and whether the manifest carries thread flags or an explicit
+/// `no_trace` lock; each is taken once (`offered`).
 static OFFERS: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, Offer>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -202,12 +240,14 @@ pub fn offered(
     token: &str,
     caller_supports_flags: bool,
     caller_supported_flags: &std::collections::BTreeSet<String>,
+    caller_supports_no_trace: bool,
 ) -> Result<Value> {
     let mut offers = OFFERS.lock();
     match offers.remove(token) {
         Some(Offer {
             to,
             has_flags,
+            has_no_trace,
             manifest,
         }) if to == host => {
             if has_flags {
@@ -219,6 +259,11 @@ pub fn offered(
                         "Update River Pilot on {host}: its daemon cannot enforce this thread's flags"
                     );
                 }
+            }
+            if (has_no_trace || manifest_is_explicitly_no_trace(&manifest))
+                && !caller_supports_no_trace
+            {
+                bail!("Update River Pilot on {host} before moving this thread there.");
             }
             Ok(manifest)
         }
@@ -232,11 +277,22 @@ pub fn offered(
 
 /// The manifest `host` offered under `token`, fetched over this daemon's
 /// own link to it, whose data connection carries it.
-pub async fn fetch_offer(core: &Core, host: &str, token: String, has_flags: bool) -> Result<Value> {
+pub async fn fetch_offer(
+    core: &Core,
+    host: &str,
+    token: String,
+    has_flags: bool,
+    has_no_trace: bool,
+) -> Result<Value> {
     let Some(peer) = core.state.peers.get(host) else {
         bail!("{}{host} is not linked to this daemon", link::LINK_ERROR);
     };
-    peer.call(Request::HandoffOffer { token, has_flags }).await
+    peer.call(Request::HandoffOffer {
+        token,
+        has_flags,
+        has_no_trace,
+    })
+    .await
 }
 
 /// The origin URL and branch of the workspace in `manifest`, read from the

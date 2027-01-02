@@ -701,6 +701,18 @@ impl Calls {
                 self.name
             ));
         }
+        if request.requires_no_trace() && !self.can(crate::link::THREAD_NO_TRACE) {
+            warn!(
+                host = %self.name,
+                call = request.name(),
+                capability = crate::link::THREAD_NO_TRACE,
+                "refusing a locked no-trace handoff to a peer that lacks thread_no_trace"
+            );
+            return Some(anyhow::anyhow!(
+                "Update River Pilot on {} before moving this thread there.",
+                self.name
+            ));
+        }
         let needed = request.requires()?;
         if self.can(needed) {
             return None;
@@ -1024,6 +1036,7 @@ pub struct Inbound {
     /// Specific thread flags the peer advertised support for in its hello.
     pub peer_supported_flags: std::collections::BTreeSet<String>,
     pub peer_supports_warp_orders: bool,
+    pub peer_supports_no_trace: bool,
     /// Per-session direct frames (e.g. shared-mode `open_url` bound to a sole
     /// isolated `SHARED_CLIENT` session so no broadcast subscriber can receive it).
     pub direct_frames: Mutex<Option<mpsc::UnboundedReceiver<Arc<str>>>>,
@@ -1055,6 +1068,7 @@ impl Inbound {
             peer_supports_thread_flags: false,
             peer_supported_flags: std::collections::BTreeSet::new(),
             peer_supports_warp_orders: false,
+            peer_supports_no_trace: false,
             direct_frames: Mutex::new(None),
             fallback_event_prefix: None,
             closing: None,
@@ -1070,6 +1084,7 @@ impl Inbound {
         let peer_supports_thread_flags = calls.can(crate::link::THREAD_FLAGS);
         let peer_supported_flags = calls.supported_flags();
         let peer_supports_warp_orders = calls.can(crate::warps::WARP_STANDING_ORDERS_CAPABILITY);
+        let peer_supports_no_trace = calls.can(crate::link::THREAD_NO_TRACE);
         Self {
             actor: Actor::Peer(host.to_owned()),
             audience: Audience::Peer,
@@ -1088,6 +1103,7 @@ impl Inbound {
             peer_supports_thread_flags,
             peer_supported_flags,
             peer_supports_warp_orders,
+            peer_supports_no_trace,
             direct_frames: Mutex::new(None),
             fallback_event_prefix: None,
         }
@@ -1584,6 +1600,7 @@ where
                             peer_supports_warp_orders: inbound.peer_supports_warp_orders,
                         };
                         let shared_client = inbound.shared_client;
+                        let peer_supports_no_trace = inbound.peer_supports_no_trace;
                         match clients.claim(key.clone(), request.name(), parks, &out) {
                             Claim::New(claimed) if replay && !request.replay_safe() => {
                                 warn!(call = request.name(), client = %client.0, id = id.0, "a repeated call may have run already; not running it again");
@@ -1627,10 +1644,11 @@ where
                                         &key.0,
                                         id,
                                         AnswerPolicy {
-                                        parks,
-                                        policy,
-                                        shared_client,
-                                    },
+                                            parks,
+                                            policy,
+                                            shared_client,
+                                            peer_supports_no_trace,
+                                        },
                                     ))
                                     .catch_unwind()
                                     .await
@@ -2013,6 +2031,7 @@ where
                             peer_supports_warp_orders: inbound.peer_supports_warp_orders,
                         };
                         let shared_client = inbound.shared_client;
+                        let peer_supports_no_trace = inbound.peer_supports_no_trace;
                         let runtime = core.runtime();
                         let name = request.name();
                         let task = calls.spawn_on(
@@ -2031,6 +2050,7 @@ where
                                         parks,
                                         policy,
                                         shared_client,
+                                        peer_supports_no_trace,
                                     },
                                 ))
                                 .catch_unwind()
@@ -2214,6 +2234,7 @@ struct AnswerPolicy {
     parks: bool,
     policy: session::CallPolicy,
     shared_client: bool,
+    peer_supports_no_trace: bool,
 }
 
 /// Settles one call. A refusal is logged at `warn` with what was asked, so
@@ -2231,6 +2252,7 @@ async fn answer(
         parks,
         policy,
         shared_client,
+        peer_supports_no_trace,
     } = options;
     let name = request.name();
     #[cfg(test)]
@@ -2255,13 +2277,14 @@ async fn answer(
         _ => String::new(),
     };
     let started = Instant::now();
-    match session::handle_in_with_session_policy(
+    match session::handle_in_with_peer_no_trace(
         core,
         actor,
         request,
         Some(watches),
         policy,
         shared_client,
+        peer_supports_no_trace,
     )
     .await
     {

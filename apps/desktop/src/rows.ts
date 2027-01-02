@@ -729,7 +729,8 @@ export function warpsOf(rows: Rows): Warp[] {
   return warpList(rows.warps);
 }
 
-type Listener = (changes: Changes) => void;
+/** Only the live tail carries evidence of a new local write. */
+type Listener = (changes: Changes, batch?: Batch) => void;
 
 let current = emptyRows;
 const subscribers = new Set<() => void>();
@@ -742,6 +743,7 @@ const floors = new Map<string, number>();
  */
 const reading = new Map<string, Entry[]>();
 let resets = 0;
+let generation: Batch['generation'];
 
 /** Keeps a tail entry for a page read in flight, rather than drop it below its thread's floor. */
 function deferred(entry: Entry): boolean {
@@ -781,6 +783,8 @@ export const rowsStore = {
   get: () => current,
   /** How many bootstraps replaced every row: a read from before one is void. */
   resets: () => resets,
+  /** The store whose sequence numbers the most recent bootstrap confirmed. */
+  generation: () => generation,
   /** Replaces every row, as a bootstrap does. */
   reset(batch: Batch) {
     held.clear();
@@ -788,6 +792,7 @@ export const rowsStore = {
     floors.clear();
     reading.clear();
     resets += 1;
+    generation = batch.generation;
     const { rows, changes: applied } = applyBatch(emptyRows, batch, held);
     const changes = { ...applied, everything: true };
     current = rows;
@@ -829,7 +834,7 @@ export const rowsStore = {
       }
     }
     subscribers.forEach((subscriber) => subscriber());
-    changeListeners.forEach((listener) => listener(changes));
+    changeListeners.forEach((listener) => listener(changes, batch.through > 0 ? batch : undefined));
     return changes;
   },
   /**

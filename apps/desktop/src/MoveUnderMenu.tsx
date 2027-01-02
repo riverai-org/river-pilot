@@ -62,14 +62,19 @@ export function parentChoices(
 export function MoveUnderMenu({
   thread,
   threads,
+  allowedParents,
   move,
 }: {
   thread: Thread;
   threads: readonly Thread[];
+  allowedParents?: ReadonlySet<string>;
   move(parent: string): Promise<unknown>;
 }) {
   const supported = useOwnerSupports(thread.host, 'set_parent');
-  const choices = parentChoices(thread, threads, useHosts());
+  const allChoices = parentChoices(thread, threads, useHosts());
+  const choices = allowedParents
+    ? allChoices.filter((candidate) => allowedParents.has(candidate.id))
+    : allChoices;
   const [open, setOpen] = useState(false);
   const [moving, setMoving] = useState(false);
   const [refused, setRefused] = useState<string>();

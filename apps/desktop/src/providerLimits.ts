@@ -1,4 +1,4 @@
-import { useContext, useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react';
 import { DaemonCapabilities } from './hooks';
 import {
   createProviderStore,
@@ -25,6 +25,42 @@ const VISIBILITY_STALE_MS = 60_000;
 const TURN_DEBOUNCE_MS = 1_200;
 const RESET_BUFFER_MS = 2_000;
 const MAX_TIMER_MS = 24 * 60 * 60_000;
+
+const CLOCK_TICK_MS = 30_000;
+
+/**
+ * Live wall clock: ticks every 30s while active and exposes an imperative
+ * `refresh` callback for event handlers (opening, hovering, focusing). With a
+ * `deadline`, it also ticks as that moment passes, so what ends then is not
+ * shown up to a tick longer.
+ */
+export function useLimitClock(active: boolean, deadline?: number): [number, () => void] {
+  const [now, setNow] = useState(() => Date.now());
+  const refresh = useCallback(() => setNow(Date.now()), []);
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => setNow(Date.now()), CLOCK_TICK_MS);
+    let due: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      const left = (deadline ?? Number.NaN) - Date.now();
+      if (!(left > 0)) return;
+      // Further off than a timer can wait: wait as long as one can, then look again.
+      due = setTimeout(
+        () => {
+          setNow(Date.now());
+          arm();
+        },
+        Math.min(left, MAX_TIMER_MS),
+      );
+    };
+    arm();
+    return () => {
+      clearInterval(timer);
+      clearTimeout(due);
+    };
+  }, [active, deadline]);
+  return [now, refresh];
+}
 
 /** Clamps a numeric percentage to an integer in 0–100. */
 export function clampPercent(value: number): number {
@@ -403,14 +439,14 @@ export function refreshProviderLimits(force = false): Promise<void> {
 }
 
 /** Subscribes to all providers' usage limits, starting background refresh while mounted. */
-export function useProviderLimits(): ProviderLimits[] | undefined {
+export function useProviderLimits(watch = true): ProviderLimits[] | undefined {
   const value = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   const chatgpt = useContext(DaemonCapabilities).includes('chatgpt_usage');
   // Old hosts reject unknown parameters and old clients cannot invalidate ChatGPT snapshots.
-  useEffect(
-    () => store.watch(chatgpt ? (force) => ({ chatgpt: force ? 'refresh' : 'read' }) : undefined),
-    [chatgpt],
-  );
+  useEffect(() => {
+    if (!watch) return;
+    return store.watch(chatgpt ? (force) => ({ chatgpt: force ? 'refresh' : 'read' }) : undefined);
+  }, [chatgpt, watch]);
   return value;
 }
 

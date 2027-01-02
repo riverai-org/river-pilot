@@ -2581,6 +2581,7 @@ async fn execute_inner(
             .with_journal_actor(actor, |store| store.record_milestone(id, &input))?,
         "revisions" => json!(state.store.lock().revisions(id, required(&input, "id")?)?),
         "export" => {
+            crate::fork::ensure_no_trace_persisted(core, id)?;
             let core = core.clone();
             let id = id.to_owned();
             tokio::task::spawn_blocking(move || core.state.archiver.lock().export_thread(&id))

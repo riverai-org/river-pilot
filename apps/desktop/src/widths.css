@@ -9,6 +9,17 @@
 .app[data-sheet='threads'] {
   --sheet-width: clamp(260px, var(--left-width), calc(100% - 44px));
 }
+/* At high zoom the 260px sheet and its 44px gutter cannot fit side by side.
+   Keep the close button above the sheet instead of clipping it or the sidebar view. */
+@media (max-width: 303px) {
+  .app[data-sidebar-view][data-sheet='threads'] > .sidebar {
+    width: 100%;
+    margin-top: 36px;
+  }
+  .app[data-sidebar-view][data-layout='narrow'][data-sheet='threads'] > .sheet-close {
+    margin: 4px 8px;
+  }
+}
 /* Takes the click that closes the sheet. It covers the conversation and shows nothing. */
 .sheet-scrim {
   grid-row: 2;
@@ -155,7 +166,8 @@
   :is(.plan-preview, .file-preview:not(.html-file-preview), .reader-preview) {
   --doc-col: var(--page-width);
 }
-/* The chat is one layer, so nothing of it (its composer) rises over the pane in its place. */
+/* The chat is one layer, so its composer stays below the pane or sidebar sheet. */
+.app[data-sheet='threads'][data-sidebar-view='open'] > .conversation,
 .app[data-pane='takeover'] > .conversation {
   isolation: isolate;
 }

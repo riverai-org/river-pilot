@@ -1563,6 +1563,24 @@ impl Link {
                 }
             }
         }
+        if request.requires_no_trace()
+            && !half
+                .capabilities
+                .lock()
+                .iter()
+                .any(|capability| capability == super::wire::THREAD_NO_TRACE)
+        {
+            warn!(
+                host = %self.label,
+                call = request.name(),
+                capability = super::wire::THREAD_NO_TRACE,
+                "refusing a locked no-trace handoff on a connection that lacks thread_no_trace"
+            );
+            return Some(anyhow!(
+                "Update River Pilot on {} before moving this thread there.",
+                self.label
+            ));
+        }
         let needed = request.requires()?;
         if half
             .capabilities

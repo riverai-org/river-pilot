@@ -1003,6 +1003,7 @@ async fn lazy_backfill_serves_preexisting_agent_cited_image_but_refuses_user_mes
             manifest,
             offer: None,
             has_flags: false,
+            has_no_trace: false,
         },
     )
     .await?;

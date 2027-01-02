@@ -98,6 +98,7 @@ import { RoutePrivacyIndicator } from './ProviderWallet';
 import { act, backend as call, isLinkError } from './api';
 import { imeKey, insertNewline, label, pressed } from './keys';
 import { effectiveSendKeyLabel, resolveMessageKey, sendMessageMode } from './sendMessage';
+import { ReferralChip } from './ReferralChip';
 import { modelWindow, OfferChip, retainedWindow, windowLabel, windowProviders } from './Palette';
 import { effortLabel, modelEffort, modelLabel, modelName, threadContextWindow } from './models';
 import { releaseEffortPreview, useEffortPreview } from './effortPreview';
@@ -1850,6 +1851,7 @@ const ComposerControls = memo(function ComposerControls({
         linked={!!modelHost}
         open={() => openPalette(undefined, composerBox.current?.getBoundingClientRect())}
       />
+      <ReferralChip config={config} current={model} linked={!!modelHost} />
       {/* Once the details load, also with only a replica's while the owner is
         offline and no reading is kept: the ring is the way to the skills list. */}
       {hasDetails && (

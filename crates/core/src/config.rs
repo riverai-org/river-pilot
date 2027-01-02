@@ -265,8 +265,9 @@ pub struct Config {
     #[serde(skip)]
     pub provider_headers_skipped: Vec<String>,
     /// Not the settings in use, but what they would be without an account
-    /// (`crate::providers::Catalog::without`): what it lists is for its
-    /// caller alone. Never persisted.
+    /// (`crate::providers::Catalog::without`), or with one provider alone
+    /// (`crate::app::recheck_provider`): what it lists is for its caller
+    /// alone. Never persisted.
     #[serde(skip)]
     pub supposed: bool,
     /// Whether `providers` are the file's or the defaults, which the core

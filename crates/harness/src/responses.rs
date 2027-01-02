@@ -183,6 +183,10 @@ pub struct ModelOffer {
     pub is_promo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promo_ends_at_ms: Option<i64>,
+    /// Whether the account's next turn on it would be recorded. A service from
+    /// before it said so says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

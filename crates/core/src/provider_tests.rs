@@ -1438,3 +1438,123 @@ fn an_appeal_page_belongs_to_its_preset_s_own_sign_in() {
         assert_eq!(appeal_page("https://svc.example", &oauth.client_id), None);
     }
 }
+
+#[test]
+fn sharing_trace_headers_belong_only_to_the_hosted_sharing_preset_and_validate() {
+    let with_trace: Vec<&Preset> = presets()
+        .iter()
+        .filter(|preset| {
+            preset.sharing.as_ref().is_some_and(|s| {
+                !s.trace_header.is_empty()
+                    || !s.no_trace_response_header.is_empty()
+                    || !s.trace_state_response_header.is_empty()
+            })
+        })
+        .collect();
+    assert_eq!(with_trace.len(), 1);
+    let hosted = with_trace[0];
+    assert!(hosted.first_run && hosted.oauth.is_some());
+    let sharing = hosted.sharing.as_ref().unwrap();
+    assert_eq!(sharing.trace_header, "x-river-pilot-trace");
+    assert_eq!(sharing.no_trace_response_header, "x-river-pilot-no-trace");
+    assert_eq!(
+        sharing.trace_state_response_header,
+        "x-river-pilot-trace-state"
+    );
+    // Trace header names stay out of serialized preset JSON sent to windows.
+    let sent = serde_json::to_value(hosted).unwrap();
+    assert!(sent["sharing"].get("traceHeader").is_none(), "{sent}");
+    assert!(
+        sent["sharing"].get("noTraceResponseHeader").is_none(),
+        "{sent}"
+    );
+    assert!(
+        sent["sharing"].get("traceStateResponseHeader").is_none(),
+        "{sent}"
+    );
+    // Every other built-in preset (third-party, custom, wallet-only) has none.
+    for other in presets().iter().filter(|p| p.id != hosted.id) {
+        assert!(
+            other.sharing.as_ref().is_none_or(|s| {
+                s.trace_header.is_empty()
+                    && s.no_trace_response_header.is_empty()
+                    && s.trace_state_response_header.is_empty()
+            }),
+            "unexpected trace headers on preset {}",
+            other.id
+        );
+    }
+
+    let make = |extra: &str| {
+        format!(
+            r#"
+id = "good"
+name = "Good"
+description = "Test sharing preset"
+connect = "sign-in"
+signIn = "good"
+
+[oauth]
+name = "Good"
+issuer = "https://example.com"
+clientId = "c"
+
+[sharing]
+url = "https://example.com/v1/account/sharing"
+{extra}
+
+[[providers]]
+id = "good"
+name = "Good"
+api = "responses"
+baseUrl = "https://example.com/v1"
+auth = "bearer"
+credential = "session:good"
+"#
+        )
+    };
+    assert!(parse("good", &make("")).is_ok());
+    assert!(
+        parse(
+            "good",
+            &make(
+                "traceHeader = \"x-example-trace\"\nnoTraceResponseHeader = \"x-example-no-trace\"\ntraceStateResponseHeader = \"x-example-trace-state\""
+            )
+        )
+        .is_ok()
+    );
+    // Half-configured or uppercase header names are rejected.
+    assert!(parse("good", &make("traceHeader = \"x-example-trace\"")).is_err());
+    assert!(
+        parse(
+            "good",
+            &make("noTraceResponseHeader = \"x-example-no-trace\"")
+        )
+        .is_err()
+    );
+    assert!(
+        parse(
+            "good",
+            &make("traceStateResponseHeader = \"x-example-trace-state\"")
+        )
+        .is_err()
+    );
+    assert!(
+        parse(
+            "good",
+            &make(
+                "traceHeader = \"x-example-trace\"\nnoTraceResponseHeader = \"x-example-no-trace\""
+            )
+        )
+        .is_err()
+    );
+    assert!(
+        parse(
+            "good",
+            &make(
+                "traceHeader = \"X-Example-Trace\"\nnoTraceResponseHeader = \"x-example-no-trace\"\ntraceStateResponseHeader = \"x-example-trace-state\""
+            )
+        )
+        .is_err()
+    );
+}

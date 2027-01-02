@@ -308,6 +308,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
         appeal_url: String::new(),
         sharing: None,
         limits: None,
+        referral: None,
         search: None,
         wallet: Some(Wallet {
             url: format!("{origin}/api/oauth/river-pilot/wallet"),

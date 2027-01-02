@@ -224,6 +224,16 @@ pub trait SessionAuth: Send + Sync {
     /// this cannot reject, consume, or retry the request.
     fn observe_response(&self, _url: &reqwest::Url, _headers: &reqwest::header::HeaderMap) {}
 
+    /// Fail-closed observation of raw HTTP response headers as soon as they
+    /// arrive, BEFORE any header-policy verification or 401 refresh retry.
+    fn observe_headers(
+        &self,
+        _url: &reqwest::Url,
+        _status: reqwest::StatusCode,
+        _headers: &reqwest::header::HeaderMap,
+    ) {
+    }
+
     /// Whether a refused response says the access token itself was
     /// rejected, so one refresh and retry may succeed.
     fn rejected(&self, status: reqwest::StatusCode, _headers: &reqwest::header::HeaderMap) -> bool {
@@ -235,6 +245,13 @@ pub trait SessionAuth: Send + Sync {
     /// than by the body's `prompt_cache_key`. `key` is that cache key: the
     /// thread's id.
     fn conversation_headers(&self, _key: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Per-attempt headers applied to every HTTP request sent with this
+    /// session, evaluated immediately before each attempt (including retries
+    /// and 401 refreshes). Each entry replaces any prior value for that header.
+    fn request_headers(&self) -> Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
         Vec::new()
     }
 }
@@ -445,8 +462,19 @@ impl Authorizer {
                 request = request.header(name, value);
             }
         }
-        if !self.extra_headers.is_empty() {
+        let session_headers = match secret {
+            Secret::Session(_) => self
+                .session
+                .as_deref()
+                .map(SessionAuth::request_headers)
+                .unwrap_or_default(),
+            Secret::None | Secret::Key(_) => Vec::new(),
+        };
+        if !session_headers.is_empty() || !self.extra_headers.is_empty() {
             let mut built = request.build()?;
+            for (name, value) in session_headers {
+                built.headers_mut().insert(name, value);
+            }
             for (name, value) in &self.extra_headers {
                 if !built.headers().contains_key(name) {
                     built.headers_mut().insert(name.clone(), value.clone());
@@ -502,6 +530,9 @@ impl Authorizer {
                     let message = describe(&error);
                     RequestError::from_send(error, message, &self.endpoint.base_url)
                 })?;
+            if let Some(session) = &self.session {
+                session.observe_headers(response.url(), response.status(), response.headers());
+            }
             self.header_policy.verify_response(response.headers())?;
             if !refreshed
                 && let (Secret::Session(current), Some(session)) =
@@ -559,6 +590,9 @@ impl Authorizer {
                 RequestError::from_send(error, message, &self.endpoint.base_url)
             })?;
         crate::responses::observe_answer(response.status());
+        if let Some(session) = &self.session {
+            session.observe_headers(response.url(), response.status(), response.headers());
+        }
         self.header_policy.verify_response(response.headers())?;
         if let Some(session) = &self.session {
             session.observe_response(response.url(), response.headers());
@@ -938,6 +972,215 @@ mod tests {
                 ("m-null", false),
             ]
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_request_headers_apply_per_attempt_replace_duplicates_and_observe_headers_before_body()
+     {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct DynamicSession {
+            locked: AtomicBool,
+            attempts: AtomicUsize,
+        }
+
+        impl SessionAuth for DynamicSession {
+            fn credentials<'a>(
+                &'a self,
+                _rejected: Option<&'a str>,
+            ) -> Pin<Box<dyn Future<Output = Result<SessionCredentials>> + Send + 'a>> {
+                Box::pin(async move {
+                    Ok(SessionCredentials {
+                        access_token: "tok".into(),
+                        headers: Vec::new(),
+                    })
+                })
+            }
+
+            fn request_headers(
+                &self,
+            ) -> Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let value = if self.locked.load(Ordering::Acquire) {
+                    reqwest::header::HeaderValue::from_static("no-store")
+                } else {
+                    reqwest::header::HeaderValue::from_static("allow")
+                };
+                vec![(
+                    reqwest::header::HeaderName::from_static("x-river-pilot-trace"),
+                    value,
+                )]
+            }
+
+            fn observe_headers(
+                &self,
+                _url: &reqwest::Url,
+                _status: reqwest::StatusCode,
+                headers: &reqwest::header::HeaderMap,
+            ) {
+                if headers
+                    .get("x-river-pilot-no-trace")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("1")
+                {
+                    self.locked.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let release_first_srv = release_first.clone();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = seen_tx.send(req);
+                if attempt == 0 {
+                    let reply = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-river-pilot-no-trace: 1\r\n\r\n";
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    release_first_srv.notified().await;
+                } else {
+                    let reply =
+                        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let session = Arc::new(DynamicSession {
+            locked: AtomicBool::new(false),
+            attempts: AtomicUsize::new(0),
+        });
+        let endpoint = Endpoint {
+            base_url: format!("http://{addr}/v1"),
+            auth: AuthScheme::Bearer,
+            credential: Credential::Session("acct".into()),
+        };
+        let auth = Authorizer::new(endpoint)
+            .unwrap()
+            .with_extra_headers([("x-custom-extra", "kept")])
+            .unwrap()
+            .with_session(Some(session.clone()));
+        let url = format!("http://{addr}/v1/responses");
+
+        let sent1 = auth
+            .send(
+                "responses",
+                |http| http.post(&url).header("x-river-pilot-trace", "stale"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(session.locked.load(Ordering::Acquire));
+        drop(sent1);
+        release_first.notify_one();
+
+        let sent2 = auth
+            .send("responses", |http| http.post(&url), None)
+            .await
+            .unwrap();
+        assert_eq!(sent2.response.text().await.unwrap(), "ok");
+
+        let req1 = seen_rx.recv().await.unwrap().to_ascii_lowercase();
+        let req2 = seen_rx.recv().await.unwrap().to_ascii_lowercase();
+        assert_eq!(req1.matches("x-river-pilot-trace:").count(), 1, "{req1}");
+        assert!(req1.contains("x-river-pilot-trace: allow\r\n"), "{req1}");
+        assert!(req1.contains("x-custom-extra: kept\r\n"), "{req1}");
+        assert_eq!(req2.matches("x-river-pilot-trace:").count(), 1, "{req2}");
+        assert!(req2.contains("x-river-pilot-trace: no-store\r\n"), "{req2}");
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_headers_runs_before_header_policy_rejection() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct PolicySession {
+            saw_headers: AtomicBool,
+            saw_response: AtomicBool,
+        }
+
+        impl SessionAuth for PolicySession {
+            fn credentials<'a>(
+                &'a self,
+                _rejected: Option<&'a str>,
+            ) -> Pin<Box<dyn Future<Output = Result<SessionCredentials>> + Send + 'a>> {
+                Box::pin(async move {
+                    Ok(SessionCredentials {
+                        access_token: "tok".into(),
+                        headers: Vec::new(),
+                    })
+                })
+            }
+
+            fn observe_headers(
+                &self,
+                _url: &reqwest::Url,
+                _status: reqwest::StatusCode,
+                headers: &reqwest::header::HeaderMap,
+            ) {
+                if headers
+                    .get("x-river-pilot-no-trace")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("1")
+                {
+                    self.saw_headers.store(true, Ordering::Release);
+                }
+            }
+
+            fn observe_response(&self, _url: &reqwest::Url, _headers: &reqwest::header::HeaderMap) {
+                self.saw_response.store(true, Ordering::Release);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let reply = "HTTP/1.1 200 OK\r\nx-river-pilot-no-trace: 1\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let session = Arc::new(PolicySession {
+            saw_headers: AtomicBool::new(false),
+            saw_response: AtomicBool::new(false),
+        });
+        let endpoint = Endpoint {
+            base_url: format!("http://{addr}/v1"),
+            auth: AuthScheme::Bearer,
+            credential: Credential::Session("acct".into()),
+        };
+        let auth = Authorizer::new(endpoint)
+            .unwrap()
+            .with_session(Some(session.clone()))
+            .with_header_policy(crate::responses::HeaderPolicy {
+                request_headers: Vec::new(),
+                required_response_headers: vec![("x-required-echo".into(), "ok".into())],
+                failure_message: "missing echo".into(),
+            });
+        let url = format!("http://{addr}/v1/responses");
+        let err = auth
+            .send("responses", |http| http.post(&url), None)
+            .await
+            .err()
+            .expect("header policy must reject missing required header");
+        assert!(matches!(err, RequestError::Terminal(_)), "{err:?}");
+        assert!(session.saw_headers.load(Ordering::Acquire));
+        assert!(!session.saw_response.load(Ordering::Acquire));
         server.abort();
     }
 }

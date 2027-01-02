@@ -15,7 +15,7 @@ export default defineConfig({
   server: { port: 1420, strictPort: true },
   envPrefix: ['VITE_'],
   resolve: {
-    // Extensions outside the package share the desktop's React and native APIs.
+    // Extensions outside the package share the desktop's runtime and parser dependencies.
     dedupe: ['react', 'react-dom', '@tauri-apps/api'],
     alias: {
       '@river-pilot-extensions': extension ? resolve(extension) : defaults,
@@ -24,6 +24,10 @@ export default defineConfig({
       'decode-named-character-reference': fileURLToPath(
         import.meta.resolve('decode-named-character-reference'),
       ),
+      'remark-parse': fileURLToPath(import.meta.resolve('remark-parse')),
+      'strip-ansi': fileURLToPath(import.meta.resolve('strip-ansi')),
+      unified: fileURLToPath(import.meta.resolve('unified')),
+      'unist-util-visit': fileURLToPath(import.meta.resolve('unist-util-visit')),
     },
   },
 });

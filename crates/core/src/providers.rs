@@ -598,15 +598,273 @@ fn withdraw_status_notice_for_epoch(
     }
 }
 
+/// Per-thread trace isolation for a sharing-capable preset's own service
+/// origin: emits `"no-store"` on every inference attempt for locked threads
+/// (and threadless requests), omits the header for unlocked threads so the
+/// service decides by account (free accounts trace normally, paid accounts
+/// fail closed via `auto_no_trace`), and permanently locks the thread to
+/// `no_trace = true` on a positive no-trace signal (`x-river-pilot-no-trace: 1`,
+/// or `x-river-pilot-trace-state` present with any value other than `"allow"`).
+/// Missing response headers leave thread state unchanged.
+pub(crate) struct ThreadTrace {
+    core: Core,
+    thread_id: Option<String>,
+    service_origin: reqwest::Url,
+    request_header: reqwest::header::HeaderName,
+    response_header: reqwest::header::HeaderName,
+    trace_state_header: reqwest::header::HeaderName,
+    locked: std::sync::atomic::AtomicBool,
+}
+
+impl ThreadTrace {
+    pub(crate) fn for_provider(
+        core: &Core,
+        provider: &Provider,
+        thread_id: Option<&str>,
+        presets: &[crate::provider::Preset],
+    ) -> Option<Self> {
+        let preset = presets.iter().find(|preset| preset.id == provider.preset)?;
+        if preset.connect != crate::provider::Connect::SignIn
+            || preset.oauth.is_none()
+            || provider.account() != Some(preset.sign_in.as_str())
+        {
+            return None;
+        }
+        let sharing = preset.sharing.as_ref()?;
+        if sharing.trace_header.is_empty()
+            || sharing.no_trace_response_header.is_empty()
+            || sharing.trace_state_response_header.is_empty()
+        {
+            return None;
+        }
+        if !crate::provider::same_origin(&provider.base_url, &sharing.url) {
+            return None;
+        }
+        let service_origin = reqwest::Url::parse(&sharing.url).ok()?;
+        let request_header =
+            reqwest::header::HeaderName::from_bytes(sharing.trace_header.as_bytes()).ok()?;
+        let response_header =
+            reqwest::header::HeaderName::from_bytes(sharing.no_trace_response_header.as_bytes())
+                .ok()?;
+        let trace_state_header =
+            reqwest::header::HeaderName::from_bytes(sharing.trace_state_response_header.as_bytes())
+                .ok()?;
+        let initial_locked = match thread_id {
+            Some(tid) => {
+                core.state.no_trace_threads.lock().contains(tid)
+                    || core.state.reader.lock().is_no_trace(tid).unwrap_or(true)
+            }
+            None => true,
+        };
+        Some(Self {
+            core: core.clone(),
+            thread_id: thread_id.map(str::to_owned),
+            service_origin,
+            request_header,
+            response_header,
+            trace_state_header,
+            locked: std::sync::atomic::AtomicBool::new(initial_locked),
+        })
+    }
+
+    fn persist_lock(&self, tid: &str) {
+        let locked = { self.core.state.store.lock().lock_no_trace(tid) };
+        match locked {
+            Ok(Some(updated)) => {
+                self.core.state.pending_no_trace_persist.lock().remove(tid);
+                let _ = crate::warps::emit_threads(&self.core, std::slice::from_ref(&updated));
+            }
+            Ok(None) => {
+                self.core.state.pending_no_trace_persist.lock().remove(tid);
+            }
+            Err(error) => {
+                self.core
+                    .state
+                    .pending_no_trace_persist
+                    .lock()
+                    .insert(tid.to_owned());
+                tracing::warn!(%error, thread = %tid, "persisting thread no-trace lock failed");
+            }
+        }
+    }
+
+    pub(crate) fn request_headers(
+        &self,
+    ) -> Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+        use std::sync::atomic::Ordering;
+        let in_memory_locked = self
+            .thread_id
+            .as_deref()
+            .is_some_and(|tid| self.core.state.no_trace_threads.lock().contains(tid));
+        let send_no_store = if self.locked.load(Ordering::Acquire) || in_memory_locked {
+            if let Some(tid) = self.thread_id.as_deref()
+                && self
+                    .core
+                    .state
+                    .pending_no_trace_persist
+                    .lock()
+                    .contains(tid)
+            {
+                self.persist_lock(tid);
+            }
+            true
+        } else if let Some(tid) = self.thread_id.as_deref() {
+            match self.core.state.reader.lock().is_no_trace(tid) {
+                Ok(false) => false,
+                Ok(true) => {
+                    self.locked.store(true, Ordering::Release);
+                    true
+                }
+                Err(_) => true,
+            }
+        } else {
+            true
+        };
+        if !send_no_store {
+            return Vec::new();
+        }
+        vec![(
+            self.request_header.clone(),
+            reqwest::header::HeaderValue::from_static("no-store"),
+        )]
+    }
+
+    pub(crate) fn observe_response(
+        &self,
+        url: &reqwest::Url,
+        _status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        use std::sync::atomic::Ordering;
+        if url.origin() != self.service_origin.origin() {
+            return;
+        }
+        let marked_no_trace = headers
+            .get_all(&self.response_header)
+            .iter()
+            .any(|v| v.to_str().ok().is_some_and(|raw| raw.trim() == "1"));
+        let state_present = headers.contains_key(&self.trace_state_header);
+        let mut state_vals = headers.get_all(&self.trace_state_header).iter();
+        let state_confirmed_allow = matches!(
+            (state_vals.next(), state_vals.next()),
+            (Some(v), None) if v.to_str().ok() == Some("allow")
+        );
+        // Lock ONLY on a positive signal; missing headers never set `no_trace`.
+        if !(marked_no_trace || (state_present && !state_confirmed_allow)) {
+            return;
+        }
+        self.locked.store(true, Ordering::Release);
+        let Some(tid) = self.thread_id.as_deref() else {
+            return;
+        };
+        let newly_locked = self
+            .core
+            .state
+            .no_trace_threads
+            .lock()
+            .insert(tid.to_owned());
+        if newly_locked
+            || self
+                .core
+                .state
+                .pending_no_trace_persist
+                .lock()
+                .contains(tid)
+        {
+            self.persist_lock(tid);
+        }
+    }
+}
+
+struct ThreadTraceSession {
+    inner: Arc<dyn SessionAuth>,
+    trace: ThreadTrace,
+}
+
+impl SessionAuth for ThreadTraceSession {
+    fn credentials<'a>(
+        &'a self,
+        rejected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<river_pilot_harness::SessionCredentials>> {
+        self.inner.credentials(rejected)
+    }
+
+    fn observe_response(&self, url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
+        self.inner.observe_response(url, headers);
+    }
+
+    fn observe_headers(
+        &self,
+        url: &reqwest::Url,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        self.inner.observe_headers(url, status, headers);
+        self.trace.observe_response(url, status, headers);
+    }
+
+    fn rejected(&self, status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+        self.inner.rejected(status, headers)
+    }
+
+    fn conversation_headers(&self, key: &str) -> Vec<(String, String)> {
+        self.inner.conversation_headers(key)
+    }
+
+    fn request_headers(&self) -> Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+        let mut headers = self.inner.request_headers();
+        headers.extend(self.trace.request_headers());
+        headers
+    }
+}
+
+/// Wraps `session` with per-thread trace isolation when `provider` targets a
+/// sharing-capable preset's own service origin; leaves every other provider
+/// completely untouched.
+pub(crate) fn with_thread_trace(
+    core: &Core,
+    provider: &Provider,
+    thread_id: &str,
+    session: Option<Arc<dyn SessionAuth>>,
+    presets: &[crate::provider::Preset],
+) -> Option<Arc<dyn SessionAuth>> {
+    match (
+        session,
+        ThreadTrace::for_provider(core, provider, Some(thread_id), presets),
+    ) {
+        (Some(inner), Some(trace)) => Some(Arc::new(ThreadTraceSession { inner, trace })),
+        (session, _) => session,
+    }
+}
+
 /// Builds the epoch-pinned `SessionAuth` for `provider`. For pinned accounts
 /// (such as saved API keys), reads the secret strictly OUTSIDE every lock and
 /// strictly AFTER the caller has captured `expected_epoch` so an old secret
 /// can never pair with a newer epoch.
+#[cfg(all(test, river_pilot_chatgpt_sign_in))]
 fn scoped_session(
     core: &Core,
     provider: &Provider,
     scope_key: &str,
     expected_epoch: u64,
+) -> Option<Arc<dyn SessionAuth>> {
+    scoped_session_for(
+        core,
+        provider,
+        scope_key,
+        expected_epoch,
+        None,
+        crate::provider::presets(),
+    )
+}
+
+fn scoped_session_for(
+    core: &Core,
+    provider: &Provider,
+    scope_key: &str,
+    expected_epoch: u64,
+    thread_id: Option<&str>,
+    presets: &[crate::provider::Preset],
 ) -> Option<Arc<dyn SessionAuth>> {
     let state = &core.state;
     let account_name = provider.account()?;
@@ -622,8 +880,11 @@ fn scoped_session(
         account
     };
     Some(Arc::new(EpochSession {
-        advice: crate::provider::preset(&provider.preset)
+        advice: presets
+            .iter()
+            .find(|preset| preset.id == provider.preset)
             .and_then(|p| crate::provider_billing::VersionAdvice::for_preset(core, p)),
+        trace: ThreadTrace::for_provider(core, provider, thread_id, presets),
         inner,
         label,
         account_epochs: state.catalog.account_epochs.clone(),
@@ -638,6 +899,7 @@ fn scoped_session(
 /// reading secrets under any lock.
 struct EpochSession {
     advice: Option<crate::provider_billing::VersionAdvice>,
+    trace: Option<ThreadTrace>,
     inner: Arc<dyn SessionAuth>,
     label: String,
     account_epochs: Arc<Mutex<HashMap<String, AccountEpochEntry>>>,
@@ -650,6 +912,18 @@ impl SessionAuth for EpochSession {
         self.inner.observe_response(url, headers);
         if let Some(advice) = &self.advice {
             advice.observe(url, headers);
+        }
+    }
+
+    fn observe_headers(
+        &self,
+        url: &reqwest::Url,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        self.inner.observe_headers(url, status, headers);
+        if let Some(trace) = &self.trace {
+            trace.observe_response(url, status, headers);
         }
     }
 
@@ -685,6 +959,14 @@ impl SessionAuth for EpochSession {
 
     fn conversation_headers(&self, key: &str) -> Vec<(String, String)> {
         self.inner.conversation_headers(key)
+    }
+
+    fn request_headers(&self) -> Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+        let mut headers = self.inner.request_headers();
+        if let Some(trace) = &self.trace {
+            headers.extend(trace.request_headers());
+        }
+        headers
     }
 }
 
@@ -3572,7 +3854,14 @@ impl RoutedClient {
                 });
             }
         }
-        let session = scoped_session(&self.core, &route.provider, &scope_key, epoch);
+        let session = scoped_session_for(
+            &self.core,
+            &route.provider,
+            &scope_key,
+            epoch,
+            self.thread_id.as_deref(),
+            self.active_presets(),
+        );
         let client = wire_client_with_policy(
             &route.provider,
             route.dialect.clone(),

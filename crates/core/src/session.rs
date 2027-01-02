@@ -362,12 +362,16 @@ pub enum Request {
         offer: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         has_flags: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_no_trace: bool,
     },
     /// The manifest this daemon offered the caller under `token`.
     HandoffOffer {
         token: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         has_flags: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_no_trace: bool,
     },
     /// A script on this machine posting a peer event into a thread
     /// (`river-pilot daemon send`); only the local control socket may.
@@ -709,6 +713,8 @@ impl Request {
                         | "provider_offer"
                         | "provider_sharing"
                         | "provider_sharing_set"
+                        | "provider_referral"
+                        | "provider_referral_claim"
                         | "web_search"
                         | "web_search_remove_key"
                         | "sign_in_relay_begin"
@@ -743,6 +749,21 @@ impl Request {
             }
             _ => Lane::Control,
         }
+    }
+
+    /// Whether this request carries an explicitly locked `no_trace` handoff
+    /// requiring [`crate::link::wire::THREAD_NO_TRACE`] on the transport link.
+    pub fn requires_no_trace(&self) -> bool {
+        matches!(
+            self,
+            Request::ImportThread {
+                has_no_trace: true,
+                ..
+            } | Request::HandoffOffer {
+                has_no_trace: true,
+                ..
+            }
+        )
     }
 
     /// The daemon capability this request needs. A daemon without it would
@@ -980,6 +1001,14 @@ impl Request {
                 if method == "provider_limits" && params.get("chatgpt").is_some() =>
             {
                 Some(crate::link::wire::CHATGPT_USAGE)
+            }
+            Request::Backend { method, .. }
+                if matches!(
+                    method.as_str(),
+                    "provider_referral" | "provider_referral_claim"
+                ) =>
+            {
+                Some(crate::link::wire::PROVIDER_REFERRAL)
             }
             Request::Backend { method, .. }
                 if matches!(method.as_str(), "chatgpt_resets" | "chatgpt_use_reset") =>
@@ -3208,6 +3237,8 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "web_search_set_key"
                     | "web_search_remove_key"
                     | "provider_sharing_set"
+                    | "provider_referral"
+                    | "provider_referral_claim"
                     | "chatgpt_resets"
                     | "chatgpt_use_reset"
                     | "provider_billing"
@@ -3281,13 +3312,34 @@ pub(crate) async fn handle_in_with_session_policy(
     policy: CallPolicy,
     shared_client: bool,
 ) -> Result<Value> {
+    handle_in_with_peer_no_trace(core, actor, request, watches, policy, shared_client, false).await
+}
+
+pub(crate) async fn handle_in_with_peer_no_trace(
+    core: &Core,
+    actor: Actor,
+    request: Request,
+    watches: Option<&Watches>,
+    policy: CallPolicy,
+    shared_client: bool,
+    peer_supports_no_trace: bool,
+) -> Result<Value> {
     let peer = matches!(actor, Actor::Peer(_)).then(|| (actor.clone(), policy.clone()));
     anyhow::ensure!(
         peer.is_none() || !request.sets_waiting(),
         "set_waiting is not for a linked computer: only a thread says what it waits for"
     );
     let to_a_tool = request.asked_by_a_tool();
-    let mut reply = answer_in_session(core, actor, request, watches, policy, shared_client).await?;
+    let mut reply = answer_in_session(
+        core,
+        actor,
+        request,
+        watches,
+        policy,
+        shared_client,
+        peer_supports_no_trace,
+    )
+    .await?;
     if let Some((actor, policy)) = peer {
         if to_a_tool {
             crate::waiting::leave_out(&mut reply);
@@ -3316,6 +3368,7 @@ fn answer_in_session<'a>(
     watches: Option<&'a Watches>,
     policy: CallPolicy,
     shared_client: bool,
+    peer_supports_no_trace: bool,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
     Box::pin(run_in_session(
         core,
@@ -3324,6 +3377,7 @@ fn answer_in_session<'a>(
         watches,
         policy,
         shared_client,
+        peer_supports_no_trace,
     ))
 }
 
@@ -3334,6 +3388,7 @@ async fn run_in_session(
     watches: Option<&Watches>,
     policy: CallPolicy,
     shared_client: bool,
+    peer_supports_no_trace: bool,
 ) -> Result<Value> {
     #[cfg(test)]
     if let Some(answer) = ANSWER.with(|answer| answer.borrow().clone()) {
@@ -5059,18 +5114,35 @@ async fn run_in_session(
             manifest,
             offer,
             has_flags,
+            has_no_trace,
         } => {
             let Actor::Peer(host) = &actor else {
                 bail!("import_thread is only for a linked daemon");
             };
             let manifest = match offer {
                 Some(token) => {
-                    Box::pin(crate::handoff::fetch_offer(core, host, token, has_flags)).await?
+                    Box::pin(crate::handoff::fetch_offer(
+                        core,
+                        host,
+                        token,
+                        has_flags,
+                        has_no_trace,
+                    ))
+                    .await?
                 }
                 None => manifest,
             };
             if !has_flags && crate::handoff::manifest_has_flags(&manifest) {
                 bail!("import_thread manifest carries thread flags without declaring has_flags");
+            }
+            if !has_no_trace
+                && (crate::handoff::manifest_has_no_trace_field(&manifest)
+                    || (peer_supports_no_trace
+                        && crate::handoff::manifest_is_explicitly_no_trace(&manifest)))
+            {
+                bail!(
+                    "import_thread manifest carries no-trace lock without declaring has_no_trace"
+                );
             }
             Box::pin(crate::handoff::import(core, host, manifest)).await
         }
@@ -5083,6 +5155,7 @@ async fn run_in_session(
                 &token,
                 policy.peer_supports_thread_flags,
                 &policy.peer_supported_flags,
+                peer_supports_no_trace,
             )
         }
         Request::ScriptEvent {
@@ -6216,6 +6289,8 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("ensure_sign_in", Replay::Unsafe),
     ("provider_sharing", Replay::Unsafe),
     ("provider_sharing_set", Replay::Unsafe),
+    ("provider_referral", Replay::Unsafe),
+    ("provider_referral_claim", Replay::Unsafe),
     // Works the folder out from the environment; touches no file.
     ("worktree_directory", Replay::Safe),
     ("process_memory", Replay::Safe),
@@ -6337,7 +6412,7 @@ fn backend_replay(method: &str) -> Option<Replay> {
 pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("dismiss_welcome", &[]),
     ("welcome_connectivity", &[]),
-    ("models", &["refresh", "host", "threadId"]),
+    ("models", &["refresh", "provider", "host", "threadId"]),
     ("github_cli_status", &["host"]),
     ("list_dir", &["path"]),
     ("model_route", &["model", "host"]),
@@ -6423,6 +6498,8 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
             "account", "signIn", "enabled", "version", "epoch", "subject",
         ],
     ),
+    ("provider_referral", &[]),
+    ("provider_referral_claim", &["account", "signIn", "code"]),
     ("worktree_directory", &[]),
     ("process_memory", &["host"]),
     ("extension_metadata", &[]),
@@ -6634,6 +6711,9 @@ fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
                 bail!(
                     "Only this computer's user may see or answer what its providers ask it to share"
                 );
+            }
+            if method.starts_with("provider_referral") {
+                bail!("Only this computer's user may see its providers' invites or enter a code");
             }
             if method.starts_with("delete_local_history") || method == "full_reset" {
                 bail!("Only this computer's user may delete its history");
@@ -6945,8 +7025,12 @@ async fn backend_method(
                 .await;
             }
             let config = state.config.lock().clone();
-            let fresh = params["refresh"].as_bool().unwrap_or(false);
-            let list = crate::app::picker_models(&config, &state.catalog, fresh).await?;
+            let list = if let Some(provider) = params["provider"].as_str() {
+                crate::app::recheck_provider(&config, &state.catalog, provider).await?
+            } else {
+                let fresh = params["refresh"].as_bool().unwrap_or(false);
+                crate::app::picker_models(&config, &state.catalog, fresh).await?
+            };
             if matches!(actor, Actor::Peer(_)) {
                 return Ok(crate::remote_control::phone_models(&config, list));
             }
@@ -7244,6 +7328,16 @@ async fn backend_method(
             // The service may offer its search only to accounts that share.
             state.account_search.ask_now();
             answered
+        }
+        "provider_referral" => Ok(json!(crate::provider_referral::read_all(core).await)),
+        "provider_referral_claim" => {
+            let sign_in = params["signIn"]
+                .as_u64()
+                .context("provider_referral_claim takes the sign-in the invite was shown for")?;
+            let code = params["code"]
+                .as_str()
+                .context("provider_referral_claim takes the code")?;
+            crate::provider_referral::claim(core, account(&params)?, sign_in, code).await
         }
         "worktree_directory" => crate::config::managed_worktree_directory().map(|path| json!(path)),
         "process_memory" => {

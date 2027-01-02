@@ -215,10 +215,14 @@ impl Store {
             params![&history_source, floor_seq, boundary],
             |row| row.get::<_, i64>(0),
         )? + cold_count;
+        let source_no_trace = thread.no_trace
+            || thread.privacy_locked
+            || crate::store::is_thread_trace_locked_conn(&tx, source)?;
         let inherited_flags = crate::modules::inherited_thread_flags(&self.host, &thread);
         thread.id = Uuid::new_v4().to_string();
         thread.title = format!("{} (fork)", thread.title);
         fresh_identity(&mut thread);
+        thread.no_trace = source_no_trace;
         thread.flags.extend(inherited_flags);
         thread.placement = Placement::Active;
         thread.hold.clear();
@@ -656,6 +660,9 @@ impl Store {
             "INSERT INTO threads VALUES(?1,?2)",
             params![thread.id, serde_json::to_string(&thread)?],
         )?;
+        if thread.no_trace || thread.privacy_locked {
+            crate::store::lock_thread_trace_conn(&tx, &thread.id)?;
+        }
         // Mark this fork's copied item log entries so current window tails
         // skip them without altering `log` for peers, turns, or rollbacks.
         tx.execute(
@@ -2195,12 +2202,36 @@ pub async fn execute(core: &Core, source: String, at_item: Option<String>) -> Re
     execute_for(core, None, source, at_item).await
 }
 
+/// Flushes any in-memory no-trace lock for `source` to SQLite before copying
+/// or handing off `source`, failing closed if persistence still cannot commit.
+pub(crate) fn ensure_no_trace_persisted(core: &Core, source: &str) -> Result<bool> {
+    if !core.state.no_trace_threads.lock().contains(source) {
+        return Ok(false);
+    }
+    if core.state.pending_no_trace_persist.lock().contains(source)
+        || !core.state.store.lock().is_no_trace(source)?
+    {
+        let updated = core
+            .state
+            .store
+            .lock()
+            .lock_no_trace(source)
+            .context("Persisting pending thread no-trace lock before copying thread")?;
+        core.state.pending_no_trace_persist.lock().remove(source);
+        if let Some(thread) = updated {
+            let _ = crate::warps::emit_threads(core, std::slice::from_ref(&thread));
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) async fn execute_for(
     core: &Core,
     actor: Option<&crate::action::Actor>,
     source: String,
     at_item: Option<String>,
 ) -> Result<Thread> {
+    ensure_no_trace_persisted(core, &source)?;
     let auth = match actor {
         Some(a) => WarpWriteAuth::for_actor(core, &core.state.reader.lock(), a),
         None => WarpWriteAuth::unshared_only(),
@@ -2274,6 +2305,7 @@ pub(crate) async fn manifest_for_host(
     at_item: Option<String>,
     from: String,
 ) -> Result<Value> {
+    ensure_no_trace_persisted(core, &source)?;
     let connection = ForkConnection::of(core)?;
     tokio::task::spawn_blocking(move || -> Result<Value> {
         let mut store = connection.open()?;
@@ -2293,7 +2325,12 @@ pub(crate) async fn manifest_for_host(
             store.fill_fork(&fork)?;
             store.manifest(&id)
         })();
-        let removed = crate::records::delete_thread_rows(&store.conn, &id);
+        let removed = crate::records::delete_thread_rows(&store.conn, &id).and_then(|()| {
+            store
+                .conn
+                .execute("DELETE FROM thread_trace WHERE thread_id=?1", [&id])?;
+            Ok(())
+        });
         reveal(&id);
         let mut manifest = built.with_context(|| format!("Forking {source} for another host"))?;
         removed.with_context(|| format!("Removing {id}, the fork made for another host"))?;

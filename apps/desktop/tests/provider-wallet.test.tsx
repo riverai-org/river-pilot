@@ -365,6 +365,21 @@ describe('providerWallets pure helpers', () => {
     expect(shown('kimi-3.1-pro', terms({ badge: 'Free' }))?.free).toBe(true);
     expect(shown('claude-opus-5-6', terms({ badge: 'Free' }))?.free).toBe(true);
     expect(shown('kimi-3.1-pro', terms({ billingMode: 'payg' }))).toBeNull();
+    // Where the service says whether the next turn is recorded, its word decides: a grant on a
+    // paid rule is, and a free model whose included use has run out is not.
+    expect(shown('claude-opus-5-5', { ...paid, recorded: true })).toMatchObject({
+      kind: 'shared',
+      label: 'Data sharing on',
+    });
+    expect(shown('claude-opus-5-5', { ...paid, recorded: false })).toBeNull();
+    const free = terms({ badge: 'Free', requiresTraceSharing: true });
+    expect(shown('kimi-3.1-pro', { ...free, recorded: true })?.free).toBe(true);
+    expect(shown('kimi-3.1-pro', { ...free, recorded: false })).toBeNull();
+    expect(shown('claude-opus-5-5', terms({ recorded: false }))).toBeNull();
+    // Its word goes with the rest of a promotion that has ended.
+    expect(shown('claude-opus-5-5', terms({ recorded: false, promoEndsAtMs: 1 }))?.label).toBe(
+      'Data sharing on',
+    );
     // Staff / non-sharing hosted account sees NO trace-shared label.
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, sharedOff)).toBeNull();
     expect(routePrivacyFor({ model: 'hosted/kimi-3.1-pro' }, config, [])).toBeNull();

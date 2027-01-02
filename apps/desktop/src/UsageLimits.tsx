@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { createPortal } from 'react-dom';
 import { ChatgptUsageLink, planName } from './ChatgptControls';
 import { ProviderIcon } from './ProviderIcon';
+import { ReferralUsageRow } from './ReferralChip';
 import { SavedResets } from './SavedResets';
 import { ContextMenu } from './ContextMenu';
 import { useDismiss } from './hooks';
@@ -16,6 +17,7 @@ import {
   selectPrimaryLimits,
   shortWindowLabel,
   topWindowsMirrorNamedPool,
+  useLimitClock,
   useProviderLimits,
   windowHeading,
 } from './providerLimits';
@@ -27,23 +29,6 @@ import {
   walletTone,
 } from './providerWallets';
 import type { ProviderLimitWindow, ProviderLimits, ProviderWallet, ProviderPreset } from './types';
-
-const CLOCK_TICK_MS = 30_000;
-
-/**
- * Live wall clock: ticks every 30s while active and exposes an imperative
- * `refresh` callback for event handlers (opening, hovering, focusing).
- */
-function useLimitClock(active: boolean): [number, () => void] {
-  const [now, setNow] = useState(() => Date.now());
-  const refresh = useCallback(() => setNow(Date.now()), []);
-  useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(() => setNow(Date.now()), CLOCK_TICK_MS);
-    return () => clearInterval(timer);
-  }, [active]);
-  return [now, refresh];
-}
 
 /** One usage limit window row: heading, remaining percentage, progress bar, and reset caption. */
 export function LimitMeterRow({ window, now }: { window: ProviderLimitWindow; now: number }) {
@@ -548,6 +533,7 @@ export function StatusLimitsWidget({
                     <ChatgptUsageLink />
                   </div>
                 )}
+                <ReferralUsageRow account={account} nowOverride={nowOverride} />
                 {chipWallet && (
                   <div className="usage-wallet-row">
                     <strong className="usage-wallet-amount" data-tone={tone}>

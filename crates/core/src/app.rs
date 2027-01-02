@@ -62,6 +62,14 @@ pub struct State {
     pub agent: Arc<Agent>,
     pub view: Mutex<View>,
     pub allow_stale_threads: Mutex<HashSet<String>>,
+    /// Process-wide fail-closed set of thread IDs locked to `no-store` in this
+    /// daemon run so even a transient SQLite write error never fails open to
+    /// `"allow"` on a later turn or client.
+    pub(crate) no_trace_threads: Mutex<HashSet<String>>,
+    /// Subset of `no_trace_threads` whose durable `lock_no_trace` write failed
+    /// transiently and still needs opportunistic persistence retry. Steady-state
+    /// locked threads are absent from this set so turns never take a write lock.
+    pub(crate) pending_no_trace_persist: Mutex<HashSet<String>>,
     pub legacy_stale_windows: Arc<std::sync::atomic::AtomicUsize>,
     pub config: crate::store_lock::TimedMutex<Config>,
     /// Captured at startup, independent of hot-reloaded UI settings, so all
@@ -233,6 +241,16 @@ impl State {
         // (`read_sandboxed_checkouts` failure marks `environment` fail-closed).
         crate::team_sharing::seed_sandboxed_workspaces_from_conn(&install.root, &store.conn);
         let replicas = store.replicas.clone();
+        let initial_no_trace = match store.no_trace_threads() {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "seeding in-memory no-trace thread set at startup"
+                );
+                HashSet::new()
+            }
+        };
         Ok(Self {
             host: store.host.clone(),
             replicas,
@@ -267,6 +285,8 @@ impl State {
                 ..View::default()
             }),
             allow_stale_threads: Mutex::new(HashSet::new()),
+            no_trace_threads: Mutex::new(initial_no_trace),
+            pending_no_trace_persist: Mutex::new(HashSet::new()),
             legacy_stale_windows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             directory_compared: tokio::sync::watch::Sender::new(false),
             config: crate::store_lock::TimedMutex::new(config),
@@ -985,14 +1005,10 @@ pub fn start(core: &Core) {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let core = archiver.clone();
-            let written = tokio::task::spawn_blocking(move || {
-                crate::records::archive_changed_shared(&core.state.archiver, &|| {
-                    core.state.agent.shutting_down()
-                })
-            })
-            .await
-            .context("Joining archive sweep")
-            .and_then(|result| result);
+            let written = tokio::task::spawn_blocking(move || sweep_archives(&core))
+                .await
+                .context("Joining archive sweep")
+                .and_then(|result| result);
             match written {
                 Ok(ids) if !ids.is_empty() => debug!(count = ids.len(), "archived changed threads"),
                 Ok(_) => {}
@@ -1307,6 +1323,20 @@ pub(crate) async fn picker_models(
     let list = model_list(config, catalog, catalog.picker_mode(config)).await?;
     catalog.recheck_picker(config);
     Ok(list)
+}
+
+/// Asks only `provider`, one of `config`'s, for its models again, at most once
+/// a minute (`ListMode::Recheck`), and answers with its rows alone. What it
+/// lists is kept for that provider, never taken for the whole list.
+pub(crate) async fn recheck_provider(
+    config: &Config,
+    catalog: &crate::providers::Catalog,
+    provider: &str,
+) -> Result<Value> {
+    let mut config = config.clone();
+    config.providers.retain(|other| other.id == provider);
+    config.supposed = true;
+    model_list(&config, catalog, ListMode::Recheck).await
 }
 
 async fn model_list(
@@ -2197,6 +2227,25 @@ pub async fn backfill_online_indexes(core: &Core) -> Result<OnlineBackfillReport
     }
 
     Ok(report)
+}
+
+/// Flushes any pending in-memory no-trace locks before running an archive
+/// sweep. Clones the pending set into a local `Vec` first so the mutex guard
+/// is dropped before `ensure_no_trace_persisted` reacquires it.
+pub(crate) fn sweep_archives(core: &Core) -> Result<Vec<String>> {
+    let pending: Vec<String> = core
+        .state
+        .pending_no_trace_persist
+        .lock()
+        .iter()
+        .cloned()
+        .collect();
+    for tid in pending {
+        crate::fork::ensure_no_trace_persisted(core, &tid)?;
+    }
+    crate::records::archive_changed_shared(&core.state.archiver, &|| {
+        core.state.agent.shutting_down()
+    })
 }
 
 /// Gives earlier user items their `message`, a window of rows at a time,

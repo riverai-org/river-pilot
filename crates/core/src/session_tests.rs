@@ -3726,7 +3726,7 @@ async fn a_backend_operation_refuses_a_parameter_it_does_not_take() -> Result<()
     let refused = call("models", json!({"fresh": true})).await.unwrap_err();
     assert_eq!(
         format!("{refused:#}"),
-        "models takes refresh, host, threadId; it does not take fresh"
+        "models takes refresh, provider, host, threadId; it does not take fresh"
     );
     let refused = call("sounds", json!({"volume": 1})).await.unwrap_err();
     assert_eq!(
@@ -3922,6 +3922,8 @@ async fn peer_and_non_user_actors_are_restricted_to_backend_allowlist() -> Resul
         "ensure_sign_in",
         "provider_sharing",
         "provider_sharing_set",
+        "provider_referral",
+        "provider_referral_claim",
         "delete_local_history",
         "delete_local_history_status",
         "delete_local_history_retry",
@@ -4814,6 +4816,8 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "web_search_set_key",
         "web_search_remove_key",
         "provider_sharing_set",
+        "provider_referral",
+        "provider_referral_claim",
         #[cfg(river_pilot_chatgpt_sign_in)]
         "chatgpt_resets",
         #[cfg(river_pilot_chatgpt_sign_in)]
@@ -5044,6 +5048,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         Request::HandoffOffer {
             token: "tok".into(),
             has_flags: false,
+            has_no_trace: false,
         },
         Request::UsageEvents {},
         Request::ScriptEvent {

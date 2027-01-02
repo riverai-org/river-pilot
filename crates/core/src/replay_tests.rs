@@ -404,10 +404,12 @@ fn requests() -> Vec<Request> {
             manifest: Value::Null,
             offer: None,
             has_flags: false,
+            has_no_trace: false,
         },
         Request::HandoffOffer {
             token: "o".into(),
             has_flags: false,
+            has_no_trace: false,
         },
         Request::ScriptEvent {
             thread_id: "t".into(),

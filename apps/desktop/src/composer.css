@@ -104,6 +104,11 @@
   min-width: 0;
   max-width: 100%;
 }
+/* The invite chip has no button at its end to make room for. */
+.composer-controls .referral-chip,
+.composer-controls .referral-chip:hover:not(:disabled) {
+  padding: 3px 10px;
+}
 .composer-controls .model-offer-title {
   min-width: 0;
   overflow: hidden;

@@ -1716,6 +1716,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS flagged_deletions(seq INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, thread_id TEXT NOT NULL, flags TEXT NOT NULL DEFAULT '[]', at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS flagged_deletions_host_seq ON flagged_deletions(host, seq);
             CREATE TABLE IF NOT EXISTS purged_threads(thread_id TEXT PRIMARY KEY);
+            -- Local-only monotonic record of explicitly locked `no_trace` thread
+            -- IDs (`log::LOCAL`), surviving older-build rewrites of `threads.body`.
+            CREATE TABLE IF NOT EXISTS thread_trace(thread_id TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS workspaces_thread ON workspaces(thread_id);
             CREATE INDEX IF NOT EXISTS artifacts_thread ON artifacts(thread_id);
             CREATE INDEX IF NOT EXISTS artifact_shares_thread ON artifact_shares(thread_id);
@@ -2571,6 +2574,38 @@ impl Store {
             }
             return outcome;
         }
+        self.begin_durable_sync()?;
+        let outcome = f(self);
+        self.end_durable_sync(outcome.is_ok());
+        outcome
+    }
+
+    /// `&self` twin of `with_durable_commit` for outermost transactions that do
+    /// not require `&mut Store` (such as `save_thread`).
+    pub(crate) fn with_durable_commit_ref<T>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        debug_assert!(
+            self.conn.is_autocommit(),
+            "with_durable_commit_ref must wrap an outermost SQLite transaction"
+        );
+        if !self.uses_normal_sync() {
+            let outcome = f(self);
+            if outcome.is_ok() {
+                self.flush_pending_share_revokes();
+            } else {
+                self.clear_pending_share_revokes();
+            }
+            return outcome;
+        }
+        self.begin_durable_sync()?;
+        let outcome = f(self);
+        self.end_durable_sync(outcome.is_ok());
+        outcome
+    }
+
+    fn begin_durable_sync(&self) -> Result<()> {
         #[cfg(target_os = "macos")]
         self.conn.pragma_update(None, "fullfsync", true)?;
         if let Err(error) = self.conn.pragma_update(None, "synchronous", "FULL") {
@@ -2578,7 +2613,10 @@ impl Store {
             let _ = self.conn.pragma_update(None, "fullfsync", false);
             return Err(error.into());
         }
-        let outcome = f(self);
+        Ok(())
+    }
+
+    fn end_durable_sync(&self, ok: bool) {
         #[cfg(target_os = "macos")]
         if let Err(error) = self.conn.pragma_update(None, "fullfsync", false) {
             warn!(%error, "could not clear fullfsync after durable commit; retaining fullfsync");
@@ -2587,17 +2625,14 @@ impl Store {
             warn!(%error, "could not restore synchronous=NORMAL after durable commit; retaining FULL");
         }
         #[cfg(test)]
-        if outcome.is_ok()
-            && let Some(cp) = &self.conn.checkpointer
-        {
+        if ok && let Some(cp) = &self.conn.checkpointer {
             cp.tracker.wal_syncs.fetch_add(1, Ordering::Relaxed);
         }
-        if outcome.is_ok() {
+        if ok {
             self.flush_pending_share_revokes();
         } else {
             self.clear_pending_share_revokes();
         }
-        outcome
     }
 
     /// Fences all further writes on this store and any auxiliary writer, stops
@@ -4973,6 +5008,7 @@ impl Store {
             restart_notice_at: None,
             worktree_removed: None,
             privacy_locked: false,
+            no_trace: false,
             deleted: false,
         })
     }
@@ -5457,6 +5493,101 @@ impl Store {
         Ok(Some(thread))
     }
 
+    /// Whether `id` is explicitly locked to `no-store` (`no_trace`,
+    /// `privacy_locked`, or recorded in the local-only `thread_trace` table).
+    pub(crate) fn is_no_trace(&self, id: &str) -> Result<bool> {
+        let row: Option<(bool, bool)> = self
+            .conn
+            .query_row(
+                "SELECT coalesce(json_extract(t.body, '$.noTrace'), 0) != 0
+                        OR coalesce(json_extract(t.body, '$.privacyLocked'), 0) != 0,
+                        tt.thread_id IS NOT NULL
+                 FROM threads t
+                 LEFT JOIN thread_trace tt ON tt.thread_id = t.id
+                 WHERE t.id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .context("Reading thread no-trace lock")?;
+        Ok(match row {
+            Some((body_locked, side_locked)) => body_locked || side_locked,
+            None => is_thread_trace_locked_conn(&self.conn, id)?,
+        })
+    }
+
+    /// Returns every thread ID locked to `no-store` in `threads` or
+    /// `thread_trace`, used to seed `State.no_trace_threads` on startup.
+    pub(crate) fn no_trace_threads(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM threads
+             WHERE coalesce(json_extract(body, '$.deleted'), 0) = 0
+               AND (coalesce(json_extract(body, '$.noTrace'), 0) != 0
+                    OR coalesce(json_extract(body, '$.privacyLocked'), 0) != 0)
+             UNION
+             SELECT thread_id FROM thread_trace",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Permanently locks `id` to `no_trace = true` in both `threads.body` and
+    /// `thread_trace` inside a single durable SQLite commit (`with_durable_commit`).
+    /// Returns `Ok(Some(thread))` when `threads.body` transitioned from
+    /// `false -> true`, and `Ok(None)` when already durably locked or absent.
+    pub(crate) fn lock_no_trace(&mut self, id: &str) -> Result<Option<Thread>> {
+        let already_locked: Option<(bool, bool)> = self
+            .conn
+            .query_row(
+                "SELECT coalesce(json_extract(t.body, '$.noTrace'), 0) != 0,
+                        tt.thread_id IS NOT NULL
+                 FROM threads t
+                 LEFT JOIN thread_trace tt ON tt.thread_id = t.id
+                 WHERE t.id = ?1 AND coalesce(json_extract(t.body, '$.deleted'), 0) = 0",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match already_locked {
+            None | Some((true, true)) => return Ok(None),
+            Some(_) => {}
+        }
+        self.with_durable_commit(|st| {
+            let host = st.host.clone();
+            atomically_conn(&st.conn, "lock_no_trace", |conn| {
+                let Some(raw) = conn
+                    .query_row(
+                        "SELECT body FROM threads WHERE id=?1 AND coalesce(json_extract(body,'$.deleted'),0)=0",
+                        params![id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+                let mut thread: Thread = serde_json::from_str(&raw)?;
+                lock_thread_trace_conn(conn, id)?;
+                if thread.no_trace {
+                    return Ok(None);
+                }
+                thread.no_trace = true;
+                if thread.host.is_empty() || thread.host == host {
+                    thread.rev += 1;
+                }
+                let rev = i64::try_from(thread.rev).context("thread revision out of range")?;
+                conn.execute(
+                    "UPDATE threads
+                     SET body = json_set(body, '$.noTrace', json('true'), '$.rev', ?2)
+                     WHERE id = ?1",
+                    params![id, rev],
+                )?;
+                Ok(Some(thread))
+            })
+        })
+    }
+
     /// Replaces the thread's scratchpad. `revision` must match the saved
     /// `scratchpad_revision`; every save increments it.
     pub fn set_scratchpad(&mut self, id: &str, text: &str, revision: u64) -> Result<Thread> {
@@ -5527,6 +5658,9 @@ impl Store {
             serde_json::from_value(value).context("invalid thread settings")?;
         if old.privacy_locked && !thread.privacy_locked {
             bail!("Cannot clear privacy lock on a thread that overflowed to wallet credits");
+        }
+        if old.no_trace || self.is_no_trace(id)? {
+            thread.no_trace = true;
         }
         if thread.title.trim().is_empty() {
             bail!("Thread title must not be empty");
@@ -5763,70 +5897,85 @@ impl Store {
         if self.owns(&old) {
             thread.rev = old.rev + 1;
         }
-        atomically_conn(&self.conn, "patch_thread", |tx| {
-            if !rebase_retired.is_empty() {
-                let gap = crate::warps::RETIRED_GAP;
-                let mut stmt = tx.prepare(
-                    "UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1",
-                )?;
-                for (i, retired_id) in rebase_retired.iter().enumerate() {
-                    stmt.execute(params![retired_id, (i as i64).saturating_mul(gap)])?;
-                }
-            }
-            tx.execute(
-                "UPDATE threads SET body=?2 WHERE id=?1",
-                params![id, serde_json::to_string(&thread)?],
-            )?;
-            for (child, &moves) in children.iter().zip(&child_moves) {
-                if moves {
-                    tx.execute(
-                        "UPDATE threads SET body=?2 WHERE id=?1",
-                        params![child.id, serde_json::to_string(&child)?],
+        let needs_durable_lock = self.conn.is_autocommit()
+            && (thread.no_trace || thread.privacy_locked)
+            && !old.no_trace
+            && !old.privacy_locked
+            && !self.is_no_trace(id)?;
+        let write_patch = |store: &Self| {
+            atomically_conn(&store.conn, "patch_thread", |tx| {
+                if !rebase_retired.is_empty() {
+                    let gap = crate::warps::RETIRED_GAP;
+                    let mut stmt = tx.prepare(
+                        "UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1",
                     )?;
+                    for (i, retired_id) in rebase_retired.iter().enumerate() {
+                        stmt.execute(params![retired_id, (i as i64).saturating_mul(gap)])?;
+                    }
                 }
-            }
-            if !reversible && thread.placement != old.placement {
-                crate::placement_undo::invalidate_conn(tx, id)?;
-                for child in children
-                    .iter()
-                    .filter(|child| child.placement == thread.placement)
-                {
-                    crate::placement_undo::invalidate_conn(tx, &child.id)?;
+                tx.execute(
+                    "UPDATE threads SET body=?2 WHERE id=?1",
+                    params![id, serde_json::to_string(&thread)?],
+                )?;
+                if thread.no_trace || thread.privacy_locked {
+                    lock_thread_trace_conn(tx, id)?;
                 }
-            }
-            for key in [
-                "title",
-                "hold",
-                "model",
-                "instructions",
-                "instructionsFile",
-                "standingOrders",
-            ] {
-                if let Some(new) = patch.get(key) {
-                    let before = serde_json::to_value(&old)?;
-                    if before[key] != *new {
+                for (child, &moves) in children.iter().zip(&child_moves) {
+                    if moves {
                         tx.execute(
-                            "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'settings',?2,?3)",
-                            params![
-                                id,
-                                format!("{key}: {new}"),
-                                json!({"id":id, key:new}).to_string()
-                            ],
+                            "UPDATE threads SET body=?2 WHERE id=?1",
+                            params![child.id, serde_json::to_string(&child)?],
                         )?;
                     }
                 }
-            }
-            if old.standing_orders != thread.standing_orders {
-                sync_flag_schema_version_conn(tx)?;
-            } else {
-                sync_flag_schema_version_for_change(
-                    tx,
-                    !old.flags.is_empty(),
-                    !thread.flags.is_empty(),
-                )?;
-            }
-            Ok(())
-        })?;
+                if !reversible && thread.placement != old.placement {
+                    crate::placement_undo::invalidate_conn(tx, id)?;
+                    for child in children
+                        .iter()
+                        .filter(|child| child.placement == thread.placement)
+                    {
+                        crate::placement_undo::invalidate_conn(tx, &child.id)?;
+                    }
+                }
+                for key in [
+                    "title",
+                    "hold",
+                    "model",
+                    "instructions",
+                    "instructionsFile",
+                    "standingOrders",
+                ] {
+                    if let Some(new) = patch.get(key) {
+                        let before = serde_json::to_value(&old)?;
+                        if before[key] != *new {
+                            tx.execute(
+                                "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'settings',?2,?3)",
+                                params![
+                                    id,
+                                    format!("{key}: {new}"),
+                                    json!({"id":id, key:new}).to_string()
+                                ],
+                            )?;
+                        }
+                    }
+                }
+                if old.standing_orders != thread.standing_orders {
+                    sync_flag_schema_version_conn(tx)?;
+                } else {
+                    sync_flag_schema_version_for_change(
+                        tx,
+                        !old.flags.is_empty(),
+                        !thread.flags.is_empty(),
+                    )?;
+                }
+                Ok(())
+            })
+        };
+        if needs_durable_lock {
+            self.with_durable_commit_ref(write_patch)?;
+        } else {
+            write_patch(self)?;
+        }
         record_flagged_thread(&self.host, &thread.id, &thread.flags);
         if !reversible
             && thread.placement == Placement::Retired
@@ -8055,6 +8204,23 @@ fn space_retired_positions_conn(conn: &rusqlite::Connection) -> Result<()> {
 
 /// private-derived payloads; returns to 2 once none remain. Events archived
 /// out of the database raise it to 4 (`events_archive::fence`).
+pub(crate) fn is_thread_trace_locked_conn(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
+    let locked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_trace WHERE thread_id=?1)",
+        params![id],
+        |row| row.get(0),
+    )?;
+    Ok(locked)
+}
+
+pub(crate) fn lock_thread_trace_conn(conn: &rusqlite::Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO thread_trace(thread_id) VALUES(?1)",
+        params![id],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn sync_flag_schema_version_conn(conn: &rusqlite::Connection) -> Result<()> {
     let has_purged: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='purged_threads')",

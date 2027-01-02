@@ -260,6 +260,13 @@ pub struct Thread {
     /// explicit `<wallet-provider>/<model>` reference in `model` remains set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub privacy_locked: bool,
+    /// Durable one-way marker set once a sharing-capable service returns a
+    /// positive no-trace signal for this thread (such as `x-river-pilot-no-trace: 1`
+    /// or `x-river-pilot-trace-state: no-store`), or inherited by a fork.
+    /// Strictly monotonic (`false -> true`); omitted when `false` (unlocked
+    /// threads omit the `x-river-pilot-trace` header).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_trace: bool,
     /// The thread was deleted: the row stays, retired and emptied, and
     /// every write to it or its rows fails with `store::Deleted`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

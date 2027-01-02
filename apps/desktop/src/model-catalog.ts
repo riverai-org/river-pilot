@@ -5,7 +5,7 @@ import { backend } from './api';
 import { DaemonCapabilities } from './hooks';
 import { beginEffortListing } from './models';
 import { report } from './report';
-import type { Config, ModelList, ProviderConfig } from './types';
+import type { Config, ModelList, ModelOffer, ProviderConfig } from './types';
 
 /**
  * A daemon capability: its `models` and `model_availability` take `host`, a
@@ -134,6 +134,23 @@ export function useOwnModels(config: Config, load = true): ModelList | undefined
   }, [catalog, load]);
   const list = useCallback(() => catalog.snapshot().list, [catalog]);
   return useSyncExternalStore(catalog.subscribe, list, list);
+}
+
+/**
+ * Keeps what the service behind `provider`, one of this computer's, says of its models current:
+ * asked when a thread on it opens, as a turn starts or ends (`turning`), and every quarter of an
+ * hour. Only that service is asked, and the daemon asks it at most once a minute, so turns cost
+ * it little; what changes within that minute shows at the next ask.
+ */
+export function useCurrentOffers(config: Config, provider: string | undefined, turning: boolean) {
+  const catalog = useCatalog(config, undefined);
+  useEffect(() => {
+    if (!provider) return;
+    const ask = () => void catalog.recheck(provider);
+    ask();
+    const timer = setInterval(ask, 15 * 60_000);
+    return () => clearInterval(timer);
+  }, [catalog, provider, turning]);
 }
 
 /**
@@ -386,6 +403,33 @@ function createCatalog(providers: readonly ProviderConfig[], host?: string) {
     refresh: () => (isFresh() ? Promise.resolve() : load(false)),
     /** Asks every provider again, past the daemon's cache; one at a time. */
     refetch: () => load(true),
+    /** Asks `provider` alone again, and takes only the offers of the models listed already. */
+    recheck: async (provider: string) => {
+      const asked = changes;
+      try {
+        const { models } = await backend<ModelList>('models', { provider });
+        const offers = new Map(models.map(({ id, offer }) => [id, offer]));
+        const same = (id: string, offer?: ModelOffer | null) =>
+          !offers.has(id) || JSON.stringify(offers.get(id)) === JSON.stringify(offer);
+        const take = () => {
+          const { list } = state;
+          if (!list || asked !== changes) return;
+          const now = list.models.map((model) =>
+            same(model.id, model.offer) ? model : { ...model, offer: offers.get(model.id) },
+          );
+          if (now.some((model, at) => model !== list.models[at]))
+            publish({ ...state, list: { ...list, models: now } });
+        };
+        take();
+        // A listing under way may have read this provider's kept answer from before this one.
+        if (loading && !loading.fresh) {
+          await loading.done;
+          take();
+        }
+      } catch (error) {
+        void report(error);
+      }
+    },
     /**
      * `account`'s sign-in changed: lists again now while anything shows
      * this list and it was asked for, else at the next look. Until it

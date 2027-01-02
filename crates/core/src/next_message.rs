@@ -1664,7 +1664,24 @@ async fn preview_text(
 /// request goes out and before its result is used, so a result for anything
 /// that changed meanwhile is dropped.
 pub(crate) async fn suggest(core: &Core, id: &str, seq: i64) -> Option<String> {
-    suggest_with_trigger(core, id, seq, PreviewTrigger::OnDemand).await
+    suggest_with_trigger_in(
+        core,
+        id,
+        seq,
+        PreviewTrigger::OnDemand,
+        crate::provider::presets(),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn suggest_in(
+    core: &Core,
+    id: &str,
+    seq: i64,
+    presets: &[crate::provider::Preset],
+) -> Option<String> {
+    suggest_with_trigger_in(core, id, seq, PreviewTrigger::OnDemand, presets).await
 }
 
 /// Update local desktop prefetch intent and propagate to every connected linked peer that supports
@@ -1726,6 +1743,16 @@ async fn suggest_with_trigger(
     id: &str,
     seq: i64,
     trigger: PreviewTrigger,
+) -> Option<String> {
+    suggest_with_trigger_in(core, id, seq, trigger, crate::provider::presets()).await
+}
+
+async fn suggest_with_trigger_in(
+    core: &Core,
+    id: &str,
+    seq: i64,
+    trigger: PreviewTrigger,
+    presets: &[crate::provider::Preset],
 ) -> Option<String> {
     let started = Instant::now();
     let started_at = now_rfc3339();
@@ -1814,13 +1841,15 @@ async fn suggest_with_trigger(
             );
             return None;
         }
-        let Some(pinned) = pin(&state.catalog.accounts, &route.provider) else {
+        let Some(mut pinned) = pin(&state.catalog.accounts, &route.provider) else {
             skipped(
                 SkipReason::ProviderUnavailable,
                 "The suggestion model's sign-in or key cannot be pinned",
             );
             return None;
         };
+        pinned.session =
+            crate::providers::with_thread_trace(core, &route.provider, id, pinned.session, presets);
         let pinned_identity = pinned.identity.clone();
         let current = || async {
             state.config.lock().next_message.model == reference
